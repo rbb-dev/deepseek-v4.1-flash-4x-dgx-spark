@@ -482,7 +482,7 @@ struct Args {
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
   int vit_beside_sms = 8;  // --vit-beside-sms N (serve with vision weights): the image encoder beside decode on a green context of N SMs; 0: in place
   std::string vision_weights;  // --vision-weights FILE: this rank's quarter of the image encoder (dsw_convert --vision), loaded before the store is sized
-  std::string ablit;          // --ablit FILE: the runtime abliteration (model/ablit.h); requests opt in per request
+  std::vector<std::string> ablit;  // --ablit FILE (repeatable, up to kMaxSlots): runtime abliterations; requests opt in per slot
   int node_stats_port = 9760;  // serve: the dashboard's node sampler on this rank's first link address (0: none)
   std::string node_stats_addr, node_stats_rails[2];  // from the fleet file: that address, the rails' devices
   int spec_drafts = -1;  // -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
@@ -667,7 +667,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--no-draft-head4") a.draft_head4 = false;
     else if (s == "--draft-markov8") a.draft_markov8 = true;
     else if (s == "--no-draft-markov8") a.draft_markov8 = false;
-    else if (s == "--ablit") a.ablit = val();
+    else if (s == "--ablit") a.ablit.push_back(val());
     else if (s == "--node-stats-port") a.node_stats_port = std::atoi(val().c_str());
     else if (s == "--tree-probe") a.tree_probe = val();
     else if (s == "--tree-sib") a.tree_sib = std::atoi(val().c_str());
@@ -835,17 +835,17 @@ uint64_t run_id(const Args& a, uint64_t vision_set) {
   file(a.weights);
   if (!a.draft_weights.empty()) file(a.draft_weights);
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
-  // --ablit: the abliteration file's bytes, as an ablit session's state depends on them; not its time,
-  // which every start's copy to the workers renews
-  if (!a.ablit.empty()) {
-    const int af = open(a.ablit.c_str(), O_RDONLY | O_CLOEXEC);
-    if (af < 0) die("run id: %s: %s", a.ablit.c_str(), std::strerror(errno));
+  // --ablit: every abliteration file's bytes in slot order, as variant sessions' state depends on them;
+  // not their mtimes, which every start's copy to the workers renews
+  for (const std::string& ap : a.ablit) {
+    const int af = open(ap.c_str(), O_RDONLY | O_CLOEXEC);
+    if (af < 0) die("run id: %s: %s", ap.c_str(), std::strerror(errno));
     for (ssize_t r; (r = read(af, buf.data(), buf.size())) > 0;) h = keepfile::fnv(buf.data(), (size_t)r, h);
     close(af);
   }
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8,
-                       !a.ablit.empty()};
+                       (int64_t)a.ablit.size()};
   return keptid::fold(h, o, sizeof o / sizeof o[0], vision_set);
 }
 
