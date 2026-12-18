@@ -646,11 +646,12 @@ void Model::Impl::ffn_p(int L, int M) {
   rs_join(p, st, 1);
   // the abliteration's shared-expert share: every rank's dot products of every row (each rank holds its 576 of the
   // intermediate units), gathered on every rank (a collective: a rank without rows of its own takes part)
-  const bool ab_sh = pf_ablit != 0.f && ab.s[L][1] != 0.f;
+  const int ab_slot = ablit::slot_of(pf_ablit);
+  const bool ab_sh = ab.slot_shexp(ab_slot, L);
   if (ab_sh) {
     const uint8_t *hq, *hs;
     dsk::moe_prefill_shared(p.rs->moe_ws, M, kExperts, &hq, &hs);
-    ablit::shexp_dots(ab, L, M, hq, 576, hs, 18, st);
+    ablit::shexp_dots(ab, L, M, hq, 576, hs, 18, st, ab_slot);
     comm::allgather(ch, ab.c_part, ab.c_all, (size_t)((M + 1) & ~1) * ablit::kK * 4, st);
   }
   if (n == 0) return;

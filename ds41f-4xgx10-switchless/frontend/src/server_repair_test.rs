@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{FLAG_IMAGES, FLAG_PIXELS, FLAG_PIXELS_PULL, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
+use crate::protocol::{FLAG_ABLIT, FLAG_IMAGES, FLAG_PIXELS, FLAG_PIXELS_PULL, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use crate::vision::VisionKind;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
