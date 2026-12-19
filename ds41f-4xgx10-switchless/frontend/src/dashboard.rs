@@ -1694,6 +1694,12 @@ mod tests {
         has("--ph-dec: #161514; --ph-pre: #5446c0; --ph-queued: #96560a;");
         has("r.el.classList.toggle('filling', !!x && x.state === 'prefill');");
         has(".lrow.filling .stg .pre { background: #5446c0; }");
+        // every LINES heading, # to TOTAL, centred over its column (the letter-spacing after its last letter balanced before its first);
+        // WHO's names centred under it; no heading pushed to an edge
+        has(".lrow.lhead > span { font-size: 9px; letter-spacing: .12em; cursor: help; text-align: center; padding-left: .12em; }");
+        has(".lrow > span:nth-child(6) { text-align: center; }"); gone("margin-right: -.12em");
+        // the line number and the phase centred under their centred headings (PHASE's letter-spacing balanced before its first letter)
+        has(".lrow > span:first-child { color: #5a6165; text-align: center; }"); has(".lrow > span:nth-child(2) { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-align: center; padding-left: .06em; }");
         // LINES has its title again, with its counts
         gone("b.el.querySelector('.bhead').remove();");
         has("busy · ${nDec} decoding · ${nFill} prefilling · ${waiting} queued");

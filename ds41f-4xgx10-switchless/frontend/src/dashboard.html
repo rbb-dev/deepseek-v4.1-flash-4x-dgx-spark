@@ -161,10 +161,16 @@ nav.sections button[aria-current="page"] { background: transparent; color: var(-
 .lrow > span { white-space: nowrap; overflow: hidden; }
 .lrow > span:nth-child(6) { text-overflow: ellipsis; }
 .lrow > span:nth-child(n+4) { text-align: right; }
-.lrow > span:first-child { color: #5a6165; }
-.lrow > span:nth-child(2) { font-size: 10px; font-weight: 700; letter-spacing: .06em; }
-.lrow.lhead { font-size: 9px; letter-spacing: .12em; color: #5a6165; padding: 0 0 5px; border-bottom-color: #1a1e1f; }
-.lrow.lhead > span { cursor: help; }
+/* WHO is text between the number columns: centred under its heading (a cut name ends in …, its row's tip has it whole) */
+.lrow > span:nth-child(6) { text-align: center; }
+/* the line number and the phase centred under their centred headings (the phase's letter-spacing balanced before its first letter) */
+.lrow > span:first-child { color: #5a6165; text-align: center; }
+.lrow > span:nth-child(2) { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-align: center; padding-left: .06em; }
+/* the heading row keeps the rows' font size, so its ch-wide columns are as wide as theirs; only the labels are small. Every heading
+   is centred over its column; a label's letter-spacing trails its last letter, so the same space before its first letter keeps the
+   word on the column's middle */
+.lrow.lhead { color: #5a6165; padding: 0 0 5px; border-bottom-color: #1a1e1f; }
+.lrow.lhead > span { font-size: 9px; letter-spacing: .12em; cursor: help; text-align: center; padding-left: .12em; }
 .lrow.idle { color: #5a6165; }
 .stg { height: 7px; background: #131718; display: flex; align-items: stretch; }
 .stg i { display: block; width: 0; }
@@ -379,7 +385,8 @@ button.signout { font-family: var(--mono); font-size: 11px; letter-spacing: .08e
 .light .lrow { min-height: 13px; line-height: 1.1; font-size: 11.5px; color: var(--ink); border-bottom: 1px solid var(--hair); }
 .light .lrow > span:first-child { color: var(--t5); }
 .light .lrow > span:nth-child(2) { font-size: 11px; font-weight: 600; }
-.light .lrow.lhead { min-height: 0; padding: 0 0 5px; font-size: 10px; color: var(--t4); border-bottom-color: var(--line); }
+.light .lrow.lhead { min-height: 0; padding: 0 0 5px; color: var(--t4); border-bottom-color: var(--line); }
+.light .lrow.lhead > span { font-size: 10px; }
 .light .lrow.idle { color: var(--t5); }
 .light .stg { height: 7px; background: #e7e1d6; }
 .light .lrow.idle .stg { background: #ece7de; }
