@@ -5831,7 +5831,7 @@ class Server {
       if (de->copy_scored >= 16 && 2 * de->copy_first_right < de->copy_scored) ++copy_failing_total_;
       std::copy(de->copy_chance, de->copy_chance + 4, copy_chance_);
     }
-    if (g_log_detail && de->vsteps) {
+    if (de->vsteps) {  // every request that verified drafts: one line, read by the benches (bench/steps.py, editbench.py)
       char h67[48] = "";  // only with a longer block, so the default log line is as before
       if (dspark::draft_rows() > dspark::kDraftModel)
         std::snprintf(h67, sizeof h67, " 6..7: %d %d;", de->rows_hist[6], de->rows_hist[7]);
