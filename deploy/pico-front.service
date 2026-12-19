@@ -13,6 +13,9 @@ EnvironmentFile=%h/dsgb10/pico.env
 ExecStartPre=%h/dsgb10/bin/wait-addr 120 ${LAN_ADDR} $FRONT_ARGS
 TimeoutStartSec=150
 ExecStart=%h/dsgb10/bin/dsfront serve --listen 127.0.0.1:${PORT} --listen ${LAN_ADDR}:${PORT} --engine-socket %h/dsgb10/run/engine.sock --api-key-file %h/dsgb10/api-key --admin-socket %h/dsgb10/run/admin.sock --hold-s ${HOLD_S} --table-file %h/dsgb10/run/front.table $FRONT_ARGS
+# The open-file limit: systemd's default soft limit is 1,024. The front end holds a descriptor for every client connection,
+# for up to 256 more that linger after their answer, and for every connection to the engine and the media workers.
+LimitNOFILE=65536
 KillSignal=SIGTERM
 TimeoutStopSec=20
 Restart=always

@@ -216,4 +216,69 @@ mod tests {
         }
         assert!(failed, "the server kept reading past its seconds");
     }
+
+    /// The peer address a handler reads through `ConnectInfo<Peer>` is the client's own address, though the listener wraps every
+    /// connection in `Lingering`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_peer_address_is_read_through_the_listener() {
+        use axum::serve::Listener;
+        let l = LingerListener::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = l.local_addr().unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(|axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>| async move { peer.0.to_string() }));
+        tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<Peer>()).await.unwrap() });
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mine = s.local_addr().unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await.expect("no answer").unwrap();
+        let got = String::from_utf8_lossy(&got).to_string();
+        assert!(got.starts_with("HTTP/1.1 200") && got.ends_with(&mine.to_string()), "the client is {mine}: {got:?}");
+    }
+
+    /// A client that leaves in the middle of a streamed answer cancels it: the stream the handler returned is dropped, so its work
+    /// stops, with the listener's connections wrapped in `Lingering`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_abandoned_stream_is_cancelled_through_the_listener() {
+        use axum::serve::Listener;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let l = LingerListener::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = l.local_addr().unwrap();
+        let flag = cancelled.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let flag = flag.clone();
+                async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(1);
+                    tx.send(Ok(axum::body::Bytes::from_static(b"first"))).await.unwrap();
+                    // the sender sees its receiver dropped when the body is: the answer was abandoned
+                    tokio::spawn(async move {
+                        tx.closed().await;
+                        flag.store(true, SeqCst);
+                    });
+                    axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !String::from_utf8_lossy(&got).contains("first") {
+            let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut buf)).await.expect("no first chunk").unwrap();
+            assert!(n > 0, "the server closed before its first chunk");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(!cancelled.load(SeqCst), "the stream is still wanted while the client reads");
+        drop(s);
+        for _ in 0..50 {
+            if cancelled.load(SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the stream of an abandoned answer was not dropped within 5 s");
+    }
 }

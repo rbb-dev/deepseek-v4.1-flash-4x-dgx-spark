@@ -16,6 +16,9 @@ ExecStart=%h/dsgb10/bin/dsgb10_rank --rank 0 --mode serve --socket %h/dsgb10/run
 # wait for rank 0's socket, then clear the restart delay
 ExecStartPost=%h/dsgb10/bin/pico-ctl.sh ready
 ExecStartPost=/usr/bin/systemctl --user reset-failed pico-engine.service
+# The open-file limit of rank 0: systemd's default soft limit is 1,024, and rank 0 holds a descriptor for every file and
+# connection it keeps open.
+LimitNOFILE=65536
 # rank 0 finishes the request in flight, keeps sessions and stops ranks 1-3
 KillSignal=SIGTERM
 KillMode=mixed
