@@ -435,6 +435,7 @@ Fixes to code this repository builds on.
 | After a planned restart, an image conversation was reused only up to its first image | It is reused past its images |
 | A turn whose conversation the engine had lost was read cold, though another conversation held most of it | It continues from the other one |
 | Of two settings sent at once, the first was lost | Both are applied |
+| The encoder's work areas (534 MiB on each Spark) stayed taken until the reply of every request that had images ended, and while one was parked on the SSD (13.5 s for an encode of under 1 s) | They go back to the store when the last image of every request is encoded, and are taken again only for a read that encodes again |
 | Requests the engine can never run were answered 500, which clients retry | 400 on every route, and 503 with `Retry-After` while the engine stops ([protocol.md](docs/protocol.md#a-request-the-engine-will-not-run)) |
 | A fork from an older end bookmark restored the wrong state. Found by ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | It restores that bookmark's state, bit-equal |
 | An Engram read could wait forever when io_uring returned EAGAIN or EBUSY. Found by ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | Entries left in the ring are submitted again |

@@ -107,9 +107,14 @@ class Table {
     book_.submitted(id);
     live_[id].submitted = true;
     if (book_.charge_bug(id)) return Admit::ChargeBug;
-    if (!book_.holds(id) || !areas) return Admit::Wait;
+    if (!book_.holds(id)) return Admit::Wait;
+    if (!areas) {  // its memory is held and only the encoder's work areas are not: the server takes them for it (any_wants_areas)
+      live_[id].areas_wait = true;
+      return Admit::Wait;
+    }
     if (pulling && !pull_covered(book_.find(id)->granted.e, window_bytes)) return Admit::SmallE;
     live_[id].may_encode = true;
+    live_[id].areas_wait = false;
     return Admit::Go;
   }
   // What admit() would answer now, changing nothing: a decoding run's look at the waiting requests (lend_pause_due)
@@ -122,7 +127,16 @@ class Table {
     if (pulling && !pull_covered(book_.find(id)->granted.e, window_bytes)) return Admit::SmallE;
     return Admit::Go;
   }
-  // No read's end: a lease's F, E and W, and the work areas through may_encode, are held to its request's DONE.
+  // No read's end: a lease's F, E and W are held to its request's DONE. The work areas are not: they are held through may_encode, which
+  // ends when the request's last image is encoded (encode_done) and starts again only when admit() answers Go for a read that encodes again.
+  // The last image of the request is encoded: it needs the work areas no more, whatever its reply still does (or its parking on the SSD).
+  // Its lease stays. Idempotent; nothing for a request with no lease.
+  void encode_done(uint64_t conn, uint64_t req) {
+    const auto it = ids_.find(std::make_pair(conn, req));
+    if (it == ids_.end()) return;
+    live_[it->second].may_encode = false;
+    live_[it->second].areas_wait = false;
+  }
   // The request's DONE, whatever its end: its lease ends with it
   void request_end(uint64_t conn, uint64_t req) {
     const auto it = ids_.find(std::make_pair(conn, req));
@@ -228,6 +242,20 @@ class Table {
       if (kv.second.may_encode) return true;
     return false;
   }
+  // Whether the request (conn, req) may encode now: admitted, and its last image not encoded yet
+  bool may_encode(uint64_t conn, uint64_t req) const {
+    const auto it = ids_.find(std::make_pair(conn, req));
+    if (it == ids_.end()) return false;
+    const auto lv = live_.find(it->second);
+    return lv != live_.end() && lv->second.may_encode;
+  }
+  // Whether a request whose lease memory is held is waiting only for the encoder's work areas (its admit() found them not held): a request
+  // that must encode again after its encoding ended. The server counts it with the requests that wait, so the areas are taken for it.
+  bool any_wants_areas() const {
+    for (const auto& kv : live_)
+      if (kv.second.areas_wait) return true;
+    return false;
+  }
   const Book& book() const { return book_; }
   size_t open() const { return live_.size(); }
   uint64_t e_of(uint64_t conn, uint64_t req) const {
@@ -263,7 +291,7 @@ class Table {
     uint64_t conn = 0, req = 0;
     double born = 0;
     double alive = 0;  // its first kStage, then the last reconcile list that named it (the no-SUBMIT bound counts from it)
-    bool submitted = false, may_encode = false;
+    bool submitted = false, may_encode = false, areas_wait = false;
     int missed = 0;  // the front-end's reconcile lists that left it out, in a row
     double wait_since = 0;  // when its current ask began to wait (0: none waits)
     double staged = 0;

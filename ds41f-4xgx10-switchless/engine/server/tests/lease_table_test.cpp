@@ -8,6 +8,8 @@
 //     live; once its lease ends the next look ends it
 //   - every refusal is a terminal kStagedRefused that maps to 413 or 503
 //   - once every lease has ended: the book holds nothing (want 0, held 0), nothing may encode
+//   - the encoder's work areas follow the last image: encode_done ends may_encode while the lease stays, a re-encode takes them again
+//     through admit
 // (The limits' order is the limiter's: memlimit_test. The capability Caps.lease_max_bytes > 0 and an engine without leases answering a
 // kStage at once: lease_test.) Seeded, deterministic; the leaks it guards against (an over-max re-stage leaving its lease, a SUBMIT
 // with none waiting forever, a dead connection's E kept) fail it. Exit code: the number of failed lines.
@@ -316,6 +318,64 @@ int main() {
     u.grant(8 * MiB);
     std::printf("     waited until 100, granted_unsubmitted(150): %llu MiB\n", (unsigned long long)(u.granted_unsubmitted(150) >> 20));
     check(u.granted_unsubmitted(150) == 3 * MiB, "an ask that waits does not age: 3 MiB at 150 (0 without tick's line)");
+  }
+  {  // the encoder's work areas go back when a request's last image is encoded, not at its reply's end (the lease stays to its DONE)
+    using A = lease::Areas;
+    auto admitted = [&](lease::Table& t, uint64_t conn, uint64_t req) {
+      t.stage(conn, req, {4 * MiB, kWindow, 0}, true, 0);
+      t.grant(200 * MiB);
+      check(t.admit(conn, req, true, kWindow, true) == lease::Admit::Go, "an admitted request: its lease held, the areas held: Go");
+    };
+    {  // (a) the encode ends while the reply goes on
+      lease::Table t(kMax);
+      admitted(t, 1, 7);
+      check(t.any_may_encode() && lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::Keep, "(a) while it encodes: the areas are kept");
+      t.encode_done(1, 7);
+      check(t.has(1, 7) && !t.any_may_encode(), "(a) its last image encoded: nobody may encode, its lease stays for the reply");
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::GiveBack, "(a) the areas go back while the reply is still running");
+      t.encode_done(1, 7);
+      check(!t.any_may_encode() && t.has(1, 7), "(a) a second encode_done changes nothing");
+      std::string why;
+      check(t.consistent(&why), "(a) the tables agree: " + why);
+    }
+    {  // (b) one request is done encoding, another still encodes
+      lease::Table t(kMax);
+      admitted(t, 1, 7);
+      admitted(t, 2, 8);
+      t.encode_done(1, 7);
+      check(t.any_may_encode() && lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::Keep, "(b) the second still encodes: the areas are kept");
+      t.encode_done(2, 8);
+      check(!t.any_may_encode() && lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::GiveBack, "(b) both done: the areas go back");
+    }
+    {  // (c) a request that must encode again takes the areas again, through admit
+      lease::Table t(kMax);
+      admitted(t, 1, 7);
+      t.encode_done(1, 7);
+      check(!t.may_encode(1, 7), "(c) after its encode: it does not may_encode");
+      check(t.admit(1, 7, true, kWindow, false) == lease::Admit::Wait, "(c) it must encode again and the areas are not held: Wait");
+      check(!t.any_may_encode() && t.any_wants_areas(), "(c) waiting for the areas: it does not may_encode, the table wants them");
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), false) == A::Take, "(c) the server takes the areas for it");
+      check(t.admit(1, 7, true, kWindow, true) == lease::Admit::Go, "(c) the areas held: Go");
+      check(t.may_encode(1, 7) && t.any_may_encode() && !t.any_wants_areas(), "(c) it may encode again and waits for nothing");
+      t.encode_done(1, 7);
+      check(!t.any_may_encode() && !t.any_wants_areas(), "(c) its second encode ends the same way");
+      t.encode_done(3, 9);  // no lease: nothing happens
+      check(!t.any_may_encode() && !t.has(3, 9), "(c) encode_done of a request with no lease is nothing");
+      lease::Table u(kMax);
+      u.stage(1, 7, {4 * MiB, kWindow, 0}, true, 0);  // staged, not granted: its look finds no lease memory, so it waits for that, not for the areas
+      check(u.admit(1, 7, true, kWindow, false) == lease::Admit::Wait && !u.any_wants_areas(), "(c) a request still waiting for its lease memory does not ask for the areas");
+    }
+    {  // (d) a request parked on the SSD holds none of them
+      lease::Table t(kMax);
+      admitted(t, 1, 7);
+      t.encode_done(1, 7);  // its read ended; the standstill then parks it: its lease stays open to its DONE
+      check(t.has(1, 7) && !t.any_may_encode() && !t.any_wants_areas(), "(d) parked: its lease is open, it holds and wants no areas");
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::GiveBack, "(d) the areas are not kept for it");
+      t.request_end(1, 7);
+      t.encode_done(1, 7);  // late, after its end: nothing
+      std::string why;
+      check(!t.has(1, 7) && !t.any_may_encode() && t.consistent(&why), "(d) its end after that leaves the table consistent: " + why);
+    }
   }
   std::printf("lease_table_test: %d checks, %d failed\n", checks, fails);
   std::printf("lease_table_test: %s\n", fails ? "FAIL" : "PASS");

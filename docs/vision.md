@@ -123,7 +123,7 @@ and about 0.4 GiB of host memory on rank 0's Spark.
 | front-end (`dsfront`) | rank 0's Spark, CPU | the API, the chat encoding and the image limits; the session table, with each image's place, rows and hash; a request's records and downloads while it is in flight, within its lease's F under `--leases` |
 | media worker (`pico-media`) | every Spark, a container (on 127.0.0.1 on rank 0's Spark, on the fabric on the others), CPU only | fetches, decodes and pads images, samples clips into frames; its lanes shared fairly between requests; its memory from its idle line (128 MiB) up, lent per image request under `--leases` ([media.md](media.md#the-memory-lend)) |
 | engine, rank 0 | rank 0's Spark | holds a request's pixels in its frame until the request ends; decides which image is encoded when; copies the pixels to the GPU through a 6 MiB pinned buffer |
-| engine, every rank | all four Sparks, GPU | its quarter of the tower (232.80 MiB of device memory); the encoder's work area (472 MiB of the store, with `--leases` taken at the first image request and given back right after the last); its share of every encode; the request's image rows in its own store chunks; the prefill that reads them |
+| engine, every rank | all four Sparks, GPU | its quarter of the tower (232.80 MiB of device memory); the encoder's work area (472 MiB of the store, with `--leases` taken at the first image request and given back as soon as the last image of every request is encoded); its share of every encode; the request's image rows in its own store chunks; the prefill that reads them |
 
 ## The path of one image
 

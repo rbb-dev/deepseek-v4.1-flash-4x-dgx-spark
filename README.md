@@ -565,7 +565,8 @@ engine: encoder beside the decoders (8 of 48 SMs, lowest priority) --> rows, a q
   the store, oldest request first. The request is admitted only on memory already held, so PP never waits for memory. The lease
   is given back when the request ends, however it ends. Each Spark's `pico-memlimit` helper raises its media worker's memory limit
   after the room is lent and lowers it before the room goes back. The encoder's work area (472 MiB per Spark) is taken at the first
-  image request and given back when the last one ends.
+  image request and given back as soon as the last image of every request is encoded, not when a reply ends. A request parked on the SSD
+  holds none. A request that must encode again (a read again after its state was lost) takes the area again and waits for it first.
 - **Asked as it is reached.** The engine asks for each image as PP nears it and never stalls on one. An image not received
   within `--pull-timeout-s` (120) ends its request with an error.
 - **Image conversations.** Images are keyed by content hash and position, so a later turn with the same images processes only its

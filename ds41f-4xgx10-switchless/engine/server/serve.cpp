@@ -3281,6 +3281,12 @@ class Server {
   int vit_step(Reader& r, int R) {
     Flight& f = *r.f;
     r.pending = -1, r.room = false, r.enc_wait = false, r.slot_wait = false;
+    // every image this read reaches is written: nothing more is owed to the encoder, so its work areas go back to the store now (the
+    // lease tick gives them back) and not at the reply's end. This comes before the guard below, which ends a request whose areas are not held.
+    if (encode_finished(f, r.pos)) {
+      if (o_.leases) table_.encode_done(conn_key(f.rq.conn), f.rq.h.req_id);
+      return 0;
+    }
     // an encode with the work areas not held ends the request, never a die on every rank (an admitted request holds them to its end,
     // so this is the guard, not a path)
     if (m_.vision_state() != 1) {
@@ -3356,6 +3362,17 @@ class Server {
     }
     if (!r.whole) note_unit(f.rq.h.req_id, 0, 1e3 * (now_s() - t_unit));
     return 1;
+  }
+  // Whether the pixel request's read has encoded every image it reaches: each span from the first its rows hold is written (enc 1) or lies
+  // wholly behind the read position. An image queued beside decode (enc 2) or a stored one being read back is still owed. False when the
+  // flight has no encode state (no pixels, or its rows were freed at its read's end: the next read sets it again, images()).
+  bool encode_finished(const Flight& f, int pos) const {
+    if (!f.rq.pixel || f.rq.spans.empty() || f.enc.size() != f.rq.spans.size()) return false;
+    for (size_t i = (size_t)f.img_first; i < f.rq.spans.size(); ++i) {
+      const fe::ImageSpan& sp = f.rq.spans[i];
+      if (f.enc[i] != 1 && (int)(sp.start + sp.rows) > pos) return false;
+    }
+    return true;
   }
   // The image rows among a request's prompt positions [pos, pos + rows) (its spans: what a piece there reads as image rows)
   int img_rows_in(const Flight& f, int pos, int rows) const {
@@ -3669,6 +3686,23 @@ class Server {
     // image takes that image's). A whole read asks for them here, as admission asks for a request's room: note_image_ask, then room_for,
     // then kStReserve and the take below; a read that reaches none takes none, and its ask goes.
     const bool img_go = !f.rq.spans.empty() && (!f.rq.pulling || f.img.key != 0 || pull::reaches_images(f.rq.spans, q));
+    if (o_.leases && f.rq.pixel) {
+      const uint64_t ck = conn_key(f.rq.conn);
+      if (!img_go) {
+        table_.encode_done(ck, h.req_id);  // a read that reaches no image never encodes: its work areas are not kept for it
+      } else if (f.rq.pulling && f.img.key == 0 && !table_.may_encode(ck, h.req_id)) {
+        // its first read's encoding ended and its rows went back (release_read_images): this read encodes again what it reaches, so the
+        // work areas are taken again through admit, as for a new request: it waits for them here, never encodes without them
+        switch (table_.admit(ck, h.req_id, true, pull::kWindowBytes, m_.vision_state() == 1)) {
+          case lease::Admit::Go: break;
+          case lease::Admit::Wait: return begin_waits(f, "no work areas for its images", s, need, keep, sid, base, pref);
+          default: {  // its lease is held to its DONE, so none of these can come: the request ends with an error, never a crash
+            f.err = "image memory asked for after the request began: its lease does not hold its read again";
+            return ended_at_start(f, fe::kError);
+          }
+        }
+      }
+    }
     // A read in pieces (or one whose images are encoded ahead) takes none at its begin: its rows grow image by image as they are encoded
     // (img_grow) and go back behind it (pf_piece). A whole read (go()) takes them here, as it cannot wait for room halfway.
     f.img_allow = 0;
@@ -4176,6 +4210,7 @@ class Server {
     // a pulling request's image rows go at its read's end, not at the request's end: its decode never reads them, and a large request would
     // hold them through minutes of it. A read again (a resume whose state was lost) reserves, takes and pulls anew what it reaches (pf_begin).
     if (f.rq.pulling) release_read_images(f);
+    if (o_.leases && f.rq.pixel) table_.encode_done(conn_key(f.rq.conn), f.rq.h.req_id);  // the read is over: whatever flag is left goes
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
     // not what was generated after it (an agent dropping the reasoning, say) restarts there
     const resend::Point rp = resume ? resend::Point{} : resend_point(f, r, *S, n);
@@ -7243,14 +7278,14 @@ class Server {
     const uint64_t gb = m_.group_bytes();
     const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * gb;
     if (table_.book().waiting() == 0) media_one_ = false;  // no ask waits: the sum is the goal again
-    media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty());
+    media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty() || table_.any_wants_areas());
     // what the leases ask, as staged; with no room for the sum the goal falls to the first ask alone
     const uint64_t asks = media_one_ ? table_.book().want_first_bytes() : table_.book().want_bytes() + table_.book().reserve_want();
     const uint64_t want_g = model::lend::media_plan(memlimit::tenant_want(asks, table_.book().fe_largest(), g_limiter != nullptr), 0, 0, 1 << 30, gb).groups * gb;
     const memlimit::MediaSteer steer = memlimit::media_steer(have, lease::media_hold(want_g, have), g_limiter != nullptr, limit_hold_);
     media_goal_mib_ = steer.goal_mib, media_limit_mib_ = steer.limit_mib;
     const int64_t area_mib = (int64_t)model::Model::vision_area_mib(), area_cur = tenant_size_mib(model::lend::kTenantWork);
-    switch (lease::areas_goal(table_.any_may_encode(), !lease_wait_.empty(), m_.vision_state() == 1)) {
+    switch (lease::areas_goal(table_.any_may_encode(), !lease_wait_.empty() || table_.any_wants_areas(), m_.vision_state() == 1)) {
       case lease::Areas::Take: work_goal_mib_ = area_mib; break;
       case lease::Areas::GiveBack: work_goal_mib_ = 0; break;
       case lease::Areas::Keep: work_goal_mib_ = area_cur; break;

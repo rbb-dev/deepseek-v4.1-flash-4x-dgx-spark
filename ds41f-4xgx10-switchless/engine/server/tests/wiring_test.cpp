@@ -130,8 +130,8 @@ int main() {
     check(has(serve, "while (idle() && imager_work() && !splitpace::writer_yields(m_.tenant_active(), now_s() >= engram_poll_at_, lease_due_now())) {"),
           "W6 the writer ends its pass for a due poll or grant (writer_yields)");
     const std::string goals = member(serve, "  void lease_goals(double t) {");
-    check(has(goals, "media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty());"),
-          "W6 an image's or a work area's failures are kept only while an ask waits (image_fails_kept)");
+    check(has(goals, "media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty() || table_.any_wants_areas());"),
+          "W6 an image's or a work area's failures are kept only while an ask waits (image_fails_kept); a work area's also while a reader waits for areas (any_wants_areas)");
   }
   {
     const size_t a = main_cpp.find("m.vision_beside_start("), b = main_cpp.find("startvote::decide(", a == std::string::npos ? 0 : a);

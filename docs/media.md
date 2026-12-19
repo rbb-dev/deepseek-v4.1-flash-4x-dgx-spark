@@ -253,7 +253,7 @@ match their grid). The layout and its checks are in `engine/server/pixels.h`.
   (`engine/vision`). Each rank writes the image's span rows straight into the request's chunks, so no row crosses the fabric.
   Rank 0 copies the image's pixels through a pinned staging buffer (6 MiB) and a gather brings the image to every rank.
 - **The work area** is a tenant of the store ([store.md](store.md)): device memory, 472 MiB per rank (two image areas and the 16
-  output slots). It is taken at the first image request and given back right after the last (`--leases`, on in `--mode serve`;
+  output slots). It is taken at the first image request and given back as soon as the last image of every request is encoded, not when a reply ends; a request parked on the SSD holds none, and a read that encodes again takes it again and waits for it first (`--leases`, on in `--mode serve`;
   `--no-leases` turns it off, and a start with images is then refused); an image request waits for it as it waits for its lease.
   It is taken whole or not at all, on all four ranks together; the start prints "vision work area: ... taken at the first image
   request (--leases)".
