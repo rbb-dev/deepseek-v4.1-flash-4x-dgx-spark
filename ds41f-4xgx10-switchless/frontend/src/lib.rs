@@ -17,6 +17,8 @@ pub mod repair;
 pub mod served;
 pub mod server;
 pub mod session;
+#[cfg(test)]
+pub mod testsock;
 pub mod tokenizer;
 pub mod vision;
 pub mod video;

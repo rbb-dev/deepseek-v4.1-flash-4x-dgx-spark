@@ -31,7 +31,7 @@ impl Drop for FakeEngine {
 
 /// With `answer`, the stand-in ends every SUBMIT at once with a DONE of that reason and text (the engine's refusal of a frame over its limit).
 fn fake_engine_with(tag: &str, vocab: usize, answer: Option<(DoneReason, String)>) -> FakeEngine {
-    let path = std::env::temp_dir().join(format!("dsfront-cancel-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("cancel-{tag}"));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let (stx, submits) = mpsc::unbounded_channel();
@@ -254,7 +254,7 @@ async fn the_governor_runs_when_front_mib_is_set_and_never_refuses_images() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_with_no_engine_are_refused_not_sent() {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
-    let path = std::env::temp_dir().join(format!("dsfront-noengine-{}.sock", std::process::id()));
+    let path = crate::testsock::sock("noengine");
     let _ = std::fs::remove_file(&path);
     let mut cfg = super::tests::cfg();
     cfg.dashboard_hosts = vec!["localhost".into()];
@@ -280,7 +280,7 @@ async fn settings_with_no_engine_are_refused_not_sent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settings_request_refused_for_one_field_changes_nothing() {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
-    let path = std::env::temp_dir().join(format!("dsfront-refused-settings-{}.sock", std::process::id()));
+    let path = crate::testsock::sock("refused-settings");
     let _ = std::fs::remove_file(&path);
     let mut cfg = super::tests::cfg();
     cfg.loop_repair = true;

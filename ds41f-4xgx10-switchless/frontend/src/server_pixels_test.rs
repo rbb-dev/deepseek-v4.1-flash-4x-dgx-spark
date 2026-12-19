@@ -228,7 +228,7 @@ async fn rig_v(tag: &str, kind: VisionKind, front_image_mib: usize, version: u32
 /// `rig_cfg` with the mock engine taking `delay` a token (a stream's pace to watch).
 async fn rig_paced(tag: &str, version: u32, delay: Duration) -> Rig {
     let tok = tokenizer();
-    let path = std::env::temp_dir().join(format!("dsfront-pixels-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("pixels-{tag}"));
     let _ = std::fs::remove_file(&path);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cfg = MockConfig { socket: path.clone(), tok: tok.clone(), delay, prefill_tok_per_s: 0.0, max_context: 1 << 20, version, seen: Some(seen.clone()), lease_max: crate::mock::MOCK_LEASES };
@@ -265,7 +265,7 @@ fn worker_on_own_runtime(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
 /// `rig_cfg` with the mock engine started only after `after`: until then the front-end has no engine (a restart, a reconnect).
 async fn rig_late(tag: &str, version: u32, after: Duration, f: impl FnOnce(&mut ServerConfig)) -> Rig {
     let tok = tokenizer();
-    let path = std::env::temp_dir().join(format!("dsfront-pixels-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("pixels-{tag}"));
     let _ = std::fs::remove_file(&path);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cfg = MockConfig { socket: path.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20, version, seen: Some(seen.clone()), lease_max: crate::mock::MOCK_LEASES };
@@ -295,7 +295,7 @@ async fn rig_cfg(tag: &str, kind: VisionKind, version: u32, f: impl FnOnce(&mut 
 /// `rig_cfg` with the mock's lease limits: the largest lease its CAPS names, and the largest it grants.
 async fn rig_cfg_max(tag: &str, kind: VisionKind, version: u32, lease_max: (u64, u64), f: impl FnOnce(&mut ServerConfig)) -> Rig {
     let tok = tokenizer();
-    let path = std::env::temp_dir().join(format!("dsfront-pixels-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("pixels-{tag}"));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cfg = MockConfig {
         socket: path.clone(),

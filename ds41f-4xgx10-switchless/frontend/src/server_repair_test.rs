@@ -54,7 +54,7 @@ async fn rig_full(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKi
 /// `rig_full` with the mock engine speaking up to protocol version `version`.
 async fn rig_versioned(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration, max_context: u32, version: u32) -> Rig {
     let tok = if vision.is_some() { super::pixels_test::tokenizer() } else { Arc::new(crate::tokenizer::synthetic::tokenizer()) };
-    let path = std::env::temp_dir().join(format!("dsfront-repair-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("repair-{tag}"));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mcfg = MockConfig {
         socket: path.clone(),

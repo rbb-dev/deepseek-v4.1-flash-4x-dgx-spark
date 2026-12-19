@@ -996,7 +996,7 @@ mod socket_tests {
     /// leaves the socket in place, so the live front end's next reconnect still reaches the engine.
     #[tokio::test]
     async fn a_mock_never_takes_a_live_engines_socket() {
-        let path = std::env::temp_dir().join(format!("dsfront-mock-live-{}.sock", std::process::id()));
+        let path = crate::testsock::sock("mock-live");
         let _ = std::fs::remove_file(&path);
         let live = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let cfg = MockConfig {

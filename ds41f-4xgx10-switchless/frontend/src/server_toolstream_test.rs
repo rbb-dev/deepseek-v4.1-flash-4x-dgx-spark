@@ -29,7 +29,7 @@ async fn rig(tag: &str) -> Rig {
 /// `guard`: the repetition guard is on, as in a served front-end.
 async fn rig_with(tag: &str, guard: bool) -> Rig {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
-    let path = std::env::temp_dir().join(format!("dsfront-toolstream-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("toolstream-{tag}"));
     let cfg = MockConfig {
         socket: path.clone(),
         tok: tok.clone(),

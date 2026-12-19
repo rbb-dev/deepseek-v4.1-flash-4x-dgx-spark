@@ -99,7 +99,7 @@ async fn rig_mock(
     prefill_tok_per_s: f64,
 ) -> Rig {
     let tok = Arc::new(tok);
-    let path = std::env::temp_dir().join(format!("dsfront-recipe-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("recipe-{tag}"));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cfg = MockConfig {
         socket: path.clone(),

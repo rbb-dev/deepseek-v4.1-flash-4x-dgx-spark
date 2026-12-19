@@ -960,15 +960,37 @@ mod claim_test {
     use std::sync::Arc;
     use std::time::Duration;
 
-    async fn lease_engine(tag: &str) -> EngineClient {
-        let path = std::env::temp_dir().join(format!("dsfront-lease-{}-{tag}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+    /// A directory of a test's own for its socket, removed when it is dropped.
+    struct SockDir(std::path::PathBuf);
+
+    impl SockDir {
+        fn new(tag: &str) -> SockDir {
+            let dir = std::env::temp_dir().join(format!("dsfront-lease-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            SockDir(dir)
+        }
+
+        fn sock(&self) -> std::path::PathBuf {
+            self.0.join("engine.sock")
+        }
+    }
+
+    impl Drop for SockDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn lease_engine(tag: &str) -> (EngineClient, SockDir) {
+        let dir = SockDir::new(tag);
+        let path = dir.sock();
         let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
                                             version: crate::protocol::VERSION_LEASE, seen: None, lease_max: crate::mock::MOCK_LEASES };
         tokio::spawn(crate::mock::run(cfg));
         let e = EngineClient::start(path);
         assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
-        e
+        (e, dir)
     }
 
     /// Protocol v9: the client speaks it, a growing ask waits for its STAGED and gets the sizes held, a growing final ask
@@ -976,7 +998,7 @@ mod claim_test {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_is_staged_granted_and_refused() {
         use crate::protocol::{Stage, STAGED_GRANTED, STAGE_FINAL};
-        let e = lease_engine("stage").await;
+        let (e, _dir) = lease_engine("stage").await;
         assert!(e.speaks_lease(), "the client says version 9 to an engine of version 9");
         let id = e.reserve_req_id();
         assert!(id > 0 && e.reserve_req_id() > id);
@@ -997,8 +1019,8 @@ mod claim_test {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn asks_made_at_once_on_one_lease_lose_nothing() {
         use crate::mock::Seen;
-        let path = std::env::temp_dir().join(format!("dsfront-lease-{}-race.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = SockDir::new("race");
+        let path = dir.sock();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
                                             version: crate::protocol::VERSION_LEASE, seen: Some(seen.clone()), lease_max: crate::mock::MOCK_LEASES };
@@ -1025,16 +1047,16 @@ mod claim_test {
     }
 
     /// A mock engine of version 9 with these lease limits (CAPS, grants), recording what it saw.
-    async fn lease_engine_seen(tag: &str, lease_max: (u64, u64)) -> (EngineClient, Arc<std::sync::Mutex<Vec<crate::mock::Seen>>>) {
-        let path = std::env::temp_dir().join(format!("dsfront-lease-{}-{tag}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+    async fn lease_engine_seen(tag: &str, lease_max: (u64, u64)) -> (EngineClient, Arc<std::sync::Mutex<Vec<crate::mock::Seen>>>, SockDir) {
+        let dir = SockDir::new(tag);
+        let path = dir.sock();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
                                             version: crate::protocol::VERSION_LEASE, seen: Some(seen.clone()), lease_max };
         tokio::spawn(crate::mock::run(cfg));
         let e = EngineClient::start(path);
         assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
-        (e, seen)
+        (e, seen, dir)
     }
 
     fn closes(seen: &std::sync::Mutex<Vec<crate::mock::Seen>>, id: u64) -> usize {
@@ -1046,7 +1068,7 @@ mod claim_test {
     /// exactly once; an admitted lease (its SUBMIT sent) is never closed by the front-end, the engine ends it with its request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_ends_once_by_one_path() {
-        let (e, seen) = lease_engine_seen("b1", (crate::mock::MOCK_LEASE_MAX, 64 << 20)).await;
+        let (e, seen, _dir) = lease_engine_seen("b1", (crate::mock::MOCK_LEASE_MAX, 64 << 20)).await;
         // refused: the mock grants at most 64 MiB
         let l = crate::lease::Lease::open(&e, 1 << 20).await.unwrap();
         let id = l.req_id;
@@ -1067,7 +1089,7 @@ mod claim_test {
     /// frame) ends on the front-end's side once two of the engine's answers running leave it out (the grace both sides keep).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_the_engine_no_longer_holds_ends() {
-        let (e, _) = lease_engine_seen("b3", crate::mock::MOCK_LEASES).await;
+        let (e, _, _dir) = lease_engine_seen("b3", crate::mock::MOCK_LEASES).await;
         let kept = crate::lease::Lease::open(&e, 1 << 20).await.unwrap();
         let lost = crate::lease::Lease::open(&e, crate::mock::MOCK_FORGET).await.unwrap();
         let t0 = std::time::Instant::now();
@@ -1082,7 +1104,7 @@ mod claim_test {
     /// the last list naming a lease: an engine-side orphan ends at the empty list, and a lease waiting for room is not cut at 120 s).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_open_leases_list_goes_empty_too() {
-        let (_e, seen) = lease_engine_seen("emptylist", crate::mock::MOCK_LEASES).await;
+        let (_e, seen, _dir) = lease_engine_seen("emptylist", crate::mock::MOCK_LEASES).await;
         let listed = || seen.lock().unwrap().iter().any(|x| matches!(x, crate::mock::Seen::Reconcile(ids) if ids.is_empty()));
         let t0 = std::time::Instant::now();
         while !listed() && t0.elapsed() < Duration::from_secs(12) {
@@ -1095,7 +1117,7 @@ mod claim_test {
     /// is not kept: nothing would ever remove it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_grant_after_the_lease_ended_is_not_kept() {
-        let (e, _) = lease_engine_seen("lategrant", crate::mock::MOCK_LEASES).await;
+        let (e, _, _dir) = lease_engine_seen("lategrant", crate::mock::MOCK_LEASES).await;
         let asked = tokio::time::timeout(Duration::from_millis(100), crate::lease::Lease::open(&e, crate::mock::MOCK_SLOW_GRANT)).await;
         assert!(asked.is_err(), "the grant came within 100 ms");
         tokio::time::sleep(Duration::from_millis(900)).await;
@@ -1105,14 +1127,37 @@ mod claim_test {
     /// An engine of version 9 run without --leases names no largest lease (Caps.lease_max_bytes 0): the client stages nothing there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engine_without_leases_is_not_staged() {
-        let (e, _) = lease_engine_seen("noleases", (0, 0)).await;
+        let (e, _, _dir) = lease_engine_seen("noleases", (0, 0)).await;
         assert!(!e.speaks_lease(), "lease_max_bytes 0: no leases");
+    }
+
+    /// The lease tests make their sockets in a directory of their own and remove it: run in a process whose temporary directory is
+    /// empty, they leave it empty (a socket file in the shared /tmp stayed after every `cargo test`).
+    #[test]
+    fn the_lease_tests_leave_nothing_in_the_temp_directory() {
+        if std::env::var_os("DSFRONT_LEASE_TESTS_CHILD").is_some() {
+            return; // the run below, not another one inside it
+        }
+        let tmp = std::env::temp_dir().join(format!("dsfront-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("TMPDIR", &tmp)
+            .env("DSFRONT_LEASE_TESTS_CHILD", "1")
+            .args(["a_lease_is_staged", "asks_made_at_once", "a_lease_ends_once", "a_late_grant", "an_engine_without_leases"])
+            .output()
+            .unwrap();
+        let ran = String::from_utf8_lossy(&out.stdout).to_string();
+        let left: Vec<String> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(out.status.success() && ran.contains("5 passed"), "the lease tests did not all pass: {ran}");
+        assert!(left.is_empty(), "the lease tests left {left:?} in the temporary directory");
     }
 
     /// One front end a socket: a second claim of the same socket is refused while the first is held, and given back when it ends.
     #[test]
     fn a_second_front_end_on_one_socket_is_refused() {
-        let sock = std::env::temp_dir().join(format!("dsfront-claim-{}.sock", std::process::id()));
+        let sock = crate::testsock::sock("claim");
         let first = super::claim_socket(&sock).expect("the first front end");
         let e = super::claim_socket(&sock).expect_err("a second front end on the same socket");
         assert!(e.contains("another front end"), "{e}");

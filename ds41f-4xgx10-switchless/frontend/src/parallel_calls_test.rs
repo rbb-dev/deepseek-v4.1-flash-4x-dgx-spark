@@ -30,7 +30,7 @@ impl Drop for Rig {
 
 async fn rig(tag: &str, dump: bool, guard: bool) -> Rig {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
-    let path = std::env::temp_dir().join(format!("dsfront-parcalls-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("parcalls-{tag}"));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cfg = MockConfig {
         socket: path.clone(),

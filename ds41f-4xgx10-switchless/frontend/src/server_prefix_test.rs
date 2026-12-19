@@ -38,7 +38,7 @@ async fn rig_with(tag: &str, mock_version: u32, prefix: bool) -> Rig {
 /// `rig_with`, the mock engine's window `max_context` tokens.
 async fn rig_full(tag: &str, mock_version: u32, prefix: bool, max_context: u32) -> Rig {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
-    let path = std::env::temp_dir().join(format!("dsfront-prefix-{}-{tag}.sock", std::process::id()));
+    let path = crate::testsock::sock(&format!("prefix-{tag}"));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cfg = MockConfig {
         socket: path.clone(),
@@ -513,7 +513,7 @@ async fn against_an_engine_of_version_8_it_says_8_and_reads_its_caps() {
 /// HELLO has not come within its wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_that_never_answers_version_5_is_served_with_version_4() {
-    let path = std::env::temp_dir().join(format!("dsfront-prefix-{}-ignore.sock", std::process::id()));
+    let path = crate::testsock::sock("prefix-ignore");
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let hellos = Arc::new(Mutex::new(Vec::new()));
@@ -590,7 +590,7 @@ async fn a_table_of_an_older_layout_is_logged_as_such() {
     let file = saved_table("oldlayout", 2).await;
     let mut bytes = std::fs::read(&file).unwrap();
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
-    let path = std::env::temp_dir().join(format!("dsfront-prefix-{}-oldlayout2.sock", std::process::id()));
+    let path = crate::testsock::sock("prefix-oldlayout2");
     let app = App::new(super::tests::cfg(), tok, EngineClient::start_with(path, true));
     bytes[..8].copy_from_slice(b"DSFT0004");
     crate::session::write_table(&file, &bytes).unwrap();
@@ -608,7 +608,7 @@ async fn a_table_of_an_older_layout_is_logged_as_such() {
 async fn a_table_loaded_before_the_engines_hello_keeps_every_session() {
     let file = saved_table("limits-b", 300).await;
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
-    let path = std::env::temp_dir().join(format!("dsfront-prefix-{}-limits-b2.sock", std::process::id()));
+    let path = crate::testsock::sock("prefix-limits-b2");
     let _ = std::fs::remove_file(&path);
     let engine = EngineClient::start_with(path.clone(), true);
     let app = App::new(super::tests::cfg(), tok.clone(), engine);
