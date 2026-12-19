@@ -203,6 +203,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | Test | Proves |
 |---|---|
 | `serve_test.py` | Cold prefill, an exact continuation, a divergence rebuilt from a snapshot, a fork, a resumed session, a regenerate, seeded sampling with log-probabilities, cancel, release; every reuse equal to a cold run. `--exact` against fixed per-line slot memory; `--reuse-exact` a regenerate equal to the first reply; `--ced` the correctness check of [setup](setup.md#10-first-start-and-checks). |
+| `logprob_temperature_test.py` | A request's log-probabilities are the model's own distribution (temperature 1): the same reply at two temperatures reports the same values; greedy rows report what they did. |
 | `batch_test.py` | Requests decoding together each give what they give alone, bit for bit (greedy and seeded); a cancel reaches its own request with any number of lines. |
 | `slice_test.py` | Overlapping requests under turns give what they give alone; cancels of paused requests. |
 | `resume_test.py` | More sessions than a run holds take turns, each equal to its run alone; a paused request keeps its line. |

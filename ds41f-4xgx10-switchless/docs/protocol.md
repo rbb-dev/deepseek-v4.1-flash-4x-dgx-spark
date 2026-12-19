@@ -99,8 +99,8 @@ struct DoneHeader {              // 56 bytes
   `CANCELLED` with its `DoneTail`, as a cancel does.
 - Sampling: `temperature` scales logits (as max(temperature, 1e-5), DeepSeek's reference sampler's floor); then `top_k`, then `top_p` filter; the seed makes a request
   reproducible on its own (one RNG stream per request). Greedy (`temperature == 0`) ignores the rest.
-- With `LOGPROBS`, `TOKENS` carries the log-probability of each sampled id under the distribution it
-  was sampled from (after temperature, before top-k/top-p), and, if `n_top_logprobs > 0`, the top
+- With `LOGPROBS`, `TOKENS` carries the log-probability of each sampled id under the model's own
+  distribution (temperature 1 whatever the request's, before top-k/top-p), and, if `n_top_logprobs > 0`, the top
   ids of that distribution (a place with no candidate is id -1 at -infinity). The mock engine sends -0.5 for
   every id, and made-up alternatives.
 

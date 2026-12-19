@@ -32,7 +32,8 @@ struct RowCand {   // one rank's view of one row
   float v[kCand];  // their logits, descending (ties: ascending id)
   int32_t id[kCand];
   float dl;        // c1fast: the logit of row b + 1's draft when this rank holds its id (-inf: not here)
-  int32_t pad_[3];
+  float z1;        // sum of exp(l - m) over the rank's logits: z at temperature 1 (the row's z itself when it is greedy or asks for no logprobs)
+  int32_t pad_[2];
 };
 static_assert(sizeof(RowCand) % 16 == 0, "RowCand");
 constexpr int kHdr = 16;  // rank 0's control word, padded
@@ -162,8 +163,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     }
     block_argmax(m, mi, sv, si);
     // partition sum, and the Gumbel-max winner (noise hashed from the seed, position and id)
-    float z = 0.f, gv = -INFINITY, gl = 0.f;
+    float z = 0.f, z1 = 0.f, gv = -INFINITY, gl = 0.f;
     int gi = INT_MAX;
+    // a sampled row that asks for log-probabilities reports the model's own distribution, not the one its temperature made
+    const bool own = n_top > 0 && !greedy;
     const uint64_t base = mix64(sp.seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
     for (int i = t; i < kVec; i += kThreads) {
       const float4 q = l4[i];
@@ -171,6 +174,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
         z += expf((e[c] - m) * invT);
+        if (own) z1 += expf(e[c] - m);
         if (!greedy) {
           const int id = vocab0 + 4 * i + c;
           const float g = e[c] * invT - logf(-logf(unit(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull))));
@@ -179,6 +183,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       }
     }
     z = block_sum(z, sv);
+    if (own) z1 = block_sum(z1, sv);
     if (!greedy) {
       const int my = gi;
       const float myl = gl;
@@ -246,12 +251,12 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         if (d >= vocab0 && d < vocab0 + kVocabPart) dl = logits[(size_t)b * kVocabPart + (d - vocab0)];
       }
       mine->dl = dl;
-      mine->m = m, mine->mi = mi, mine->z = z;
+      mine->m = m, mine->mi = mi, mine->z = z, mine->z1 = own ? z1 : z;
       mine->gv = gv, mine->gi = gi, mine->gl = greedy ? 0.f : s_gl;
       mine->t = tcut, mine->n = nc;
     }
   } else if (t == 0) {
-    mine->m = -INFINITY, mine->mi = INT_MAX, mine->z = 0.f;
+    mine->m = -INFINITY, mine->mi = INT_MAX, mine->z = 0.f, mine->z1 = 0.f;
     mine->gv = -INFINITY, mine->gi = INT_MAX, mine->gl = 0.f;
     mine->t = -INFINITY, mine->n = 0;
     mine->dl = -INFINITY;
@@ -311,15 +316,24 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       for (int r = 0; r < kRanks; ++r)
         if (all_[r].z > 0.f) Z += all_[r].z * expf((all_[r].m - M) * invT);
       const float logZ = M * invT + logf(Z);
+      // the reported log-probabilities (the chosen token's and the top ones): the model's own distribution (temperature 1) for a
+      // sampled row that asked for them; every other row reports what it always did. The choice of the token never reads them.
+      const bool own = n_top > 0 && !greedy;
+      float Z1 = 0.f;
+      if (own)
+        for (int r = 0; r < kRanks; ++r)
+          if (all_[r].z1 > 0.f) Z1 += all_[r].z1 * expf(all_[r].m - M);
+      const float rT = own ? 1.f : invT;
+      const float rZ = own ? M + logf(Z1) : logZ;
       int tok = Mi;
-      float val = M, lp = M * invT - logZ;
+      float val = M, lp = M * rT - rZ;
       uint32_t fl = 0;
       if (!greedy && (!trunc || nu == 0)) {  // Gumbel-max over the whole vocabulary
         float g = -INFINITY, gl = 0.f;
         int gi = INT_MAX;
         for (int r = 0; r < kRanks; ++r)
           if (better(all_[r].gv, all_[r].gi, g, gi)) g = all_[r].gv, gi = all_[r].gi, gl = all_[r].gl;
-        tok = gi, val = g, lp = gl * invT - logZ;
+        tok = gi, val = g, lp = gl * rT - rZ;
         if (trunc) fl |= kSampApprox;
       } else if (trunc) {  // temperature -> top-k -> top-p over the union, one uniform from (seed, position)
         int exact = 0;
@@ -361,7 +375,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
             }
           }
         }
-        tok = ui[pick], val = uv[pick], lp = uv[pick] * invT - logZ;
+        tok = ui[pick], val = uv[pick], lp = uv[pick] * rT - rZ;
       }
       // c1fast (DSGB10_RELAX, lossy, greedy one-session verify steps only): row b + 1's draft becomes row b's
       // token when its logit is within relax of the max, so the verdict accepts it
@@ -377,7 +391,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       fb[b] = tok;
       for (int i = 0; i < n_top; ++i) {
         o.top_id[b][i] = i < nu ? ui[i] : -1;
-        o.top_lp[b][i] = i < nu ? uv[i] * invT - logZ : -INFINITY;
+        o.top_lp[b][i] = i < nu ? uv[i] * rT - rZ : -INFINITY;
       }
     }
   }

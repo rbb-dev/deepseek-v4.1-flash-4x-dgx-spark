@@ -311,8 +311,8 @@ an effort gets `high`. A temperature above 0 samples at max(T, 1e-5), as DeepSee
 
 **Log-probabilities.** On `/v1/chat/completions`, `logprobs: true` with `top_logprobs` 0 to 20 returns each answer token's in
 `choices[].logprobs.content` and each reasoning token's in `logprobs.reasoning_content`. On `/v1/responses`,
-`include: ["message.output_text.logprobs"]` or `top_logprobs` above 0 returns the answer's. They are taken after temperature and
-before top-k and top-p. Tool-call tokens and `</think>` have none.
+`include: ["message.output_text.logprobs"]` or `top_logprobs` above 0 returns the answer's. They are the model's own, at temperature 1
+whatever temperature the request names, and taken before top-k and top-p. Tool-call tokens and `</think>` have none.
 
 **Images and video.** URLs, base64 data URLs and inline `file_data` in user, system and tool messages and in a Responses
 `function_call_output`. Limits are DeepSeek's:

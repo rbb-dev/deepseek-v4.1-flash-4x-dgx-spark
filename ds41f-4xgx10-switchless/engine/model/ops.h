@@ -145,7 +145,7 @@ constexpr int kOutSlots = 4;
 constexpr int kProbeWords = 20 * kDrafts;  // sizeof(dspark::ProbeOut) / 4
 struct SampleRow {
   int32_t token;
-  float logprob;   // of token under softmax(logits / T) (T = 1 when greedy), before top-k / top-p
+  float logprob;   // of token under the model's own distribution (softmax of the logits at temperature 1), before top-k / top-p
   float value;     // what won: the logit (greedy, top-k / top-p) or the Gumbel-perturbed logit / T
   uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones
 };
