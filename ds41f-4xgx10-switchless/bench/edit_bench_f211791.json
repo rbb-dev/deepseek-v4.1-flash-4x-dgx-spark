@@ -193,7 +193,7 @@
   {
    "id": "env_override",
    "size": "small edit",
-   "prompt": "In engine/server/run4.sh, let the environment override the three worker addresses (W1, W2 and W3), keeping the current addresses as the defaults.",
+   "prompt": "In engine/server/run4.sh, let the environment override the three worker addresses (W1, W2 and W3), keeping their current values as the defaults.",
    "files": [
     "engine/server/run4.sh"
    ],
@@ -201,17 +201,17 @@
    "checks": [
     {
      "path": "engine/server/run4.sh",
-     "re": "\\$\\{W1:-10\\.0\\.0\\.4\\}",
+     "re": "\\$\\{W1:-\\$(\\{FLEET_RANK1_SSH\\}|FLEET_RANK1_SSH)\\}",
      "want": true
     },
     {
      "path": "engine/server/run4.sh",
-     "re": "\\$\\{W2:-10\\.0\\.0\\.3\\}",
+     "re": "\\$\\{W2:-\\$(\\{FLEET_RANK2_SSH\\}|FLEET_RANK2_SSH)\\}",
      "want": true
     },
     {
      "path": "engine/server/run4.sh",
-     "re": "\\$\\{W3:-10\\.0\\.0\\.2\\}",
+     "re": "\\$\\{W3:-\\$(\\{FLEET_RANK3_SSH\\}|FLEET_RANK3_SSH)\\}",
      "want": true
     }
    ]
