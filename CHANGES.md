@@ -452,6 +452,7 @@ Fixes to code this repository builds on.
 
 | Problem | Now |
 |---|---|
+| `bench/multistream.py` sent identical greedy copies of each text: arriving together they decoded in lockstep as identical rows that read the same experts, and measured about a third less work a step than as many distinct users (96 rows: 141 against 200 ms on 1214) | Each stream's text is its own; `--copies` sends them identical as before |
 | The engine stopped when an image request took memory during a long prompt | Both are answered |
 | A short reply in a shared step was returned only when the long ones ended (12.1 s) | It ends at once (0.35 s) |
 | A queued or non-streaming request ran to its end after its client had left | It ends at once |

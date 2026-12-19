@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Multi-stream decode (docs/batching.md, B3): S requests at once, bench.py's four contents at 512 tokens
-each (cycling when S > 4), through an OpenAI-compatible front (dsfront); or S token prompts (cut from a
+each (cycling when S > 4, each stream's text its own unless --copies), through an OpenAI-compatible front (dsfront); or S token prompts (cut from a
 tokens file) through the engine's socket (serve_test's protocol). Prints each stream's first token and
 decode rate, the total over the wall from the first submit to the last end and over the window every
 stream was decoding in, and, with --log, the engine's batch lines that came during the run
@@ -32,7 +32,10 @@ def http_streams(a, S):
 
     def one(i):
         name = names[i % len(names)]
-        body = dict(model=a.model, messages=[{'role': 'user', 'content': DECODE_PROMPTS[name]}],
+        # each stream its own text: identical greedy prompts that arrive together decode in lockstep as identical rows, which read the
+        # same experts and measure far less work than as many users do (--copies sends them identical, as this bench did before)
+        text = DECODE_PROMPTS[name] if a.copies else f'{DECODE_PROMPTS[name]} (Request {i + 1}.)'
+        body = dict(model=a.model, messages=[{'role': 'user', 'content': text}],
                     max_tokens=a.max_tokens, temperature=0, chat_template_kwargs={'thinking': False})
         try:
             r = post_stream(a.url, a.key, body)
@@ -161,6 +164,7 @@ def main():
     ap.add_argument('--log', default='', help="the engine's rank 0 log: its batch lines during each run")
     ap.add_argument('--verbose', action='store_true', help='every batch line of the log')
     ap.add_argument('--out', default='', help='the figures as JSON')
+    ap.add_argument('--copies', action='store_true', help='through the front: every stream of a text sends it identical (as before); by default each stream\'s text is its own')
     a = ap.parse_args()
     a.key = open(a.key_file).read().strip() if a.key_file else ''
     if not a.socket and not a.model:
