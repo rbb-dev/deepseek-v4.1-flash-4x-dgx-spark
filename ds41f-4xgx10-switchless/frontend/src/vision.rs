@@ -974,6 +974,8 @@ impl Workers {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             };
             let mut tried = false;
+            // a worker that was taken for up and turned out to be down: the call may still go to a live one
+            let mut lost = false;
             for i in order {
                 if self.is_ended(i) {
                     continue;
@@ -1040,11 +1042,19 @@ impl Workers {
                         let down = self.down().get(i).copied().unwrap_or(false);
                         eprintln!("media worker {}: no answer ({e}); the call goes to the next{}", self.addrs[i], if down { format!(", and it is tried last for {} s", self.down_for.as_secs_f64()) } else { " (it answers others: busy, not down)".into() });
                         last = e;
+                        lost |= down;
                     }
                 }
             }
             if !tried && t0.elapsed() < timeout {
                 continue;
+            }
+            // the workers that had room were all found down while live ones are only at their cap: wait there for room
+            if lost && t0.elapsed() < timeout && unreachable.is_none() {
+                let down = self.down();
+                if self.order(load).into_iter().any(|i| !down[i]) {
+                    continue;
+                }
             }
             return match unreachable {
                 Some(a) => Ok(a),
@@ -3404,6 +3414,31 @@ pub(crate) mod tests {
             assert!(e.starts_with("cannot read the image:") && !e.contains("ended"), "{e}");
         }
         assert_eq!(calls_of(&sa, "plan", Some(400)) + calls_of(&sb, "plan", Some(400)) - n0, 3, "each asked once: nothing was refused for it");
+    }
+
+    /// The one worker with room for a call is gone (its connect fails and it was not yet marked down) while the live workers are only at
+    /// their cap: the call waits for a live worker's room; it is not answered with an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_waits_for_a_live_worker_when_the_only_one_with_room_is_gone() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let gone = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let (live, _) = fake_worker(false).await;
+        let w = workers(&[&gone, &live]);
+        let load = std::sync::Arc::new(w.load());
+        // the premise: the request has the live worker at its cap, so only the gone worker has room
+        load.on[1].fetch_add(CALLS_PER_WORKER, Relaxed);
+        let call = {
+            let (w, load) = (w.clone(), load.clone());
+            tokio::spawn(async move { w.call(&load, &json!({"ping": true}), RawPart::None, PT, MAX_HEADER).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!call.is_finished(), "the call waits for room on the live worker");
+        load.on[1].fetch_sub(CALLS_PER_WORKER, Relaxed);
+        let answer = call.await.unwrap();
+        assert!(answer.is_ok(), "the live worker answers once it has room: {answer:?}");
     }
 
     #[test]
