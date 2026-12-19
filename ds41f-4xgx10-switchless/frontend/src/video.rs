@@ -152,7 +152,10 @@ pub async fn expand(req: &mut Value, addr: Option<&str>, max_images: usize, work
                 None => (None, None),
             };
             let call = VideosCall { req: load.id(), videos: &videos, frame_budget: budget, lease: lease_field, charge };
-            let got = w.call_with(&load, &call, crate::vision::RawPart::None, timeout, MAX_CLIP_REPLY, 0).await;
+            // the clips identify the call to the refused list: one that ends two workers is refused for a while, like an image
+            let clips = serde_json::to_vec(&videos).map_err(|e| e.to_string())?;
+            let image = crate::vision::ImageRef { n: 1, content: crate::vision::Content::Clips(&clips) };
+            let got = w.call_image(&load, &call, crate::vision::RawPart::None, timeout, MAX_CLIP_REPLY, 0, Some(image)).await;
             if let Some(l) = lease {
                 // F holds what came (the answer's JSON until its frames are the request's records), not the most it could be
                 let came = got.as_ref().map_or(0, |(v, d)| v.to_string().len() + d.len());
@@ -279,6 +282,51 @@ mod tests {
         }
         let mut r = t(600);
         assert!(expand(&mut r, Some("127.0.0.1:1"), MAX_IMAGES, None, None).await.unwrap_err().contains("at most 600 images and video frames"), "no room left for a frame");
+    }
+
+    /// A clip that ends a worker is tried on one other worker; when that one ends too, the clip is refused for a while without a
+    /// call, as any image is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clip_that_ends_two_workers_is_refused_without_a_call() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut addrs = Vec::new();
+        for _ in 0..2 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(l.local_addr().unwrap().to_string());
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    let calls = calls.clone();
+                    tokio::spawn(async move {
+                        let mut n4 = [0u8; 4];
+                        s.read_exact(&mut n4).await.ok()?;
+                        let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                        s.read_exact(&mut body).await.ok()?;
+                        let req: Value = serde_json::from_slice(&body).ok()?;
+                        if req.get("ping").is_none() {
+                            // a clip call: the worker ends it without an answer
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return None;
+                        }
+                        let h = json!({"ok": true}).to_string().into_bytes();
+                        let mut out = (h.len() as u32).to_le_bytes().to_vec();
+                        out.extend(h);
+                        out.extend(0u64.to_le_bytes());
+                        s.write_all(&out).await.ok()
+                    });
+                }
+            });
+        }
+        let w = std::sync::Arc::new(crate::vision::Workers::new(Some(&addrs.join(","))).with_ping_every(Duration::from_millis(50)));
+        let request = || json!({"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]}]});
+        let e = expand(&mut request(), Some(&addrs[0]), MAX_IMAGES, Some(&w), None).await.unwrap_err();
+        assert!(e.contains("ended two media workers"), "{e}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "one worker and one other");
+        let again = expand(&mut request(), Some(&addrs[0]), MAX_IMAGES, Some(&w), None).await.unwrap_err();
+        assert_eq!(again, e, "the same error again");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "no call for a refused clip");
     }
 
     /// A clip's frames become image parts, so they count against the cap on a request's image rows

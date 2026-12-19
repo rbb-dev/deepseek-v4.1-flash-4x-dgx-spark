@@ -617,10 +617,12 @@ impl Refused {
 }
 
 /// What identifies an image to the refused list: its record's text, or its bytes when fetched from a URL.
+/// `Clips` is the JSON of the video clips of one call (video.rs): the call as a whole is what is refused.
 #[derive(Clone, Copy, Debug)]
 pub enum Content<'a> {
     Text(&'a str),
     Bytes(&'a [u8]),
+    Clips(&'a [u8]),
 }
 
 impl Content<'_> {
@@ -630,6 +632,7 @@ impl Content<'_> {
         let (kind, bytes): (u8, &[u8]) = match self {
             Content::Text(t) => (0, t.as_bytes()),
             Content::Bytes(b) => (1, b),
+            Content::Clips(b) => (2, b),
         };
         let mut h = Sha256::new();
         h.update([kind]);
@@ -837,7 +840,7 @@ impl Workers {
         }
         let key = image.content.key().await;
         let refused = self.refused.lock().unwrap().has(&key, Instant::now());
-        refused.then(|| self.refused_error(image.n))
+        refused.then(|| self.refused_error(image))
     }
 
     /// Refuses `image` for `refused_for` and returns the request's error.
@@ -845,14 +848,20 @@ impl Workers {
         let key = image.content.key().await;
         let now = Instant::now();
         self.refused.lock().unwrap().add(key, now + self.refused_for, now);
-        eprintln!("media worker: image {} ended two workers; it is refused for {} s", image.n, self.refused_for.as_secs());
-        self.refused_error(image.n)
+        match image.content {
+            Content::Clips(_) => eprintln!("media worker: a call with video clips ended two workers; it is refused for {} s", self.refused_for.as_secs()),
+            _ => eprintln!("media worker: image {} ended two workers; it is refused for {} s", image.n, self.refused_for.as_secs()),
+        }
+        self.refused_error(image)
     }
 
-    fn refused_error(&self, n: usize) -> String {
+    fn refused_error(&self, image: &ImageRef<'_>) -> String {
         let s = self.refused_for.as_secs();
         let time = if s >= 60 { format!("{} minute{}", s / 60, if s / 60 == 1 { "" } else { "s" }) } else { format!("{s} s") };
-        format!("cannot read image {n}: it ended two media workers while they read it, so it is refused for {time}")
+        match image.content {
+            Content::Clips(_) => format!("cannot read the video clips of this request: they ended two media workers while they were read, so they are refused for {time}"),
+            _ => format!("cannot read image {}: it ended two media workers while they read it, so it is refused for {time}", image.n),
+        }
     }
 
     /// How long a worker that gave no answer is tried last.
