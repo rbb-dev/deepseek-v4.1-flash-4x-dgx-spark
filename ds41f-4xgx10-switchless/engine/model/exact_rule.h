@@ -16,6 +16,9 @@
 //   DSGB10_PF_OVL_FFN       0 | 1       the FFN of a prefill pass of 1,024 rows or more: its all-gather runs on the comm stream, the inputs
 //                                       overlapping the gate, the router and the shared expert for the rank's own rows, then the routes
 //                                       overlapping the shared expert for the other rows (bits unchanged; model/prefill.cu ffn_p)
+//   DSGB10_MOE_RSV_SM       0 | 1..8   the up kernels' grid leaves that many SMs' worth of blocks free (kernels/moe_rsv_rule.h; the same bits)
+//   DSGB10_MOE_UP_V2, _DN_V2  0 | 1     the decode experts' kernels of the second form (kernels/moe_v2_rule.h; the same bits)
+//   DSGB10_MOE_DN54, _UP_R16B, _FUSED16  0 | 1  the same, of the third form (the same parser; the same bits)
 //   DSGB10_R16_EXACT        0..63       test only: the 9..16-row families run as two groups of 8 rows (bits as WIDE_EXACT, 32 the head)
 #pragma once
 #include <cstdint>
@@ -25,6 +28,8 @@
 
 #include "dspark/draft_rule.h"
 #include "kernels/deepselect_rule.h"
+#include "kernels/moe_rsv_rule.h"
+#include "kernels/moe_v2_rule.h"
 
 namespace model::exact {
 
@@ -249,6 +254,14 @@ inline int env_error(char* msg, size_t n) {
   if (narrow_moe(std::getenv("DSGB10_NARROW_MOE")) < 0)
     return std::snprintf(msg, n, "DSGB10_NARROW_MOE=%s: 0, or 2..16 (the fewest rows), plus 32 for the one-group build",
                          std::getenv("DSGB10_NARROW_MOE")), 1;
+  if (dsk::moersv::value(std::getenv("DSGB10_MOE_RSV_SM")) < 0)
+    return std::snprintf(msg, n, "DSGB10_MOE_RSV_SM=%s: 0, or 1 to 8 (the SMs the MoE up kernels' grid leaves free)", std::getenv("DSGB10_MOE_RSV_SM")), 1;
+  if (dsk::moev2::flag(std::getenv("DSGB10_MOE_UP_V2")) < 0)
+    return std::snprintf(msg, n, "DSGB10_MOE_UP_V2=%s: 0 or 1", std::getenv("DSGB10_MOE_UP_V2")), 1;
+  if (dsk::moev2::flag(std::getenv("DSGB10_MOE_DN_V2")) < 0)
+    return std::snprintf(msg, n, "DSGB10_MOE_DN_V2=%s: 0 or 1", std::getenv("DSGB10_MOE_DN_V2")), 1;
+  for (const char* name : {"DSGB10_MOE_DN54", "DSGB10_MOE_UP_R16B", "DSGB10_MOE_FUSED16"})
+    if (dsk::moev2::flag(std::getenv(name)) < 0) return std::snprintf(msg, n, "%s=%s: 0 or 1", name, std::getenv(name)), 1;
   if (wide_rs(std::getenv("DSGB10_WIDE_EXACT_RS")) < 0)
     return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_RS=%s: 0, 1 or 2", std::getenv("DSGB10_WIDE_EXACT_RS")), 1;
   return env_error(std::getenv("DSGB10_NORM_EXACT"), std::getenv("DSGB10_WIDE_EXACT"), std::getenv("DSGB10_WIDE_EXACT_MT"),

@@ -179,6 +179,11 @@ under the gate, the router and the shared expert. Adapted from tu95/tu95-dgx-ds4
 - Setting: `DSGB10_PF_OVL_FFN` (`1`; `0` turns it off; every rank).
 - Measured: a 117K-token prompt 1.2 % faster. Bit-equal.
 
+**A launch bound for the decode sparse attention, as a build option.** `attn_kernel` can be compiled with `__launch_bounds__(128, 1)`
+(one block an SM is enough), as tu95/tu95-dgx-ds4.1 does. It changes the register budget, never a sum. Build option only, so two builds can
+be compared.
+- Setting: the CMake option `DSGB10_SPARSE_LB1` (`OFF` by default). Measured on four Sparks: no change in the step's time, so it stays off.
+
 **DeepSelect.** A long prompt's indexer keeps each row's top 512 without writing the scores: blocks of positions are scored in waves
 and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dgx-ds4.1.
 - Setting: `DSGB10_PF_DEEPSELECT` (`1`, from scans of 98,304 positions; `0` turns it off).
@@ -206,6 +211,27 @@ ways (0.98 GiB), and the rotary tables exist for the 1M window only (saving 0.5 
 tasks from a queue, so one late block no longer delays the step. Steps of 9 to 16 rows use a down kernel with one warp per tile.
 - Settings: `DSGB10_MOE_QUEUE=0`, `DSK_DOWN16=0` and `DSK_MOE_UPF=0..2` restore the earlier forms.
 - Measured: the queue saves 0.35 to 1.28 ms per step at 9 to 16 rows, the down kernel about 1.1 ms.
+
+**Second forms of two decode MoE kernels.** The up kernel of steps of 1 to 8 rows and the down kernel of a step of 1 row can run in the
+form tu95-dgx-ds4.1 gives them: the scale code comes to the lanes by shuffles from one load a warp, and the down kernel's units go
+through two buffers of three steps, which fits more blocks to an SM. Both give the served kernels' bits, byte for byte.
+- Settings: `DSGB10_MOE_UP_V2=1` and `DSGB10_MOE_DN_V2=1`, each off by default (docs/options.md). Measured on four Sparks where each acts: within 0.1 ms of the served kernels, so both stay off.
+
+**SMs left free beside the MoE up kernels.** The up kernels of the decode experts can launch their persistent grid short by a few SMs'
+worth of blocks, so that the exchanges' copy kernels and the weight prefetch beside them find room. Only where blocks run changes. Adapted from
+tu95/tu95-dgx-ds4.1, which leaves one SM free by default; here it is off.
+- Setting: `DSGB10_MOE_RSV_SM=N` (off by default; 1 to 8). Measured on four Sparks: no change in the step's time, so it stays off.
+
+**Third forms of the decode MoE kernels at 2 to 16 rows.** Three more kernels from tu95-dgx-ds4.1, each in the served kernel's place only where
+the weights carry the scale code, each with the served kernels' bits, byte for byte (the same MMAs on the same operands in the same order, the
+same bf16 outputs, the same fold, no float atomics). The down kernel of steps of 2 to 4 rows loads a unit's nine steps as five and four, with
+eight warps a block. The up kernel of steps of 9 to 11 rows takes its scale-code words by shuffles, as the second form does at 1 to 8 rows.
+At 12 to 16 rows the up and the down kernel run as one persistent launch: the down stage of an expert starts when its up tasks are done, and
+the router's union is built once.
+- Settings: `DSGB10_MOE_DN54=1`, `DSGB10_MOE_UP_R16B=1` and `DSGB10_MOE_FUSED16=1`, each off by default (docs/options.md). Measured on four
+  Sparks where each acts: the down and up kernels within 0.1 ms of the served ones, the fused launch 0.1 to 0.8 ms slower, so all three
+  stay off. The fused launch needs every block of its grid resident, so its grid is the SMs less one; it is the only one of the three that
+  adds workspace (102 counter words before moe_up's two).
 
 **Weights fetched during exchanges.** Attention keys, matrix-vector weights and the draft pass's weights are requested while the previous
 kernel or exchange is still running. The single-row part is based on an experiment in pico-dgx-ds4's docs by Pico.

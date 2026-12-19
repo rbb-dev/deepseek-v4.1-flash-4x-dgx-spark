@@ -388,9 +388,35 @@ struct MoeCfg {
 int moe_down16_attrs(int down16, int* regs, size_t* smem_bytes, size_t* local_bytes);
 
 size_t moe_workspace_bytes();
+// Where the counters start in the workspace (everything before it is hq and hs; the counters, from there to the end, are zero
+// between calls: tests that fill the workspace leave them alone).
+size_t moe_counters_offset();
+// The decode experts' kernels of the second form (DSGB10_MOE_UP_V2, DSGB10_MOE_DN_V2; kernels/moe_v2_rule.h; moe.cu): bit 1 the up kernel
+// (1 to 8 rows), bit 2 the down kernel (1 row), each only where the weights carry the scale code (MoeWeights c1 / c3, c2). Read from the
+// environment at the first call; moe_v2_set puts the state (the tests, between two calls, with nothing of a step running). The launch counts
+// are the tests' proof that the kernels ran (a captured graph counts its capture only).
+int moe_v2_bits();
+void moe_v2_set(int bits);
+size_t moe_v2_up_launches();
+size_t moe_v2_down_launches();
+// DSGB10_MOE_RSV_SM (kernels/moe_rsv_rule.h; moe.cu): the SMs' worth of blocks (0 to 8) the up kernels' grid leaves free when MoeCfg::up_grid
+// is 0, read from the environment at the first call; moe_rsv_set puts it (the tests, with nothing of a step running). Same bits. The cut
+// count is the number of up launches whose grid it shortened (the tests' proof that it was applied).
+int moe_rsv_sm();
+void moe_rsv_set(int n);
+size_t moe_rsv_cuts();
+// The decode experts' kernels of the third form (DSGB10_MOE_DN54, DSGB10_MOE_UP_R16B, DSGB10_MOE_FUSED16; kernels/moe_v2_rule.h; moe.cu): bit 1
+// the down kernel of steps of 2 to 4 rows, bit 2 the up kernel of steps of 9 to 11 rows, bit 4 the up and down kernels of steps of 12 to 16
+// rows in one launch, each only where the weights carry the scale code (MoeWeights c1, c2, c3). Read from the environment at the first
+// call; moe_alt_set puts the state (the tests, between two calls, with nothing of a step running). The launch counts are the tests' proof.
+int moe_alt_bits();
+void moe_alt_set(int bits);
+size_t moe_dn54_launches();
+size_t moe_upr16b_launches();
+size_t moe_fused16_launches();
 // The workspace of a call of M rows, with RB = row_budget(M) (tests read moe_up's output from it): hq
 // [RB * kTopK + 1][RB][576] e4m3 (the union's slots, then the shared expert's), at moe_hs_offset(M) hs
-// [..][RB][18] ue8m0; moe_up's task counters at the end.
+// [..][RB][18] ue8m0; moe_up's task counters (and the fused kernel's) from moe_counters_offset() on.
 constexpr size_t moe_hs_offset(int M) { return (size_t)(row_budget(M) * kTopK + 1) * row_budget(M) * 576; }
 
 // y [M][5120] fp32 = sum over each row's picks, in expert-id order, of bf16(expert(x) * weight),

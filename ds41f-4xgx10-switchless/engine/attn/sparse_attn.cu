@@ -70,10 +70,20 @@ __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const
   return finish_pair(x0, x1, rope, rope ? tb[(d - (kHead - kRope)) >> 1] : make_float2(0.f, 0.f));
 }
 
+// DSGB10_SPARSE_LB1 (the CMake option of that name, off by default; Adapted from tu95/tu95-dgx-ds4.1, MIT): attn_kernel is compiled with
+// __launch_bounds__(128, 1), which tells the compiler that one block an SM is enough. It changes the register budget and the schedule,
+// never a sum: no operation is added, removed or reordered at the PTX level. Whether it changes the register count or the spills is
+// not known until both builds are compared with `cuobjdump -res-usage`.
+#ifdef DSGB10_SPARSE_LB1
+#define DSGB10_ATTN_BOUNDS __launch_bounds__(128, 1)
+#else
+#define DSGB10_ATTN_BOUNDS __launch_bounds__(128)
+#endif
+
 // grid (splits, rows), 4 warps. Block b of a row: b < nwin are window positions wlo + 64b + i (up to whi),
 // the rest compressed entries topk[r][64(b-nwin) + i]. Warp w scores keys 16w..16w+15 and owns output dims
 // 128w..128w+127.
-__global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
+__global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   __shared__ float e2m1_lut[16];  // e2m1_to_f by table: the compressed blocks' decode is ALU-bound otherwise
   pdl_trigger();

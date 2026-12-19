@@ -1,6 +1,6 @@
 // Correctness of the decode kernels against reference data from tests/gen_ref.py.
 // usage: test_kernels [data dir, default ~/dsgb10-data/kerneltests ("" for it)]
-//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe|moe_shrows]
+//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|moev2|moealt|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe|moe_shrows]
 // moe_sh4 builds random inputs (with a derived bound) when the folder has no moe_x.npy.
 #include <algorithm>
 #include <chrono>
@@ -2221,6 +2221,337 @@ static void test_moe_code() {
     }
     dsk::prefill_tuning(dsk::PrefillTuning{});
   }
+}
+
+// The experts' decode kernels of the second form (DSGB10_MOE_UP_V2, DSGB10_MOE_DN_V2; dsk::moe_v2_set): moe() with each of them on, and both,
+// against moe() with neither, bit for bit: y, and moe_up's output in the workspace (hq, hs). The up kernel serves 1 to 8 rows, the down kernel
+// 1 row (above it the served down kernel runs, and must still give the same bits with the setting on). Weights carry the scale code, because
+// both kernels read it only there: the reference experts (few raw groups) and a pool of 128 random ones whose scales put expert e's 32-scale
+// groups off the pair with probability (e % 12) / 11, so units carry from none to all of their groups raw (every path of the code reads:
+// the shuffled raw groups, and the loads past the fourth). The up kernel's task queue on and off, and a few grids. The launch counters say
+// that the kernels the setting names did run (a setting that fell back to the served kernels would pass the bits trivially).
+static void test_moe_v2() {
+  const MoeRef R = moe_ref_inputs();
+  const Npy &x = R.x, &sel = R.sel, &w1 = R.w1, &s1 = R.s1, &w3 = R.w3, &s3 = R.s3, &w2 = R.w2, &s2 = R.s2;
+  const Npy &shw1 = R.shw1, &shs1 = R.shs1, &shw3 = R.shw3, &shs3 = R.shs3, &shw2 = R.shw2, &shs2 = R.shs2;
+  const int E0 = w1.shape[0], I = w1.shape[1], D = x.shape[1];
+  printf("moe second-form decode kernels (up 1..8 rows, down 1 row) against the served ones, %d %s experts and 128 random ones\n", E0,
+         R.random ? "random" : "reference");
+  if (x.shape[0] != 8 || I != 576 || D != 5120) {
+    printf("  moe reference: %d x %d rows, I=%d, expected 8 x 5120, 576\n", (int)x.shape[0], D, I);
+    ++g_fail;
+    return;
+  }
+  auto tile4 = [&](const Npy& w, const Npy& s, int N, int K, const uint8_t*& wt, const uint8_t*& st) {
+    uint8_t *dw = dev(w), *ds = dev(s), *t = dev_alloc<uint8_t>(w.data.size()), *ts = dev_alloc<uint8_t>(s.data.size());
+    dsk::tile_fp4(dw, ds, t, ts, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(dw), cudaFree(ds);
+    wt = t, st = ts;
+  };
+  auto tile8 = [&](const Npy& w, int N, int K) {
+    uint8_t *dw = dev(w), *t = dev_alloc<uint8_t>(w.data.size());
+    dsk::tile_fp8(dw, t, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(dw);
+    return (const uint8_t*)t;
+  };
+  dsk::MoeWeights ref{};
+  tile4(w1, s1, E0 * I, D, ref.w1, ref.s1);
+  tile4(w3, s3, E0 * I, D, ref.w3, ref.s3);
+  tile4(w2, s2, E0 * D, I, ref.w2, ref.s2);
+  ref.sh_w1 = tile8(shw1, I, D), ref.sh_s1 = dev(shs1);
+  ref.sh_w3 = tile8(shw3, I, D), ref.sh_s3 = dev(shs3);
+  ref.sh_w2 = tile8(shw2, D, I), ref.sh_s2 = dev(shs2);
+  constexpr int kPoolE = 128;
+  const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
+  uint32_t rs = 8642;
+  auto rnd = [&]() { rs = rs * 1664525u + 1013904223u; return rs >> 8; };
+  auto synth = [&](size_t per) {  // [kPoolE][per] scales, already tiled: groups are 32 consecutive bytes
+    std::vector<uint8_t> h(kPoolE * per);
+    for (int e = 0; e < kPoolE; ++e)
+      for (size_t gi = 0; gi < per / 32; ++gi) {
+        uint8_t* grp = &h[e * per + gi * 32];
+        for (int i = 0; i < 32; ++i) grp[i] = rnd() % 5 < 3 ? 120 : 121;
+        if (rnd() % 11 < (uint32_t)(e % 12)) grp[rnd() % 32] = (uint8_t)(116 + rnd() % 4 + (rnd() & 1) * 6);
+      }
+    uint8_t* d = dev_alloc<uint8_t>(h.size());
+    CUDA_CHECK(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
+    return (const uint8_t*)d;
+  };
+  dsk::MoeWeights pool = ref;  // the shared expert's stays
+  pool.w1 = dev_fill16(kPoolE * w13, 11), pool.s1 = synth(s13);
+  pool.w3 = dev_fill16(kPoolE * w13, 13), pool.s3 = synth(s13);
+  pool.w2 = dev_fill16(kPoolE * w2b, 15), pool.s2 = synth(s2b);
+  auto coded = [&](const dsk::MoeWeights& w, int E, const char* name) {
+    dsk::MoeWeights c = w;
+    const size_t n13 = dsk::scale_code_words(E, I, D / 32), n2 = dsk::scale_code_words(E, D, I / 32);
+    uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
+    int b1, b3, b2;
+    const double f1 = dsk::scale_code(w.s1, E, I, D / 32, code, &b1, 0);
+    const double f3 = dsk::scale_code(w.s3, E, I, D / 32, code + n13, &b3, 0);
+    const double f2 = dsk::scale_code(w.s2, E, D, I / 32, code + 2 * n13, &b2, 0);
+    c.c1 = {code, (uint32_t)b1 * 0x01010101u};
+    c.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
+    c.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+    printf("  %-10s groups coded: w1 %.2f %%, w3 %.2f %%, w2 %.2f %%\n", name, 100 * f1, 100 * f3, 100 * f2);
+    return c;
+  };
+  const dsk::MoeWeights refc = coded(ref, E0, "reference"), poolc = coded(pool, kPoolE, "pool");
+
+  auto* dx = reinterpret_cast<__nv_bfloat16*>(dev_rows16(x.as<uint16_t>(), D));
+  uint8_t *dq = dev_alloc<uint8_t>((size_t)16 * D), *dqs = dev_alloc<uint8_t>((size_t)16 * D / 32);
+  dsk::act_quant(dx, 16, D, dq, dqs, 0);
+  const size_t wsb = dsk::moe_workspace_bytes(), hqb = wsb - 2 * sizeof(int);  // hq, hs; then moe_up's counters (zero between calls)
+  uint8_t* ws = dev_alloc<uint8_t>(wsb);
+  float *y0 = dev_alloc<float>((size_t)16 * D), *y1 = dev_alloc<float>((size_t)16 * D);
+  int* didx = dev_alloc<int>(96);
+  float* dwts = dev_alloc<float>(96);
+  const char* rname[] = {"ref", "96 experts", "shared"};
+  struct Run {
+    std::vector<float> y;
+    std::vector<uint8_t> h;
+  };
+  auto once = [&](int bits, int m, const dsk::MoeWeights& mw, dsk::MoeCfg cfg, float* yo) {
+    dsk::moe_v2_set(bits);
+    CUDA_CHECK(cudaMemset(ws, 0xAB, hqb));
+    CUDA_CHECK(cudaMemset(yo, 0xFF, (size_t)16 * D * 4));
+    dsk::moe(dq, dqs, m, didx, dwts, mw, ws, yo, cfg, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return Run{host(yo, (size_t)m * D), host(ws, wsb)};
+  };
+  size_t up_runs = 0, down_runs = 0;
+  for (int routing = 0; routing < 3; ++routing) {
+    const dsk::MoeWeights& mc = routing == 0 ? refc : poolc;
+    for (int m = 1; m <= 8; ++m) {
+      std::vector<int> hi(96);
+      std::vector<float> hw(96);
+      for (int rr = 0; rr < m; ++rr)
+        for (int k = 0; k < 6; ++k) {
+          const int i = rr * 6 + k;
+          hi[i] = routing == 0 ? sel.as<int>()[rr * 6 + k] : routing == 1 ? (i * 37 + 11) % kPoolE : (rr * 3 + k * 5) % 40;
+          hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
+        }
+      CUDA_CHECK(cudaMemcpy(didx, hi.data(), 96 * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 96 * 4, cudaMemcpyHostToDevice));
+      size_t bad[4] = {0, 0, 0, 0}, runs = 0;
+      size_t up0 = dsk::moe_v2_up_launches(), dn0 = dsk::moe_v2_down_launches();
+      size_t up_want = 0, dn_want = 0;
+      for (int dyn = 0; dyn < 2; ++dyn)
+        for (int grid : {0, 13}) {
+          dsk::MoeCfg cfg{};
+          cfg.down = m == 1 ? 2 : 4;  // the engine's
+          cfg.dyn = dyn != 0, cfg.up_grid = grid;
+          const Run a = once(0, m, mc, cfg, y0);
+          ++runs;
+          for (int bits = 1; bits <= 3; ++bits) {
+            const Run b = once(bits, m, mc, cfg, y1);
+            bad[bits] += memcmp(a.y.data(), b.y.data(), a.y.size() * 4) != 0 || a.h != b.h;
+            up_want += bits & 1, dn_want += (bits & 2) && m == 1;
+          }
+        }
+      // the kernels the setting names ran (the up kernel at every row count, the down kernel at one row only)
+      const size_t up_got = dsk::moe_v2_up_launches() - up0, dn_got = dsk::moe_v2_down_launches() - dn0;
+      const bool ran = up_got == up_want && dn_got == dn_want && up_want > 0;
+      up_runs += up_got, down_runs += dn_got;
+      const bool ok = !bad[1] && !bad[2] && !bad[3] && ran;
+      g_fail += !ok;
+      char what[96];
+      snprintf(what, sizeof what, "moe v2 %s M=%d", rname[routing], m);
+      printf("  %-30s %s %zu runs; up %zu, down %zu, both %zu differ; launches up %zu (want %zu), down %zu (want %zu)\n", what,
+             ok ? "ok  " : "FAIL", runs * 3, bad[1], bad[2], bad[3], up_got, up_want, dn_got, dn_want);
+    }
+  }
+  dsk::moe_v2_set(0);
+  // the setting's own state: what moe_v2_set puts is what moe_v2_bits gives back
+  for (int bits = 0; bits <= 3; ++bits) {
+    dsk::moe_v2_set(bits);
+    const bool ok = dsk::moe_v2_bits() == bits;
+    g_fail += !ok;
+    printf("  %-30s %s moe_v2_bits() = %d\n", "moe_v2_set round trip", ok ? "ok  " : "FAIL", dsk::moe_v2_bits());
+  }
+  dsk::moe_v2_set(0);
+  printf("  up-kernel launches %zu, down-kernel launches %zu in all\n", up_runs, down_runs);
+  cudaFree(dx), cudaFree(dq), cudaFree(dqs), cudaFree(ws), cudaFree(y0), cudaFree(y1), cudaFree(didx), cudaFree(dwts);
+}
+
+// The decode experts' kernels of the third form (DSGB10_MOE_DN54, DSGB10_MOE_UP_R16B, DSGB10_MOE_FUSED16; dsk::moe_alt_set): moe() with each
+// of them on, and all, against moe() with none, bit for bit: y, and moe_up's output in the workspace (hq, hs). The down kernel serves 2 to 4
+// rows, the up kernel 9 to 11, the fused kernel (up and down in one launch) 12 to 16; outside its rows a setting must change nothing. The
+// 9..16-row baseline runs both of the engine's down kernels (down16 2 and 5), which give each other's bits. Weights carry the scale code,
+// because all three kernels read it only there: the reference experts (few raw groups) and a pool of 128 random ones whose scales put expert
+// e's 32-scale groups off the pair with probability (e % 12) / 11, so units carry from none to all of their groups raw. The up kernels' task
+// queue on and off, and a few grids. The launch counters say that the kernels the setting names did run (a setting that fell back to the
+// served kernels would pass the bits trivially); weights without the code are the control the other way: the counters must stay still.
+static void test_moe_alt() {
+  const MoeRef R = moe_ref_inputs();
+  const Npy &x = R.x, &sel = R.sel, &w1 = R.w1, &s1 = R.s1, &w3 = R.w3, &s3 = R.s3, &w2 = R.w2, &s2 = R.s2;
+  const Npy &shw1 = R.shw1, &shs1 = R.shs1, &shw3 = R.shw3, &shs3 = R.shs3, &shw2 = R.shw2, &shs2 = R.shs2;
+  const int E0 = w1.shape[0], I = w1.shape[1], D = x.shape[1];
+  printf("moe third-form decode kernels (down 2..4 rows, up 9..11, fused 12..16) against the served ones, %d %s experts and 128 random ones\n",
+         E0, R.random ? "random" : "reference");
+  if (x.shape[0] != 8 || I != 576 || D != 5120) {
+    printf("  moe reference: %d x %d rows, I=%d, expected 8 x 5120, 576\n", (int)x.shape[0], D, I);
+    ++g_fail;
+    return;
+  }
+  auto tile4 = [&](const Npy& w, const Npy& s, int N, int K, const uint8_t*& wt, const uint8_t*& st) {
+    uint8_t *dw = dev(w), *ds = dev(s), *t = dev_alloc<uint8_t>(w.data.size()), *ts = dev_alloc<uint8_t>(s.data.size());
+    dsk::tile_fp4(dw, ds, t, ts, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(dw), cudaFree(ds);
+    wt = t, st = ts;
+  };
+  auto tile8 = [&](const Npy& w, int N, int K) {
+    uint8_t *dw = dev(w), *t = dev_alloc<uint8_t>(w.data.size());
+    dsk::tile_fp8(dw, t, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(dw);
+    return (const uint8_t*)t;
+  };
+  dsk::MoeWeights ref{};
+  tile4(w1, s1, E0 * I, D, ref.w1, ref.s1);
+  tile4(w3, s3, E0 * I, D, ref.w3, ref.s3);
+  tile4(w2, s2, E0 * D, I, ref.w2, ref.s2);
+  ref.sh_w1 = tile8(shw1, I, D), ref.sh_s1 = dev(shs1);
+  ref.sh_w3 = tile8(shw3, I, D), ref.sh_s3 = dev(shs3);
+  ref.sh_w2 = tile8(shw2, D, I), ref.sh_s2 = dev(shs2);
+  constexpr int kPoolE = 128;
+  const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
+  uint32_t rs = 9753;
+  auto rnd = [&]() { rs = rs * 1664525u + 1013904223u; return rs >> 8; };
+  auto synth = [&](size_t per) {  // [kPoolE][per] scales, already tiled: groups are 32 consecutive bytes
+    std::vector<uint8_t> h(kPoolE * per);
+    for (int e = 0; e < kPoolE; ++e)
+      for (size_t gi = 0; gi < per / 32; ++gi) {
+        uint8_t* grp = &h[e * per + gi * 32];
+        for (int i = 0; i < 32; ++i) grp[i] = rnd() % 5 < 3 ? 120 : 121;
+        if (rnd() % 11 < (uint32_t)(e % 12)) grp[rnd() % 32] = (uint8_t)(116 + rnd() % 4 + (rnd() & 1) * 6);
+      }
+    uint8_t* d = dev_alloc<uint8_t>(h.size());
+    CUDA_CHECK(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
+    return (const uint8_t*)d;
+  };
+  dsk::MoeWeights pool = ref;  // the shared expert's stays
+  pool.w1 = dev_fill16(kPoolE * w13, 11), pool.s1 = synth(s13);
+  pool.w3 = dev_fill16(kPoolE * w13, 13), pool.s3 = synth(s13);
+  pool.w2 = dev_fill16(kPoolE * w2b, 15), pool.s2 = synth(s2b);
+  auto coded = [&](const dsk::MoeWeights& w, int E, const char* name) {
+    dsk::MoeWeights c = w;
+    const size_t n13 = dsk::scale_code_words(E, I, D / 32), n2 = dsk::scale_code_words(E, D, I / 32);
+    uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
+    int b1, b3, b2;
+    const double f1 = dsk::scale_code(w.s1, E, I, D / 32, code, &b1, 0);
+    const double f3 = dsk::scale_code(w.s3, E, I, D / 32, code + n13, &b3, 0);
+    const double f2 = dsk::scale_code(w.s2, E, D, I / 32, code + 2 * n13, &b2, 0);
+    c.c1 = {code, (uint32_t)b1 * 0x01010101u};
+    c.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
+    c.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+    printf("  %-10s groups coded: w1 %.2f %%, w3 %.2f %%, w2 %.2f %%\n", name, 100 * f1, 100 * f3, 100 * f2);
+    return c;
+  };
+  const dsk::MoeWeights refc = coded(ref, E0, "reference"), poolc = coded(pool, kPoolE, "pool");
+
+  auto* dx = reinterpret_cast<__nv_bfloat16*>(dev_rows16(x.as<uint16_t>(), D));
+  uint8_t *dq = dev_alloc<uint8_t>((size_t)16 * D), *dqs = dev_alloc<uint8_t>((size_t)16 * D / 32);
+  dsk::act_quant(dx, 16, D, dq, dqs, 0);
+  const size_t wsb = dsk::moe_workspace_bytes(), hqb = dsk::moe_counters_offset();  // hq, hs; then the counters (zero between calls)
+  uint8_t* ws = dev_alloc<uint8_t>(wsb);
+  float *y0 = dev_alloc<float>((size_t)16 * D), *y1 = dev_alloc<float>((size_t)16 * D);
+  int* didx = dev_alloc<int>(96);
+  float* dwts = dev_alloc<float>(96);
+  const char* rname[] = {"ref", "96 experts", "shared"};
+  struct Run {
+    std::vector<float> y;
+    std::vector<uint8_t> h;
+  };
+  auto once = [&](int bits, int m, const dsk::MoeWeights& mw, dsk::MoeCfg cfg, float* yo) {
+    dsk::moe_alt_set(bits);
+    CUDA_CHECK(cudaMemset(ws, 0xAB, hqb));
+    CUDA_CHECK(cudaMemset(yo, 0xFF, (size_t)16 * D * 4));
+    dsk::moe(dq, dqs, m, didx, dwts, mw, ws, yo, cfg, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return Run{host(yo, (size_t)m * D), host(ws, wsb)};
+  };
+  // bit 1 DSGB10_MOE_DN54, bit 2 DSGB10_MOE_UP_R16B, bit 4 DSGB10_MOE_FUSED16
+  size_t dn_runs = 0, up_runs = 0, fu_runs = 0;
+  for (int routing = 0; routing < 3; ++routing) {
+    const dsk::MoeWeights& mc = routing == 0 ? refc : poolc;
+    for (int m = 2; m <= 16; ++m) {
+      std::vector<int> hi(96);
+      std::vector<float> hw(96);
+      for (int rr = 0; rr < m; ++rr)
+        for (int k = 0; k < 6; ++k) {
+          const int i = rr * 6 + k;
+          hi[i] = routing == 0 ? sel.as<int>()[(rr % 8) * 6 + k] : routing == 1 ? (i * 37 + 11) % kPoolE : (rr * 3 + k * 5) % 40;
+          hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
+        }
+      CUDA_CHECK(cudaMemcpy(didx, hi.data(), 96 * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 96 * 4, cudaMemcpyHostToDevice));
+      size_t bad[8] = {0, 0, 0, 0, 0, 0, 0, 0}, runs = 0;
+      const size_t dn0 = dsk::moe_dn54_launches(), up0 = dsk::moe_upr16b_launches(), fu0 = dsk::moe_fused16_launches();
+      size_t dn_want = 0, up_want = 0, fu_want = 0;
+      const int nbase = m > 8 ? 2 : 1;  // the two down kernels of the 9..16-row steps
+      for (int base = 0; base < nbase; ++base)
+        for (int dyn = 0; dyn < 2; ++dyn)
+          for (int grid : {0, 13}) {
+            dsk::MoeCfg cfg{};
+            if (m <= 8) cfg.down = 4;  // the engine's
+            else cfg.down16 = base ? 5 : 2;
+            cfg.dyn = dyn != 0, cfg.up_grid = grid;
+            const Run a = once(0, m, mc, cfg, y0);
+            ++runs;
+            for (int bits : {1, 2, 4, 7}) {
+              const Run b = once(bits, m, mc, cfg, y1);
+              bad[bits] += memcmp(a.y.data(), b.y.data(), a.y.size() * 4) != 0 || a.h != b.h;
+              dn_want += (bits & 1) && m >= 2 && m <= 4;
+              up_want += (bits & 2) && m >= 9 && m <= 11;
+              fu_want += (bits & 4) && m >= 12;
+            }
+          }
+      // the kernels the setting names ran, at their row counts only
+      const size_t dn_got = dsk::moe_dn54_launches() - dn0, up_got = dsk::moe_upr16b_launches() - up0,
+                   fu_got = dsk::moe_fused16_launches() - fu0;
+      const bool named = (m >= 2 && m <= 4) || (m >= 9);  // the rows of some kernel (5..8 have none: the counters stay still)
+      const bool ran = dn_got == dn_want && up_got == up_want && fu_got == fu_want && (dn_want + up_want + fu_want > 0) == named;
+      dn_runs += dn_got, up_runs += up_got, fu_runs += fu_got;
+      const bool ok = !bad[1] && !bad[2] && !bad[4] && !bad[7] && ran;
+      g_fail += !ok;
+      char what[96];
+      snprintf(what, sizeof what, "moe alt %s M=%d", rname[routing], m);
+      printf("  %-28s %s %zu runs; down54 %zu, up %zu, fused %zu, all %zu differ; launches down %zu (want %zu), up %zu (want %zu), fused %zu "
+             "(want %zu)\n",
+             what, ok ? "ok  " : "FAIL", runs * 4, bad[1], bad[2], bad[4], bad[7], dn_got, dn_want, up_got, up_want, fu_got, fu_want);
+    }
+  }
+  // the control the other way: weights without the scale code run the served kernels, whatever the settings say (counters still, bits equal)
+  for (int m : {3, 10, 14}) {
+    std::vector<int> hi(96);
+    std::vector<float> hw(96);
+    for (int i = 0; i < 96; ++i) hi[i] = (i * 5 + 1) % E0, hw[i] = 0.1f + 0.8f * (float)((i * 31) % 17) / 17.f;
+    CUDA_CHECK(cudaMemcpy(didx, hi.data(), 96 * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 96 * 4, cudaMemcpyHostToDevice));
+    dsk::MoeCfg cfg{};
+    if (m <= 8) cfg.down = 4;
+    const size_t dn0 = dsk::moe_dn54_launches(), up0 = dsk::moe_upr16b_launches(), fu0 = dsk::moe_fused16_launches();
+    const Run a = once(0, m, ref, cfg, y0), b = once(7, m, ref, cfg, y1);
+    const bool same = memcmp(a.y.data(), b.y.data(), a.y.size() * 4) == 0 && a.h == b.h;
+    const bool still = dsk::moe_dn54_launches() == dn0 && dsk::moe_upr16b_launches() == up0 && dsk::moe_fused16_launches() == fu0;
+    g_fail += !(same && still);
+    printf("  %-28s %s no scale code: bits %s, kernels of the settings %s\n", m == 3 ? "moe alt uncoded M=3" : m == 10 ? "moe alt uncoded M=10" : "moe alt uncoded M=14",
+           same && still ? "ok  " : "FAIL", same ? "equal" : "DIFFER", still ? "did not run" : "RAN");
+  }
+  dsk::moe_alt_set(0);
+  // the setting's own state: what moe_alt_set puts is what moe_alt_bits gives back
+  for (int bits = 0; bits <= 7; ++bits) {
+    dsk::moe_alt_set(bits);
+    const bool ok = dsk::moe_alt_bits() == bits;
+    g_fail += !ok;
+    printf("  %-28s %s moe_alt_bits() = %d\n", "moe_alt_set round trip", ok ? "ok  " : "FAIL", dsk::moe_alt_bits());
+  }
+  dsk::moe_alt_set(0);
+  printf("  down-kernel launches %zu, up-kernel launches %zu, fused launches %zu in all\n", dn_runs, up_runs, fu_runs);
+  cudaFree(dx), cudaFree(dq), cudaFree(dqs), cudaFree(ws), cudaFree(y0), cudaFree(y1), cudaFree(didx), cudaFree(dwts);
 }
 
 // The head coded (dsk::bf16x_encode: each tile of 8 rows x 32 values with its exponents as 4-bit offsets
@@ -4560,6 +4891,108 @@ static void test_narrow() {
   CUDA_CHECK(cudaStreamDestroy(s));
 }
 
+// DSGB10_MOE_RSV_SM (kernels/moe_rsv_rule.h): the up kernels' persistent grid leaves N SMs' worth of blocks free (MoeCfg::up_grid's 0 = all that
+// fit becomes that less N blocks of every SM) for the work beside it. Only where tasks run changes, so moe() with it on must give moe() with it
+// off byte for byte (y and the workspace), at 1 to 16 rows, with the task queue on and off, with the weights' scale code and without, and with
+// the second-form up kernel on and off. The cut counter says the reserve was applied (a setting that did nothing would pass the bits
+// trivially), and an explicit up_grid must win over it (no cut). Random weights for 128 experts and the shared one: random bytes are valid in
+// any tiled layout.
+static void test_moe_rsv() {
+  constexpr int E = 128, I = 576, D = 5120, kRows = 16;
+  printf("moe with the up kernels' grid leaving SMs free (DSGB10_MOE_RSV_SM) against the full grid, %d random experts\n", E);
+  const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
+  dsk::MoeWeights mw{};
+  mw.w1 = dev_fill16(E * w13, 11), mw.s1 = dev_fill16(E * s13, 12, 118, 8);
+  mw.w3 = dev_fill16(E * w13, 13), mw.s3 = dev_fill16(E * s13, 14, 118, 8);
+  mw.w2 = dev_fill16(E * w2b, 15), mw.s2 = dev_fill16(E * s2b, 16, 118, 8);
+  mw.sh_w1 = dev_fill16((size_t)I * D, 17, 0x08, 0x70), mw.sh_s1 = dev_fill16((size_t)I * D / 32, 18, 118, 8);  // e4m3 without 0x7F
+  mw.sh_w3 = dev_fill16((size_t)I * D, 19, 0x08, 0x70), mw.sh_s3 = dev_fill16((size_t)I * D / 32, 20, 118, 8);
+  mw.sh_w2 = dev_fill16((size_t)D * I, 21, 0x08, 0x70), mw.sh_s2 = dev_fill16((size_t)D * I / 32, 22, 118, 8);
+  dsk::MoeWeights mc = mw;  // the same weights with the scale code
+  {
+    const size_t n13 = dsk::scale_code_words(E, I, D / 32), n2 = dsk::scale_code_words(E, D, I / 32);
+    uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
+    int b1, b3, b2;
+    dsk::scale_code(mw.s1, E, I, D / 32, code, &b1, 0);
+    dsk::scale_code(mw.s3, E, I, D / 32, code + n13, &b3, 0);
+    dsk::scale_code(mw.s2, E, D, I / 32, code + 2 * n13, &b2, 0);
+    mc.c1 = {code, (uint32_t)b1 * 0x01010101u};
+    mc.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
+    mc.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+  }
+  uint8_t *dq = dev_fill16((size_t)kRows * D, 23, 0x20, 0x40), *dqs = dev_fill16((size_t)kRows * D / 32, 24, 120, 6);
+  const size_t wsb = dsk::moe_workspace_bytes(), hqb = wsb - 2 * sizeof(int);  // hq, hs; then moe_up's counters (zero between calls)
+  uint8_t* ws = dev_alloc<uint8_t>(wsb);
+  float *y0 = dev_alloc<float>((size_t)kRows * D), *dwts = dev_alloc<float>(96);
+  int* didx = dev_alloc<int>(96);
+  std::vector<int> hi(96);
+  std::vector<float> hw(96);
+  for (int i = 0; i < 96; ++i) hi[i] = (i * 37 + 11) % E, hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
+  CUDA_CHECK(cudaMemcpy(didx, hi.data(), 96 * 4, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 96 * 4, cudaMemcpyHostToDevice));
+  struct Run {
+    std::vector<float> y;
+    std::vector<uint8_t> h;
+  };
+  auto once = [&](int rsv, int v2, int m, const dsk::MoeWeights& w, dsk::MoeCfg cfg) {
+    dsk::moe_rsv_set(rsv), dsk::moe_v2_set(v2);
+    CUDA_CHECK(cudaMemset(ws, 0xAB, hqb));
+    CUDA_CHECK(cudaMemset(y0, 0xFF, (size_t)kRows * D * 4));
+    dsk::moe(dq, dqs, m, didx, dwts, w, ws, y0, cfg, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return Run{host(y0, (size_t)m * D), host(ws, hqb)};
+  };
+  size_t cuts_all = 0;
+  for (int coded = 0; coded < 2; ++coded)
+    for (int m : {1, 2, 4, 8, 9, 12, 16})
+      for (int dyn = 0; dyn < 2; ++dyn) {
+        const dsk::MoeWeights& w = coded ? mc : mw;
+        size_t bad = 0, runs = 0, cut_missing = 0, cut_unwanted = 0;
+        for (int v2 = 0; v2 < 2; ++v2) {
+          dsk::MoeCfg cfg{};
+          cfg.down = m == 1 ? 2 : 4;
+          cfg.dyn = dyn != 0;
+          const Run a = once(0, v2, m, w, cfg);
+          for (int rsv : {1, 2, 8}) {
+            const size_t c0 = dsk::moe_rsv_cuts();
+            const Run b = once(rsv, v2, m, w, cfg);
+            const size_t cut = dsk::moe_rsv_cuts() - c0;
+            cut_missing += cut == 0;
+            cuts_all += cut;
+            bad += memcmp(a.y.data(), b.y.data(), a.y.size() * 4) != 0 || a.h != b.h;
+            ++runs;
+            dsk::MoeCfg fixed = cfg;
+            fixed.up_grid = 13;  // an explicit grid wins over the reserve
+            const Run f = once(0, v2, m, w, fixed);
+            const size_t c1 = dsk::moe_rsv_cuts();
+            const Run g = once(rsv, v2, m, w, fixed);
+            cut_unwanted += dsk::moe_rsv_cuts() != c1;
+            bad += memcmp(f.y.data(), g.y.data(), f.y.size() * 4) != 0 || f.h != g.h;
+            ++runs;
+          }
+          const size_t c2 = dsk::moe_rsv_cuts();
+          once(0, v2, m, w, cfg);
+          cut_unwanted += dsk::moe_rsv_cuts() != c2;  // off: no cut
+        }
+        const bool ok = bad == 0 && cut_missing == 0 && cut_unwanted == 0;
+        g_fail += !ok;
+        char what[64];
+        snprintf(what, sizeof what, "moe rsv %s M=%d dyn=%d", coded ? "coded" : "plain", m, dyn);
+        printf("  %-30s %s %zu runs, %zu differ; reserve not applied in %zu, applied where it must not in %zu\n", what, ok ? "ok  " : "FAIL",
+               runs, bad, cut_missing, cut_unwanted);
+      }
+  dsk::moe_rsv_set(0), dsk::moe_v2_set(0);
+  for (int n = 0; n <= 8; ++n) {  // the setting's own state: what moe_rsv_set puts is what moe_rsv_sm gives back
+    dsk::moe_rsv_set(n);
+    const bool ok = dsk::moe_rsv_sm() == n;
+    g_fail += !ok;
+    if (!ok) printf("  %-30s FAIL moe_rsv_sm() = %d, set %d\n", "moe_rsv_set round trip", dsk::moe_rsv_sm(), n);
+  }
+  dsk::moe_rsv_set(0);
+  printf("  up launches whose grid the reserve cut: %zu in all\n", cuts_all);
+  cudaFree(dq), cudaFree(dqs), cudaFree(ws), cudaFree(y0), cudaFree(didx), cudaFree(dwts);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);  // lines reach a log file even if a check aborts
   g_dir = argc > 1 && argv[1][0] ? argv[1] : std::string(getenv("HOME")) + "/dsgb10-data/kerneltests";
@@ -4569,6 +5002,9 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "fp8" || only == n) test_gemv_fp8(n);
   if (only.empty() || only == "moe") test_moe();
   if (only.empty() || only == "moe" || only == "mcode") test_moe_code();
+  if (only.empty() || only == "moe" || only == "moev2") test_moe_v2();
+  if (only.empty() || only == "moe" || only == "moersv") test_moe_rsv();
+  if (only.empty() || only == "moe" || only == "moealt") test_moe_alt();
   if (only.empty() || only == "woa") test_woa();
   if (only.empty() || only == "head") test_head();
   if (only.empty() || only == "head4") test_head4();

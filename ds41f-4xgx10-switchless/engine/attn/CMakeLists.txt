@@ -1,5 +1,11 @@
 add_library(dsattn STATIC rope.cu prep.cu gemv.cu compressor.cu indexer.cu sparse_attn.cu mhc.cu)
 target_include_directories(dsattn PUBLIC ${CMAKE_SOURCE_DIR})
+# DSGB10_SPARSE_LB1: attn_kernel (the decode sparse attention) with __launch_bounds__(128, 1) instead of (128). Registers and schedule only,
+# never a sum (attn/sparse_attn.cu). A separate build directory compares the two: -DDSGB10_SPARSE_LB1=ON.
+option(DSGB10_SPARSE_LB1 "attn_kernel with __launch_bounds__(128, 1)" OFF)
+if(DSGB10_SPARSE_LB1)
+  target_compile_definitions(dsattn PRIVATE DSGB10_SPARSE_LB1)
+endif()
 
 add_executable(attn_tests tests/attn_tests.cu)
 target_include_directories(attn_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

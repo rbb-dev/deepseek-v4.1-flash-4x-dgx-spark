@@ -21,6 +21,12 @@
 //  H13 DSGB10_PF_OVL_FFN: unset, empty and 0 are off, 1 is on; 2, signs, spaces and text are refused; env_error names it
 //  H14 DSGB10_PF_DEEPSELECT (kernels/deepselect_rule.h): unset, empty, 0, 1 and 2 are values; 3, signs, spaces and text are refused;
 //      env_error names it
+//  H15 DSGB10_MOE_UP_V2 and DSGB10_MOE_DN_V2 (kernels/moe_v2_rule.h): unset, empty, 0 and 1 are values; 2, signs, spaces, text and a
+//      second digit are refused; env_error names each with its text, and each setting is checked on its own
+//  H17 DSGB10_MOE_RSV_SM (kernels/moe_rsv_rule.h): unset, empty and 0 are off, 1 to 8 are the SMs left free; 9, signs, spaces and text are
+//      refused; env_error names it. It is not one of the settings the ranks must share: it moves no byte any rank sends
+//  H18 DSGB10_MOE_DN54, DSGB10_MOE_UP_R16B and DSGB10_MOE_FUSED16 (kernels/moe_v2_rule.h, the same parser): the values of H15; env_error
+//      names each with its text, each checked on its own and with the other two on
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -28,6 +34,8 @@
 #include <cstring>
 #include <string>
 
+#include "kernels/moe_rsv_rule.h"
+#include "kernels/moe_v2_rule.h"
 #include "model/exact_rule.h"
 
 namespace {
@@ -347,6 +355,109 @@ int main() {
     check(env_error(msg, sizeof msg) == 0, "H14 env_error: 2 is good");
     if (old) setenv("DSGB10_PF_DEEPSELECT", keep.c_str(), 1);
     else unsetenv("DSGB10_PF_DEEPSELECT");
+  }
+
+  // H15 DSGB10_MOE_UP_V2 and DSGB10_MOE_DN_V2
+  {
+    using dsk::moev2::flag;
+    check(flag(nullptr) == 0 && flag("") == 0 && flag("0") == 0 && flag("1") == 1, "H15 unset, empty, 0, 1");
+    for (const char* t : {"2", "10", "01", "00", "-1", "+1", " 1", "1 ", "on", "true", "1x", "0x1"}) check(flag(t) == -1, t);
+    // the controls: one set of probes (each value and each refusal) through the real parser passes, and through a parser with no range, and
+    // through one that refuses 1, fails
+    int (*real)(const char*) = +[](const char* e) { return dsk::moev2::flag(e); };
+    int (*accept_any)(const char*) = +[](const char* e) { return e && *e ? std::atoi(e) : 0; };
+    int (*refuse_one)(const char*) = +[](const char* e) { const int v = dsk::moev2::flag(e); return v == 1 ? -1 : v; };
+    auto probes = [](int (*f)(const char*)) {
+      return f(nullptr) == 0 && f("") == 0 && f("0") == 0 && f("1") == 1 && f("2") == -1 && f("01") == -1 && f(" 1") == -1 &&
+             f("on") == -1 && f("-1") == -1;
+    };
+    check(probes(real), "H15 probes pass on the real parser");
+    check(!probes(accept_any), "H15 control rejected: a parser with no range passes the probes");
+    check(!probes(refuse_one), "H15 control rejected: a parser that refuses 1 passes the probes");
+    for (const char* name : {"DSGB10_MOE_UP_V2", "DSGB10_MOE_DN_V2"}) {
+      const char* old = std::getenv(name);
+      const std::string keep = old ? old : "";
+      char msg[200];
+      setenv(name, "2", 1);
+      check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, name) && std::strstr(msg, "=2"), "H15 env_error names it");
+      setenv(name, "1", 1);
+      check(env_error(msg, sizeof msg) == 0, "H15 env_error: 1 is good");
+      setenv(name, "0", 1);
+      check(env_error(msg, sizeof msg) == 0, "H15 env_error: 0 is good");
+      if (old) setenv(name, keep.c_str(), 1);
+      else unsetenv(name);
+    }
+  }
+
+  // H17 DSGB10_MOE_RSV_SM
+  {
+    using dsk::moersv::value;
+    check(value(nullptr) == 0 && value("") == 0 && value("0") == 0 && value("1") == 1 && value("8") == 8, "H17 unset, empty, 0, 1, 8");
+    for (const char* t : {"9", "10", "01", "00", "-1", "+1", " 1", "1 ", "on", "true", "1x", "0x1", "99999999999999999999"})
+      check(value(t) == -1, t);
+    const char* old = std::getenv("DSGB10_MOE_RSV_SM");
+    const std::string keep = old ? old : "";
+    char msg[200];
+    setenv("DSGB10_MOE_RSV_SM", "9", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_MOE_RSV_SM=9"), "H17 env_error names it");
+    setenv("DSGB10_MOE_RSV_SM", "8", 1);
+    check(env_error(msg, sizeof msg) == 0, "H17 env_error: 8 is good");
+    if (old) setenv("DSGB10_MOE_RSV_SM", keep.c_str(), 1);
+    else unsetenv("DSGB10_MOE_RSV_SM");
+    // the controls: one set of probes through the real parser passes; through a parser with no upper bound, and through one that refuses 8, it fails
+    int (*real)(const char*) = +[](const char* e) { return dsk::moersv::value(e); };
+    int (*no_range)(const char*) = +[](const char* e) { return e && *e ? std::atoi(e) : 0; };
+    int (*refuse_top)(const char*) = +[](const char* e) { const int v = dsk::moersv::value(e); return v == 8 ? -1 : v; };
+    auto probes = [](int (*f)(const char*)) {
+      return f(nullptr) == 0 && f("") == 0 && f("0") == 0 && f("8") == 8 && f("9") == -1 && f("01") == -1 && f("-1") == -1 && f("x") == -1;
+    };
+    check(probes(real), "H17 probes pass on the real parser");
+    check(!probes(no_range), "H17 control rejected: a parser with no upper bound passes the probes");
+    check(!probes(refuse_top), "H17 control rejected: a parser that refuses 8 passes the probes");
+  }
+
+  // H18 DSGB10_MOE_DN54, DSGB10_MOE_UP_R16B and DSGB10_MOE_FUSED16
+  {
+    const char* names[3] = {"DSGB10_MOE_DN54", "DSGB10_MOE_UP_R16B", "DSGB10_MOE_FUSED16"};
+    int (*real)(const char*) = +[](const char* e) { return dsk::moev2::flag(e); };
+    int (*accept_any)(const char*) = +[](const char* e) { return e && *e ? std::atoi(e) : 0; };
+    int (*refuse_one)(const char*) = +[](const char* e) { const int v = dsk::moev2::flag(e); return v == 1 ? -1 : v; };
+    auto probes = [](int (*f)(const char*)) {
+      return f(nullptr) == 0 && f("") == 0 && f("0") == 0 && f("1") == 1 && f("2") == -1 && f("11") == -1 && f(" 1") == -1 &&
+             f("yes") == -1 && f("-1") == -1;
+    };
+    check(probes(real), "H18 probes pass on the real parser");
+    check(!probes(accept_any), "H18 control rejected: a parser with no range passes the probes");
+    check(!probes(refuse_one), "H18 control rejected: a parser that refuses 1 passes the probes");
+    std::string keep[3];
+    bool had[3];
+    for (int i = 0; i < 3; ++i) {
+      const char* old = std::getenv(names[i]);
+      had[i] = old != nullptr;
+      keep[i] = old ? old : "";
+      unsetenv(names[i]);
+    }
+    char msg[200];
+    check(env_error(msg, sizeof msg) == 0, "H18 env_error: all three unset is good");
+    for (int i = 0; i < 3; ++i) {
+      for (const char* bad : {"2", "10", "-1", " 1", "on"}) {
+        setenv(names[i], bad, 1);
+        check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, names[i]) && std::strstr(msg, bad), "H18 env_error names it with its text");
+      }
+      setenv(names[i], "1", 1);
+      check(env_error(msg, sizeof msg) == 0, "H18 env_error: 1 is good");
+      setenv(names[i], "0", 1);
+      check(env_error(msg, sizeof msg) == 0, "H18 env_error: 0 is good");
+      unsetenv(names[i]);
+    }
+    // the other two on and valid, one bad: still named
+    for (int j = 0; j < 3; ++j) setenv(names[j], "1", 1);
+    setenv(names[2], "3", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, names[2]), "H18 env_error names the bad one with the other two on");
+    for (int i = 0; i < 3; ++i) {
+      if (had[i]) setenv(names[i], keep[i].c_str(), 1);
+      else unsetenv(names[i]);
+    }
   }
 
   // the controls: the wrong rules must fail the checks above
