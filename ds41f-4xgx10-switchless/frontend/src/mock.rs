@@ -54,6 +54,8 @@ pub struct MockConfig {
     /// Version 9: the largest lease its CAPS names, and the largest it grants (above it: kStagedRefused); `MOCK_LEASES` for both at
     /// MOCK_LEASE_MAX. A test sets the second lower to see the front-end meet a refusal it did not foresee.
     pub lease_max: (u64, u64),
+    /// The abliteration variants it says it loaded (CAPS `ablit_slots`): a request for a higher one ends `Refused`, as the engine's does.
+    pub ablit_slots: u32,
 }
 
 /// One thing the mock engine saw a front-end do.
@@ -278,6 +280,12 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
                     if version >= VERSION_LEASE {
                         (c.lease_max_bytes, c.lease_unit_bytes, c.pull_window_bytes, c.text_frame_max_bytes, c.linger_ms) =
                             (cfg.lease_max.0, 2_916_352, 2 * 9216 * 588, 32 << 20, 30_000);
+                    }
+                    if version >= VERSION_LEASE {
+                        c.ablit_slots = cfg.ablit_slots;
+                        // a fingerprint that follows the variant count, as a changed set of files would change the engine's
+                        c.ablit_print = if cfg.ablit_slots == 0 { 0 } else { 0x5eed_0000 | cfg.ablit_slots };
+                        c.flags |= crate::protocol::CAPS_ABLIT_SLOTS | crate::protocol::CAPS_ABLIT_PRINT;
                     }
                     if held_follows {
                         c.flags |= crate::protocol::CAPS_HELD_FOLLOWS;
@@ -730,6 +738,13 @@ async fn generate(
         return;
     }
     let ablit = crate::protocol::ablit_slot(s.flags);
+    if u32::from(ablit) > cfg.ablit_slots {
+        // the engine's rule: a variant it did not load is refused, never run as the stock model
+        done.reason = refusal(DoneReason::Refused);
+        done.error = format!("this engine has no abliteration variant {ablit} (it loaded {})", cfg.ablit_slots);
+        let _ = tx.send(Frame::Done(done).encode());
+        return;
+    }
     let cached = {
         let ss = sessions.lock().unwrap();
         let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
@@ -1008,7 +1023,7 @@ mod socket_tests {
             max_context: 1 << 20,
             version: crate::protocol::VERSION_PREFIX,
             seen: None,
-            lease_max: crate::mock::MOCK_LEASES,
+            ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES,
         };
         let r = tokio::time::timeout(Duration::from_secs(2), run(cfg)).await;
         assert!(matches!(r, Ok(Err(ref e)) if e.kind() == std::io::ErrorKind::AddrInUse), "the mock refuses the live socket: {r:?}");

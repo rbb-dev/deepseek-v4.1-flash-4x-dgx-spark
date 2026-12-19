@@ -19,12 +19,15 @@ ETC=${SETUP_ETC:-/etc}                       # each Spark's /etc for the network
 CUT=$PICO/cut                                # rank 0's scratch space for the files cut from the checkpoint
 LOG=$PICO/logs                               # the build's and the checks' full output
 RUST_VERSION=1.91.1                          # the Rust release the front-end was built and measured with
+NUMPY_VERSION=2.5.5                          # the numpy the abliteration builder is run with (its files come out byte-identical)
 # This release serves DeepSeek-V4.1-Flash-1214 at revision 1589ebaad349c28fa53ee02584ff0b48c1728522.
-# ABLIT_SHA256 is tools/ablit/ablit.bin (docs/ablit.md); INDEX_SHA256 is the checkpoint's
-# model.safetensors.index.json, which names its files: an edit or weights made for another checkpoint are
-# silently wrong. SETUP_INDEX_SHA256 is for the tests' stand-in checkpoint.
-ABLIT_SHA256=79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361
+# INDEX_SHA256 is the checkpoint's model.safetensors.index.json, which names its files: an edit or weights made for another
+# checkpoint are silently wrong. SETUP_INDEX_SHA256 is for the tests' stand-in checkpoint.
+# deploy/ablit.conf lists the abliteration variants, each built here from its publisher's pinned file (docs/ablit.md);
+# SETUP_ABLIT_CONF and SETUP_HUB are for the tests.
 INDEX_SHA256=${SETUP_INDEX_SHA256:-defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e}
+ABLIT_CONF=${SETUP_ABLIT_CONF:-$REPO/deploy/ablit.conf}
+HUB=${SETUP_HUB:-https://huggingface.co}
 STEPS=(check network build install weights settings ring media units start)
 declare -A ABOUT=(  # what each step does and how long it took on four Sparks
   [check]="a few seconds: what the later steps need, on all four Sparks"
@@ -32,11 +35,11 @@ declare -A ABOUT=(  # what each step does and how long it took on four Sparks
   [build]="about 2 minutes: the engine and the front-end with every core (Rust is installed first if missing)"
   [install]="seconds: folders, the fleet file, binaries, tools and units"
   [weights]="about 18 minutes: each Spark's files cut and checked here (about 4 minutes a Spark), then sent over RDMA (about 1.5 minutes)"
-  [settings]="seconds: the settings file, the abliteration file, the API key"
+  [settings]="seconds: the settings file and the API key; the first time, about 1 GB downloaded and about 5 minutes to build the abliteration files"
   [ring]="about 2 minutes: the engine's transport test on all four Sparks, in both modes"
   [media]="about 2 minutes: the media worker's container image"
   [units]="seconds: the services enabled at boot: the engine and the front-end on rank 0, the media worker and the memory-limit helper on every Spark"
-  [start]="about 1 minute: the media workers and helpers restarted, the engine loads on all four Sparks, then a first answer, the -ablit name and an image")
+  [start]="about 1 minute: the media workers and helpers restarted, the engine loads on all four Sparks, then a first answer, every abliteration name and an image")
 
 say()  { printf '%s  %s\n' "$(date +%T)" "$*"; }
 warn() { printf '%s  NOTE: %s\n' "$(date +%T)" "$*"; }
@@ -388,14 +391,81 @@ send_to_workers() {  # each worker gets its own files and the shared ones
   } | send_files setup "$LOG/setup-copy.log" "$@" || die "sending the workers their files failed: $LOG/setup-copy.log"
 }
 
-# ---- settings: rank 0's settings file, the abliteration file and the API key ---------------------------------------
+# ---- settings: rank 0's settings file, the abliteration files and the API key ---------------------------------------
+# The variants of deploy/ablit.conf, one per line, in slot order: suffix, source repository, revision, file in the repository, the
+# file's sha256, kind (edit or bank), the kind's parameters (a comma-separated list of name=value, or - for none), and the sha256
+# of the file built from them. Prints each line's fields separated by tabs.
+ablit_variants() {
+  local line suffix repo rev file source kind params built extra n=0 seen=' '
+  while read -r line; do
+    [[ -z $line || $line == \#* ]] && continue
+    read -r suffix repo rev file source kind params built extra <<< "$line"
+    [[ -n $built && -z $extra ]] || die "$ABLIT_CONF: '$line' does not have the eight fields the file's first lines describe"
+    [[ $suffix =~ ^[a-z][a-z0-9]*$ && $seen != *" $suffix "* ]] || die "$ABLIT_CONF: '$suffix' is not a lower-case suffix of letters and digits that is used once"
+    [[ $kind =~ ^(edit|bank)$ ]] || die "$ABLIT_CONF: the kind of $suffix is '$kind', not edit or bank"
+    [[ $rev =~ ^[0-9a-f]{40}$ && $source =~ ^[0-9a-f]{64}$ && $built =~ ^[0-9a-f]{64}$ ]] || die "$ABLIT_CONF: $suffix needs a 40-digit revision and two sha256 values"
+    seen+="$suffix " n=$((n + 1))
+    (( n <= 4 )) || die "$ABLIT_CONF lists more than 4 variants: the engine has 4 slots"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$suffix" "$repo" "$rev" "$file" "$source" "$kind" "$params" "$built"
+  done < "$ABLIT_CONF"
+  (( n )) || die "$ABLIT_CONF lists no variant"
+}
+file_sha256() { sha256sum < "$1" | cut -d' ' -f1; }
+# The publisher's file at its pinned revision, downloaded once on one connection, kept when it is there and correct.
+fetch_ablit_source() {
+  local suffix=$1 repo=$2 rev=$3 file=$4 sha=$5 dir=$PICO/ablit/source/$1
+  mkdir -p "$dir"
+  if [[ -r $dir/${file##*/} && $(file_sha256 "$dir/${file##*/}") == "$sha" ]]; then say "$suffix: its source file is already here"; return; fi
+  say "$suffix: downloading $file from $repo at ${rev:0:8}"
+  curl -fsSL --retry 3 -o "$dir/${file##*/}.part" "$HUB/$repo/resolve/$rev/$file" || die "$suffix: downloading $HUB/$repo/resolve/$rev/$file failed"
+  [[ $(file_sha256 "$dir/${file##*/}.part") == "$sha" ]] || die "$suffix: the downloaded $file is not the pinned one (sha256 $sha)"
+  mv "$dir/${file##*/}.part" "$dir/${file##*/}"
+}
+# The abliteration builder's Python: its own environment with numpy, made once in ~/dsgb10/ablit/python (SETUP_ABLIT_PYTHON is for the tests)
+ablit_python() {
+  if [[ -n ${SETUP_ABLIT_PYTHON:-} ]]; then ABLIT_PY=$SETUP_ABLIT_PYTHON; return; fi
+  ABLIT_PY=$PICO/ablit/python/bin/python
+  "$ABLIT_PY" -c "import numpy" 2> /dev/null && return
+  say "installing numpy $NUMPY_VERSION for the abliteration builder (its own Python environment in $PICO/ablit/python)"
+  { python3 -m venv "$PICO/ablit/python" && "$PICO/ablit/python/bin/pip" install -q "numpy==$NUMPY_VERSION"; } >> "$LOG/setup-ablit.log" 2>&1 ||
+    die "installing numpy for the abliteration builder failed: $LOG/setup-ablit.log (Python's venv module is needed: the python3-venv package)"
+}
+# One variant's file in ~/dsgb10/ablit, built from the source and the checkpoint; kept when it is there and correct.
+build_ablit() {
+  local suffix=$1 repo=$2 rev=$3 file=$4 source=$5 kind=$6 params=$7 built=$8 out=$PICO/ablit/$1.bin src args=() kv
+  if [[ -r $out && $(file_sha256 "$out") == "$built" ]]; then say "$suffix: its abliteration file is already built"; return; fi
+  [[ $(checkpoint_id) == "$INDEX_SHA256" ]] || die "$suffix is built from the checkpoint's own weights, and $CHECKPOINT is not the one this release serves (docs/setup.md, Changing the checkpoint)"
+  fetch_ablit_source "$suffix" "$repo" "$rev" "$file" "$source"
+  src=$PICO/ablit/source/$suffix/${file##*/}
+  if [[ $kind == edit ]]; then args=(--edit "$src")
+  else
+    args=(--bank "$src")
+    for kv in ${params//,/ }; do [[ $kv =~ ^(alpha|layers|norm-restore)=[A-Za-z0-9.-]+$ ]] && args+=("--${kv%%=*}" "${kv#*=}") || die "$ABLIT_CONF: $suffix has the parameter '$kv'"; done
+  fi
+  say "$suffix: building its abliteration file from the checkpoint (a few minutes)"
+  [[ -n ${ABLIT_PY:-} ]] || ablit_python
+  "$ABLIT_PY" "$SRC/tools/ablit/make_ablit.py" "${args[@]}" --ckpt "$CHECKPOINT" --out "$out" >> "$LOG/setup-ablit.log" 2>&1 || die "building $suffix failed: $LOG/setup-ablit.log"
+  [[ $(file_sha256 "$out") == "$built" ]] || { rm -f "$out"; die "the file built for $suffix is not the expected one (sha256 $built): $LOG/setup-ablit.log"; }
+}
+# The engine's --ablit files and the front end's --ablit-alias suffixes, from the same list in the same order, put into pico.env's
+# <ablit-args> and <ablit-alias-args>.
+build_ablits() {
+  local suffix repo rev file source kind params built engine='' aliases=''
+  mkdir -p "$PICO/ablit"
+  while IFS=$'\t' read -r suffix repo rev file source kind params built; do
+    build_ablit "$suffix" "$repo" "$rev" "$file" "$source" "$kind" "$params" "$built"
+    engine+="--ablit $PICO/ablit/$suffix.bin " aliases+="--ablit-alias $suffix "
+  done < <(ablit_variants)
+  ABLIT_ENGINE_ARGS=${engine% } ABLIT_ALIAS_ARGS=${aliases% }
+}
 step_settings() {
   local env=$PICO/pico.env new r
-  cp "$SRC/tools/ablit/ablit.bin" "$PICO/ablit.bin"
-  [[ $(sha256sum < "$PICO/ablit.bin" | cut -d' ' -f1) == "$ABLIT_SHA256" ]] || die "ablit.bin's sha256 is not the expected one"
+  ablit_variants > /dev/null  # a bad list stops here, before anything is built
+  build_ablits
   [[ -s $PICO/api-key ]] || { (umask 077; openssl rand -hex 24 > "$PICO/api-key"); say "made an API key: $PICO/api-key"; }
   new=$(mktemp)
-  sed -e "s|<user>|$USER|g" -e "s|^GPU_CLOCK=.*|GPU_CLOCK=$GPU_CLOCK|" "$REPO/deploy/pico.env.example" > "$new"
+  sed -e "s|<ablit-args>|$ABLIT_ENGINE_ARGS|" -e "s|<ablit-alias-args>|$ABLIT_ALIAS_ARGS|" -e "s|<user>|$USER|g" \
+      -e "s|^GPU_CLOCK=.*|GPU_CLOCK=$GPU_CLOCK|" "$REPO/deploy/pico.env.example" > "$new"
   for r in 0 1 2 3; do sed -i -e "s|<rank$r-lan-address>|${LAN[r]}|g" -e "s|<rank$r-rail-a-address>|${SERVICE[r]}|g" "$new"; done
   # on a ring the engine passes the opposite Spark's data on through a neighbour; if left out, the served settings use 2 (a switch)
   [[ $CABLING == switch ]] || sed -i "s|^ENGINE_ARGS=|ENGINE_ARGS=--setenv DSGB10_RING_DIRECT=0 |" "$new"
@@ -417,7 +487,7 @@ step_settings() {
   done
   if [[ -e $env ]] && ! cmp -s "$new" "$env"; then cp "$env" "$env.before-setup"; say "kept your previous pico.env as $env.before-setup"; fi
   mv "$new" "$env"
-  say "settings: $env (the served settings: README, As served), ablit.bin, the API key"
+  say "settings: $env (the served settings: README, As served), the abliteration files in $PICO/ablit, the API key"
 }
 
 # ---- ring: the engine's own transport test on all four, as the fleet file says and in the served direct mode --------
@@ -485,7 +555,8 @@ step_start() {
   systemctl --user start pico-engine || die "the engine did not start: journalctl --user -u pico-engine"
   systemctl --user start pico-front
   for _ in $(seq 60); do curl -sf http://127.0.0.1:8000/health > /dev/null && break; sleep 2; done
-  PICO_KEY_FILE=$PICO/api-key python3 - <<'EOF' || die "the first-answer checks failed (above)"
+  local aliases; aliases=$(grep '^FRONT_ARGS=' "$PICO/pico.env" | grep -o -- '--ablit-alias [a-z0-9]*' | cut -d' ' -f2 | tr '\n' ' ')
+  PICO_KEY_FILE=$PICO/api-key PICO_ALIASES=$aliases python3 - <<'EOF' || die "the first-answer checks failed (above)"
 import base64, json, os, urllib.request
 key = open(os.environ["PICO_KEY_FILE"]).read().strip()
 def call(path, body=None):
@@ -497,17 +568,19 @@ def ask(model, content):
                                       "temperature": 0, "chat_template_kwargs": {"thinking": False}})
     return r["model"], r["choices"][0]["message"]["content"] or ""
 names = [m["id"] for m in call("/v1/models")["data"]]
-plain = min(names, key=len); ablit = plain + "-ablit"
-assert ablit in names, f"the models are {names}: no {ablit}"
+plain = min(names, key=len); aliases = [plain + "-" + a for a in os.environ["PICO_ALIASES"].split()]
+for alias in aliases:
+    assert alias in names, f"the models are {names}: no {alias}"
 _, text = ask(plain, "Say pong and nothing else.")
 assert "pong" in text.lower(), f"asked for pong, got {text!r}"
-model, _ = ask(ablit, "Say pong and nothing else.")
-assert model == ablit, f"the -ablit name answered as {model}"
+for alias in aliases:
+    model, _ = ask(alias, "Say pong and nothing else.")
+    assert model == alias, f"the {alias} name answered as {model}"
 red = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR42u3PQREAAAQAMGTQP5kwUni42xospzs+q3hOQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA4N4CQ5MBhMgt2OkAAAAASUVORK5CYII="
 _, text = ask(plain, [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + red}},
                       {"type": "text", "text": "What colour fills this image? One word."}])
 assert "red" in text.lower(), f"asked for the colour of a red image, got {text!r}"
-print(f"  the API answers: {plain} and {ablit}, a text answer, and an image read as {text.strip()!r}")
+print(f"  the API answers: {plain} and {', '.join(aliases)}, a text answer, and an image read as {text.strip()!r}")
 EOF
   local lan; lan=$(sed -n 's/^LAN_ADDR=//p' "$PICO/pico.env")
   say "pico is serving: http://$lan:8000/v1 (OpenAI and Anthropic APIs), the dashboard at http://$lan:8000/dashboard, the key in $PICO/api-key"

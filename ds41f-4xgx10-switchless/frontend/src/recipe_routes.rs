@@ -765,6 +765,21 @@ where
         off_runtime(big, move || -> Result<(ConversationRequest, Asked, Rendered, Vec<Value>), ApiError> {
             let (mut cr, asked) = convert::<T>(&app.cfg, &body, &app.repair, api)?;
             drop(body);
+            // a variant the engine did not load is refused here: the engine would refuse it too, and it is never run as the stock model.
+            // With the engine's count known the name is a model this server does not have (404: a client must not retry it); with no
+            // engine connected yet the count is not known (at most one variant, as an engine that does not say it), so 503: try again
+            if let Some(slot) = asked.ablit {
+                let known = app.ablit_loaded();
+                let loaded = known.unwrap_or(1);
+                if u32::from(slot) > loaded {
+                    let msg = format!("the model {} is not loaded on this server: the engine has {loaded} abliteration variant(s), this name \
+                                       needs number {slot}", asked.model);
+                    return Err(match known {
+                        Some(_) => ApiError(StatusCode::NOT_FOUND, "invalid_request_error".into(), msg),
+                        None => ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg),
+                    });
+                }
+            }
             let (prompt, images) = render(&cr, &app.tok)?;
             forget_image_payloads(&mut cr); // the records are the one copy of the images kept for the request's life
             // what the request itself shows of its images is checked before its stream opens, so a refusal is the protocol's 400 and

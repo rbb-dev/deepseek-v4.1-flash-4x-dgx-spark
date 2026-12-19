@@ -1687,6 +1687,14 @@ async function api(name, query, init) {
   if (res.status === 401) showSignIn(KEY ? 'That key was not accepted. Sign in with the API key.' : null);
   return { ok: res.ok, status: res.status, body };
 }
+// The SERVED AS tile's second line and its tooltip from the status's variants (any number, in slot order): "1: ablit  2: derisked",
+// a variant the engine did not load marked; the tooltip names each variant's full request name.
+function variantLine(vs) {
+  if (!vs || !vs.length) return ['no variants', 'The model names the API serves: the standard model only.'];
+  const text = vs.map((v) => `${v.slot}: ${v.suffix}` + (v.loaded === false ? ' (not loaded)' : '')).join('  ');
+  const tip = 'The model names the API serves. ' + vs.map((v) => `${v.name} runs variant ${v.slot}` + (v.loaded === false ? ' (not loaded: refused)' : '')).join('; ') + '; any other name runs the standard model.';
+  return [text, tip];
+}
 function strip(label, tip) {
   const v = h('span', { class: 'v' }), q = h('span', { class: 'q' });
   return { el: h('div', { class: 'htile', 'data-tile': label.toLowerCase().split(' ')[0] }, h('span', { class: 'k', text: label, title: tip || null }), v, q), v, q };
@@ -1754,7 +1762,7 @@ function headerTiles() {
   const eng = strip('ENGINE', 'Whether the front-end is connected to the engine (rank 0), and for how long it has been connected. The engine\'s own start time is not reported to the front-end.');
   reserve(eng.v, ['Not answering', 'Not connected', 'Serving']);
   reserve(eng.q, ['connected 23 h 59 min', 'not connected']);  // dur(): at most 11 characters ('23 h 59 min', '59 min 59 s')
-  const names = strip('SERVED AS', 'The model names the API serves. A request naming the second one runs on the uncensored model; any other name runs on the standard one.');
+  const names = strip('SERVED AS', 'The model names the API serves: the first line is the standard model, the second the variants by number (a request names one as the first line, a dash and its name). Hover the variants for their full names.');
   const el = h('div', { class: 'tiles' }, lossy.el, ext.el, rep.el, eng.el, names.el);
   // the engine's two rates, centre stage: token generation (decode) and prompt processing (prefill), tokens a second over the last 3 s
   const rate = (cls, label, tip) => {
@@ -1781,8 +1789,9 @@ function headerTiles() {
     ext.update(st.interleave || null, st);
     rep.update(st.loop_repair || null, st);
     setText(names.v, st.model_name || '');
-    const alias = st.ablit && st.ablit.alias;
-    setText(names.q, alias || 'no second name');
+    const [vline, vtip] = variantLine(st.ablit && st.ablit.variants);
+    setText(names.q, vline);
+    setTip(names.q, vtip);
     el.classList.toggle('stale', stale);
   }
   return { el, rates, update };

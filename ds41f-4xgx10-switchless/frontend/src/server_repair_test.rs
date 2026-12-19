@@ -64,7 +64,7 @@ async fn rig_versioned(tag: &str, repair: bool, prefix: bool, vision: Option<Vis
         max_context,
         version,
         seen: Some(seen.clone()),
-        lease_max: crate::mock::MOCK_LEASES,
+        ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES,
     };
     let mock = tokio::spawn(crate::mock::run(mcfg));
     let engine = EngineClient::start_with(path.clone(), prefix);

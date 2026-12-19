@@ -128,6 +128,10 @@ struct Inner {
     dropped_hook: Mutex<Option<HeldHook>>,
     /// Called with the session of each DONE that kept it, on the reader in the wire's order.
     kept_hook: Mutex<Option<HeldHook>>,
+    /// Called as every connection is published, before any request can see it (after its CAPS and HELD, when they come), and again
+    /// when the CAPS of a connection published before it comes: the session table checks the engine's variants there, however the
+    /// connection got published.
+    published_hook: Mutex<Option<PublishedHook>>,
     /// False: every connection says `VERSION` and every request carries its whole prompt (`--no-prefix`).
     allow_prefix: bool,
 }
@@ -138,6 +142,9 @@ const HELD_WAIT: Duration = Duration::from_secs(600);
 
 /// What is told the sessions the engine holds at its connect (`EngineClient::on_held`).
 pub type HeldHook = Arc<dyn Fn(&[u64]) + Send + Sync>;
+
+/// What is told that a connection is being published (`EngineClient::on_published`).
+pub type PublishedHook = Arc<dyn Fn() + Send + Sync>;
 
 /// How long a connection that said `VERSION_PREFIX` waits for the engine's second HELLO before it serves with the version-4
 /// frames (an engine that ignores the unknown version, as a stand-in may, never answers).
@@ -195,6 +202,7 @@ impl EngineClient {
             held_hook: Mutex::new(None),
             dropped_hook: Mutex::new(None),
             kept_hook: Mutex::new(None),
+            published_hook: Mutex::new(None),
             allow_prefix: prefix,
         });
         tokio::spawn(run(inner.clone()));
@@ -230,6 +238,14 @@ impl EngineClient {
         *self.inner.held_hook.lock().unwrap() = Some(f.clone());
         if let Some(h) = self.held() {
             f(&h);
+        }
+    }
+
+    /// `f` is called as every connection is published, before any request can see it; at once when one is open now.
+    pub fn on_published(&self, f: PublishedHook) {
+        *self.inner.published_hook.lock().unwrap() = Some(f.clone());
+        if self.inner.info.borrow().is_some() {
+            f();
         }
     }
 
@@ -536,6 +552,10 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
     );
     let (tx, btx, outbox) = outbox();
     let publish = |h: HelloEngine| {
+        let hook = inner.published_hook.lock().unwrap().clone();
+        if let Some(f) = hook {
+            f();
+        }
         inner.conn.lock().unwrap().tx = Some(tx.clone());
         inner.info.send_replace(Some(h));
         inner.telemetry.connected(true);
@@ -637,6 +657,14 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                     inner.keys.store(true, Ordering::Relaxed);
                 }
                 *inner.caps.lock().unwrap() = Some(c);
+                if published {
+                    // a connection published before its CAPS (its first HELLO already said the version): what the hook checks
+                    // against the CAPS (the variants' fingerprint) is checked now
+                    let hook = inner.published_hook.lock().unwrap().clone();
+                    if let Some(f) = hook {
+                        f();
+                    }
+                }
                 if let Some(h) = before_caps.take() {
                     if say >= VERSION_LEASE && c.flags & CAPS_HELD_FOLLOWS != 0 {
                         // published once HELD is in, however long the engine's kept sessions take to load (HELD_WAIT at most)
@@ -986,7 +1014,7 @@ mod claim_test {
         let dir = SockDir::new(tag);
         let path = dir.sock();
         let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
-                                            version: crate::protocol::VERSION_LEASE, seen: None, lease_max: crate::mock::MOCK_LEASES };
+                                            version: crate::protocol::VERSION_LEASE, seen: None, ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
         tokio::spawn(crate::mock::run(cfg));
         let e = EngineClient::start(path);
         assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
@@ -1023,7 +1051,7 @@ mod claim_test {
         let path = dir.sock();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
-                                            version: crate::protocol::VERSION_LEASE, seen: Some(seen.clone()), lease_max: crate::mock::MOCK_LEASES };
+                                            version: crate::protocol::VERSION_LEASE, seen: Some(seen.clone()), ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
         tokio::spawn(crate::mock::run(cfg));
         let e = EngineClient::start(path);
         assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
@@ -1052,7 +1080,7 @@ mod claim_test {
         let path = dir.sock();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
-                                            version: crate::protocol::VERSION_LEASE, seen: Some(seen.clone()), lease_max };
+                                            version: crate::protocol::VERSION_LEASE, seen: Some(seen.clone()), lease_max, ablit_slots: 4 };
         tokio::spawn(crate::mock::run(cfg));
         let e = EngineClient::start(path);
         assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());

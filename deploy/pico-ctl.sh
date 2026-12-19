@@ -39,7 +39,7 @@ reap_text() {
 
 prepare() {
   load_fleet
-  local w r a low=
+  local w r a f low=
   # at boot the workers may still be starting: wait up to 10 minutes for each to answer ssh, so that the first start
   # does not fail and back off
   for w in "${FLEET_WORKERS[@]}"; do
@@ -56,13 +56,16 @@ prepare() {
       "${SSH[@]}" "$w" "sudo -n nvidia-smi -lgc 0,${GPU_CLOCK:-2200}" > /dev/null || die "the GPU clock was not set on $w"
     done
   fi
-  # the engine binary, the fleet file, the confidence network's weights and the abliteration file on the workers, at the paths
+  # the engine binary, the fleet file, the confidence network's weights and the abliteration files (~/dsgb10/ablit) on the workers, at the paths
   # rank 0 has them (small files; every rank reads them). The rank files, Engram shards, vision files and the copy table
   # are NOT copied here: docs/setup.md puts them on every Spark before the first start
   for w in "${FLEET_WORKERS[@]}"; do
     "${SSH[@]}" "$w" "mkdir -p dsgb10/bin dsgb10/logs dsgb10/run"
     scp -q -o BatchMode=yes -o ConnectTimeout=10 "$BIN/cfmlp_cml.bin" "$w:dsgb10/bin/cfmlp_cml.bin"
-    [ ! -r "$PICO/ablit.bin" ] || scp -q -o BatchMode=yes -o ConnectTimeout=10 "$PICO/ablit.bin" "$w:dsgb10/ablit.bin"
+    "${SSH[@]}" "$w" "mkdir -p dsgb10/ablit"
+    for f in "$PICO"/ablit/*.bin; do
+      [ ! -r "$f" ] || scp -q -o BatchMode=yes -o ConnectTimeout=10 "$f" "$w:dsgb10/ablit/$(basename "$f")"
+    done
     scp -q -o BatchMode=yes -o ConnectTimeout=10 "$BIN/$NAME" "$w:dsgb10/bin/$NAME.new"
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$w" "cat > dsgb10/bin/fleet.conf.new && mv -f dsgb10/bin/$NAME.new dsgb10/bin/$NAME && mv -f dsgb10/bin/fleet.conf.new dsgb10/bin/fleet.conf" < "$BIN/fleet.conf"
   done
@@ -129,7 +132,7 @@ reap() {
 }
 
 # the built binaries (SRC_TREE: the ds41f-4xgx10-switchless folder after its builds), the confidence network, the clock tool
-# (tools/gpu-clock in that folder) and the units into place (the abliteration file, ablit.bin, is put in ~/dsgb10 on rank 0 by hand; prepare copies it to the workers)
+# (tools/gpu-clock in that folder) and the units into place (the abliteration files are built into ~/dsgb10/ablit on rank 0 by setup.sh; prepare copies them to the workers)
 do_install() {
   local src=${1:?install SRC_TREE}
   mkdir -p "$BIN" "$RUN" "$LOGS" "$HOME/.config/systemd/user"

@@ -377,7 +377,7 @@ fn mock_engine(args: &[String]) {
         max_context: parse_opt(args, "--max-context", 1048576u32),
         version: parse_opt(args, "--mock-version", dsfront::protocol::VERSION_REFUSE),
         seen: None,
-        lease_max: dsfront::mock::MOCK_LEASES,
+        ablit_slots: 4, lease_max: dsfront::mock::MOCK_LEASES,
     };
     if let Err(e) = runtime().block_on(dsfront::mock::run(cfg)) {
         eprintln!("mock engine: {e}");

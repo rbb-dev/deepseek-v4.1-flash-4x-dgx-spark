@@ -220,9 +220,15 @@ struct Caps {
   uint64_t text_frame_max_bytes;  // the largest frame with no lease the reader takes: a larger one is refused with DONE
   uint32_t linger_ms;
   uint32_t flags;
+  // the abliteration variants this engine loaded (--ablit, 0..4): a request naming a slot above it is refused. A front-end that reads
+  // fewer bytes skips them; an engine that sends fewer bytes has loaded none it can name.
+  uint32_t ablit_slots;
+  uint32_t ablit_print;  // the loaded variants' fingerprint (model/ablit_print.h; 0 with none), when flags has kCapsAblitPrint
 };
 constexpr uint32_t kCapsHeldFollows = 1;
 constexpr uint32_t kCapsDroppedFollows = 2;
+constexpr uint32_t kCapsAblitSlots = 4;  // ablit_slots is set (an engine without this bit may have loaded at most one variant)
+constexpr uint32_t kCapsAblitPrint = 8;  // ablit_print is set: a front end forgets the variant conversations made under another
 
 struct HelloEngine {
   uint32_t version;
@@ -526,7 +532,7 @@ static_assert(offsetof(DoneHeader, queue_us) == 24);
 static_assert(sizeof(Progress) == 16);
 static_assert(sizeof(Wait) == 24);
 static_assert(sizeof(Pull) == 16);
-static_assert(sizeof(Caps) == 56);
+static_assert(sizeof(Caps) == 64);
 static_assert(offsetof(Caps, lease_max_bytes) == 16);  // the v8 fields first: a kVersionPull front-end reads 16 bytes
 static_assert(sizeof(Stage) == 40);
 static_assert(sizeof(Staged) == 40);

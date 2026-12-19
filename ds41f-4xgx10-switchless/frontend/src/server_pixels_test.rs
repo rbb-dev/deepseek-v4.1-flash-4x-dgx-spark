@@ -231,7 +231,7 @@ async fn rig_paced(tag: &str, version: u32, delay: Duration) -> Rig {
     let path = crate::testsock::sock(&format!("pixels-{tag}"));
     let _ = std::fs::remove_file(&path);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let cfg = MockConfig { socket: path.clone(), tok: tok.clone(), delay, prefill_tok_per_s: 0.0, max_context: 1 << 20, version, seen: Some(seen.clone()), lease_max: crate::mock::MOCK_LEASES };
+    let cfg = MockConfig { socket: path.clone(), tok: tok.clone(), delay, prefill_tok_per_s: 0.0, max_context: 1 << 20, version, seen: Some(seen.clone()), ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start(path.clone());
     assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some());
@@ -268,7 +268,7 @@ async fn rig_late(tag: &str, version: u32, after: Duration, f: impl FnOnce(&mut 
     let path = crate::testsock::sock(&format!("pixels-{tag}"));
     let _ = std::fs::remove_file(&path);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let cfg = MockConfig { socket: path.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20, version, seen: Some(seen.clone()), lease_max: crate::mock::MOCK_LEASES };
+    let cfg = MockConfig { socket: path.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20, version, seen: Some(seen.clone()), ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
     let mock = tokio::spawn(async move {
         tokio::time::sleep(after).await;
         crate::mock::run(cfg).await
@@ -306,6 +306,7 @@ async fn rig_cfg_max(tag: &str, kind: VisionKind, version: u32, lease_max: (u64,
         version,
         seen: Some(seen.clone()),
         lease_max,
+        ablit_slots: 4,
     };
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start(path.clone());

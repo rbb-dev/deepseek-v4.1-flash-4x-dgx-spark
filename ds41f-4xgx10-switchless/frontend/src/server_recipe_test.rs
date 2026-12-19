@@ -76,16 +76,16 @@ async fn rig_versioned(
     delay: Duration,
     version: u32,
 ) -> Rig {
-    rig_mock(tag, key, dump, f, max_context, tok, delay, version, 0.0).await
+    rig_mock(tag, key, dump, f, max_context, tok, delay, version, 0.0, 4).await
 }
 
 /// `rig` with the mock engine computing `prefill_tok_per_s` prompt tokens a second (its first id comes after the prompt's time).
 async fn rig_prefill(tag: &str, prefill_tok_per_s: f64) -> Rig {
     let tok = crate::tokenizer::synthetic::tokenizer();
-    rig_mock(tag, None, false, |_| {}, 1 << 20, tok, Duration::ZERO, crate::protocol::VERSION_REFUSE, prefill_tok_per_s).await
+    rig_mock(tag, None, false, |_| {}, 1 << 20, tok, Duration::ZERO, crate::protocol::VERSION_REFUSE, prefill_tok_per_s, 4).await
 }
 
-/// `rig_versioned` with the mock's prefill speed (0: no time).
+/// `rig_versioned` with the mock's prefill speed (0: no time) and the abliteration variants it says it loaded.
 #[allow(clippy::too_many_arguments)]
 async fn rig_mock(
     tag: &str,
@@ -97,6 +97,7 @@ async fn rig_mock(
     delay: Duration,
     version: u32,
     prefill_tok_per_s: f64,
+    ablit_slots: u32,
 ) -> Rig {
     let tok = Arc::new(tok);
     let path = crate::testsock::sock(&format!("recipe-{tag}"));
@@ -109,7 +110,7 @@ async fn rig_mock(
         max_context,
         version,
         seen: Some(seen.clone()),
-        lease_max: crate::mock::MOCK_LEASES,
+        ablit_slots, lease_max: crate::mock::MOCK_LEASES,
     };
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start_with(path.clone(), true);
@@ -251,6 +252,34 @@ async fn get_body(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
     let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
     (status, if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() })
+}
+
+/// A name for an abliteration variant the engine did not load is refused as a model this server does not have: 404 (OpenAI's
+/// `invalid_request_error`, Anthropic's `not_found_error`), never a 503 a client retries for ever and never run as the stock model;
+/// /v1/models lists only the variants loaded; the variant it did load runs edited.
+#[tokio::test]
+async fn a_variant_the_engine_did_not_load_is_refused() {
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let r = rig_mock("ablit-slots", None, false, |c| c.ablit_aliases = vec!["ablit".into(), "derisked".into()], 1 << 20, tok, Duration::ZERO,
+                     crate::protocol::VERSION_KEYS, 0.0, 1).await;
+    let name = |s: &str| format!("{}-{s}", r.app.cfg.model_name);
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        let body = |m: String| if path == "/v1/responses" { json!({"model": m, "input": "Hello"}) }
+                               else { json!({"model": m, "max_tokens": 400, "messages": [{"role": "user", "content": "Hello"}]}) };
+        let (status, text) = post(r.addr, path, &body(name("derisked")), &[]).await;
+        assert_eq!(status, 404, "{path}: an unloaded variant: {text}");
+        assert!(text.contains("is not loaded on this server"), "{path}: the reason: {text}");
+        let kind = if path == "/v1/messages" { "not_found_error" } else { "invalid_request_error" };
+        assert!(text.contains(kind), "{path}: the protocol's error type {kind}: {text}");
+        let m = whole(r.addr, path, &body(name("ablit"))).await;
+        assert!(m.to_string().contains("[ablit] "), "{path}: the loaded variant runs edited: {m}");
+    }
+    let (status, list) = get_body(r.addr, "/v1/models").await;
+    assert_eq!(status, 200, "{list}");
+    assert!(list.contains(&name("ablit")) && !list.contains(&name("derisked")), "/v1/models lists only the loaded variant: {list}");
+    let seen = r.seen.lock().unwrap();
+    assert!(seen.iter().all(|s| !matches!(s, crate::mock::Seen::Submit { flags, .. } if crate::protocol::ablit_slot(*flags) > 1)),
+            "no request for slot 2 reached the engine");
 }
 
 #[tokio::test]

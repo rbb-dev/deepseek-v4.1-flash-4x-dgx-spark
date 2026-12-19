@@ -2093,6 +2093,12 @@ class Server {
       done(f.rq, why.stops() ? why.reason : fe::kCancelled, 0, 0, f.t_start, 0, why.text);
       return Io::forget(f.rq);
     }
+    if (fe::ablit_slot(h.flags) > (uint32_t)m_.ablit_slots()) {  // a variant this engine did not load: never run it as stock
+      char msg[160];
+      std::snprintf(msg, sizeof msg, "this engine has no abliteration variant %u (it loaded %d)", fe::ablit_slot(h.flags), m_.ablit_slots());
+      done(f.rq, fe::kRefused, 0, 0, f.t_start, 0, msg);
+      return Io::forget(f.rq);
+    }
     f.sp.temperature = refusal::temperature_floor(h.temperature);  // DeepSeek's max(T, 1e-5); 0 greedy
     f.sp.top_p = h.top_p;
     // the Gumbel-path bit rides in top_k (model.h gsample_top_k); the client's value never reaches the bit's own pattern
@@ -7432,6 +7438,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   }
   hi.name_len = (uint32_t)o.name.size();
   frames::LeaseCaps lc;  // protocol 9's Caps fields (all 0 with leases off: a front-end of 9 then stages nothing)
+  lc.ablit_slots = (uint32_t)m.ablit_slots(), lc.ablit_print = m.ablit_print();  // with or without leases: the front-end names only the variants loaded
   if (o.leases) {
     lc.lease_max_bytes = o.lease_max_bytes, lc.lease_unit_bytes = m.pool_stats().number_bytes, lc.pull_window_bytes = pull::kWindowBytes;
     lc.text_frame_max_bytes = lease::text_frame_max((uint64_t)o.max_ctx), lc.linger_ms = 0;

@@ -185,6 +185,13 @@ int load(Pack& p, const std::string& path, int rank) {
   std::fclose(f);
 
   Slot& sl = p.slots[p.n_slots];
+  // the file's fingerprint: its bytes in the order read (head, Q, the scales, G, the row scale)
+  uint64_t print = ::ablit_print::fnv1a64(head, sizeof head);
+  print = ::ablit_print::fnv1a64(q.data(), q.size() * 4, print);
+  print = ::ablit_print::fnv1a64(sc.data(), sc.size() * 4, print);
+  print = ::ablit_print::fnv1a64(g.data(), g.size() * 4, print);
+  if (has_row_scale) print = ::ablit_print::fnv1a64(rscale.data(), rscale.size() * 4, print);
+  sl.print = print;
   std::vector<float> q2((size_t)kDimA * kK, 0.f);
   if (!per_layer_q) {
     for (int i = 0; i < kDimA; ++i)

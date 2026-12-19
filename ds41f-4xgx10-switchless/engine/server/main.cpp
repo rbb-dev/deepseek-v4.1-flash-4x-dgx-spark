@@ -164,8 +164,8 @@
 //     approximations": bundle B's formats, the study's simulated drafts bit for bit; off by default)
 //   --node-stats-port N (serve; 9760): the dashboard's node sampler (server/node_stats.h) on this rank's first link
 //     address (the fleet's NEXT_IP0): asleep until rank 0's front-end asks; 0: none
-//   --ablit FILE: the runtime abliteration (model/ablit.h, made by tools/ablit/make_ablit.py; every rank reads the same
-//     file): a request whose SUBMIT carries the ablit flag runs with the edit on its rows; the others are untouched
+//   --ablit FILE (once per variant, in slot order): the runtime abliteration (model/ablit.h, made by tools/ablit/make_ablit.py; every
+//     rank reads the same files): a request whose SUBMIT names a variant's slot runs with that edit on its rows; the others are untouched
 //   --tree-probe FILE (spectf; EXPERIMENT, docs/engine.md "Draft trees"): each step also runs the drafter's
 //     probe along the golden tokens after the bonus (dspark::ProbeOut), a JSON line per step into FILE, with
 //     the target's own top logprobs for the bonus's position (and with --seq-list, the sequence);
@@ -1066,13 +1066,15 @@ int main(int argc, char** argv) {
                   mine ? "are posted by hc_project and finished beside it (mix_finish)" : "take a collective of their own", (int)mine);
   }
   // 3a''''. the settings of the steps' rows, gates and drafts alike on the four ranks (exact::wide_disagree: the build's row limit, the
-  // limit in force, the prices, costs and trim, exact::kAgreeEnv, the confidence network's file): a rank that differs captures other
+  // limit in force, the prices, costs and trim, exact::kAgreeEnv, the confidence network's file, the abliteration variants' files): a
+  // rank that differs captures other
   // bodies or chooses other rows or drafts, and the first step
   // past its limit waits for a collective the others never make: the start ends here instead. Then this rank's sampler of the widest
   // steps: a kernel that waits for all its blocks, so all of them must be resident at once (ops::sample_check_resident). Every rank
   // makes both.
   {
-    const model::exact::WideAgree mine = model::wide_agree_settings();
+    model::exact::WideAgree mine = model::wide_agree_settings();
+    mine.ablit_print = m.ablit_print();  // the --ablit files, loaded by bind
     model::exact::WideAgree all[comm::kRanks];
     ring.allgather_host(&mine, all, sizeof mine, comm::kCallWideAgree);
     char msg[320];

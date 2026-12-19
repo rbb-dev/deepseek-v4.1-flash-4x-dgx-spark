@@ -430,6 +430,8 @@ class Model {
   int slot_uncommitted() const;                // chunks no slot holds or has reserved
   int64_t slot_spare() const;                  // the same, signed: below 0 where the reservations exceed the free numbers (rules::spare)
   int slot_chunks_total() const;               // chunks the pool made
+  int ablit_slots() const;                     // the abliteration files loaded (--ablit, 0..4): a request may name slots 1..this
+  uint32_t ablit_print() const;                // the loaded set's fingerprint (model/ablit_print.h), 0 with none: sent in CAPS
   int slot_chunks_peak() const;                // most chunks mapped at once
   // `img`: numbers also reserved to the request's image rows, which image_take takes next (counted like the reservation)
   void slot_reserve(int s, int need, int img = 0);

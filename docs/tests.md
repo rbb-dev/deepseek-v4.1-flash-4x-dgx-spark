@@ -31,6 +31,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | Test | Proves |
 |---|---|
 | `admit_test` | The admission count for a request whose conversation is partly on the SSD tier, and the read-back's budget. |
+| `ablit_print_test` | The abliteration variants' fingerprint: FNV-1a 64's published values, a file hashed in parts as whole, every byte counts, and the set's print changes with a file, a slot or their order. |
 | `alloc_seal_test` | Allocation scopes before and after the sizing read; an outside allocation is printed once per site. |
 | `bounds_test` | The output queue's cap and the prompts' byte budget. |
 | `byte_account_test` | The byte account once the engine is ready: the meminfo and status texts, the parts that count each byte in use once (GPU, processes, kernel, held), a GB10 sample, and the remainder (CUDA's in-use figure minus the system's) with its bound. |

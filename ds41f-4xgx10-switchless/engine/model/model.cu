@@ -823,6 +823,9 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     const int slot = ablit::load(ab, opt.ablit[i], rank);
     if (rank == 0) std::printf("model: runtime abliteration slot %d from %s\n", slot, opt.ablit[i].c_str());
   }
+  if (rank == 0 && ab.n_slots > 0)
+    std::printf("model: abliteration variants %d, fingerprint %08x (a front end forgets the variant conversations made under another)\n",
+                ab.n_slots, ab.print());
   bound = true;
 }
 
@@ -2043,6 +2046,8 @@ int64_t Model::slot_spare() const {
 int Model::slot_uncommitted() const { return (int)std::max<int64_t>(0, slot_spare()); }
 void Model::slot_attach(int s, int h, int upto) { d_->slot_attach(s, h, upto); }
 int Model::slot_chunks_total() const { return d_->calloc ? (int)d_->calloc->total() : 0; }
+int Model::ablit_slots() const { return d_->ab.n_slots; }
+uint32_t Model::ablit_print() const { return d_->ab.print(); }
 int Model::slot_chunks_peak() const { return (int)d_->core->held_peak; }
 void Model::slot_reserve(int s, int need, int img) { d_->slot_reserve(s, need, img); }
 void Model::slot_release(int s) { d_->slot_release(s); }

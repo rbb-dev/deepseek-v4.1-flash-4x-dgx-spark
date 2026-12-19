@@ -8,7 +8,7 @@ batch, and each request picks one.
 
 ## Serving it
 
-Start every rank with `--ablit FILE` (repeatable, up to 4 slots). With one `--ablit FILE` and the services of [setup.md](setup.md), put `ablit.bin` on rank 0 only: the start helper copies it to the workers at every start. The front-end then serves two model names from the one engine:
+Start every rank with `--ablit FILE` (repeatable, up to 4 slots). The setup of [setup.md](setup.md) builds the files into `~/dsgb10/ablit/` on rank 0 and names them in `pico.env` (below); the start helper copies them to the workers at every start. The front-end then serves two model names from the one engine:
 `--model-name NAME` runs the checkpoint as published (slot 0), and `NAME-ablit` runs the same request with slot 1 applied.
 With multiple `--ablit FILE` flags (slots 1..4), pass matching repeatable `--ablit-alias SUFFIX` flags on `dsfront` (for example `--ablit-alias ablit --ablit-alias derisked` serves `NAME`, `NAME-ablit` on slot 1, and `NAME-derisked` on slot 2 simultaneously in the same batch).
 `GET /v1/models` lists `NAME` and every configured alias, a request picks one with its `model` field (names match exactly), and the response's
@@ -19,26 +19,80 @@ a session, since a session is keyed by its slot index (`0..=15`) in both memory 
 The front-end does not know whether the engine has a file: without `--ablit` a request for an alias runs as published,
 so serve each alias only with its corresponding slot loaded.
 
-## The file
+## The variants and how setup builds them
 
-The file for DeepSeek-V4.1-Flash-1214 (revision `1589ebaa`) is in this repository:
-`ds41f-4xgx10-switchless/tools/ablit/ablit.bin` (778,624 bytes, sha256 `79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361`), made from mrfakename's edit for 1214 as below. Copy it to
-`~/dsgb10/ablit.bin` on rank 0; `setup.md` gives its sha256. The file made for 1017 (sha256 `42b85416...`, in this repository's history) is not for this checkpoint: it holds
-`G = W2^T Q` from the checkpoint's shared experts, and 1214's differ. To make it again, or from another edit,
-`tools/ablit/make_ablit.py` makes it from the edit and the checkpoint:
+This repository holds no abliteration file. `deploy/ablit.conf` lists the variants, and `deploy/setup.sh` (its `settings` step) builds each one on
+rank 0 from its publisher's file at a pinned revision and from the checkpoint's own weights. Two are listed, in slot order:
+
+| Slot, name suffix | Publisher's file | What it edits |
+|---|---|---|
+| 1, `ablit` | `abliteration-edit.npz` in mrfakename/DeepSeek-V4.1-Flash-1214-abliterated, revision `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7` (MIT), sha256 `a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4` | A rank-2 subspace with strength 1.6 on `wo_b` and on the shared expert of every layer 0-39: 80 sites |
+| 2, `derisked` | `DWM_RECIPE/direction-bank/fresh-1214-hard32-direction-bank-l0-l39.npz` in Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8, revision `aa4197369d1c97db667bf5ae2f0cdd40b8489311` (MIT), sha256 `c10b578ca02590ba08a7296769053cc9663fb04a863c39eb863b2f2cab5168fd` | One direction per layer on `wo_b` of layers 14-39, strength 4.0, with each row's norm restored: 26 sites |
+
+The built files are `~/dsgb10/ablit/ablit.bin` (version 1, 778,624 bytes, sha256 `79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361`) and
+`~/dsgb10/ablit/derisked.bin` (version 2, 2,007,424 bytes, sha256 `ed4d41cece5a37fe0a2ca548053be47a14843e31ddc5fa1c0c4db1e2ea4a7666`). Both are made for the
+checkpoint DeepSeek-V4.1-Flash-1214 at revision `1589ebaa`: the first holds `G = W2^T Q` from that checkpoint's shared experts, the second the row factors
+from its `wo_b`, so a file made for another checkpoint is silently wrong. Setup builds only from the checkpoint this release serves. The `derisked` directions were made on
+Blackfrost's base revision `8108c1f4`, whose `wo_b` weights are the same files (same Git LFS sha256) as in `1589ebaa`.
+
+### The list
+
+`deploy/ablit.conf` has one line per variant, in slot order, with eight fields separated by spaces:
+
+| Field | Meaning |
+|---|---|
+| suffix | The model name suffix: `NAME-suffix` is served. Lower-case letters and digits, each used once. |
+| source repository, revision, file | Where the publisher's file is: `https://huggingface.co/REPOSITORY/resolve/REVISION/FILE`. The revision is the full 40-digit commit. |
+| source sha256 | The publisher's file must have it; a different file stops the setup. |
+| kind | `edit`: a published low-rank edit (`Q`, strengths) in an `.npz`. `bank`: a bank of one direction per layer in an `.npz`. |
+| parameters | `-` for an edit. For a bank, `alpha=A,layers=LO-HI,norm-restore=row`. |
+| built sha256 | The file built from the source and the checkpoint must have it; a different file is removed and stops the setup. |
+
+At most 4 lines, the engine's slot count. Setup does the following for each line:
+
+1. If `~/dsgb10/ablit/SUFFIX.bin` exists with the built sha256, it is kept and nothing is downloaded.
+2. Otherwise the source file is downloaded once, on one connection, into `~/dsgb10/ablit/source/SUFFIX/` (kept when it is already there with the right sha256), and checked.
+3. `tools/ablit/make_ablit.py` builds the file from the source and the local checkpoint (a few minutes), and the result is checked.
+4. `pico.env` gets one `--ablit FILE` per line in `ENGINE_ARGS` and one `--ablit-alias SUFFIX` per line in `FRONT_ARGS`, from the same list in the same order, so slot
+   `n` and alias `n` always agree. The start helper copies `~/dsgb10/ablit/*.bin` to the workers.
+
+Setup's last step asks every alias a question and checks that the answer carries the name that was asked.
+
+### When a variant changes
+
+A conversation made under a variant holds the state that variant's edit produced, and the SSD cache keeps conversations across
+restarts and new builds. So the engine hashes every `--ablit` file as it loads it and sends one fingerprint of the loaded set
+(the files and their order) in `CAPS`; its start prints it (`model: abliteration variants 2, fingerprint ...`). The front end's
+session table keeps the fingerprint its variant conversations were made under, in a small file beside the saved table
+(`<table>.variants`). At every engine connect, another fingerprint, or a table that has none (one saved by an earlier build),
+makes the table forget its variant conversations; the stock model's stay. A replaced file, a variant added or removed, or the
+lines of `deploy/ablit.conf` in another order therefore start each variant's conversations afresh, and never continue one under
+an edit it was not made with.
+
+### Adding a variant
+
+1. Find the publisher's file and pin it: the repository, the full commit of the revision, and the sha256 of the file.
+2. Choose its kind. An edit needs `Q` and `scales` arrays as in mrfakename's file; a bank needs `direction__boundary__ffn_input` (`[40][5120]`, one direction per layer; the tool normalises each) and, optionally,
+   the matching `valid_mask__...`. Only `.npz` and `.safetensors` files are read, and an `.npz` is never unpickled.
+3. Build it once by hand (below), and note the built file's sha256. A bank's build reads `wo_b` of the edited layers from the checkpoint: from the Hub it is about 1 GB, over one connection.
+4. Add the line to `deploy/ablit.conf`, after the existing ones (the slot order is the file's order, and an existing alias keeps its slot only if the lines before it do not change).
+5. Tell `docs/setup.md` and this page the new file's sha256: `deploy/test_deploy.py` checks that both name it.
+
+To build a file by hand, outside setup:
 
 ```bash
-python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz --ckpt ~/dsgb10/model --out ~/dsgb10/ablit.bin
-# or straight from the Hub, reading only the 40 shared-expert w2 tensors it needs (about 470 MB):
+python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz --ckpt ~/dsgb10/model --out ablit.bin
+python3 tools/ablit/make_ablit.py --bank bank.npz --alpha 4.0 --layers 14-39 --norm-restore row --ckpt ~/dsgb10/model --out derisked.bin
+# or straight from the Hub, reading only the tensors it needs (the 40 shared-expert w2 tensors, about 470 MB, or the 26 wo_b tensors and their scales, about 1 GB):
 python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz \
     --hf deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522 --out ablit.bin
 ```
 
-The edit used here is the `abliteration-edit.npz` in the Hub repository mrfakename/DeepSeek-V4.1-Flash-1214-abliterated at revision
-`3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7` (MIT; download that file first, sha256 `a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4`; a rank-2
-subspace, strength 1.6 on wo_b and on the shared expert of every layer 0-39: 80 sites. The 1017 edit had 62: wo_b on layers 0-31 and shared experts on layers 10-39, with varying strengths). Its Q, strengths and, per layer,
-`G = W2^T Q` from the checkpoint's shared expert (`[2304][2]`) make a 778,624-byte file (the script prints the size and the sha256 of what it wrote). Every rank reads the same file
-(`--ablit FILE`) and keeps its G rows `[576 r, 576 r + 576)`, the intermediate units it holds.
+The tool prints the size and the sha256 of what it wrote. A bank's projection is Blackfrost's own (`project_residual_write` with `norm_restore_mode="row"`): for each edited layer,
+`W` is `wo_b` dequantised in float32 (FP8 E4M3 values times their UE8M0 block scales), `d` the layer's direction normalised in float32, the edited weight `W - alpha d (d^T W)`, and every row
+scaled by the ratio of its norm before and after (norms in float64). The engine applies `y' = R * (y - alpha d (d^T y))` to the output of `wo_b`, the same map, so the file holds `d`,
+`alpha` and `R` per layer (version 2, flags 3; every other layer's scales are 0). The row factors are summed in a fixed order, not by a BLAS call, so the file's sha256 is the same on every machine.
+`tools/ablit/tests/` checks the runtime form against Blackfrost's code (vendored there, with its notice), the file field by field against what `model/ablit.cu` reads, and the source formats.
 
 ## File format (`DSGB10AB` v1 and v2)
 

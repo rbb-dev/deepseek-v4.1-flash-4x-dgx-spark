@@ -6,6 +6,7 @@
 // carries the 1-based slot index (0 = stock, untouched bit for bit; 1..n_slots = loaded variant). Each rank projects its
 // own partial sum; linear operators commute with TP=4 all-reduce.
 #pragma once
+#include "model/ablit_print.h"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -28,6 +29,7 @@ struct Slot {
   float* Q[kLayers] = {};     // device [5120][kK] per layer (shared pointer when v1 or !(flags & kFlagPerLayerQ))
   float* R[kLayers] = {};     // device [5120] per-row scale on wo_b output (nullptr when absent or s[L][0] == 0)
   float* G[kLayers] = {};     // device [576][kK], this rank's rows; nullptr where s[L][1] is 0
+  uint64_t print = 0;          // FNV-1a 64 of the whole file (ablit_print.h)
 };
 
 struct Pack {
@@ -37,6 +39,13 @@ struct Pack {
   // prefill: the shared expert's dot products of the chunk's rows on this rank, and every rank's
   float *c_part = nullptr, *c_all = nullptr;
   int c_rows = 0;  // rows c_part holds (even: the all-gather moves multiples of 16 bytes)
+
+  // the loaded set's fingerprint, sent in CAPS (ablit_print.h): 0 with no variant loaded
+  uint32_t print() const {
+    uint64_t f[kMaxSlots] = {};
+    for (int i = 0; i < n_slots; ++i) f[i] = slots[i].print;
+    return ::ablit_print::set_print(f, n_slots);
+  }
 
   bool any_wo_b(int L) const {
     for (int i = 0; i < n_slots; ++i)

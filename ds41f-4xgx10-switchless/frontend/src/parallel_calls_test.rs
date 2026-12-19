@@ -40,7 +40,7 @@ async fn rig(tag: &str, dump: bool, guard: bool) -> Rig {
         max_context: 1 << 20,
         version: crate::protocol::VERSION_PREFIX,
         seen: Some(seen.clone()),
-        lease_max: crate::mock::MOCK_LEASES,
+        ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES,
     };
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start_with(path.clone(), true);

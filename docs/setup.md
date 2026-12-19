@@ -27,7 +27,7 @@ The folder layout is the same on every Spark except where `bin/` says otherwise 
 ~/dsgb10/engram/     engram-l1-r<r>of4.bin, engram-l14-r<r>of4.bin, engram_hashmap.bin
 ~/dsgb10/spill/      the SSD cache file (the engine fills it)
 ~/dsgb10/logs/       rank.<r>.log on each worker
-~/dsgb10/ablit.bin   the abliteration file (from this repository, on rank 0; the start helper copies it to the workers)
+~/dsgb10/ablit/      one abliteration file per variant, <suffix>.bin (built by setup on rank 0; the start helper copies them to the workers)
 rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session table), model/ (the checkpoint)
 ```
 
@@ -43,8 +43,8 @@ rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session
 - **Software on every Spark:** NVIDIA driver 580 and CUDA 13.0 (`/usr/local/cuda-13.0`), `rdma-core` with `libibverbs-dev`, Python 3.12,
   `openssl`, `rsync`, `curl`. **On rank 0 also:** CMake 3.28 or later, g++ 13.3 (C++20), the Rust toolchain (`cargo`), Docker (run by the login without sudo: membership of the `docker` group), the
   Hugging Face command line (`hf`: `python3 -m venv ~/hf-cli && ~/hf-cli/bin/pip install -U huggingface_hub`, then `~/hf-cli/bin/hf`;
-  DGX OS 7 (Ubuntu 24.04) refuses `pip install` outside a venv, and its `python3-venv` is installed), and for the tools outside the setup only (not needed by `deploy/setup.sh`, which
-  ships `ablit.bin` and checks an image with the standard library), the Python packages `numpy` (`make_ablit.py`) and `Pillow` (the image tests). The measured machines ran DGX OS 7.6 (kernel 7.0, driver
+  DGX OS 7 (Ubuntu 24.04) refuses `pip install` outside a venv, and its `python3-venv` is installed), the Python package `numpy` (the setup builds the abliteration files with `make_ablit.py`), and for the tools outside the setup only (not needed by `deploy/setup.sh`,
+  which checks an image with the standard library), the Python package `Pillow` (the image tests). The measured machines ran DGX OS 7.6 (kernel 7.0, driver
   580.178.04); [NETWORK.md](../NETWORK.md#3-the-mikrotik-crs812-measured-here-from-its-factory-state) lists them.
 - **The kernel setting `kho=off`.** On kernel 7.0.0-1019-nvidia the RDMA memory registration (`ibv_reg_mr`) fails without it
   ([findings.md](../ds41f-4xgx10-switchless/docs/findings.md#hardware-measured-here)). Check it with
@@ -122,7 +122,7 @@ cp ~/dsgb10/fleet.conf ~/dsgb10/bin/fleet.conf
 ../deploy/pico-ctl.sh install "$PWD"      # binaries, confidence network, clock tool to ~/dsgb10/bin; units to ~/.config/systemd/user; starts nothing
 ```
 
-The first start copies the engine binary, `fleet.conf`, `cfmlp_cml.bin` and `ablit.bin` to the workers by itself; everything else in
+The first start copies the engine binary, `fleet.conf`, `cfmlp_cml.bin` and the files of `~/dsgb10/ablit/` to the workers by itself; everything else in
 [section 5](#5-the-files-each-spark-needs) you place on each Spark yourself.
 
 ## 5. The files each Spark needs
@@ -139,7 +139,7 @@ is slower still (check the fabric's rate first: [NETWORK.md, section 6](../NETWO
 | `vision.rank<r>.dsw` | `dsw_convert --vision` | `~/dsgb10/vision/` of Spark r | you |
 | `engram-l1-r<r>of4.bin`, `engram-l14-r<r>of4.bin` | `engram_pack` | `~/dsgb10/engram/` of Spark r | you |
 | `engram_hashmap.bin` | `make_hashmap_stdlib.py` | `~/dsgb10/engram/` of every Spark | you |
-| `ablit.bin` | this repository (`tools/ablit/ablit.bin`) | `~/dsgb10/` of rank 0 | the start helper copies it to the workers |
+| `ablit/<suffix>.bin` | built by `deploy/setup.sh` from each publisher's pinned file ([ablit.md](ablit.md)) | `~/dsgb10/ablit/` of rank 0 | the start helper copies them to the workers |
 | `cfmlp_cml.bin` | in the repository (`tools/stack4/`) | `~/dsgb10/bin/` of every Spark | `pico-ctl.sh install` on rank 0, the start helper on the workers |
 | `copy-T.txt` (optional) | you (4 lines of 7 numbers, [batching.md](batching.md)) | the same path on every Spark | you |
 | the SSD cache | the engine | `~/dsgb10/spill/` | nothing to place |
@@ -181,16 +181,20 @@ python3 engine/engram/py/make_hashmap_stdlib.py $CKPT $OUT/engram_hashmap.bin
 Put both shards of rank `r` and `engram_hashmap.bin` in `~/dsgb10/engram/` of Spark `r`. The engine checks each shard's header and the
 map's constants at its start and names a bad file ([engram.md](../ds41f-4xgx10-switchless/docs/engram.md)).
 
-**5.4 The abliteration file** (`ablit.bin`, serves the `-ablit` model name; [ablit.md](ablit.md)). It is in this repository,
-made for this checkpoint (mrfakename's 1214 edit with 1214's shared-expert weights): copy it to rank 0.
+**5.4 The abliteration files** (`~/dsgb10/ablit/<suffix>.bin`, serve the `-ablit` and `-derisked` model names; [ablit.md](ablit.md)). `deploy/setup.sh settings` builds them
+on rank 0: it downloads each publisher's file at its pinned revision (mrfakename's edit and Blackfrost's direction bank, under 1 MB each), checks its sha256, builds the
+variant from the checkpoint with `tools/ablit/make_ablit.py`, checks the built file's sha256 and writes the `--ablit` and `--ablit-alias` arguments into `pico.env`. Nothing is
+to be copied by hand; to see the result:
 
 ```bash
-cp tools/ablit/ablit.bin ~/dsgb10/ablit.bin
-sha256sum ~/dsgb10/ablit.bin    # 79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361
+sha256sum ~/dsgb10/ablit/*.bin
+# 79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361  ablit.bin
+# ed4d41cece5a37fe0a2ca548053be47a14843e31ddc5fa1c0c4db1e2ea4a7666  derisked.bin
 ```
 
-Keep it on rank 0 only. Leave `--ablit` out of the settings to serve the checkpoint's own behaviour alone. The file holds `G = W2^T Q` from the
-checkpoint's shared experts, so the file made for 1017 is silently wrong on 1214 and the other way round: its header names the edit, not the checkpoint.
+Keep the files on rank 0 only (the start helper copies them to the workers). To serve the checkpoint's own behaviour alone, take every `--ablit FILE` out of `ENGINE_ARGS` in `pico.env`
+and every `--ablit-alias SUFFIX` out of `FRONT_ARGS`, adding `--no-ablit-alias` there. The files hold `G = W2^T Q` from the checkpoint's shared experts and the rows' norms of its `wo_b`, so a file made for another checkpoint is silently wrong:
+its header names the publisher's file, not the checkpoint, which is why setup builds only from the checkpoint it serves.
 
 **5.5 The confidence network.** `tools/stack4/cfmlp_cml.bin` is in the repository ([stack4.md](../ds41f-4xgx10-switchless/docs/stack4.md)); `pico-ctl.sh install` puts it in
 `~/dsgb10/bin/` and `prepare` copies it to the workers. The engine stops at its start if the file named by `DSGB10_CF_MLP` is missing on a Spark.
@@ -237,7 +241,7 @@ does. The ones you will most likely change:
 | `--slots 32 --big-slots 0` | 32 lines, each able to grow to the whole context | fewer lines use less memory |
 | `--pool-free-gib 6.3` | the memory the engine leaves to the host on every Spark at start, with every other user at its cap ([store.md](store.md#what-stays-free)) | raise it to leave more |
 | `--engram-vram on`, `--engram-cache-mib 2032` | the Engram cache sits in the display reservation | `off` without the card |
-| `--ablit`, `--vision-weights` | the abliterated name; images and clips | leave out to serve without them |
+| `--ablit` (one per variant), `--vision-weights` | the abliterated names; images and clips | leave out to serve without them |
 | `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | `0` on a cabled ring (left out, the engine uses 2) |
 | `--prefill-rows-max 16384` | long prompts are processed 16,384 rows per pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows per pass only |
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
@@ -344,14 +348,14 @@ lines and `chunk pool:`, [store.md](store.md)); `vision work area: ... the engin
 ```bash
 K=$(cat ~/dsgb10/api-key)
 curl -s http://127.0.0.1:8000/health                                       # {"status": "ok"} without the key, whole with it
-curl -s -H "Authorization: Bearer $K" http://127.0.0.1:8000/v1/models      # the served name and the name with -ablit
+curl -s -H "Authorization: Bearer $K" http://127.0.0.1:8000/v1/models      # the served name and one name per abliteration variant
 curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say pong"}],"max_tokens":2000}'
 ```
 
 - **Memory.** On every Spark `awk '/^MemAvailable:/ {print $2/1048576 " GiB"}' /proc/meminfo` shows more than the `--pool-free-gib` you set at an idle engine, because the
   outside users of memory are not at their caps then ([store.md](store.md#what-stays-free)).
-- **The `-ablit` name** answers with `"model":"deepseek-v4.1-flash-1214-ablit"`; without `--ablit` on the engine it runs as the plain name.
+- **The `-ablit` and `-derisked` names** answer with `"model":"deepseek-v4.1-flash-1214-ablit"` and `"model":"deepseek-v4.1-flash-1214-derisked"`; without `--ablit` on the engine they run as the plain name.
   A client that still sends the names of the 1017 engine, `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit`, is answered as
   it was: the plain one on the plain path and the `-ablit` one with the edit, each under the name it sent; `/v1/models` lists the 1214 pair only.
 - **Images:** `KEYFILE=~/dsgb10/api-key MODEL=deepseek-v4.1-flash-1214 python3 tools/vision/imgtest.py http://127.0.0.1:8000/v1/chat/completions IMGDIR OUT.json`
@@ -383,7 +387,7 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
 | the start stops with `comm: ... GID ... but the fleet file ... has ...` | `GID_INDEX` or an address in the fleet file does not match the rail's IPv4 address ([section 2](#2-the-network)). |
 | `comm: this host, X, is no RANK<r>_HOSTNAME` | `hostname` on that Spark differs from the fleet file's. |
 | `ibv_reg_mr` fails | the kernel lacks `kho=off` ([section 1](#1-what-you-need)). |
-| a rank stops at its start naming a file | that Spark lacks its rank file, vision file, shard, hash map, `ablit.bin`, `cfmlp_cml.bin` or a copy table at the path in `pico.env` or the fleet file. |
+| a rank stops at its start naming a file | that Spark lacks its rank file, vision file, shard, hash map, an abliteration file of `~/dsgb10/ablit/`, `cfmlp_cml.bin` or a copy table at the path in `pico.env` or the fleet file. |
 | `the start is refused: the store ... cannot hold one conversation of --max-ctx` | lower `--max-ctx`, `--slots` or `--engram-cache-mib`, or free memory ([README, memory store](../README.md#the-memory-store)). |
 | image requests answer "this engine has no image encoder" | the engine started without `--vision-weights`, or the start line `vision work area ... the engine has no image encoder` is there. |
 | image requests are refused by the front-end | no `--media-addr` in `FRONT_ARGS`, or `pico-media` is not running (`docker logs pico-media`). |

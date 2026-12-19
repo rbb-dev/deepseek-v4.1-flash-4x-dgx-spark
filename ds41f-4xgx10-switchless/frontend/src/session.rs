@@ -272,6 +272,9 @@ pub struct SessionTable {
     /// Sessions the engine dropped while in a request: no candidate meanwhile, gone when it ends unless its
     /// DONE shows the engine ran it again.
     dropped: std::collections::HashSet<u64>,
+    /// The fingerprint of the abliteration variants the variant sessions were made under (CAPS `ablit_print`), None while not
+    /// known: a table saved before fingerprints existed, or none read yet. See `engine_variants`.
+    variant_print: Option<u32>,
     /// Test control: `finish` appends the new cuts without first dropping those above the cut the request continued from.
     #[cfg(test)]
     append_without_truncating: bool,
@@ -598,9 +601,11 @@ fn save_table_with(table: &std::sync::Mutex<SessionTable>, path: &Path, max_age_
     let tmp = PathBuf::from(format!("{}.new", path.display()));
     let _ = std::fs::remove_file(&tmp);
     let now = unix_now();
-    let (ids, at) = {
+    // the variants' fingerprint is taken with the ids: the sessions written were made under it (a reconnect that changes it while the
+    // batches are written forgets variant sessions the file may already hold; the next save writes the new one)
+    let (ids, at, print) = {
         let t = table.lock().unwrap();
-        (t.sessions.keys().copied().collect::<Vec<u64>>(), t.changes)
+        (t.sessions.keys().copied().collect::<Vec<u64>>(), t.changes, t.variant_print)
     };
     let mut write = || -> std::io::Result<usize> {
         let mut o = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
@@ -634,6 +639,16 @@ fn save_table_with(table: &std::sync::Mutex<SessionTable>, path: &Path, max_age_
         o.sync_all()?;
         drop(o);
         std::fs::rename(&tmp, path)?;
+        // after the table: a crash between the two leaves an older fingerprint beside a newer table, which forgets variant sessions
+        // made under the newer one (a needless re-read), never keeps one made under another. None known: no older file is left to
+        // vouch for this table
+        match print {
+            Some(p) => save_variant_print(path, p)?,
+            None => match std::fs::remove_file(variant_path(path)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            },
+        }
         if let Some(d) = path.parent() {
             std::fs::File::open(d)?.sync_all()?;
         }
@@ -646,6 +661,34 @@ fn save_table_with(table: &std::sync::Mutex<SessionTable>, path: &Path, max_age_
             Err(format!("{}: {e}", path.display()))
         }
     }
+}
+
+/// The file beside a saved table that holds the fingerprint of the abliteration variants its variant sessions were made under.
+fn variant_path(table: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.variants", table.display()))
+}
+
+/// Writes the variant fingerprint beside `table` (mode 0600, written whole and then renamed over the old one).
+pub fn save_variant_print(table: &Path, print: u32) -> std::io::Result<()> {
+    let p = variant_path(table);
+    let tmp = PathBuf::from(format!("{}.new", p.display()));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut o = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        o.write_all(format!("DSFV0001 {print:08x}\n").as_bytes())?;
+        o.sync_all()?;
+    }
+    std::fs::rename(&tmp, &p)
+}
+
+/// The variant fingerprint saved beside `table`; None when there is none or it does not read as one.
+pub fn load_variant_print(table: &Path) -> Option<u32> {
+    let s = std::fs::read_to_string(variant_path(table)).ok()?;
+    let hex = s.strip_prefix("DSFV0001 ")?.trim_end();
+    if hex.len() != 8 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
 }
 
 /// One periodic save: if `table` changed since the count in `saved`, save it (`save_table`) and set `saved` to the count
@@ -902,11 +945,36 @@ impl SessionTable {
             forks: HashMap::new(),
             pins: HashMap::new(),
             dropped: Default::default(),
+            variant_print: None,
             #[cfg(test)]
             append_without_truncating: false,
             #[cfg(test)]
             evict_bases: false,
         }
+    }
+
+    /// The fingerprint the variant sessions were made under (None: not known).
+    pub fn variant_print(&self) -> Option<u32> {
+        self.variant_print
+    }
+
+    /// The fingerprint read back with a saved table (`load_variant_print`).
+    pub fn set_variant_print(&mut self, print: Option<u32>) {
+        self.variant_print = print;
+    }
+
+    /// The engine's variant fingerprint at a connect (CAPS `ablit_print`). A session made under an abliteration variant holds the
+    /// state that variant's edit produced: when the engine's set is another (a file replaced, a variant added or removed, the slots
+    /// in another order) or the table's is not known, every variant session is forgotten (an idle one at once, one in a request at
+    /// its end, as `engine_dropped`); stock sessions stay. Returns how many went now.
+    pub fn engine_variants(&mut self, print: u32) -> usize {
+        if self.variant_print == Some(print) {
+            return 0;
+        }
+        self.variant_print = Some(print);
+        self.changes += 1;  // the fingerprint is saved with the table
+        let ids: Vec<u64> = self.sessions.iter().filter(|(_, s)| s.ablit != 0).map(|(id, _)| *id).collect();
+        self.engine_dropped(&ids)
     }
 
     /// How many changes the sessions held have seen (see `changes`); equal counts mean equal tables.
@@ -994,6 +1062,8 @@ impl SessionTable {
         self.clock = self.clock.max(clock);
         self.sessions = got;
         self.changes += 1;
+        // the fingerprint its variant sessions were made under, saved beside it (None: not known, so the first connect forgets them)
+        self.variant_print = load_variant_print(path);
         self.index.clear();
         let ids: Vec<u64> = self.sessions.keys().copied().collect();
         for id in ids {
@@ -3855,6 +3925,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The variant fingerprint saved beside a table is the one its sessions were made under: a reconnect that changes the set while
+    /// the save writes its batches leaves the table's sessions with the fingerprint taken with them, so the next start forgets the
+    /// variant ones; a save with no fingerprint known leaves no older one beside the new table.
+    #[test]
+    fn the_saved_variant_fingerprint_is_the_one_the_saved_sessions_were_made_under() {
+        let dir = table_dir("print-mid-save");
+        let path = dir.join("front.table");
+        let table = std::sync::Mutex::new(SessionTable::new(1000, 1 << 40));
+        bulk(&mut table.lock().unwrap(), 20, 200_000);
+        table.lock().unwrap().set_variant_print(Some(0x1111_1111));
+        let mut calls = 0;
+        save_table_with(&table, &path, 3600, &mut || {
+            calls += 1;
+            if calls == 2 {
+                table.lock().unwrap().engine_variants(0x2222_2222);  // the engine came back with another set between two batches
+            }
+        })
+        .unwrap();
+        assert!(calls >= 2, "the save wrote in batches ({calls})");
+        assert_eq!(load_variant_print(&path), Some(0x1111_1111), "the fingerprint taken with the sessions, not the one set during the save");
+        // no fingerprint known: an older file beside the table is not left to vouch for the new one
+        table.lock().unwrap().set_variant_print(None);
+        save_table_with(&table, &path, 3600, &mut || {}).unwrap();
+        assert_eq!(load_variant_print(&path), None, "no fingerprint beside a table saved without one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The bytes of text a real vocabulary spells in a token (an estimate). The synthetic tokenizer spells one, so a synthetic table has four
     /// times the cuts a token that real text has, which only makes its counted size the more conservative.
     const BYTES_PER_TOKEN: usize = 4;
@@ -3913,6 +4010,43 @@ mod tests {
         assert!(counted < 32 << 20, "{} MiB counted for {big_tokens} tokens", counted >> 20);
         assert!(counted.abs_diff(held_big) * 10 < held_big, "counted {counted}, allocated {held_big}");
         assert!(old_at_target > 500 << 20, "text-and-ids records count {} MiB for the same tokens", old_at_target >> 20);
+    }
+
+    #[test]
+    fn a_changed_variant_set_forgets_the_variant_sessions_and_keeps_the_stock_ones() {
+        let tok = syn();
+        let mut t = SessionTable::new(100, 1 << 20);
+        let text = turn(SYS, "One prompt under the stock model and two variants.");
+        let pr = marked(&tok, &text);
+        let rep = reply(&tok, "OK.");
+        let mut ids = Vec::new();
+        for slot in [0u8, 1, 2] {
+            let (p, _) = t.plan(&pr, &tok, 1, slot);
+            finish_plan_r(&mut t, &tok, &p, &pr, &rep, &[]);
+            ids.push(p.session_id);
+        }
+        // no fingerprint known yet (a table saved before fingerprints existed): its variant sessions cannot be shown to match
+        assert_eq!(t.variant_print(), None);
+        assert_eq!(t.engine_variants(0x1234_5678), 2, "the two variant sessions go");
+        assert!(t.sessions.contains_key(&ids[0]), "the stock session stays");
+        assert!(!t.sessions.contains_key(&ids[1]) && !t.sessions.contains_key(&ids[2]));
+        assert_eq!(t.variant_print(), Some(0x1234_5678));
+        // the same set again (a reconnect, or a restart with the same files in the same order): nothing goes
+        let (p1, _) = t.plan(&pr, &tok, 1, 1u8);
+        finish_plan_r(&mut t, &tok, &p1, &pr, &rep, &[]);
+        assert_eq!(t.engine_variants(0x1234_5678), 0);
+        assert!(t.sessions.contains_key(&p1.session_id));
+        // another set (a file replaced, or the slots in another order): the variant session goes, the stock one stays
+        assert_eq!(t.engine_variants(0x9abc_def0), 1);
+        assert!(t.sessions.contains_key(&ids[0]) && !t.sessions.contains_key(&p1.session_id));
+        assert_eq!(t.variant_print(), Some(0x9abc_def0));
+        // the fingerprint is kept beside the saved table and read back; none saved is "not known"
+        let dir = table_dir("variants");
+        let path = dir.join("front.table");
+        save_variant_print(&path, 0x9abc_def0).unwrap();
+        assert_eq!(load_variant_print(&path), Some(0x9abc_def0));
+        assert_eq!(load_variant_print(&dir.join("other.table")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

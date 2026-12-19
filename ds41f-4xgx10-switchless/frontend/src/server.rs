@@ -245,6 +245,12 @@ impl App {
                 }
             }));
             let weak = Arc::downgrade(&app);
+            app.engine.on_published(Arc::new(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.engine_variants_check();
+                }
+            }));
+            let weak = Arc::downgrade(&app);
             app.engine.on_kept(Arc::new(move |ids: &[u64]| {
                 if let Some(app) = weak.upgrade() {
                     app.sessions.lock().unwrap().engine_kept(ids);
@@ -303,14 +309,17 @@ impl App {
         }
     }
 
-    /// The first served ablit name, when any variant is served (kept for dashboard compatibility).
-    pub fn ablit_name(&self) -> Option<String> {
-        self.ablit_names().into_iter().next()
+    /// The number of abliteration variants the engine loaded, from its CAPS; None while no engine is connected. An engine that does
+    /// not say its count (no CAPS_ABLIT_SLOTS) may have at most one variant.
+    pub fn ablit_loaded(&self) -> Option<u32> {
+        self.engine.caps().map(|c| if c.flags & crate::protocol::CAPS_ABLIT_SLOTS != 0 { c.ablit_slots } else { 1 })
     }
 
-    /// All served variant names in slot order (slot 1, 2, ...).
+    /// The served variant names in slot order (slot 1, 2, ...): every configured one while no engine is connected, else only those the
+    /// engine loaded (a name it did not load answers 404, so it is not offered).
     pub fn ablit_names(&self) -> Vec<String> {
-        self.cfg.effective_ablit_aliases().into_iter().map(|s| format!("{}-{s}", self.cfg.model_name)).collect()
+        let n = self.ablit_loaded().map_or(usize::MAX, |n| n as usize);
+        self.cfg.effective_ablit_aliases().into_iter().take(n).map(|s| format!("{}-{s}", self.cfg.model_name)).collect()
     }
 
     /// The table forgets every session the engine does not hold (`held`: the sessions it said it holds at its connect).
@@ -318,6 +327,21 @@ impl App {
         let gone = self.sessions.lock().unwrap().engine_holds(held);
         if gone > 0 {
             eprintln!("session table: {gone} sessions the engine does not hold forgotten (it holds {})", held.len());
+        }
+        self.engine_variants_check();
+    }
+
+    /// The abliteration variants the engine loaded (its CAPS fingerprint): a conversation made under another set of variant files is
+    /// not continued. Run as every connection is published (however: after HELD, past its wait, or with none) and after a table loads.
+    pub fn engine_variants_check(&self) {
+        if let Some(print) = self.engine.caps().and_then(|c| c.variant_print()) {
+            let mut t = self.sessions.lock().unwrap();
+            let before = t.variant_print();
+            let gone = t.engine_variants(print);
+            if before != Some(print) {
+                eprintln!("session table: the engine's abliteration variants are {print:08x} (the table's: {}): {gone} variant conversations forgotten",
+                          before.map_or("not known".to_string(), |p| format!("{p:08x}")));
+            }
         }
     }
 

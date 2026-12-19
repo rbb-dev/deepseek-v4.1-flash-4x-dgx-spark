@@ -379,6 +379,21 @@ only to requests that ask for it, and both names share steps. [`docs/ablit.md`](
 - Settings: engine `--ablit FILE`; front-end `--no-ablit-alias` serves the plain name only.
 - Measured: the plain name's outputs are unchanged, and the speed is the same.
 
+**Several abliteration variants, built at setup.** Up to four variants are served side by side, each as its own name: `NAME-ablit`
+(mrfakename's edit) and `NAME-derisked` (Blackfrost Research's DERISKED direction bank, applied at run time with its alpha 4.0 on
+layers 14 to 39 and the per-row norm restored). This repository holds no variant file: `deploy/ablit.conf` pins each publisher's
+source by revision and sha256, and setup builds the files and checks their sha256. A name whose variant the engine did not load is
+refused as a model this server does not have (404; 503 only while no engine is connected) and is not listed in /v1/models, and the
+engine refuses a variant it did not load: neither ever runs as the stock model. The four ranks refuse to start when their variant files
+differ. The
+dashboard's SERVED AS tile lists every variant by its slot, `1: ablit  2: derisked`, marking one the engine did not load. The
+multi-variant engine and its file format are by Christopher A. Williamson (GitHub PR #4). [`docs/ablit.md`](docs/ablit.md)
+- Settings: engine `--ablit FILE` once per variant; front-end `--ablit-alias SUFFIX` in the same order.
+- Measured: the stock outputs are bit-equal with one or two variants loaded, beside variant requests in the same steps, and stock
+  decode is within the noise (16 streams 114.2 against 111.5 ms a step, 32 streams 158.1 against 159.2).
+- A changed set of variants (a file replaced, one added or removed, another order) makes the front end forget the variant
+  conversations made under the old set; the stock model's stay ([ablit.md](docs/ablit.md#when-a-variant-changes)).
+
 **Requests that wait say why.** The log and the dashboard name what a request waits for, and for how long. No wait has a time limit.
 
 **The served settings are the defaults.** The engine and the front-end started without settings run the measured configuration.

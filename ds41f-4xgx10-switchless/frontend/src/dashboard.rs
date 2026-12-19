@@ -1074,6 +1074,21 @@ pub fn ledger_json(t: &Telemetry) -> Value {
     json!({"ranks": ranks, "entries": entries})
 }
 
+/// The SERVED AS tile's variants: every configured alias in slot order with its full request name and whether the engine loaded it
+/// (`loaded`: the engine's count; None while no engine is connected, and then each variant's `loaded` is null).
+pub fn variants_json(model: &str, aliases: &[&str], loaded: Option<u32>) -> Value {
+    Value::Array(
+        aliases
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let slot = i as u32 + 1;
+                json!({"slot": slot, "suffix": s, "name": format!("{model}-{s}"), "loaded": loaded.map(|n| slot <= n)})
+            })
+            .collect(),
+    )
+}
+
 pub fn status_json(app: &App) -> Value {
     let t = app.engine.telemetry();
     let info = app.engine.info();
@@ -1101,7 +1116,7 @@ pub fn status_json(app: &App) -> Value {
         _ => Value::Null,
     };
     json!({"at_ms": unix_ms(), "model_name": app.cfg.model_name,
-           "ablit": {"alias": app.ablit_name()},
+           "ablit": {"variants": variants_json(&app.cfg.model_name, &app.cfg.effective_ablit_aliases(), app.ablit_loaded())},
            "engine": {"connected": info.is_some(), "name": info.as_ref().map(|i| i.name.clone()), "uptime_s": t.started.elapsed().as_secs(), "connected_s": t.connected_s(),
                       "max_context": info.as_ref().map(|i| i.max_context)},
            "health": health, "sessions": kv, "node_health": node_health_json(t),
@@ -2022,6 +2037,32 @@ mod tests {
         assert!(page_line(".legend {").contains("flex-wrap: wrap"), "the legend's keys wrap to a second line");
         assert!(page.contains(".plots .phead:has(.legend) { height: auto; min-height: 13px; }"), "a head with a legend grows when its legend wraps");
         assert!(page.contains("@media (max-width: 600px) { .plot .tip { white-space: normal; max-width: calc(100% - 2px); box-sizing: border-box; } }"), "on a phone the box wraps inside its plot");
+    }
+
+    #[test]
+    fn served_as_lists_every_variant_by_slot_and_marks_one_the_engine_did_not_load() {
+        // the SERVED AS tile's variants come from the configured aliases (any number, any suffix, in slot order) and the engine's
+        // loaded count: nothing about them is written in the page
+        let three = variants_json("m", &["ablit", "derisked", "x3"], Some(2));
+        assert_eq!(three, json!([
+            {"slot": 1, "suffix": "ablit", "name": "m-ablit", "loaded": true},
+            {"slot": 2, "suffix": "derisked", "name": "m-derisked", "loaded": true},
+            {"slot": 3, "suffix": "x3", "name": "m-x3", "loaded": false}]));
+        let unknown = variants_json("m", &["ablit"], None);
+        assert_eq!(unknown[0]["loaded"], Value::Null, "no engine connected: whether it loaded the variant is not known");
+        assert_eq!(variants_json("m", &[], Some(4)), json!([]));
+        // the page's line and tooltip from them
+        let src = format!(
+            "{}\nfor (const vs of [{}, {}, []]) {{ const [t, tip] = variantLine(vs); console.log(t + ' | ' + tip); }}",
+            page_function("variantLine"), three, unknown
+        );
+        let Some(out) = node(&src) else { eprintln!("no node here: the tile's line is checked where node runs"); return };
+        assert_eq!(out.lines().collect::<Vec<_>>(), vec![
+            "1: ablit  2: derisked  3: x3 (not loaded) | The model names the API serves. m-ablit runs variant 1; m-derisked runs variant 2; \
+             m-x3 runs variant 3 (not loaded: refused); any other name runs the standard model.",
+            "1: ablit | The model names the API serves. m-ablit runs variant 1; any other name runs the standard model.",
+            "no variants | The model names the API serves: the standard model only.",
+        ]);
     }
 
     #[test]

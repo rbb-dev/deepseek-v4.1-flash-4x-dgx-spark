@@ -48,7 +48,7 @@ async fn rig_full(tag: &str, mock_version: u32, prefix: bool, max_context: u32) 
         max_context,
         version: mock_version,
         seen: Some(seen.clone()),
-        lease_max: crate::mock::MOCK_LEASES,
+        ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES,
     };
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start_with(path.clone(), prefix);
@@ -292,6 +292,36 @@ async fn an_engine_that_sends_no_held_is_served_at_once() {
     assert!(open.elapsed() < Duration::from_millis(150), "the connection was held back {:?} for a HELD that never comes", open.elapsed());
     let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
     assert_eq!(reply_of(&a), format!("Mock reply to: {U1}"));
+}
+
+/// The variants' fingerprint is applied however the connection is published: an engine that sends no HELD (or whose HELD never comes)
+/// is served with the table's variant sessions checked against its CAPS, exactly as after a HELD.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_variant_fingerprint_is_applied_when_no_held_comes() {
+    let r = rig("held-none-print", VERSION_LEASE).await;
+    r.app.sessions.lock().unwrap().set_variant_print(Some(0x0bad_0bad));
+    crate::mock::control(&r.path, crate::mock::MockCtl { no_held: true, ..Default::default() });
+    assert!(crate::mock::restart(&r.path));
+    let open = reconnected(&r).await;
+    while r.app.engine.info().is_none() {
+        assert!(open.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // the CAPS may come after the connection is published (an engine whose first HELLO says the version): wait for it, then for the
+    // check it brings (a moment on the reader), at most 5 s
+    let sent = loop {
+        if let Some(p) = r.app.engine.caps().and_then(|c| c.variant_print()) {
+            break p;
+        }
+        assert!(open.elapsed() < Duration::from_secs(5), "the mock sends its variants' fingerprint in its CAPS");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    assert_ne!(sent, 0x0bad_0bad);
+    while r.app.sessions.lock().unwrap().variant_print() != Some(sent) && open.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(r.app.sessions.lock().unwrap().variant_print(), Some(sent),
+               "served with no HELD: the table must take the engine's fingerprint (forgetting the variant sessions made under another)");
 }
 
 /// A frame type this front-end does not know (an engine newer than it) is skipped by its length: the connection stays and serves.
@@ -615,7 +645,7 @@ async fn a_table_loaded_before_the_engines_hello_keeps_every_session() {
     let said = app.load_sessions(&file, 3600);
     assert!(said.contains("300 sessions"), "{said}");
     assert_eq!(app.sessions.lock().unwrap().len(), 300, "the load trimmed the table before any limit was known");
-    let cfg = MockConfig { socket: path.clone(), tok, delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20, version: VERSION_PREFIX, seen: None, lease_max: crate::mock::MOCK_LEASES };
+    let cfg = MockConfig { socket: path.clone(), tok, delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20, version: VERSION_PREFIX, seen: None, ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
     let mock = tokio::spawn(crate::mock::run(cfg));
     assert!(app.engine.wait_connected(Duration::from_secs(10)).await.is_some());
     tokio::time::sleep(Duration::from_millis(500)).await;

@@ -10,9 +10,10 @@ can change ([below](#the-fans)). The header shows the decode and prefill rates, 
 not recommended: faster with several users, a reply then depends on who shares its steps; it applies after the step that is running, a reply in
 flight going on in the new mode, and "Applying" shows under it until then, [batching.md](batching.md#the-lossy-moe-re-route)), beside it the
 ALLOW 4M CONTEXT switch (its label names the window the engine started with, so it may read ALLOW 2M CONTEXT; `status.engine.max_context`: whether a conversation may
-grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), and the served models. The served names: `{name}`
-runs on the plain weights path and `{name}-ablit` on the abliterated one, by name only
-([protocol.md](protocol.md#the-ablit-flag)).
+grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), and the served models (SERVED AS): `{name}` on its first line, and on its second every abliteration variant by its engine slot and
+suffix, `1: ablit  2: derisked` (from the front end's `--ablit-alias` list, any number, checked against the count the engine loaded: a
+variant it did not load reads `(not loaded)` and its requests are refused). A request names a variant as `{name}-{suffix}`; the line's
+tip names each one in full ([protocol.md](protocol.md#the-ablit-flag)).
 
 **Two looks.** LIGHT (the default) is paper and ink: serif headings and large figures, monospace for the rest, thin rules in place of boxes, and colour
 only where it means something (purple for a prompt being processed, amber and red for warnings and heat, the cache chart's series);
@@ -37,7 +38,7 @@ and polls no sampler.
 
 | route | answer |
 |---|---|
-| `GET status` | `{at_ms, model_name, ablit: {alias}, engine: {connected, connected_s, name, uptime_s}, health, sessions, interleave, node_health, engram, memory, copy, cache}` |
+| `GET status` | `{at_ms, model_name, ablit: {variants: [{slot, suffix, name, loaded}]}, engine: {connected, connected_s, name, uptime_s}, health, sessions, interleave, node_health, engram, memory, copy, cache}` |
 | `GET requests` | `{in_flight: [{id, state, prompt_tokens, generated_tokens, key_label, age_s, kv_tokens, computed, to_compute, cached_tokens, endpoint, priority, ablit}], recent: [{ttft_s, prompt_tokens, cached_tokens, ablit}]}` |
 | `GET series?name=decode_tps\|prefill_tps&seconds=900&step=10` | `{points, peaks, step_s, last_ms}` |
 | `GET series?name=cache&seconds=1800&step=10` | the CACHE chart's buckets: `{points, step_s, last_ms, before}`, a point per bucket holding the prompt tokens that arrived in it split into memory, SSD and computed, the SSD pieces read and the time requests waited, and `before` the buckets ahead of the first point, so the first running rate has its whole window |

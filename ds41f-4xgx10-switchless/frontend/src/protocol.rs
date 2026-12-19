@@ -86,6 +86,11 @@ pub const T_HELD: u16 = 0x8B;
 pub const CAPS_HELD_FOLLOWS: u32 = 1;
 /// CAPS' flag: this engine sends DROPPED frames on this connection.
 pub const CAPS_DROPPED_FOLLOWS: u32 = 2;
+/// CAPS `flags`: the engine sends the number of abliteration variants it loaded (`ablit_slots`).
+pub const CAPS_ABLIT_SLOTS: u32 = 4;
+/// CAPS `flags`: the engine sends the fingerprint of the variants it loaded (`ablit_print`): the session table forgets the variant
+/// conversations made under another.
+pub const CAPS_ABLIT_PRINT: u32 = 8;
 /// HELLO's flag (version 9): this front-end takes DROPPED frames.
 pub const HELLO_DROPPED: u32 = 1;
 /// Rank 0 to the front-end (version 9, on request): sessions it held and no longer holds, sent between runs.
@@ -266,6 +271,18 @@ pub struct Caps {
     pub linger_ms: u32,
     /// Version 9: `CAPS_*` bits (the word after `linger_ms`, reserved before HELD).
     pub flags: u32,
+    /// The abliteration variants the engine loaded (`--ablit`, 0 to 4; 0 from an engine that does not send it): a request for a
+    /// variant above it is refused, never run as the stock model.
+    pub ablit_slots: u32,
+    /// The fingerprint of the variants the engine loaded (0 with none), when `flags` has `CAPS_ABLIT_PRINT`: see `variant_print`.
+    pub ablit_print: u32,
+}
+
+impl Caps {
+    /// The engine's variant fingerprint; None from an engine that does not send it (not known, never read as "no variants").
+    pub fn variant_print(&self) -> Option<u32> {
+        (self.flags & CAPS_ABLIT_PRINT != 0).then_some(self.ablit_print)
+    }
 }
 
 /// A PIXELS frame (its 8-byte header included): image `image` of request `req_id`, its 588 x n_h x n_w bytes as they are. Written once,
@@ -1083,6 +1100,7 @@ impl Frame {
                 w.u32(c.max_images).u32(0).u64(c.max_image_rows);
                 if c.lease_max_bytes > 0 {
                     w.u64(c.lease_max_bytes).u64(c.lease_unit_bytes).u64(c.pull_window_bytes).u64(c.text_frame_max_bytes).u32(c.linger_ms).u32(c.flags);
+                    w.u32(c.ablit_slots).u32(c.ablit_print);
                 }
                 w.finish()
             }
@@ -1322,6 +1340,10 @@ impl Frame {
                     c.text_frame_max_bytes = r.u64()?;
                     c.linger_ms = r.u32()?;
                     c.flags = r.u32()?;
+                    if p.len() - r.i >= 8 {
+                        c.ablit_slots = r.u32()?;
+                        c.ablit_print = r.u32()?;
+                    }
                 }
                 r.i = p.len();
                 Frame::Caps(c)
@@ -1492,11 +1514,42 @@ mod lease_frame_tests {
     }
 
     #[test]
+    fn caps_carries_the_variant_fingerprint_and_an_engine_without_it_reads_as_none() {
+        let c = Caps { max_images: 600, max_image_rows: 614_400, lease_max_bytes: 1 << 31, lease_unit_bytes: 2_916_352, pull_window_bytes: 10_838_016,
+                       text_frame_max_bytes: 33 << 20, linger_ms: 30_000, flags: CAPS_HELD_FOLLOWS | CAPS_ABLIT_SLOTS | CAPS_ABLIT_PRINT,
+                       ablit_slots: 2, ablit_print: 0xdead_beef };
+        let b = Frame::Caps(c.clone()).encode();
+        assert_eq!(b.len(), 8 + 16 + 48, "the fingerprint takes the word that was reserved: CAPS keeps its size");
+        match Frame::decode(T_CAPS, &b[8..], |_| 0).unwrap() {
+            Frame::Caps(x) => {
+                assert_eq!(x, c);
+                assert_eq!(x.variant_print(), Some(0xdead_beef));
+            }
+            f => panic!("{f:?}"),
+        }
+        // an engine of before: the word is 0 and the flag clear, so the fingerprint is not known (never read as "no variants")
+        let mut old = b[8..].to_vec();
+        old[52..56].copy_from_slice(&(CAPS_HELD_FOLLOWS | CAPS_ABLIT_SLOTS).to_le_bytes());
+        old[60..64].copy_from_slice(&0u32.to_le_bytes());
+        match Frame::decode(T_CAPS, &old, |_| 0).unwrap() {
+            Frame::Caps(x) => assert_eq!((x.ablit_print, x.variant_print()), (0, None)),
+            f => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
     fn caps_carries_the_lease_fields_and_an_older_caps_still_reads() {
         let c = Caps { max_images: 600, max_image_rows: 614_400, lease_max_bytes: 1 << 31, lease_unit_bytes: 2_916_352, pull_window_bytes: 10_838_016,
-                       text_frame_max_bytes: 33 << 20, linger_ms: 30_000, flags: CAPS_HELD_FOLLOWS };
+                       text_frame_max_bytes: 33 << 20, linger_ms: 30_000, flags: CAPS_HELD_FOLLOWS | CAPS_ABLIT_SLOTS, ablit_slots: 2, ablit_print: 0 };
         let b = Frame::Caps(c.clone()).encode();
-        assert_eq!(b.len(), 8 + 16 + 40);
+        assert_eq!(b.len(), 8 + 16 + 48);
+        // an engine that sends the 56-byte CAPS of before: no variant count, read as 0 with the flag clear
+        let mut short = b[8..8 + 56].to_vec();
+        short[52..56].copy_from_slice(&CAPS_HELD_FOLLOWS.to_le_bytes());
+        match Frame::decode(T_CAPS, &short, |_| 0).unwrap() {
+            Frame::Caps(x) => assert_eq!((x.ablit_slots, x.flags & CAPS_ABLIT_SLOTS), (0, 0)),
+            f => panic!("{f:?}"),
+        }
         match Frame::decode(T_CAPS, &b[8..], |_| 0).unwrap() {
             Frame::Caps(x) => assert_eq!(x, c),
             f => panic!("{f:?}"),

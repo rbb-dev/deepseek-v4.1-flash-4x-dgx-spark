@@ -27,7 +27,7 @@ int main() {
   check(frames::has_lease(fe::kVersionLease) && !frames::has_lease(fe::kVersionPull), "version 9 leases; version 8 does not");
   frames::LeaseCaps lc;
   lc.lease_max_bytes = 1434 * MiB, lc.lease_unit_bytes = 2916352, lc.pull_window_bytes = 2 * 9216 * 588, lc.text_frame_max_bytes = 33554432,
-  lc.linger_ms = 30000;
+  lc.linger_ms = 30000, lc.ablit_slots = 2, lc.ablit_print = 0xdeadbeefu;
   {
     const std::vector<char> c8 = frames::caps_frame(fe::kVersionPull, 1234, lc), c9 = frames::caps_frame(fe::kVersionLease, 1234, lc);
     fe::FrameHeader h8{}, h9{};
@@ -36,9 +36,10 @@ int main() {
     if (c9.size() >= sizeof h9) std::memcpy(&h9, c9.data(), sizeof h9);
     if (c9.size() == 8 + sizeof cp) std::memcpy(&cp, c9.data() + 8, sizeof cp);
     check(c8.size() == 8 + 16 && h8.size == 16, "Caps to version 8: its 16 bytes, unchanged");
-    check(c9.size() == 8 + 56 && h9.size == 56 && cp.max_image_rows == 1234 && cp.lease_max_bytes == 1434 * MiB && cp.lease_unit_bytes == 2916352 &&
-              cp.pull_window_bytes == 2 * 9216 * 588 && cp.text_frame_max_bytes == 33554432 && cp.linger_ms == 30000 && cp.flags == fe::kCapsHeldFollows,
-          "Caps to version 9: 56 bytes, the lease fields at the end, HELD follows");
+    check(c9.size() == 8 + 64 && h9.size == 64 && cp.max_image_rows == 1234 && cp.lease_max_bytes == 1434 * MiB && cp.lease_unit_bytes == 2916352 &&
+              cp.pull_window_bytes == 2 * 9216 * 588 && cp.text_frame_max_bytes == 33554432 && cp.linger_ms == 30000 &&
+              cp.flags == (fe::kCapsHeldFollows | fe::kCapsAblitSlots | fe::kCapsAblitPrint) && cp.ablit_slots == 2 && cp.ablit_print == 0xdeadbeefu,
+          "Caps to version 9: 64 bytes, the lease fields, HELD follows, the abliteration variants loaded and their fingerprint");
   }
   {
     const fe::Staged st{77, 1 * MiB, 2 * MiB, 3 * MiB, fe::kStagedReadEnded, fe::kMayReadAgain};

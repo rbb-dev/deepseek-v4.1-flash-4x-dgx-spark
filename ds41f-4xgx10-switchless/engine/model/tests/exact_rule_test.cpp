@@ -232,6 +232,15 @@ int main() {
     check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_CF_MLP") && std::strstr(msg, "rank 2") &&
               std::strstr(msg, "a different or damaged file") && std::strstr(msg, "hash"),
           "H9 env red: a rank whose confidence network file differs is named");
+    // the abliteration variants: every rank applies its own file's edit to its slice of wo_b, so a rank whose file differs (replaced
+    // by hand, a different revision) would mix two edits into one reply; the set's fingerprint must be the same on all four
+    a[2].cf_file = a[0].cf_file;
+    for (int r = 0; r < 4; ++r) a[r].ablit_print = 0x5eed0002u;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 0, "H9 ablit the same variant files on all four agree");
+    a[1].ablit_print = 0x5eed0003u;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "abliteration") && std::strstr(msg, "rank 1"),
+          "H9 ablit red: a rank whose variant files differ is named");
+    a[1].ablit_print = a[0].ablit_print;
     check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
     static_assert(kAgreeEnvN == 18, "the agreement's names: each one needs its case below");
     for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN"}) {  // each one is compared

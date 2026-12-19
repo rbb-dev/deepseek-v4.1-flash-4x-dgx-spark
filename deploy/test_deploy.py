@@ -44,7 +44,9 @@ exec cp "${args[@]}" "$t"
     "systemctl": "#!/bin/bash\necho \"$HOME $*\" >> \"$FAKE_ROOT/systemctl.log\"\n"
                  "if [[ \" $* \" == *\" is-active \"* ]]; then for u in \"$@\"; do grep -qxF -e \"$u\" \"$FAKE_ROOT/active\" < /dev/null 2>/dev/null && exit 0; done; exit 3; fi\n",
     # curl: /health answers at once (the first-answer checks after it then fail: no engine here)
-    "curl": "#!/bin/bash\nexit 0\n",
+    # a download (-o FILE URL) is a copy from $FAKE_ROOT/hub/REPO/REV/FILE
+    "curl": "#!/bin/bash\nout=; url=; while (($#)); do case $1 in -o) out=$2; shift 2;; -*) shift;; *) url=$1; shift;; esac; done\n"
+            "[[ -z $out ]] || { p=${url#*://*/}; cp \"$FAKE_ROOT/hub/${p/\\/resolve\\//\\/}\" \"$out\" || exit 22; }\nexit 0\n",
     # the build's tools: their arguments logged, nothing built
     "cmake": "#!/bin/bash\necho \"cmake $*\" >> \"$FAKE_ROOT/build.log\"\n",
     "cargo": "#!/bin/bash\necho \"cargo $*\" >> \"$FAKE_ROOT/build.log\"\n",
@@ -55,6 +57,23 @@ exec cp "${args[@]}" "$t"
     # sudo -n CMD...: the command itself (a stand-in Spark's own files, under its home)
     "sudo": "#!/bin/bash\n[[ $1 == -n ]] && shift\nexec \"$@\"\n",
 }
+
+
+STAND_IN_MAKE_ABLIT = """import sys
+a = sys.argv[1:]
+out = a[a.index("--out") + 1]
+open(out, "wb").write(" ".join([a[0]] + a[2:a.index("--ckpt")]).encode() + b"\\n" + open(a[1], "rb").read())
+"""
+STAND_IN_VARIANTS = [
+    ("ablit", "pub/edits", "a" * 40, "abliteration-edit.npz", b"the edit", "edit", "-"),
+    ("derisked", "pub/banks", "b" * 40, "dir/bank.npz", b"the bank", "bank", "alpha=4.0,layers=14-39,norm-restore=row"),
+]
+
+
+def stand_in_built(kind, params, source):
+    """What the stand-in make_ablit.py writes for a variant: its arguments (without paths), a newline, the source file."""
+    head = "--bank " + " ".join("--%s %s" % tuple(kv.split("=")) for kv in params.split(",")) if kind == "bank" else "--edit"
+    return head.encode() + b"\n" + source
 
 
 class SetupTests(unittest.TestCase):
@@ -70,7 +89,8 @@ class SetupTests(unittest.TestCase):
             f.write("#!/bin/bash\nexit 0\n")  # rank 0's own install is InstallTests'
         ablit = os.path.join(repo, "ds41f-4xgx10-switchless", "tools", "ablit")
         os.makedirs(ablit)
-        shutil.copy(os.path.join(REPO, "ds41f-4xgx10-switchless", "tools", "ablit", "ablit.bin"), ablit)
+        with open(os.path.join(ablit, "make_ablit.py"), "w") as f:  # a stand-in that writes what it was asked for, then its source file
+            f.write(STAND_IN_MAKE_ABLIT)
         vision = os.path.join(repo, "ds41f-4xgx10-switchless", "tools", "vision")
         os.makedirs(vision)
         for name in ("Dockerfile.media-worker", "media_worker.py", "video_frames.py"):  # the worker image's files, as the repository has them
@@ -94,6 +114,25 @@ class SetupTests(unittest.TestCase):
             os.makedirs(os.path.join(h, "dsgb10", "bin"))
         self.env = dict(os.environ, HOME=self.home[0], USER="tester", FAKE_ROOT=self.root, PATH=fake + ":" + os.environ["PATH"])
         self.setup_sh = os.path.join(repo, "deploy", "setup.sh")
+        self.stand_in_checkpoint()
+        self.write_ablit_conf(STAND_IN_VARIANTS)
+
+    def write_ablit_conf(self, variants, built=None):
+        """A stand-in hub holding each variant's source file, and a deploy/ablit.conf naming them (built: the expected sha256s)."""
+        lines = ["# stand-in list"]
+        for i, (suffix, repo, rev, file, source, kind, params) in enumerate(variants):
+            path = os.path.join(self.root, "hub", repo, rev, file)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(source)
+            want = (built or {}).get(suffix) or hashlib.sha256(stand_in_built(kind, params, source)).hexdigest()
+            lines.append("%s %s %s %s %s %s %s %s" % (suffix, repo, rev, file, hashlib.sha256(source).hexdigest(), kind, params, want))
+        self.conf = os.path.join(self.root, "ablit.conf")
+        with open(self.conf, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        self.env["SETUP_ABLIT_CONF"] = self.conf
+        self.env["SETUP_HUB"] = "https://hub.invalid"
+        self.env["SETUP_ABLIT_PYTHON"] = "python3"  # the stand-in builder needs no numpy: nothing is installed
 
     def run_steps(self, *steps):
         p = subprocess.run(["bash", self.setup_sh, *steps], env=self.env, capture_output=True, text=True, timeout=120)
@@ -216,6 +255,71 @@ class SetupTests(unittest.TestCase):
     def test_a_switch_keeps_the_served_direct_mode(self):
         self.run_steps("settings")
         self.assertNotIn("DSGB10_RING_DIRECT", self.env_file(0, "pico.env")["ENGINE_ARGS"])
+
+    def test_every_variant_is_built_from_its_pinned_source_and_named_in_pico_env_in_order(self):
+        self.run_steps("settings")
+        for suffix, _, _, _, source, kind, params in STAND_IN_VARIANTS:
+            with open(os.path.join(self.home[0], "dsgb10", "ablit", suffix + ".bin"), "rb") as f:
+                self.assertEqual(f.read(), stand_in_built(kind, params, source), suffix)
+        env = self.env_file(0, "pico.env")
+        d = os.path.join(self.home[0], "dsgb10", "ablit")
+        self.assertTrue(env["ENGINE_ARGS"].startswith("--ablit %s/ablit.bin --ablit %s/derisked.bin --vision-weights" % (d, d)), env["ENGINE_ARGS"])
+        self.assertTrue(env["FRONT_ARGS"].startswith("--ablit-alias ablit --ablit-alias derisked --tokenizer"), env["FRONT_ARGS"])
+        self.assertNotIn("<", env["ENGINE_ARGS"] + env["FRONT_ARGS"])
+        # each variant named once in the whole file: a comment that named the placeholders would be filled in too, and the
+        # first-answer check (step start) would then ask every variant twice
+        with open(os.path.join(self.home[0], "dsgb10", "pico.env")) as f:
+            raw = f.read()
+        for suffix in ("ablit", "derisked"):
+            self.assertEqual(raw.count("--ablit-alias %s " % suffix) + raw.count("--ablit-alias %s\n" % suffix), 1, suffix)
+            self.assertEqual(raw.count("%s/%s.bin" % (d, suffix)), 1, suffix)
+
+    def test_built_and_downloaded_files_are_kept_and_nothing_is_downloaded_again(self):
+        self.run_steps("settings")
+        shutil.rmtree(os.path.join(self.root, "hub"))  # a run that downloaded anything would fail now
+        self.run_steps("settings")
+        built = {s: os.path.join(self.home[0], "dsgb10", "ablit", s + ".bin") for s in ("ablit", "derisked")}
+        os.remove(built["derisked"])
+        self.run_steps("settings")  # rebuilt from the source file kept in ~/dsgb10/ablit/source
+        self.assertTrue(os.path.exists(built["derisked"]))
+        shutil.rmtree(os.path.join(self.home[0], "dsgb10", "ablit", "source"))
+        os.remove(built["derisked"])
+        p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0, "no source on disk and none on the hub")
+        self.assertIn("downloading", p.stdout + p.stderr)
+
+    def test_a_source_that_is_not_the_pinned_one_stops_the_setup(self):
+        self.run_steps("settings")
+        shutil.rmtree(os.path.join(self.home[0], "dsgb10", "ablit"))
+        path = os.path.join(self.root, "hub", "pub", "edits", "a" * 40, "abliteration-edit.npz")
+        open(path, "wb").write(b"another file")
+        p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("is not the pinned one", p.stdout + p.stderr)
+
+    def test_a_built_file_that_is_not_the_expected_one_is_removed_and_stops_the_setup(self):
+        self.write_ablit_conf(STAND_IN_VARIANTS, built={"derisked": "0" * 64})
+        p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("the file built for derisked is not the expected one", p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home[0], "dsgb10", "ablit", "derisked.bin")))
+
+    def test_a_bad_variant_list_stops_before_anything_is_built(self):
+        five = [(n, "pub/edits", "a" * 40, "f%s.npz" % n, b"x" + n.encode(), "edit", "-") for n in ("one", "two", "three", "four", "five")]
+        for variants, want in ((five, "more than 4 variants"), (STAND_IN_VARIANTS + STAND_IN_VARIANTS[:1], "used once"),
+                               ([("a", "p/e", "a" * 40, "f.npz", b"x", "pickle", "-")], "not edit or bank"),
+                               ([("Bad-Name", "p/e", "a" * 40, "f.npz", b"x", "edit", "-")], "lower-case suffix")):
+            self.write_ablit_conf(variants)
+            p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(p.returncode, 0, want)
+            self.assertIn(want, p.stdout + p.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.home[0], "dsgb10", "ablit")), "something was built before the list was refused: " + want)
+
+    def test_the_variants_are_built_from_the_checkpoint_this_release_serves_only(self):
+        del self.env["SETUP_INDEX_SHA256"]
+        p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("is not the one this release serves", p.stdout + p.stderr)
 
     def test_a_ring_refuses_rail_addresses_and_an_unknown_cabling_stops(self):
         conf = os.path.join(os.path.dirname(self.setup_sh), "setup.conf")
@@ -559,13 +663,26 @@ class AgreeTests(unittest.TestCase):
         for doc in ("README.md", "docs/vision.md", "docs/media.md", "docs/operations.md", "docs/store.md"):
             self.assertFalse("--front-image-mib" in read(doc), "%s names --front-image-mib" % doc)
 
-    def test_the_pinned_edit_is_the_file_in_the_repository_and_the_docs_name_it(self):
-        pin = re.search(r"(?m)^ABLIT_SHA256=([0-9a-f]{64})$", read("deploy/setup.sh")).group(1)
-        with open(os.path.join(REPO, "ds41f-4xgx10-switchless", "tools", "ablit", "ablit.bin"), "rb") as f:
-            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), pin)
-        self.assertEqual(pin, "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
+    def test_the_variant_list_pins_each_source_and_each_built_file_and_the_docs_name_them(self):
+        self.assertFalse(os.path.exists(os.path.join(REPO, "ds41f-4xgx10-switchless", "tools", "ablit", "ablit.bin")),
+                         "built files are made at setup, not kept in the repository")
+        rows = [l.split() for l in read("deploy/ablit.conf").splitlines() if l.strip() and not l.startswith("#")]
+        self.assertEqual([r[0] for r in rows], ["ablit", "derisked"], "the slot order")
+        for r in rows:
+            self.assertEqual(len(r), 8, r)
+            self.assertRegex(r[2], r"^[0-9a-f]{40}$")
+            self.assertRegex(r[4], r"^[0-9a-f]{64}$")
+            self.assertRegex(r[7], r"^[0-9a-f]{64}$")
+        by = {r[0]: r for r in rows}
+        self.assertEqual(by["ablit"][2:6], ["3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7", "abliteration-edit.npz",
+                                             "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4", "edit"])
+        self.assertEqual(by["ablit"][7], "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
+        self.assertEqual(by["derisked"][2], "aa4197369d1c97db667bf5ae2f0cdd40b8489311")
+        self.assertEqual(by["derisked"][4], "c10b578ca02590ba08a7296769053cc9663fb04a863c39eb863b2f2cab5168fd")
+        self.assertEqual((by["derisked"][5], by["derisked"][6]), ("bank", "alpha=4.0,layers=14-39,norm-restore=row"))
         for doc in ("docs/setup.md", "docs/ablit.md"):
-            self.assertIn(pin, read(doc), "%s does not give the file's sha256" % doc)
+            for r in rows:
+                self.assertIn(r[7], read(doc), "%s does not give the sha256 of %s's built file" % (doc, r[0]))
 
     def test_the_example_and_the_pages_name_the_checkpoint_this_release_serves(self):
         rev = "1589ebaad349c28fa53ee02584ff0b48c1728522"

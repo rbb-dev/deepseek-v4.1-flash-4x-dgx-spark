@@ -187,7 +187,7 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
 --max-ctx 4194304 --slots 32 --big-slots 0 --pool-free-gib 6.3 \
   --engram-vram on --engram-cache-mib 2032 --disk-gib 512 --front-mib 840 --pscan all --kv-split tiered \
   --prefill-rows-max 16384 --leases --memlimit-socket ~/dsgb10/run/pico-memlimit.sock \
-  --draft-head4 --draft-markov8 --ablit /home/<user>/dsgb10/ablit.bin --vision-weights /home/<user>/dsgb10/vision/vision.rank{rank}.dsw \
+  --draft-head4 --draft-markov8 --ablit /home/<user>/dsgb10/ablit/ablit.bin --ablit /home/<user>/dsgb10/ablit/derisked.bin --vision-weights /home/<user>/dsgb10/vision/vision.rank{rank}.dsw \
   --weights ~/dsgb10/weights/rank{rank}.dsw \
   --setenv DSGB10_COPY=1 --setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=4 \
   --setenv DSGB10_WIDE=128 --setenv DSGB10_WIDE_S=3 --setenv DSGB10_WIDE_COST=15.5,3.33,57,1.1 --setenv DSGB10_HEAD4_C1=1 \
@@ -300,7 +300,7 @@ reuse, stop strings, the loop guard and images are shared, so a conversation cos
 order written, on every route. A request that turns this off (`parallel_tool_calls: false` on OpenAI's APIs,
 `tool_choice.disable_parallel_tool_use: true` on Anthropic's) gets the first call only.
 
-**Model names.** `deepseek-v4.1-flash-1214-ablit`, the served name with `-ablit` added, runs the abliterated variant; any other `model`
+**Model names.** `deepseek-v4.1-flash-1214-ablit` and `deepseek-v4.1-flash-1214-derisked`, the served name with `-ablit` or `-derisked` added, run those variants (`deploy/ablit.conf` lists them); any other `model`
 value runs the served model. The names of the checkpoint served before, `deepseek-v4.1-flash-1017` and its `-ablit`, still answer the same way.
 
 **Sampling.** A request that names no value gets the front-end's defaults. DeepSeek's rules for this model apply on all three
@@ -740,7 +740,7 @@ reference kernel. Each change, its measurements and the commands to reproduce th
 ### Runtime abliteration
 
 A published abliteration edits two weights of each layer, `attn.wo_b` and `ffn.shared_experts.w2`, as `W' = W - s Q Q^T W`. The
-engine loads the edit (`--ablit FILE`; in this repository as `tools/ablit/ablit.bin`, made by `tools/ablit/make_ablit.py`) and
+engine loads the edit (`--ablit FILE`, up to four; built at setup by `tools/ablit/make_ablit.py` from each publisher's pinned file, listed in `deploy/ablit.conf`) and
 applies the same edit to those weights' outputs, `y' = y - s Q (Q^T y)`, only for requests to the `-ablit` name. The weights stay
 the checkpoint's; a request for the plain name gets exactly the checkpoint's output, and both run in the same batch. The speeds in
 [Measured results](#measured-results) were measured with the edit loaded and the plain model requested. Reference:
@@ -801,7 +801,9 @@ are in `tools/vision/`. `engine/server/tests/bit_probe.py` compares two builds o
 - **[deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) by DeepSeek** (MIT): the request conversion, prompt rendering
   and reply events of all three APIs; vendored with its encoding crate in `frontend/vendor/`.
 - **[DeepSeek-V4.1-Flash-1214-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated)** by mrfakename
-  (MIT): the published abliteration edit (`abliteration-edit.npz`) that `tools/ablit/make_ablit.py` turns into `tools/ablit/ablit.bin`.
+  (MIT): the published abliteration edit (`abliteration-edit.npz`) that `tools/ablit/make_ablit.py` turns into `~/dsgb10/ablit/ablit.bin` at setup.
+- **[DeepSeek-V4.1-Flash-1214-DERISKED-FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8)** by Blackfrost Research
+  (MIT): the direction bank and the projection method (`DWM_RECIPE`) behind the `-derisked` name, which `tools/ablit/make_ablit.py` turns into `~/dsgb10/ablit/derisked.bin` at setup.
 - **[dgx-spark-fan-control](https://github.com/christopherowen/dgx-spark-fan-control)** by christopherowen: the fan driver and
   daemon that apply the dashboard's fan profiles on each Spark (outside this repository); `dgx-fan-fleet` is from
   [rbb-dev/dgx-spark-fan-control](https://github.com/rbb-dev/dgx-spark-fan-control), built on it.

@@ -11,6 +11,10 @@ add_executable(coll_tests tests/coll_tests.cu)
 target_include_directories(coll_tests PRIVATE ${CMAKE_SOURCE_DIR}/attn/tests)
 target_link_libraries(coll_tests dsmodel)
 
+# the abliteration variants' fingerprint sent in CAPS (model/ablit_print.h); host only, no GPU
+add_executable(ablit_print_test tests/ablit_print_test.cpp)
+target_include_directories(ablit_print_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # the runtime abliteration's kernels against a host reference (one GB10, no ring, no weights)
 add_executable(ablit_test tests/ablit_test.cu)
 target_link_libraries(ablit_test dsmodel)

@@ -159,6 +159,8 @@ inline bool has_lease(uint32_t v) { return v == fe::kVersionLease || v == fe::kV
 struct LeaseCaps {
   uint64_t lease_max_bytes = 0, lease_unit_bytes = 0, pull_window_bytes = 0, text_frame_max_bytes = 0;
   uint32_t linger_ms = 0;
+  uint32_t ablit_slots = 0;  // Caps::ablit_slots
+  uint32_t ablit_print = 0;  // Caps::ablit_print
 };
 // The kCaps frame for a connection of version `ver` with the lease fields: the v8 head alone on a kVersionPull connection, the whole Caps on
 // a kVersionLease one, empty on an older one
@@ -168,8 +170,8 @@ inline std::vector<char> caps_frame(uint32_t ver, uint64_t max_image_rows, const
   fe::Caps x{};
   x.max_images = fe::kMaxImages, x.max_image_rows = max_image_rows;
   x.lease_max_bytes = lc.lease_max_bytes, x.lease_unit_bytes = lc.lease_unit_bytes, x.pull_window_bytes = lc.pull_window_bytes;
-  x.text_frame_max_bytes = lc.text_frame_max_bytes, x.linger_ms = lc.linger_ms;
-  x.flags = fe::kCapsHeldFollows;  // every protocol-9 connect gets kHeld after this CAPS (or, on a stop during the start, a close)
+  x.text_frame_max_bytes = lc.text_frame_max_bytes, x.linger_ms = lc.linger_ms, x.ablit_slots = lc.ablit_slots, x.ablit_print = lc.ablit_print;
+  x.flags = fe::kCapsHeldFollows | fe::kCapsAblitSlots | fe::kCapsAblitPrint;  // every protocol-9 connect gets kHeld after this CAPS (or, on a stop during the start, a close)
   if (dropped) x.flags |= fe::kCapsDroppedFollows;
   std::vector<char> b(sizeof(fe::FrameHeader) + sizeof x);
   const fe::FrameHeader fh{(uint32_t)sizeof x, fe::kCaps, 0};

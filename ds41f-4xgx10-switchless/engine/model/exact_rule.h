@@ -165,6 +165,7 @@ struct WideAgree {
   float tc[2] = {0.f, 0.f};
   uint32_t env[kAgreeEnvN] = {};  // env_text_hash of each kAgreeEnv name
   uint32_t cf_file = 0;           // DSGB10_CF_MLP's file by content (0: none)
+  uint32_t ablit_print = 0;       // the --ablit files' set by content (ablit_print.h; 0: none loaded)
 };
 // The first difference between rank 0 and another of the n ranks, in words, into msg; 0 when all agree. Built with -DPICO_OLD_RULES
 // (the test's RED: no comparison) it says 0 always.
@@ -204,6 +205,11 @@ inline int wide_disagree(const WideAgree* all, int n, char* msg, size_t len) {
       return std::snprintf(msg, len, "DSGB10_CF_MLP's file is not the same on rank 0 and rank %d (%s; content hash %08x on rank 0, %08x on "
                            "rank %d): a different or damaged file; copy the same file to every Spark", r,
                            all[0].cf_file && all[r].cf_file ? "other contents" : "set on one only", all[0].cf_file, all[r].cf_file, r), 1;
+    // every rank applies its own --ablit files' edit to its slice: a rank whose files differ would mix two edits into one reply
+    if (all[r].ablit_print != all[0].ablit_print)
+      return std::snprintf(msg, len, "the abliteration variants' files are not the same on rank 0 and rank %d (fingerprint %08x on rank 0, "
+                           "%08x on rank %d): copy the same files, in the same order, to every Spark", r, all[0].ablit_print,
+                           all[r].ablit_print, r), 1;
 #endif
   }
 #else

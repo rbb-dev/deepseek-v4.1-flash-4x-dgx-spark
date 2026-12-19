@@ -6,6 +6,17 @@
 
 File, little-endian: 64-byte header (magic DSGB10AB, u32 version 1, layers 40, dim 5120, inter 2304, k, 0, the edit's sha256),
 Q f32 [dim][k], scales f32 [layers][2], G f32 [layers][inter][k] with G = W2^T Q from the FP8 W2 and its scales.
+
+A direction bank (one unit direction per layer) makes a version 2 file instead:
+
+  make_ablit.py --bank bank.npz --alpha 4.0 --layers 14-39 --norm-restore row --hf REPO@REV --out derisked.bin
+
+Header: version 2, k 1, flags 3 (per-layer Q and per-row scale R), the bank's sha256. Q f32 [layers][dim][1] (the normalised
+direction of each edited layer, zero elsewhere), scales f32 [layers][2] (alpha, 0 on the edited layers, zero elsewhere),
+G f32 [layers][inter][1] (all zero: no shared-expert edit), R f32 [layers][dim]. For each edited layer L, with W the
+dequantised FP8 `attn.wo_b` [dim][8192] and d the direction, the published method edits W to W - alpha d (d^T W) and restores
+every row's norm; the engine applies y' = R * (y - alpha d (d^T y)) to wo_b's output, which is the same map, with
+R[i] = ||W[i]|| / ||W_edited[i]||.
 """
 import argparse
 import hashlib
@@ -68,8 +79,14 @@ class Hub(Local):
 
     def get(self, name, rng=None):
         req = urllib.request.Request(self.base + name, headers={"Range": "bytes=%d-%d" % rng} if rng else {})
-        with urllib.request.urlopen(req, timeout=300) as r:
-            return r.read()
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    return r.read()
+            except OSError as e:  # a dropped connection or a 5xx: read the same range again
+                if attempt == 3:
+                    raise
+                print(f"read of {name} failed ({e}); trying again", file=sys.stderr, flush=True)
 
     def header(self, shard):
         if shard not in self.heads:
@@ -100,14 +117,147 @@ def w2_dequant(src, L):
     return W * S
 
 
+WO_B_COLS = 8192
+BANK_KEY = "direction__boundary__ffn_input"
+
+
+def wo_b_dequant(src, L):
+    """attn.wo_b of layer L as float32 [DIM][8192]: FP8 E4M3 values times their UE8M0 block scales."""
+    w, ws, wd = tensor(src, f"layers.{L}.attn.wo_b.weight")
+    s, ss, sd = tensor(src, f"layers.{L}.attn.wo_b.scale")
+    if wd != "F8_E4M3" or sd != "F8_E8M0" or ws != [DIM, WO_B_COLS] or len(ss) != 2 or DIM % ss[0] or WO_B_COLS % ss[1]:
+        sys.exit(f"layer {L}: unexpected wo_b {wd} {ws} / scale {sd} {ss}")
+    br, bc = DIM // ss[0], WO_B_COLS // ss[1]
+    W = E4M3[w].astype(np.float32).reshape(DIM, WO_B_COLS)
+    S = np.repeat(np.repeat(E8M0[s].astype(np.float32).reshape(ss), br, axis=0), bc, axis=1)
+    return W * S
+
+
+def column_sums(d, W, chunk=256):
+    """d^T W in float64 with a fixed order of additions (rows in order, a chunk at a time), not a BLAS call whose order
+    follows the machine: the file's sha256 is pinned, so it must not depend on the CPU or the number of threads."""
+    out = np.zeros(W.shape[1], dtype=np.float64)
+    for i in range(0, W.shape[0], chunk):
+        out += (d[i:i + chunk, None].astype(np.float64) * W[i:i + chunk].astype(np.float64)).sum(axis=0)
+    return out
+
+
+def project_row_scale(W, d, alpha):
+    """The published projection on W [dim][n] (float32) and the per-row norm restore, as the row factors R [dim] (float32).
+
+    The factors are the ratio of the rows' norms before and after W - alpha d (d^T W), norms in float64.
+    """
+    edited = W - np.float32(alpha) * d[:, None] * column_sums(d, W).astype(np.float32)[None, :]
+    before = np.sqrt(np.sum(W.astype(np.float64) ** 2, axis=1))
+    after = np.sqrt(np.sum(edited.astype(np.float64) ** 2, axis=1))
+    if np.any(after == 0.0):
+        sys.exit("norm restore: an edited row is all zero")
+    return (before / after).astype(np.float32)
+
+
+def unit_direction(v):
+    v = np.asarray(v, dtype=np.float32)
+    norm = float(np.sqrt(np.sum(v.astype(np.float64) ** 2))) if v.ndim == 1 else 0.0
+    if v.ndim != 1 or not np.isfinite(v).all() or norm <= 1e-8:
+        sys.exit("bank: a direction is not one finite non-zero vector")
+    return v / np.float32(norm)
+
+
+SAFETENSORS_DTYPES = {"F32": np.float32, "F16": np.float16}
+
+
+def load_arrays(path):
+    """The arrays of a .npz (never unpickled) or .safetensors file; any other format is refused."""
+    if path.endswith(".npz"):
+        z = np.load(path, allow_pickle=False)
+        return {k: z[k] for k in z.files}
+    if path.endswith(".safetensors"):
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            head = json.loads(f.read(n))
+            out = {}
+            for name, meta in head.items():
+                if name == "__metadata__":
+                    continue
+                if meta["dtype"] not in SAFETENSORS_DTYPES:
+                    sys.exit(f"{path}: tensor {name} has dtype {meta['dtype']}; only F32 and F16 are read")
+                a, b = meta["data_offsets"]
+                f.seek(8 + n + a)
+                out[name] = np.frombuffer(f.read(b - a), dtype=SAFETENSORS_DTYPES[meta["dtype"]]).reshape(meta["shape"])
+        return out
+    sys.exit(f"{path}: only .npz and .safetensors files are read")
+
+
+def parse_layers(spec):
+    lo, _, hi = spec.partition("-")
+    try:
+        lo, hi = int(lo), int(hi or lo)
+    except ValueError:
+        sys.exit(f"--layers {spec}: expected LO-HI inside 0-{LAYERS - 1}")
+    if not 0 <= lo <= hi < LAYERS:
+        sys.exit(f"--layers {spec}: expected LO-HI inside 0-{LAYERS - 1}")
+    return list(range(lo, hi + 1))
+
+
+def write_v2(path, head, parts):
+    assert len(head) == 64
+    with open(path + ".tmp", "wb") as f:
+        f.write(head)
+        for part in parts:
+            f.write(part)
+    os.replace(path + ".tmp", path)
+    print(f"wrote {path}: {os.path.getsize(path)} bytes, sha256 {hashlib.sha256(open(path, 'rb').read()).hexdigest()}")
+
+
+def main_bank(a, src):
+    arrays = load_arrays(a.bank)
+    if a.norm_restore != "row":
+        sys.exit("--norm-restore: only 'row' is supported")
+    if a.bank_key not in arrays:
+        sys.exit(f"bank: no array {a.bank_key}; it has {sorted(arrays)}")
+    bank = arrays[a.bank_key]
+    if bank.shape != (LAYERS, DIM):
+        sys.exit(f"bank: {a.bank_key} has shape {bank.shape}, expected {(LAYERS, DIM)}")
+    layers = parse_layers(a.layers)
+    mask = arrays.get(a.bank_key.replace("direction__", "valid_mask__", 1))
+    if mask is not None and not all(bool(mask[L]) for L in layers):
+        sys.exit("bank: its valid_mask marks a requested layer as not valid")
+    Q = np.zeros((LAYERS, DIM, 1), dtype=np.float32)
+    scales = np.zeros((LAYERS, 2), dtype=np.float32)
+    R = np.zeros((LAYERS, DIM), dtype=np.float32)
+    for L in layers:
+        d = unit_direction(bank[L])
+        R[L] = project_row_scale(wo_b_dequant(src, L), d, a.alpha)
+        Q[L, :, 0] = d
+        scales[L, 0] = a.alpha
+        print(f"layer {L:2d}: alpha {a.alpha:g}  R min {R[L].min():.4f} max {R[L].max():.4f}", flush=True)
+    head = MAGIC + struct.pack("<6I", 2, LAYERS, DIM, INTER, 1, 3) + hashlib.sha256(open(a.bank, "rb").read()).digest()
+    write_v2(a.out, head, [Q.tobytes(), scales.tobytes(), np.zeros((LAYERS, INTER, 1), dtype=np.float32).tobytes(), R.tobytes()])
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--edit", required=True)
+    m = ap.add_mutually_exclusive_group(required=True)
+    m.add_argument("--edit")
+    m.add_argument("--bank")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--ckpt")
     g.add_argument("--hf")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--alpha", type=float)
+    ap.add_argument("--layers")
+    ap.add_argument("--norm-restore")
+    ap.add_argument("--bank-key", default=BANK_KEY)
     a = ap.parse_args()
+
+    if a.bank:
+        if a.alpha is None or not a.layers or not a.norm_restore:
+            sys.exit("--bank needs --alpha, --layers and --norm-restore")
+        return main_bank(a, Local(a.ckpt) if a.ckpt else Hub(a.hf))
+    if a.alpha is not None or a.layers or a.norm_restore:
+        sys.exit("--alpha, --layers and --norm-restore belong to --bank")
+    if not a.edit.endswith(".npz"):
+        sys.exit(f"{a.edit}: only .npz files are read")
 
     raw = open(a.edit, "rb").read()
     z = np.load(a.edit, allow_pickle=False)

@@ -69,7 +69,7 @@ What an upgrade changes for stored data:
 - **Rank files have a version.** An engine refuses a file of another version; cut the files again with `dsw_convert` ([setup.md, 5.1](setup.md#5-the-files-each-spark-needs)),
   and the vision files with `dsw_convert --vision`. Engram shards and the hash map change only when the checkpoint does.
 - **A changed media worker** needs another image tag in `MEDIA_IMAGE` and `systemctl --user restart pico-media`.
-- **An added or changed engine argument or `DSGB10_*` setting** goes in `pico.env`; change the Spark-wide files (`copy-T.txt`, `ablit.bin`) on every Spark
+- **An added or changed engine argument or `DSGB10_*` setting** goes in `pico.env`; change the Spark-wide files (`copy-T.txt`, the files of `ablit/`) on every Spark
   at the same path before the restart.
 
 ## Rollback

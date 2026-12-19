@@ -1,0 +1,25 @@
+Vendored for the tests: dwm.py is copied unchanged from DWM_RECIPE/scripts/blackfrost_engine/dwm.py of the Hub repository
+Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 at revision aa4197369d1c97db667bf5ae2f0cdd40b8489311 (MIT). Its notice follows.
+
+DeepSeek-V4.1-Flash-1214-DERISKED-FP8 — Attribution & License Notice
+=====================================================================
+
+1. Upstream Base Model:
+   deepseek-ai/DeepSeek-V4.1-Flash-1214
+   Revision: 8108c1f477ea07125394e8be834696f6f9b13cfe
+   Copyright (c) DeepSeek-AI
+   Licensed under the MIT License (see repository root LICENSE).
+
+2. Domain Weight Modification, Direction Bank, Overlay Codec, Benchmarks,
+   Duplication Kit, and Deployment Kit:
+   Copyright (c) 2026 Blackfrost AI (https://blackfrostai.com)
+   Released under the MIT License.
+
+3. Scope of Modification:
+   Only the 26 FP8 attention output-projection matrices layers.14..39.attn.wo_b
+   and their corresponding UE8M0 [32, 32] block scales were modified via pure
+   Domain Weight Modification (DWM, alpha = 4.0, passes = 1, row norm restore).
+   All other weights (L0-L13, routed/shared MXFP4 experts, routers, norms,
+   embeddings, lm_head, vision encoder, Engram tables, and all 2,401/2,401
+   MTP / DSpark tensors) remain byte-for-byte identical to the pinned upstream
+   checkpoint.
