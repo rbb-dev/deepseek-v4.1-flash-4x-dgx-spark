@@ -52,4 +52,22 @@ inline int resolve_ack_timeout(int opt, const char* env) {
   return v >= kAckTimeoutMin && v <= kAckTimeoutMax ? (int)v : -1;
 }
 
+// The RoCE traffic class every queue pair's packets carry. Its top six bits are the DSCP and its low two bits the ECN field
+// (the card may set the ECN field itself when its congestion control is on): 0 sends DSCP 0; 106 is DSCP 26 with ECT(0), the
+// class a RoCE fabric usually gives lossless flow control (PFC) and ECN. Returns `opt` when it is set (>= 0), else DSGB10_RDMA_TC (`env`, may be null), else 0; -1 when
+// the value given is not a whole number in 0..255.
+inline int resolve_tclass(int opt, const char* env) {
+  long v = 0;
+  if (opt >= 0) {
+    v = opt;
+  } else if (env && *env) {
+    char* end = nullptr;
+    v = std::strtol(env, &end, 10);
+    if (*end || *env == '-' || *env == '+' || *env == ' ') return -1;
+  }
+  return v >= 0 && v <= 255 ? (int)v : -1;
+}
+inline int tclass_dscp(int tc) { return tc >> 2; }
+inline int tclass_ecn(int tc) { return tc & 3; }
+
 }  // namespace comm

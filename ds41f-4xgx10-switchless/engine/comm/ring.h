@@ -108,6 +108,7 @@ struct Options {
   // after 7 tries without an acknowledgement the ring stops the engine, so a link may be gone for 7 tries with traffic
   // in flight (14: 0.47 s; 20: 30 s). -1: from the environment (DSGB10_RING_ACK_TIMEOUT), 14 if unset.
   int ack_timeout = -1;
+  int tclass = -1;  // the RoCE traffic class of every packet (qp_retry.h resolve_tclass); -1: DSGB10_RDMA_TC, else 0
   // Direct mode: a queue pair that runs out of resends (or is flushed into ERR) is rebuilt in place, with every
   // other queue pair of the ring, and the posts that may be missing are resent (comm/ring_repair.h), instead of the
   // engine stopping. Needs direct mode and stats_s 0; every rank must agree (checked at the bootstrap). -1: from the

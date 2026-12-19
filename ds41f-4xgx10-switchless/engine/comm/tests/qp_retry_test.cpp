@@ -61,6 +61,20 @@ int main() {
   check(resolve_ack_timeout(0, nullptr) == -1, "R4 option 0 refused");
   check(resolve_ack_timeout(31, nullptr) == 31, "R4 31 taken");
 
+  // R7: the traffic class (DSGB10_RDMA_TC)
+  check(resolve_tclass(-1, nullptr) == 0, "R7 default unmarked");
+  check(resolve_tclass(-1, "") == 0, "R7 empty = unset");
+  check(resolve_tclass(-1, "106") == 106, "R7 environment");
+  check(resolve_tclass(0, "106") == 0, "R7 option over environment");
+  check(resolve_tclass(-1, "255") == 255, "R7 255 taken");
+  check(resolve_tclass(-1, "256") == -1, "R7 256 refused");
+  check(resolve_tclass(-1, "-1") == -1, "R7 negative refused");
+  check(resolve_tclass(-1, "+106") == -1, "R7 sign refused");
+  check(resolve_tclass(-1, " 106") == -1, "R7 leading space refused");
+  check(resolve_tclass(-1, "0x6a") == -1, "R7 hex refused");
+  check(tclass_dscp(106) == 26 && tclass_ecn(106) == 2, "R7 106 = DSCP 26, ECT(0)");
+  check(tclass_dscp(0) == 0 && tclass_ecn(0) == 0, "R7 0 = DSCP 0, not ECN-capable");
+
   // R5: the recorded renegotiations, 8 to 20 s down
   for (double down : {8.0, 12.0, 20.0}) check(retry_budget_s(20) > down, "R5 20 covers", down, retry_budget_s(20));
   check(retry_budget_s(19) < 20.0, "R5 19 misses the longest", retry_budget_s(19));

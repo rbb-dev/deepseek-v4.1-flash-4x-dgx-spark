@@ -142,6 +142,7 @@ struct Link {
   uint32_t max_inline = 0;
   int unsignaled = 0;
   int gid_index = -1;  // this side's entry of the fleet address (comm/gid_pick.h), the source GID of every packet
+  uint8_t tclass = 0;  // the traffic class of every packet (DSGB10_RDMA_TC): DSCP in the top six bits, ECN in the low two
 };
 
 enum WrKind : uint64_t { kWrDirect = 0, kWrRelayToPrev = 1, kWrRelayToNext = 2, kWrStat = 3, kWrReplay = 4 };
@@ -329,6 +330,7 @@ void qp_rtr(Link& L, const char* devname, uint32_t rq_psn) {
   memcpy(at.ah_attr.grh.dgid.raw, L.peer.gid, 16);
   at.ah_attr.grh.sgid_index = L.gid_index;
   at.ah_attr.grh.hop_limit = 1;
+  at.ah_attr.grh.traffic_class = L.tclass;
   at.ah_attr.port_num = 1;
   if (ibv_modify_qp(L.qp, &at,
                     IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
@@ -474,6 +476,7 @@ struct Ring::Impl {
   bool merge = false;  // direct mode: a small contribution goes to a neighbour as one write and one flag pair
   int rs_bal = 0;      // direct mode: how a reduce-scatter's neighbour quarters use the two domains (Options::rs_bal)
   int ack_timeout = kAckTimeoutDefault;  // the queue pairs' acknowledgement timeout exponent (Options::ack_timeout)
+  int tclass = 0;  // the traffic class of every queue pair's packets (Options::tclass)
   // statistics (Options::stats_s): proxy thread only
   int stats_s = 0;
   struct StatPend {
@@ -687,6 +690,9 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     const char* at = std::getenv("DSGB10_RING_ACK_TIMEOUT");
     I.ack_timeout = resolve_ack_timeout(o.ack_timeout, at);
     if (I.ack_timeout < 0) die("comm: the ack timeout exponent must be a whole number in %d..%d (DSGB10_RING_ACK_TIMEOUT=%s)", kAckTimeoutMin, kAckTimeoutMax, at ? at : "");
+    const char* tc = std::getenv("DSGB10_RDMA_TC");
+    I.tclass = resolve_tclass(o.tclass, tc);
+    if (I.tclass < 0) die("comm: the traffic class must be a whole number in 0..255 (DSGB10_RDMA_TC=%s)", tc ? tc : "");
     // each read whole: an unset or empty variable takes the default, anything but a whole number in range stops here
     auto setting = [](int opt, const char* name, long def, long lo, long hi) -> int {
       if (opt >= 0) {
@@ -744,6 +750,7 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
       I.rep.init(I.rank, I.repair_s, I.repair_quiet_ms * 1e-3);
       I.rh.reset(new Impl::RepairHooks(I));
     }
+    I.each_link([&](Link& L, const char*) { L.tclass = (uint8_t)I.tclass; });  // before RTR, and kept for a repair's RTR
     for (int d = 0; d < kDomains; d++) {
       connect_link(I.to_next[d], F.next_dev[d].c_str(), I.ack_timeout);
       connect_link(I.to_prev[d], F.prev_dev[d].c_str(), I.ack_timeout);
@@ -805,6 +812,9 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
                  "may be missing); out of service past %d s the engine stops; repair ring TCP: user timeout %d s, %s\n",
                  I.rank, I.repair_quiet_ms, I.repair_s, I.repair_s,
                  I.rto_capped ? "resends at least every 1 s" : "TCP_RTO_MAX_MS refused (kernel before 6.15): resends back off to 120 s");
+  if (I.tclass)
+    std::fprintf(stderr, "comm: rank %d RoCE traffic class %d: DSCP %d, ECN field %d%s\n", I.rank, I.tclass, tclass_dscp(I.tclass),
+                 tclass_ecn(I.tclass), tclass_ecn(I.tclass) ? " (ECN-capable)" : " (not ECN-capable)");
   if (I.rs_bal || I.stats_s)
     std::fprintf(stderr, "comm: rank %d reduce-scatter domain balance %d%s, stats every %d s\n", I.rank, I.rs_bal,
                  I.direct ? "" : " (ignored: not direct)", I.stats_s);
