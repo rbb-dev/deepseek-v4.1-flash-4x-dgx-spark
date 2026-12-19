@@ -26,7 +26,7 @@ namespace byte_account {
 struct Sample {
   uint64_t total = 0, avail = 0, free = 0, buffers = 0, cached = 0, swap_cached = 0, anon = 0;
   uint64_t slab = 0, kernel_stack = 0, page_tables = 0, shmem = 0;
-  uint64_t device_used = 0;  // cudaMemGetInfo: total less free
+  uint64_t device_used = 0;  // cudaMemGetInfo: total minus free
   uint64_t own_rss = 0;      // this process's resident host memory
   uint64_t others_rss = 0;   // every other process's
 };
@@ -127,8 +127,8 @@ inline std::string table(const Sample* all, int n) {
   row("  cache and shared memory held (not available)", held_of);
   row("this process, resident (inside the lines above)", [](const Sample& s) { return (int64_t)s.own_rss; });
   row("the other processes, resident (inside them too)", [](const Sample& s) { return (int64_t)s.others_rss; });
-  row("CUDA's in use (total less free)", [](const Sample& s) { return (int64_t)s.device_used; });
-  row("unexplained remainder: CUDA's less in use (signed)", unexplained_of);
+  row("CUDA's in-use figure (total minus free)", [](const Sample& s) { return (int64_t)s.device_used; });
+  row("unexplained remainder: CUDA's in-use figure minus the system's (signed)", unexplained_of);
   return o;
 }
 

@@ -31,7 +31,7 @@ in its first line; operations.md and vision.md are whole pages of their own. The
   measurements.
 - [batching.md](batching.md): a request that ends inside a batch, the draft count for several sessions, copy drafting, the
   wide-step switches, steps of up to 128 rows (and of up to 96), every session in the step, the turn rule, long copy steps, the exact shared steps
-  (a request's bits the same alone and beside others) and the measured settings.
+  (a request's bits are the same alone and beside others) and the measured settings.
 - [kernel-trims.md](kernel-trims.md): seven kernel changes, each bit for bit the reference kernel's, with their measurements
   and the commands to check them.
 - [layout.md](layout.md): the rank files' version 3 (the embedding cut by vocabulary), the vision files, the served checkpoint.

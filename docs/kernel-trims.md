@@ -23,7 +23,7 @@ this repository's.
 Instruction counts, reference to these kernels (`cuobjdump -sass` of the built engine): `k_moe_down_p` 3,464-4,016 to 2,872-3,560 per variant
 (`MOV` about 1,170 to about 470), `k_moe_down_g` 3,568-4,288 to 2,936-3,656 (`MOV` about 1,190 to 400-550),
 `attn_kernel` 6,240 to 6,808 (the prefetch's loads), registers 247; `LOCAL = 0` in every changed kernel. These counts are of
-the build before section 7, which shortens `k_moe_down_p` and `k_moe_down_g` again (six instructions a weight word in place of
+the build before section 7, which shortens `k_moe_down_p` and `k_moe_down_g` again (six instructions per weight word in place of
 twelve).
 
 ## 1. Prefill MoE down and fused down: loop interchange, uniform `mt`
@@ -52,7 +52,7 @@ software-pipelined: the first live block is fetched before the loop; each iterat
 `kvalid` from the saved positions, dequantises the fetched codes into `ks` (arithmetic untouched), then calls `fetch`
 for the next live block, whose loads are in flight during the scores, softmax and PV. The skip test for window blocks
 past the row's window is in `skipped` / `first_live`, the same predicate as the reference's, so the same blocks run in
-the same order. The codes of a compressed block (8 bytes a lane) are held in `.x`, `.y` of the same `uint4` array as a
+the same order. The codes of a compressed block (8 bytes per lane) are held in `.x`, `.y` of the same `uint4` array as a
 window block's 16 bytes.
 
 Why it is exact. Only the time at which loads are issued moves. The bytes read are the same (`win.kv`, `win.sc`,
@@ -68,9 +68,9 @@ Registers: 247 (one CTA per SM by shared memory, about 86 KB), `LOCAL = 0`.
 `engine/kernels/prefill.cu`: `k_moe_up_ws<C, KU, S, H, CS>`, chosen by `PrefillTuning::upk` (`kUpKernel` = 1 by
 default; 0 runs `k_moe_up_p`). `engine/kernels/tests/bench_kernels.cu`: the `upws` mode.
 
-Why. Nsight Compute on `k_moe_up_p` at 8,192 rows: no eligible warp in 67 % of cycles, 2 warps a scheduler (238
-registers a thread), and per instruction the 4-bit unpack waiting on the weights' global loads (long scoreboard 39 %
-of its samples), the MMA waiting on the unpack (wait 51 %), the two block-wide barriers a chunk stalling every warp.
+Why. Nsight Compute on `k_moe_up_p` at 8,192 rows: no eligible warp in 67 % of cycles, 2 warps per scheduler (238
+registers per thread), and per instruction the 4-bit unpack waiting on the weights' global loads (long scoreboard 39 %
+of its samples), the MMA waiting on the unpack (wait 51 %), the two block-wide barriers per chunk stalling every warp.
 The kernel runs at 79 TFLOPS, 37 % of the bench's own `mma.sync` e4m3 peak (214 TFLOPS); the dense FP8 GEMMs reach
 68-74 %. In it every warp does everything: its weights go straight to registers one chunk ahead (80 registers held), so
 the compiler has no room to unpack ahead of the MMAs.
@@ -88,14 +88,14 @@ and unpacking interleave with this one's MMAs; a waiting thread sleeps in the ba
 Shapes measured (`bench_kernels upws`, M = 8,192, the code path, uniform routes, median of 11 interleaved rounds,
 against `k_moe_up_p` in the same process):
 
-| shape: consumer warps C, 64-k steps a stage KU, stages S | without the branch-free full tiles | with them |
+| shape: consumer warps C, 64-k steps per stage KU, stages S | without the branch-free full tiles | with them |
 |---|---|---|
-| C4 KU2 S2 (2 CTAs an SM, 154-156 registers; 148-150 since section 7) **the default** | -5.1 to -6.0 % | **-7.2 %** (6,679 against 7,200 us) |
-| C6 KU2 S2 (2 CTAs an SM, 128 registers) | -6.5 to -6.9 % | -4.5 % |
-| C12 KU2 S2 (1 CTA an SM, 128 registers) | -6.8 to -7.2 % | -2.3 % |
+| C4 KU2 S2 (2 CTAs per SM, 154-156 registers; 148-150 since section 7) **the default** | -5.1 to -6.0 % | **-7.2 %** (6,679 against 7,200 us) |
+| C6 KU2 S2 (2 CTAs per SM, 128 registers) | -6.5 to -6.9 % | -4.5 % |
+| C12 KU2 S2 (1 CTA per SM, 128 registers) | -6.8 to -7.2 % | -2.3 % |
 
 The default at the other sizes (median of 11): M = 1 -8.5 %, 64 -1.1 %, 2,000 -1.4 %. The C12 shape loses at M = 1
-(+26 %): 3 column tiles a tile give too few CTAs to stream the weights.
+(+26 %): each CTA covers three times the default's column tiles, which leaves too few CTAs to stream the weights.
 
 Exactness. `bench_kernels upws` runs the whole MoE with each shape and compares `y` with `k_moe_up_p`'s bit for bit:
 uniform and skewed routes, the scales raw and from their 1-bit code (synthetic corners: experts with none to all of
@@ -106,7 +106,7 @@ and `y` is the same whatever the up kernel computes. Each run prints `y`'s sprea
 wrong activation scale byte differs in 99.99 % of the outputs.
 
 The MMAs take whole scale words: PTX's byte selectors (`{byte-id, thread-id}`) pick the 32-k unit's byte, which
-ptxas places in a uniform register (24 shifts and masks and 16 byte loads fewer a chunk; the time is the same).
+ptxas places in a uniform register (24 shifts and masks and 16 byte loads fewer per chunk; the time is the same).
 
 End to end (four GB10, 32 lines, the GPU at its 2,200 MHz cap) a cold 1M-token prompt is processed in 102.9 s with this
 kernel and in 105.1 s with `upk` 0, within the run-to-run spread of 4 to 5 %; decode does not run this kernel.
@@ -123,18 +123,18 @@ and measurements here are this repository's.
 Why. A classic decode GEMV streams its weights through two register buffers: the first batch is requested before the
 kernel waits on the one before it (PDL), the next ones after the wait, one buffer ahead of the math. The normed GEMVs
 start right after a collective, while DRAM is idle, and each warp has more than one batch to load: wq_a + wkv 10
-64-byte steps a warp (3 batches), the router gate 20 (5). From two rows on they run the classic kernels (at one row a
+64-byte steps per warp (3 batches), the router gate 20 (5). From two rows on they run the classic kernels (at one row a
 persistent kernel fills a ring before the wait already).
 
 What it does. With `PRE`, the second buffer is requested before the wait too; the loop then skips that one load. The
 same loads, the same MMAs in the same order: the outputs are the same bits. Up to 8 rows wq_a + wkv (FP8) and the router
-gate (bf16) launch it (wq_b has 2-3 steps a warp and already loads them all before the wait). Only the kernels that take
+gate (bf16) launch it (wq_b has 2-3 steps per warp and already loads them all before the wait). Only the kernels that take
 it without a register spill have it: `cuobjdump --dump-resource-usage` gives the three `PRE` kernels 117-127 registers
 and no stack, and leaves every other GEMV kernel's registers and stack as they are. wo_a, whose CTAs run beside the
 attention kernel, keeps one batch before the wait. `DSK_PRE2=<mask>`: 1 the FP8 GEMVs, 2 the gate; default 3, 0 none.
 
 Measured in the engine (four Sparks, GPU at 2,200 MHz, one user, 27 chat and 27 code requests at temperature 1.0 with
-a fixed prefix and seed each, so every run takes the same steps): the GPU's ms a step by rows from the engine's
+a fixed prefix and seed each, so every run takes the same steps): the GPU's ms per step by rows from the engine's
 own request lines, the build with `DSK_PRE2=0` and with the default (two runs each):
 
 | rows | `DSK_PRE2=0` | default | |
@@ -162,7 +162,7 @@ differs in all 8 prompts (from the 3rd to the 99th token).
 certified LM head (pico-dgx-ds4's, [stack4.md](../ds41f-4xgx10-switchless/docs/stack4.md), lever 3, `DSGB10_CERT=1`) reads the drafter's FP8 copy of the head for a
 coarse logit of every vocabulary row, bounds each row's error rigorously, and runs the exact head kernel only on the
 row groups whose upper bound reaches the best lower bound over the ranks: the argmax, and so the token, is the full
-head's. This section extends it to sampled rows, which otherwise read the whole head (about 1 ms a step).
+head's. This section extends it to sampled rows, which otherwise read the whole head (about 1 ms per step).
 
 What it does. A row sampled at a temperature T up to 1 with no top-k, top-p or top logprobs takes the Gumbel-max
 winner of `l / T - log(-log(u))`, `u` hashed from the session's seed, the row's position and the id (`ops::sample`).
@@ -179,7 +179,7 @@ greedy ones, every row checked on each of the four ranks, 0 mismatches; the larg
 was 7.5 % of the bound. The sampled bench (fixed prefix and seed per request) takes the same steps with it as
 without it, so the same texts.
 
-Measured in the engine (four Sparks, one user, the GPU's ms a step by rows from the engine's request lines, with
+Measured in the engine (four Sparks, one user, the GPU's ms per step by rows from the engine's request lines, with
 section 4 in both):
 
 | rows | full head | certified | |
@@ -219,7 +219,7 @@ the same expansion).
 
 What it does. The tensor cores' e4m3 x e2m1 MMA takes each 4-bit weight in a byte of its own (bits 5:2); the weights are stored
 two to a byte, so each 32-bit word of eight weights is expanded into two operand registers before its MMAs. The kernels expanded
-it as two 16-bit halves after a mask and a shift that split the word (twelve instructions a word, about ten for the two
+it as two 16-bit halves after a mask and a shift that split the word (twelve instructions per word, about ten for the two
 expansions alone); `e2m1x8_split` expands the whole word with two masked shifts and two byte permutes (six). `k_moe_down` and
 the exact up kernel also hand their scale words to the MMA whole, the byte picked by the instruction's selector
 (`mma_e4m3_e2m1_sel`), and read a step's two activation scale bytes as one 16-bit word; `k_moe_up` keeps the shift and mask for
@@ -230,9 +230,9 @@ Measured on four GB10 under the served settings:
 
 | kernel | before | after |
 |---|---|---|
-| the exact up kernel `k_moe_up_rg`, 64 rows (ncu, the served variant) | 837 instructions a loop turn; a 64-row serving step 147.94 ms | 609; 144.84 / 145.46 ms in two runs (two runs of one code differ by 0.63 ms) |
+| the exact up kernel `k_moe_up_rg`, 64 rows (ncu, the served variant) | 837 instructions per loop turn; a 64-row serving step 147.94 ms | 609; 144.84 / 145.46 ms in two runs (two runs of one code differ by 0.63 ms) |
 | decode at one row (ncu) | `k_moe_up` 4.56 M, `k_moe_down` 2.04 M instructions; the down kernel 70.4 us | 3.65 M, 1.50 M; 66.6 us |
-| decode, one user, the step by rows (chat and code, 55 requests) | 1 row 19.230 ms, 4 rows 27.511 | 19.094, 27.409: about 0.07 ms a step, near what separates two runs |
+| decode, one user, the step by rows (chat and code, 55 requests) | 1 row 19.230 ms, 4 rows 27.511 | 19.094, 27.409: about 0.07 ms per step, near what separates two runs |
 | a cold prompt, 131,072 / 524,288 tokens (two runs each, alternated) | 11,122 / 11,142 and 10,742 / 10,763 t/s | 11,178 / 11,164 and 10,795 / 10,788 t/s (+0.35 %) |
 
 Exactness. `test_kernels "" upx`: the split against the two halves on every 32-bit word, with a control that must differ;

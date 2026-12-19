@@ -1,10 +1,10 @@
 # The runtime abliteration
 
 A published abliteration edits two weights of each layer, `attn.wo_b` and `ffn.shared_experts.w2`, as
-`W' = W - s Q Q^T W`: Q an orthonormal basis of a few directions, s a strength per layer and weight. The engine applies the
+`W' = W - s Q Q^T W`, where Q is an orthonormal basis of a few directions and s is a strength per layer and weight. The engine applies the
 same edit to those weights' outputs, `y' = y - s Q (Q^T y)`, on the rows of the requests that ask for it. The weights
 stay the checkpoint's: one set of rank files serves the model as published and its abliterated variant, in the same
-batch, and a request picks per request.
+batch, and each request picks one.
 
 ## Serving it
 
@@ -44,11 +44,11 @@ subspace, strength 1.6 on wo_b and on the shared expert of every layer 0-39: 80 
 - wo_b is row-parallel: each rank's partial sum is full length before the all-reduce, so each rank projects its own
   partial (model.cu `attention`) and the sum is the projected sum.
 - The shared expert's output is added inside the MoE kernels to the routed experts' sum, so it is projected through its
-  input: `Q^T (W2 h) = G^T h`, h the shared expert's activations as the MoE kernels left them (`moe_routed`'s workspace,
+  input: `Q^T (W2 h) = G^T h`, where h is the shared expert's activations as the MoE kernels left them (`moe_routed`'s workspace,
   `moe_prefill_shared` for the wide steps and prefill). The kernels reading h and correcting the MoE's partial run
   after the MoE (model/ablit.cu); the MoE kernels are unchanged.
 - Prefill (a chunk is one session's): attention's sums are projected on each rank's own rows; the shared expert's dot
-  products of every row are all-gathered (8 bytes a row) and each rank corrects its rows. CED's replay goes through the
+  products of every row are all-gathered (8 bytes per row) and each rank corrects its rows. CED's replay goes through the
   same code.
 - A row's strength is its session's `Sampling::ablit` (the front-end's SUBMIT flag `kFlagAblit`) times the layer's s.
   The step kernels read it from the step input (`StepSamp::ablit`), so the captured graphs serve both kinds of rows; a

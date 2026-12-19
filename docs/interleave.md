@@ -3,7 +3,7 @@
 A prompt processed whole stops every session that is decoding for as long as the processing takes: about 20 s for a
 200K-token prompt processed cold, about 97 s for 1M. With interleaved prefill a long prompt is processed in pieces, and the
 sessions that decode get a window between the pieces. Nobody waits longer than a set gap between tokens, the
-decoders get a set share of the time, and every prompt's tokens and log-probabilities are the ones it gets processed alone.
+decoders get a set share of the time, and every prompt's tokens and log-probabilities are the ones it gets when processed alone.
 
 The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h) (the decisions, pure functions, tested by
 `tests/interleave_test.cpp` without a GPU) and [`serve.cpp`](../ds41f-4xgx10-switchless/engine/server/serve.cpp) (`il_pass`, the reader:
@@ -32,9 +32,9 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   cut. In a burst the decoders wait for each whole read, up to about 3 s for a prompt of `--interleave-whole-rows` rows, as before
   the gap rule; queued brief readers are read whole one a pass, never during a join or while the decoders are owed time, and only
   if their rows, counted again, still allow it; a resume is never read whole by a burst. (Measured: 32 texts arriving together, cut into brief readers, never passed
-  39 rows a step; processed whole they reached 128.)
+  39 rows per step; processed whole they reached 128.)
 - **The gap's budget for a burst (on by default, `DSGB10_BURST_GAP=1`; `--setenv DSGB10_BURST_GAP=2` or `=0` are test controls; the start line says which runs).** In place of the
-  burst rule, every prompt that waits beside decoding sessions shares one budget a gap: the gap less the edge of the run that follows
+  burst rule, every prompt that waits beside decoding sessions shares one budget per gap: the gap minus the edge of the run that follows
   and the time already spent on prompts, counted as the silence of the session longest without a token among those that can run (one
   parked on the SSD or waiting for the pool is not counted; a prompt read whole joins with its first token). A prompt that fits what is left is read whole, back to
   back with the others; one that does not is read as far as a piece fits, its
@@ -46,9 +46,9 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   or a begin ran since the decoders' last run; right after a run it reads at once). A value other than 0, 1 or 2 is named at the start, and the default runs. So the decoders' silence stays within the gap in a burst too, and short prompts come first. `=1`, the default, keeps every session in the runs. `=2`:
   while a burst is read, only the sessions that decoded before it run (a member of the burst joins them once its wait reaches
   `--wait-bound-ms`), so the decode runs stay narrow, but a member's own reply pauses after its first token for up to that bound. A prompt that only waits (for an image's pixels, the image encoder or
-  memory) is not a burst: nobody is held for it. `=0`: the burst rule above.
+  memory) is not a burst: nobody is held for it. `=0` is the burst rule above.
 - **The run's edge (on by default, both bits, `DSGB10_RUN_EDGE=3`; `--setenv DSGB10_RUN_EDGE=1`, `=2` or `=0` are test controls; the start line says which runs).** The decoders' silence beyond a
-  unit of prompt work is the next run's first step, one row an entry (the engine's "run edge" line: 24 to 39 ms beside three decoders),
+  unit of prompt work is the next run's first step, one row per entry (the engine's "run edge" line: 24 to 39 ms beside three decoders),
   but the gap is charged a full step, and 2.5 steps before any unit was measured. Bit 1 charges what is measured: the runs' first step or
   the measured edge, whichever is longer, plus the largest overrun of the last eight units, measured against the session longest
   silent among the sessions the next run can take (one parked, waiting for the pool or held out of the runs is not counted); before any
@@ -59,7 +59,7 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   still ends a run for an arrival. A run of one session is counted too: it launches no step past the count and ends with every token
   of its last step sent (a lone run's pause word drops the rest of the step that reads it and runs the queued one for its cache only).
   Runs without drafts and a run waiting for an image's pixels are not counted. Nothing is added between two decode steps. `=0`:
-  neither. A value other than 0 to 3 is named at the start, and the default runs.
+  sets neither bit. A value other than 0 to 3 is named at the start, and the default runs.
 - **Nobody decoding: `--interleave-whole-rows` (32,768).** A prompt with at most that many rows to compute is processed
   whole; above it, it is a long prompt.
 - **Nobody decoding: the same speed.** A long prompt with no session decoding is processed in pieces of 16,384 rows
@@ -116,13 +116,13 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
 
 | Flag (engine) | Default | Live | |
 |---|---|---|---|
-| `--interleave` / `--no-interleave` | on | yes | off: every prompt processed whole; `--exact` turns it off |
+| `--interleave` / `--no-interleave` | on | yes | when off, every prompt is processed whole; `--exact` turns it off |
 | `--interleave-whole-rows N` | 32,768 | yes | with nobody decoding, processed whole up to this many rows to compute (at least `--prefill-rows`); beside decoding sessions the gap decides, and a prompt under it is a brief reader |
-| `--interleave-push-rows N` | 131,072 | yes | a second reader up to this many rows to compute; 0: none |
+| `--interleave-push-rows N` | 131,072 | yes | a second reader up to this many rows to compute; 0 means none |
 | `--interleave-gap-ms N` | 600 | yes | the longest silence of a decoding session (at least 100) |
 | `--interleave-share N` | 40 | yes | % of the time decoders get while a prompt is processed (10 to 90) |
 | `--interleave-burst-max-ms N` | 1,000 | yes | one decode window at most (at least 50) |
-| `--interleave-rows N` | 0 | no | a fixed piece size (0: from the gap) |
+| `--interleave-rows N` | 0 | no | a fixed piece size (0 means from the gap) |
 
 Live settings go to the engine in a `CONFIG` frame ([protocol.md](protocol.md#the-dashboards-frames)); the dashboard's ENGINE SETTINGS box sets
 them (SPLIT LONG PROMPTS, TIME FOR OTHERS, MAX PAUSE FOR OTHERS, JUMP THE QUEUE UP TO, NO SPLIT UP TO; [dashboard.md](dashboard.md)). They last until the engine restarts; its flags set them again.

@@ -66,7 +66,7 @@ engine nothing while nobody watches.
   more than one: shared beginnings), `pool_reserved` (kept for the running responses' horizons, not yet held),
   `number_bytes` (one number on each rank), `pool_positions` (positions of conversation the whole pool holds: 5
   numbers every 16,384); the conversations: `conv_on_lines`, `conv_in_memory` (idle, in the pool), `conv_on_disk`,
-  `conv_sharing` (naming a shared number); `lines`; the disk tier: `disk_cap_bytes` (0: no disk tier),
+  `conv_sharing` (naming a shared number); `lines`; the disk tier: `disk_cap_bytes` (0 means no disk tier),
   `disk_used_bytes`, `spills_total`, `spill_bytes_total`, `spills_pending`, `restores_total`, `restore_bytes_total`,
   `restored_tokens_total`, `restore_wait_ns_total`, `restore_wait_max_ns`; then interleaved prefill's
   ([interleave.md](interleave.md)): `il_on`, `il_whole_rows`, `il_push_rows`, `il_gap_ms`, `il_share`,
@@ -74,14 +74,14 @@ engine nothing while nobody watches.
   prompts waiting); then `keep_days` and `extend` (CONFIG's; 0 or 1), `ctx_limit` (the longest context a request may
   use at the time of the frame: the start window, at most 1,048,576 with `extend` 0) and `ranks` (the Sparks the
   engine runs on, each holding the same pool and disk tier); `image_numbers` (numbers the running requests' image rows
-  hold, each rank its quarters of 819 rows a number, freed when each request ends: [vision.md](vision.md)); then the Engram row cache, a borrower of
+  hold, each rank its quarters of 819 rows per number, freed when each request ends: [vision.md](vision.md)); then the Engram row cache, a borrower of
   the pool's memory (rank 0's; its size is every rank's): `engram_cache_bytes` (its slots, the display reservation's
   included), `engram_groups` (groups of the pool its block holds), `engram_pending_mib` (the size a change not yet landed
-  goes to; 0 none), `engram_lookups`, `engram_hits`, `engram_lend_ok_total`, `engram_lend_failed_total` (a failed change
+  goes to; 0 when none), `engram_lookups`, `engram_hits`, `engram_lend_ok_total`, `engram_lend_failed_total` (a failed change
   leaves the old size), `lent_owed_groups` (groups given back that the pool could not yet make into numbers),
   `engram_huge_pct` (huge pages in its block at the last change's end) and `engram_evictions`; then the store's sizing
   rule and the memory watch (rank 0's): `store_numbers` (the store's size at the start, a whole number of groups of 64),
-  `mem_avail_min_bytes` (the smallest of the four ranks' MemAvailable at the watch's last reading, every 10 s; 0 none yet),
+  `mem_avail_min_bytes` (the smallest of the four ranks' MemAvailable at the watch's last reading, every 10 s; 0 when none yet),
   `mem_avail_low_count` (new lows under the memory `--pool-free-gib` leaves to the host, reported since the start),
   `ids_host_bytes` (the server's token ids held in memory) and `ids_file_sessions` (conversations whose ids are only in the
   disk tier's pieces now); then `mem_avail_bytes[4]` (each rank's MemAvailable at that watch reading, rank order); then the tenants' groups (`tenant_groups[0..7]`, `tenant_models_groups`: [store.md](store.md)), then the split cache and the imager: `kv_split`, `conv_split`, `quarter_slots`, `quarter_numbers`, `ghost_numbers`, `split_pieces_total`, `split_deferred_total`, `revives_total`, `joins_total`, `join_bytes_total`, `join_ns_total`, `join_max_ns`, `lend_busy_total`, `join_short_total`, `split_level`, `split_pressure_pm`, `split_age_now_s`, `split_demote_pps`, `l2_numbers`, `l2_dropped_total`, `clean_numbers`, `image_pending`, `split_rides_total`, `returns_read_total`, `image_waits_total` and `split_reader_waits_total`, then copy drafting's learning (`DSGB10_COPY_ADAPT`; rank 0's counts, every Spark learns the same): `copy_adapt` (1 when the engine learns, else 0 and the rest are 0), `copy_proposals_total`, `copy_scored_total`, `copy_first_right_total`, `copy_rows_verified_total`, `copy_rows_accepted_total`, `copy_chance_pm[4]` (the chance a copied token is right after a match of 8 to 15, 16 to 31, 32 to 63 and 64 or more tokens, in thousandths) and `copy_failing_requests_total` (requests that ended with 16 or more proposals scored and the first copied token right in under half of them), then the lossy MoE re-route (`CONFIG` `lossy`; not recommended): `lossy` (1 on, 0 off: what is in force) and `lossy_want` (what was asked for; the two differ while the change waits for no request in flight), then a tenant's change that has not landed: `change_wait_ms` (milliseconds since a wanted change was first not under way or landed; 0 when none is wanted), `change_wait_why` (low byte: 1 under way, 2 no room now, 3 refused or failed and asked again after 300 s, 4 answered busy; next byte: the tenant's id) and `moved_numbers_total` (numbers the pool has moved below a cut since the start), then the pool's held numbers by kind (rank 0's;
@@ -213,7 +213,7 @@ same type, message and code.
 ## A request whose images are pulled
 
 This belongs to protocol version 8 (`kVersionPull`); a connection of version 8 gets everything one of version 7 gets. Its purpose is
-DeepSeek's limits (api-docs.deepseek.com/guides/vision): up to 600 images a request, which no single frame should carry. Right after the
+DeepSeek's limits (api-docs.deepseek.com/guides/vision): up to 600 images per request, which no single frame should carry. Right after the
 engine's second `HELLO` comes `CAPS`: `max_images` (600) and `max_image_rows`, the image rows one request may take (the engine's
 `--max-image-rows`, 614,400 by default: 600 images of 1,024 rows; nothing is sized or kept for it: a request the store cannot give its
 memory, with nothing in flight to free it, is refused). A version-7
@@ -277,8 +277,8 @@ from any connection, version 9 included: no lease accounts for them. Rows sent a
   `STAGED` state 2 (the read's end) is sent by older engines only and means nothing now; a `PIXELS` frame with `flags` 1 (no bytes) fails
   its request.
 - `RECONCILE`, every 5 s on a connection of version 9, an empty list too, names the leases the front-end holds open; the engine ends a lease
-  of the connection that two lists running left out, then answers `RECONCILED` with the leases it holds open (one missed once included).
-  The front-end ends a lease of the list it sent that two answers running left out (an ask still waiting is answered 503). Frames keep their
+  of the connection that two consecutive lists left out, then answers `RECONCILED` with the leases it holds open (one missed once included).
+  The front-end ends a lease of the list it sent that two consecutive answers left out (an ask still waiting is answered 503). Frames keep their
   order on the connection, so a lost frame never keeps a lease alive on either side. A list whose length is not its count closes the
   connection.
 - `HELD`, once at each connect of version 9, right after `CAPS` and before the engine reads any `SUBMIT` of the connection: the session

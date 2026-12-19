@@ -32,7 +32,7 @@ Every conversation is a session of the store, a line is a slot (the dashboard sa
 | Holder | What it holds | Gives way |
 |---|---|---|
 | a running request's conversation | its list of chunks and its reservation | never; its chunks move to other numbers when a tenant's change needs their place |
-| a running request's image rows | chunks, inside its reservation (each rank's quarters of 819 rows a chunk number) | never; freed when the request ends; moved to another chunk when a tenant's change needs the chunk's place |
+| a running request's image rows | chunks, inside its reservation (each rank's quarters of 819 rows per chunk number) | never; freed when the request ends; moved to another chunk when a tenant's change needs the chunk's place |
 | a conversation on no running request | its pieces: cache entries and bookmarks | to the SSD tier or dropped, least recently used first; a full or missing tier is counted and said (below the table) |
 | a ghost ([split.md](split.md)) | nothing: a free chunk whose bytes are still intact | taken like a free chunk, after the plain ones |
 | a window past 1M | groups lent out | closed on demand, when no request needs it |
@@ -43,7 +43,7 @@ A running request is in flight and not paused between turns. Everything else in 
 order: free chunks; stored conversations, least recently used first (the last piece first); conversations on idle or paused
 lines (the line is detached, the conversation stored; the chunks its line mapped ahead of what was written go back to the pool at
 once); and for a request's growth, a copy or a window, a window no request
-needs. A consumer that is short only of what running requests hold waits ([README](../README.md#requests-that-wait-for-memory)).
+needs. A consumer that is short only of memory that running requests hold waits ([README](../README.md#requests-that-wait-for-memory)).
 By default nothing is freed on a timer; memory goes back when a consumer asks (`--window-idle-s` adds a timer for larger windows).
 
 **When the SSD tier has no room.** A piece that has no image and finds the file full first asks the least recently used other
@@ -66,7 +66,7 @@ demand): G groups of 178 MiB`).
 | 1, Engram cache | host | cache | `--engram-cache-mib`, between `--engram-cache-min-mib` and `--engram-cache-max-mib`; live from the dashboard |
 | 2, image staging | outside the engine (the front-end, rank 0's request frames, the media workers) | on demand | the open image leases: what each image request needs outside the store (`--lease-max-mib` at most), lent when its lease is granted and given back when the request ends; groups no lease uses go back at once |
 | 3, work area | device | on demand | the image encoder's two image areas and 16 output slots (472 MiB): taken at the first image request and given back right after the last |
-| 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (about 4,065 MiB a Spark), taken at the start and kept |
+| 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (about 4,065 MiB per Spark), taken at the start and kept |
 
 No tenant keeps room aside for images, and no size is cut for them: every tenant (the prefill rows, a window, the Engram cache, image
 staging, the work areas, a run-time model) leaves one conversation of the longest window and nothing more, and the Engram cache
@@ -109,19 +109,19 @@ size while the engine runs. The offer of a rank is
     (smaller of: free device memory less G, available host memory less G less the Engram cache still to grow)
       less the sum of the lines' room (each line's cap less what it holds at the read)
 
-rounded down to whole groups; every rank takes the smallest offer. The lines:
+rounded down to whole groups; every rank takes the smallest offer. The lines are listed below.
 
-Each line is held one of four ways: a **hard cap** (the line cannot pass it), a **refusal** (what would pass it is refused or
+Each line is held in one of four ways: a **hard cap** (the line cannot pass it), a **refusal** (what would pass it is refused or
 dropped), a **governor** (the process sheds load when its reading passes the cap, so the cap can be passed between readings) or an
 **estimate** (a reservation sized from measurements, with nothing that stops the line passing it).
 
 | Line | Cap | Setting | Held by |
 |---|---|---|---|
 | glibc heap | 1 GiB | | estimate: the engine caps glibc's arenas at 2 and trims after a planned stop's writes, which keeps the heap small but is not a byte limit |
-| Engram cache still to grow | its size less what it holds | `--engram-cache-mib` | hard cap: the cache never holds more than its size; what it has still to grow is counted in the offer |
+| Engram cache still to grow | its size minus what it holds | `--engram-cache-mib` | hard cap: the cache never holds more than its size; what it has still to grow is counted in the offer |
 | front-end process (rank 0) | 840 MiB (the default); 0 refuses a `--pool-free-gib` start | `--front-mib` (engine and `dsfront serve`) | governor: the front-end's own memory governor, read every 10 s; `dsfront serve --front-mib 0` is not watched |
 | image process outside the engine (every rank with the media worker, rank 0 with the container) | the media worker: its idle line, 128 MiB; the encoder container: 1,260 MiB | `--media-idle-mib`; `--encoder-mib` | hard cap: its container's memory limit. The worker's share of each image request is lent with that request's lease from tenant 2 and its limit raised to match, then given back ([media.md](media.md#the-memory-lend)) |
-| front-end output queue (rank 0) | 64 MiB a connection | | refusal: the connection is dropped past it |
+| front-end output queue (rank 0) | 64 MiB per connection | | refusal: the connection is dropped past it |
 | request frames (rank 0) | twice `--frame-stage-mib` (400) | `--frame-stage-mib` | refusal: a larger frame is answered `too-large` and skipped unread |
 | server token ids (rank 0) | 1,024 MiB | `--ids-host-mib` | governor: idle conversations' ids go to files past it: at every request's end (a file for the request's conversation and one for its base, then up to 8 files or 4 MiB more), and while idle the rest |
 | state gather buffer | computed | | |
@@ -188,4 +188,4 @@ keep G free.
 | `--grow-ahead N` | 131,072 | the response horizon a request reserves |
 | `--snap-every N` | 1,024 | positions between window bookmarks |
 | `--engram-cache-mib`, `-max-mib`, `-min-mib` | 4,096; 16,384; the start size | the Engram tenant |
-| `--window-idle-s S` | 0 | close a larger window after S seconds with no request of its factor (0: only when the store needs it) |
+| `--window-idle-s S` | 0 | close a larger window after S seconds with no request of its factor (0 means only when the store needs it) |

@@ -18,7 +18,7 @@ Contents: [1 What you need](#1-what-you-need), [2 The network](#2-the-network), 
 [9 Fans and the GPU clock](#9-fans-and-the-gpu-clock), [10 First start and checks](#10-first-start-and-checks),
 [11 Where things go wrong first](#11-where-things-go-wrong-first).
 
-The folder layout (the same on every Spark except where `bin/` says otherwise) (`~` is the login's home; the examples call the login `<user>`):
+The folder layout is the same on every Spark except where `bin/` says otherwise (`~` is the login's home; the examples call the login `<user>`):
 
 ```
 ~/dsgb10/bin/        every Spark: dsgb10_rank, fleet.conf, cfmlp_cml.bin; rank 0 also fleet.sh, evict_cache.py, pico-ctl.sh, gpu-clock, dsfront
@@ -38,7 +38,7 @@ rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session
   from rank 0).
 - **One switch** that forwards 200 Gb/s RoCE v2 with priority flow control, one 200G cable to each Spark; or four cables and no switch ([section 2](#2-the-network)).
 - **Disk, per Spark:** its weight file (about 71.4 GiB, computed; `python3 engine/weights/toc.py FILE` prints a file's exact size), its two Engram shards (about 50.6 GB together), its vision file (233 MiB) and room for the
-  SSD tier (`--disk-gib`, 512 in the served line; the engine offers at most the Spark's free space less 32 GiB). **On rank 0 also:** the
+  SSD tier (`--disk-gib`, 512 in the served line; the engine offers at most the Spark's free space minus 32 GiB). **On rank 0 also:** the
   checkpoint (about 510 GB) and room to cut all four ranks' files (four of about 71.4 GiB) before they are copied out.
 - **Software on every Spark:** NVIDIA driver 580 and CUDA 13.0 (`/usr/local/cuda-13.0`), `rdma-core` with `libibverbs-dev`, Python 3.12,
   `openssl`, `rsync`, `curl`. **On rank 0 also:** CMake 3.28 or later, g++ 13.3 (C++20), the Rust toolchain (`cargo`), Docker (run by the login without sudo: membership of the `docker` group), the
@@ -68,7 +68,7 @@ has one port and two rails (`mlx5_0`, `mlx5_2`), so the fleet file below names t
 (four 200G cables). Set `CABLING=ring` in `deploy/setup.conf` and give each Spark only its hostname and LAN address. `deploy/setup.sh`
 then:
 
-- gives every cable one subnet a rail under `RING_NET` (`network/51-cx7-roce-ring.yaml`) and turns flow control on at both ports;
+- gives every cable one subnet per rail under `RING_NET` (`network/51-cx7-roce-ring.yaml`) and turns flow control on at both ports;
 - writes the fleet file with port 0 as "next" and port 1 as "previous", and sets `DSGB10_RING_DIRECT=0`: data for the opposite Spark goes
   through a neighbour;
 - copies Sparks 1 and 3 their files over their cables to Spark 0, and Spark 2 its files over the LAN (128 GB, about 20 minutes at 1 Gb/s);
@@ -237,9 +237,9 @@ does. The ones you will most likely change:
 | `--slots 32 --big-slots 0` | 32 lines, each able to grow to the whole context | fewer lines use less memory |
 | `--pool-free-gib 6.3` | the memory the engine leaves to the host on every Spark at start, with every other user at its cap ([store.md](store.md#what-stays-free)) | raise it to leave more |
 | `--engram-vram on`, `--engram-cache-mib 2032` | the Engram cache sits in the display reservation | `off` without the card |
-| `--ablit`, `--vision-weights` | the abliterated name; images and clips | leave out to serve without |
+| `--ablit`, `--vision-weights` | the abliterated name; images and clips | leave out to serve without them |
 | `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | `0` on a cabled ring (left out, the engine uses 2) |
-| `--prefill-rows-max 16384` | long prompts are processed 16,384 rows at a pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows at a pass only |
+| `--prefill-rows-max 16384` | long prompts are processed 16,384 rows per pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows per pass only |
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
 | `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
@@ -311,7 +311,7 @@ takes another release's tag:
 **The clock.** The measurements ran with the GPU limited to 2,200 MHz on all four Sparks. `pico-ctl.sh prepare` sets `GPU_CLOCK` on all four
 at every start through `tools/gpu-clock` (in this folder; `GPU_CLOCK_TOOL` in `pico.env`): `gpu-clock LIMIT [ssh-target ...]` locks this Spark and each
 target to 2,400, 2,200, 2,000 or 1,800 MHz (`unlocked` releases the lock), asks a target still booting again for up to 60 s, prints one line
-a Spark, and every Spark records its own `{"limit","at","ok","error"}` in the file named by `GPU_CLOCK_STATE` (the same path on each). Without `GPU_CLOCK_TOOL` the helper calls `sudo -n nvidia-smi -lgc 0,LIMIT` itself and nothing is
+per Spark, and every Spark records its own `{"limit","at","ok","error"}` in the file named by `GPU_CLOCK_STATE` (the same path on each). Without `GPU_CLOCK_TOOL` the helper calls `sudo -n nvidia-smi -lgc 0,LIMIT` itself and nothing is
 recorded. A lock lasts until the Spark reboots. Check on every Spark under load with `nvidia-smi --query-gpu=clocks.sm --format=csv`.
 
 **The fans and the dashboard's COOLING AND CLOCK box.** Install the dgx-spark-fan-control project's driver and service on every Spark by its

@@ -445,7 +445,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     rope_plain_tab = dalloc<float2>((size_t)rows * 32);
     attn::rope_table_build(rope_plain_tab, rows, false, st);
     if (rank == 0)
-      std::printf("model: plain RoPE table of %d positions (%.2f GiB a rank); computed past it\n", rows,
+      std::printf("model: plain RoPE table of %d positions (%.2f GiB per rank); computed past it\n", rows,
                   (double)rows * 32 * sizeof(float2) / (1024.0 * 1024.0 * 1024.0));
   }
   rope_y16_rows = attn::rope_table_rows(opt.max_ctx);

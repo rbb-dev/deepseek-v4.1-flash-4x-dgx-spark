@@ -98,7 +98,7 @@ and polls no sampler.
 
 ## The tiles and the CACHE chart
 
-The ENGINE strip is ten tiles, one a figure (a value with its unit, a short qualifier, the detail in the tile's tip), for all the
+The ENGINE strip is ten tiles, each showing one figure (a value with its unit, a short qualifier, the detail in the tile's tip), for all the
 engine's Sparks together (`ranks`):
 
 | Tile | Shows |
@@ -189,7 +189,7 @@ under TEMP.). Without `--fan-tool` both are absent.
   sessions written to it and read back since the start, with the positions restored and the time requests waited for
   them; the slots and their contexts). The socket's reader answers each `StatsReq` with the latest one at once.
 - The node sampler (server/node_stats.h): every rank in serve mode listens on its first link address (the fleet's
-  `NEXT_IP0`), port `--node-stats-port` (9760; 0: none), asleep in `accept` until asked, on the small cores. It reads
+  `NEXT_IP0`), port `--node-stats-port` (9760; 0 means none), asleep in `accept` until asked, on the small cores. It reads
   `/proc/meminfo`, `/proc/loadavg`, `/proc/stat`, the thermal zones, NVML (by `dlopen`), the NVMe's SMART page (the
   hwmon temperature when the ioctl is refused, as it is without root), `statvfs("/")` and the rails' InfiniBand
   counters (the fleet's `NEXT_DEV0` / `NEXT_DEV1`). `memory`: the device's total, the rank's weight file, the session

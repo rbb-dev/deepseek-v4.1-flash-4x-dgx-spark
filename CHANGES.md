@@ -25,7 +25,7 @@ Contents: [The memory store](#the-memory-store) · [Context to 4M](#context-to-4
 holds conversation caches, restart points and image rows. Moving a conversation between a running line and the store copies
 nothing, and a fork shares its base's chunks.
 - Setting: `--pool-free-gib` (6.3 GiB left to the host on every Spark).
-- Measured: 24.68 GiB on every Spark (9,088 chunks), 29.8 million cached positions. TG equal to fixed memory per line, bit-equal.
+- Measured: 24.68 GiB on every Spark (9,088 chunks), 29.8 million cached positions. TG is equal to fixed memory per line, and outputs are bit-equal.
 
 **Memory lent to the rest of the engine.** The store lends 178 MiB groups to the 2M and 4M windows, the Engram cache, the image
 encoder and the large prompt buffers. A loan can change while requests run: chunks in the way are moved, never taken from a running
@@ -53,7 +53,7 @@ engine was down.
 
 **The Engram cache, resized while serving.** It uses store memory, and the dashboard changes its size between runs.
 - Setting: `--engram-cache-mib` (2,032; also 4,096 and 6,912).
-- Measured: a resize takes 1.2 s on an idle engine. PP and TG are equal at every size, bit-equal.
+- Measured: a resize takes 1.2 s on an idle engine. PP and TG are equal at every size, and outputs are bit-equal.
 
 **The Engram cache in display memory.** A GB10 sets aside about 2 GiB for a display. With no screen connected, the cache uses it and
 costs the store one 178 MiB group.
@@ -113,9 +113,9 @@ free where they lie, so a conversation that returns in time costs nothing. Other
 minute, and shown on the dashboard's SSD CACHE tile.
 
 **Crash checkpoints.** An idle engine saves its idle conversations, so a crash comes back to the last checkpoint.
-- Setting: `--ssd-flush-s` (30: the least time between two checkpoints).
+- Setting: `--ssd-flush-s` (30; the least time between two checkpoints).
 
-**Conversations kept across a planned restart.** Switched on in the served settings. Conversations saved with another engine binary, other
+**Conversations kept across a planned restart.** This is on in the served settings. Conversations saved with another engine binary, other
 weights or another image encoder start cold.
 - Setting: `KEEP_GIB` (64).
 - Measured: the next turn of a 64K-token conversation after a restart, first token in 0.23 s; 6.55 s cold.
@@ -138,7 +138,7 @@ the same system prompt and tools starts from there.
 
 **Interleaved prefill.** A long prompt is read in pieces between the decoding users' steps. A short prompt that arrives meanwhile goes
 first.
-- Settings: `--interleave-gap-ms` (600: the longest a decoding user should wait), `--interleave-share` (40), `--no-interleave`. All can be
+- Settings: `--interleave-gap-ms` (600; the longest a decoding user should wait), `--interleave-share` (40), `--no-interleave`. All can be
   changed on the dashboard.
 - Measured: beside a cold 200K-token prompt, one user keeps 79.3 t/s with a longest pause of 0.60 s; without it the user stops for 20.2 s.
 
@@ -151,10 +151,10 @@ includes the decoder's replay. A lone prompt that would not fit the gap is read 
 to 30K tokens. Waiting prompts now share one `--interleave-gap-ms` budget, shortest first.
 - Settings: `DSGB10_BURST_GAP` (`1`; `0` is the earlier rule, `2` also holds the new replies for up to `--wait-bound-ms`) and
   `DSGB10_RUN_EDGE` (`3`; `0` is the earlier rule).
-- Measured with two or three prompts of 1.4K and 7.3K tokens arriving beside 4 decoding sessions, 44 prompts a run: with `2`, 14 replies
+- Measured with two or three prompts of 1.4K and 7.3K tokens arriving beside 4 decoding sessions, 44 prompts per run: with `2`, 14 replies
   paused for more than a second (longest 2.24 s); with `1`, none (longest 0.59 s). TG at 4 to 32 users is equal.
 
-**16,384 rows per prefill pass.** A second set of buffers, made from free store memory and given back first when memory is short.
+**16,384 rows per prefill pass.** Prefill passes of that size use a second set of buffers, made from free store memory and given back first when memory is short.
 - Setting: `--prefill-rows-max` (16,384; `0` turns it off).
 - Measured: PP 9 to 10 % faster from 28K to 1M tokens, 7.2 % at 4.15M. Bit-equal.
 
@@ -166,7 +166,7 @@ heads' outputs need no exchange. It takes 1,081 MiB on every Spark. The design a
 
 **pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on.** `DSGB10_RING_RSBAL=1` and `DSGB10_PF_TUNE=hc,small,down`, both by
 Pico (`f2bafa4`, `a40eeb8`).
-- Measured: the tuning makes 16 users 4.0 % faster, the reduce-scatter a long prompt 2.3 % shorter.
+- Measured: the tuning makes 16 users 4.0 % faster, and the reduce-scatter of a long prompt 2.3 % shorter.
 
 **Less prompt data sent to the Sparks.** With copy drafting on, rank 0 can send a prompt from where the other Sparks' copy of the
 conversation stops. Based on pico-dgx-ds4's `0580fe6` by Pico.
@@ -192,12 +192,12 @@ and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dg
 
 All of these are bit-equal. [`docs/kernel-trims.md`](docs/kernel-trims.md), [`docs/batching.md`](docs/batching.md)
 
-**Less memory for the weights.** Weights load straight into place (0.75 GiB more store on every Spark), the embedding table is split four
-ways (0.98 GiB), and the rotary tables exist for the 1M window only (0.5 and 1 GiB for the larger ones).
+**Less memory for the weights.** Weights load straight into place (0.75 GiB more for the store on every Spark), the embedding table is split four
+ways (0.98 GiB), and the rotary tables exist for the 1M window only (saving 0.5 and 1 GiB for the larger ones).
 
 **Index scan split four ways.** Each Spark scans a quarter of a conversation's index keys.
 - Setting: `--pscan off|ext|all` (all).
-- Measured at 1M tokens: 3 % shorter at 2 rows per step, equal at 6.
+- Measured at 1M tokens: the step is 3 % shorter at 2 rows and equal at 6.
 
 **Prefill MoE kernels.** One warp moves data while four compute, and each weight word is expanded at once.
 - Measured: the up kernel 7.2 % shorter at 8,192 rows; the faster expansion adds 0.35 % to PP.
@@ -230,11 +230,11 @@ pico-dgx-ds4's `0580fe6` by Pico.
 - Settings: `DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2`, `DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1`,
   `DSK_MOE_DOWN=1` (all served; `0` turns each off), `DSGB10_DOWN_NCH` (4) and `DSK_MOE_UPF` (3).
 - Measured: 16 sessions alone and together, three repeats, every log-probability equal. A 64-row step takes 145 ms; the plain kernels take
-  148.5.
+  148.5 ms.
 
 **Up to 32 sessions and 128 rows per step.** Every decoding user fits in one step.
 - Settings: `DSGB10_WIDE` (128), `DSK_WIDE_ROWS` (build limit, 128), `DSK_DOWN128` (7). The four ranks compare them at the start.
-- Measured: 32 users, 378.1 to 443.7 t/s with 96 rows, and code 6 to 8 % more with 128.
+- Measured: 32 users, 378.1 to 443.7 t/s with 96 rows; with 128 rows, code gets 6 to 8 % more.
 
 **Wide steps.** The shared expert runs beside the router, the all-reduce sends less, and the head normalises each row once. Based on
 pico-dgx-ds4's `a40eeb8` and `f2bafa4` by Pico.
@@ -279,7 +279,7 @@ pico-dgx-ds4's `a40eeb8` by Pico.
 - Settings: `DSGB10_GSAMPLE=1`, `DSGB10_GCOUPLE=0.8`.
 
 **Batch draft passes read less.** A draft pass of several sessions reads the 4-bit head once for all of them, and a pass of 48 rows or
-more attends in one split a row. The kernels are bonellisystems' (shan-krish/pico-dgx-ds4, `ae83a334`, `7ab9b68`).
+more attends in one split per row. The kernels are bonellisystems' (shan-krish/pico-dgx-ds4, `ae83a334`, `7ab9b68`).
 - Settings: `DSGB10_DRAFT_HEAD4_BATCH` (160; `0` turns it off), `DSGB10_DRAFT_SPLITS` (`1`; `0` turns it off); `DSGB10_DRAFT_FP4`
   (off: 4-bit copies of the drafter's dense weights).
 - Measured: TG +0.3 to +1.0 % at 16 to 32 users. Only drafts change.

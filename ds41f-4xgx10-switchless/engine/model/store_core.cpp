@@ -1770,7 +1770,7 @@ bool StoreCore::disk_resize(size_t bytes) {
     if (target > have && dev.disk_grow(target) && rank == 0)
       std::printf("serve: the disk tier grew from %.1f to %.1f GiB\n", have / 1073741824.0, dev.disk_size() / 1073741824.0);
     if (target < bytes && rank == 0)
-      std::printf("serve: the disk tier could grow only to %.1f GiB: free space less 32 GiB\n", dev.disk_size() / 1073741824.0);
+      std::printf("serve: the disk tier could grow only to %.1f GiB: free space minus 32 GiB\n", dev.disk_size() / 1073741824.0);
   }
   bytes = std::min(bytes, dev.disk_size());
   const size_t cur = s.dpool.size(), nb = bytes / BlockPool::kBlock * BlockPool::kBlock;  // the tier consists of whole blocks

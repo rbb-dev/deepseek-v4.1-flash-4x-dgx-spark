@@ -60,7 +60,7 @@ is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in 
   the last copy beside it allowed, as the copy between two decoding runs does: halved over 2.5 ms (never under 4), doubled under 1.5 ms
   up to 32; it is never skipped, so a conversation is written when it rests, and what it leaves goes to the gap copy and the next ends.
 - **Between two decoding runs.** While requests decode, the gap between two of their runs carries one such command for what earlier
-  ends left: at most 32 units of the conversation that has waited longest, once a gap and at most every 250 ms, and never while a
+  ends left: at most 32 units of the conversation that has waited longest, once per gap and at most every 250 ms, and never while a
   prompt is being read or its images encoded. A copy that took over 2.5 ms halves the next one's units (never under 4).
 - **Idle:** when nothing is in flight, queued, waiting or arriving, an idle command queues up to `--kv-split-budget` blocks
   (16, at least 3: a conversation's end marker is 3 blocks, 2 without the draft module's windows), back to back. The same runs while the requests present only wait (for their images, or for memory) and nothing can be
@@ -110,7 +110,7 @@ the request's begin, back to back.
 | `--kv-split-pass-ms N` | 50 | the longest one pass of split commands runs with requests in flight at full pressure (down to a fifth of it as the pressure falls; 250 ms with none in flight) |
 | `--kv-join-pieces N` | 64 | pieces one return command brings back |
 | `--kv-join-whole-ms N` | 250 | a return estimated at most this long (or with nobody decoding) goes back to back; above it, in units |
-| `--disk-gib G` | 32 | the tier's size at most; 0 turns the tier and the imager off |
+| `--disk-gib G` | 32 | the tier's maximum size; 0 turns the tier and the imager off |
 | `--ssd-flush-s S` | 30 | while nothing runs and the store's images changed, the conversations on idle lines are saved to the store at most this often, and so written to the SSD |
 
 
@@ -155,7 +155,7 @@ blocks give back (rank N): ...`.
 ## Measured
 
 On four GB10 with `--kv-split tiered`, on a test build of the split cache: a conversation of 64 pieces came back from the SSDs
-in 28.7 to 29.4 ms, about 0.46 ms a piece (the SSD quarters read, exchanged and checked, in one command), resuming at its last
+in 28.7 to 29.4 ms, about 0.46 ms per piece (the SSD quarters read, exchanged and checked, in one command), resuming at its last
 position. A conversation evicted and read back is bit-equal at its restart point.
 
 ## Tests

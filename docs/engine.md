@@ -15,7 +15,7 @@ The whole memory account (what lives in the store, how its size is chosen, its t
 
 ## Start-up
 
-Serve mode makes the disk tier first: each rank offers its spill directory's free space less 32 GiB, at most `--disk-gib`
+Serve mode makes the disk tier first: each rank offers its spill directory's free space minus 32 GiB, at most `--disk-gib`
 (default 32; 512 as served), and every rank makes a file of the smallest offer. Then it makes the chunk pool: each rank offers a
 count of chunks from `--pool-free-gib` (its free device memory and its available host memory, the Engram row cache still to grow
 counted as used, every user of memory outside the store at its cap) and/or `--pool-tokens`; one all-gather, and every rank takes
@@ -26,10 +26,10 @@ The memory a rank holds beside the weights, as served:
 
 | What | Size | Where |
 |---|---|---|
-| the chunk pool (the store) | chosen at start ([store.md](store.md)) | every conversation's compressed caches and index keys, 2,916,352 B a chunk, the same count on every rank |
+| the chunk pool (the store) | chosen at start ([store.md](store.md)) | every conversation's compressed caches and index keys, 2,916,352 B per chunk, the same count on every rank |
 | the Engram row cache | `--engram-cache-mib` (2,032 as served) | host memory lent by the store; its first slots, up to 2,032 MiB, in the display reservation with `--engram-vram on` ([below](#the-engram-row-cache-in-the-display-reservation)) |
 | the image encoder's weights and work area | a quarter of the tower; two groups of the store | [vision.md](vision.md), [media.md](media.md) |
-| the lines | 5.8 MiB a line | [below](#lines) |
+| the lines | 5.8 MiB per line | [below](#lines) |
 
 ## Sessions and the store
 
@@ -51,13 +51,13 @@ these a session holds, whether its pieces are in the pool or on the disk tier.
 ### Lines
 
 `--slots N` (1 by default, up to 64; 32 as served) lays out the per-line state N times: the window rings, the carries, the
-drafter's windows and Engram's history (5.8 MiB a line: rings 40 layers x (131,072 + 4,096) B, carries 0.25 MiB, the
-drafter's windows 0.39 MiB; Engram's history is host memory, 4 B a position). A line holds one conversation at a time and no
+drafter's windows and Engram's history (5.8 MiB per line: rings 40 layers x (131,072 + 4,096) B, carries 0.25 MiB, the
+drafter's windows 0.39 MiB; Engram's history is host memory, 4 B per position). A line holds one conversation at a time and no
 cache memory of its own. A request takes its conversation's line; else a free one; else the least recently used one whose
 conversation no request uses; else, with turns, the line of the request whose turn comes last. A batch step takes 32
 conversations (`ops::kMaxSess`), so with the 32 served lines every live request rides the step; beyond that, or when requests of
 different window factors decode, the others take turns by the turn rule of `--wait-bound-ms` ([batching.md](batching.md#turns); `--slice`
-is a test control). The dashboard shows one row a line. A prompt with more rows to compute than `--interleave-whole-rows` is processed in
+is a test control). The dashboard shows one row per line. A prompt with more rows to compute than `--interleave-whole-rows` is processed in
 pieces between the decoding sessions' steps ([interleave.md](interleave.md)).
 
 ### The chunk pool
@@ -66,18 +66,18 @@ pieces between the decoding sessions' steps ([interleave.md](interleave.md)).
 `--pool-free-gib`, `--pool-tokens`, `--pool-pick`.) The four cache sources' arrays (compressed KV, its scales, index keys,
 their scales) are four pool-wide arrays cut into slices of 8,192 entries; a chunk is one slice of each: 2 MiB of KV, 256 KiB
 of scales, 512 KiB of keys and 32 KiB of key scales, 2,916,352 B on each rank. A chunk holds 16,384 positions of a half-rate
-source (layers 2, 8, 14) or 8,192 of layer 20, so a conversation takes 5 chunks every 16,384 positions (about 890 B a
-position a rank). Chunk 0 is the guard: never taken, every list entry past a list's end names it, and it reads zero (0xFF
+source (layers 2, 8, 14) or 8,192 of layer 20, so a conversation takes 5 chunks every 16,384 positions (about 890 B per
+position per rank). Chunk 0 is the guard: never taken, every list entry past a list's end names it, and it reads zero (0xFF
 with `DSGB10_VMM_POISON=1`).
 
-- **Its size, once.** Every chunk is made and mapped before serving (`cuMemCreate` costs 39 ms a GiB on a GB10, measured), and
+- **Its size, once.** Every chunk is made and mapped before serving (`cuMemCreate` costs 39 ms per GiB on a GB10, measured), and
   nothing is made, mapped or unmapped while serving, except whole groups of 64 chunks lent to the store's tenants. Each rank
   offers a count from what it would leave free (`--pool-free-gib G`) and/or from positions (`--pool-tokens N`: N x 5 / 16,384
   chunks), rounded down to whole groups; with both, `--pool-pick smaller` (the default) or `larger`. Every rank takes the
   smallest rank's count, so every rank has the same chunks. The start's log says `chunk pool: N numbers of 2.78 MiB (G GiB,
   P positions) on every rank (...)`, followed by the table of the users of memory outside the store ([store.md](store.md#the-sizing-rule)).
 - **Lists.** A conversation holds one list of chunks per source: its entry e of a source is the pool entry
-  `(list[e >> 13] << 13) | (e & 8191)`. A line's rows of the device table (`lists_d`: one row a unit and source, 136 entries
+  `(list[e >> 13] << 13) | (e & 8191)`. A line's rows of the device table (`lists_d`: one row per unit and source, 136 entries
   at 1M) are its conversation's lists, padded with the guard; kernels find a row through the step's slot table, so captured
   graphs keep their addresses. Index scans and cache writes look entries up one by one; the selection writes each key pick as
   a pool entry, so attention reads the picks as given and one lookup serves the 4 to 6 layers that share a top-k list.
@@ -128,7 +128,7 @@ with `DSGB10_VMM_POISON=1`).
 
 ### Admission and memory given back on demand
 
-A request is admitted when the chunks it needs (from 0, and what a read-back from the disk tier takes) fit what is free less
+A request is admitted when the chunks it needs (from 0, and what a read-back from the disk tier takes) fit what is free minus
 the other reservations not yet held, plus its line's own, plus what idle lines' conversations hold, plus the chunks only
 evictable conversations name (`state_giveable`: a shared chunk counts when every list naming it is evictable). `make_room` then
 lets idle lines go; their conversations stay in the pool and become evictable.
@@ -172,7 +172,7 @@ is freed on a timer; memory goes back when a consumer asks.
 
 Every piece of a conversation, a cache entry (one chunk's four slices) or a bookmark, can have an image in the disk tier's
 file (unless `--disk-gib 0`). Each rank writes its own to its own disk: `rank<r>.spill` in `--disk-dir`, by default the fleet
-file's `RANK<r>_SPILL`. The file's mechanism (one file a rank, `O_DIRECT`, pinned staging and a writer thread, kept when the engine
+file's `RANK<r>_SPILL`. The file's mechanism (one file per rank, `O_DIRECT`, pinned staging and a writer thread, kept when the engine
 stops) is pico-dgx-ds4's; what changed is what it stores and when:
 
 - **An image is written once while its content holds.** A turn's save writes every full entry (a chunk whose 8,192 entries
@@ -214,7 +214,7 @@ piece, made in the background on a second stream and never waited for: a decode 
 no stream with it. A piece is plain (no image), clean (its quarter image is on the SSD and its chunk still holds the same
 bytes) or, for `tiered` and `max`, a ghost: the conversation says "on the SSD", the chunk is free and its bytes are intact. A
 return takes a ghost back with no read when nobody used it; a ghost something took is read from the four SSDs and exchanged
-(about 0.46 ms a piece, measured on a test build of the split cache). An eviction takes clean pieces first; admission counts the cache at rest whether its images exist or not, and a
+(about 0.46 ms per piece, measured on a test build of the split cache). An eviction takes clean pieces first; admission counts the cache at rest whether its images exist or not, and a
 consumer that is still short has what it lacks imaged in its own pause, then takes it. A conversation is imaged when its request
 ends, in the pause that end makes (at most 32 units; the rest at the following ends and between decoding runs), and by an idle command when
 nothing is in flight. Nothing is done for the store during a decoding run. The modes, options, log lines and STATS fields are in [split.md](split.md).
@@ -260,7 +260,7 @@ internal keys.
 
 **What it costs.** A crossing costs one read of the whole conversation at the new factor, once per boundary: 115 s for
 1,056,768 tokens at factor 32 and 255.8 s for 2,105,344 at factor 64 (four Sparks, one conversation, the exact path of
-`needles_boundary.py`, measured on an earlier build that processed prompts 8,192 rows a pass). Cold prompts on the served build,
+`needles_boundary.py`, measured on an earlier build that processed prompts 8,192 rows per pass). Cold prompts on the served build,
 through the front-end with the dashboard open: 999,999 tokens in 97.3 s, 2,050,000 in 225.0 s and 4,149,999 in 552.6 s, then
 105.5, 105.0 and 95.8 t/s of decode (README, [Context to 4M](../README.md#context-to-4m)).
 
@@ -273,7 +273,7 @@ front of the rotation.
 
 **Rotary values and selection.** Factor 16 reads the rotary table built at start; in a prompt pass factors 32 and 64 compute each
 cos and sin in the kernels from (position, factor), by the code that builds the table (`rope_calc.cuh`), so no table of 0.5 or
-1 GiB a rank is spent per factor. In a decode step every rotation of a row is at its position or the one before it (the window
+1 GiB per rank is spent per factor. In a decode step every rotation of a row is at its position or the one before it (the window
 key, the queries, the output, and a compressed entry at `(p / ratio) * ratio`): a row of factor 32 or 64 reads both from two rows
 past the table's end, which the step writes first on a side stream beside layers 0-1 (they rotate with the plain rotation, no
 table) with the same code (`attn::rope_tail`), through its offset `StepIn::roff`; a factor-16 row's offset is 0. The kernels'
@@ -302,7 +302,7 @@ factors against 1.29 GiB for factor 16) are made when a request first needs the 
 
 A rank with too little device memory undoes it on every rank (the request waits; three failures in a row refuse it); a pool
 that could not hold one conversation of the window refuses the request (`kWindowNoRoom`). A window is closed when a consumer of
-the pool is short and no request needs it, and by time only with `--window-idle-s S` (default 0: never by time); the pool then
+the pool is short and no request needs it, and by time only with `--window-idle-s S` (default 0, which means never by time); the pool then
 makes the chunks again. Opening costs the capture time (about 1 to 1.6 s of CPU for three factors, measured) plus the evictions
 it needs. The log has `window: factor F open ...` and `window: factor F closed ...`.
 
@@ -315,15 +315,15 @@ rank's slot of a gathered buffer, one `allgather_multi` brings the four ranks' l
 rank-major, into the picks the whole scan would write: the same positions, keys and pool, bit for bit. `--pscan all` (as
 served) splits factor 16's graphs too; `off` (the default) makes no part buffers and launches no merge kernels. A step of more
 than 16 rows scans whole. The decision reads only the option, the step's factor and its row count, so the four ranks make the
-same collectives in the same order. Cost: 0.94 MiB of candidate buffers a rank. Measured on an idle GPU, one rank's part plus
+same collectives in the same order. Cost: 0.94 MiB of candidate buffers per rank. Measured on an idle GPU, one rank's part plus
 the merge against the whole scan: layer 20 at 1M 349 to 130 us and at 4M 1,440 to 410 us (one row); in the engine, rank 0's
-step time at 1M, 3 % shorter at 2 rows a step and equal at 6 rows; the picks equal in 72 of 72 cases, tokens and log-probabilities equal to the whole scan
+step time at 1M, 3 % shorter at 2 rows per step and equal at 6 rows; the picks equal in 72 of 72 cases, tokens and log-probabilities equal to the whole scan
 in 8 of 8 turns (README, [Weights and kernels](../README.md#weights-and-kernels)).
 
 ## The Engram row cache in the display reservation
 
 A GB10 sets aside about 2 GiB of system memory for its display; a headless Spark never uses it and `MemAvailable` does not count
-it. A DRM dumb buffer made on `/dev/dri/card0` (`CREATE_DUMB`: width 4096, 32 bits a pixel, 2,032 MiB at most, lower in 16 MiB
+it. A DRM dumb buffer made on `/dev/dri/card0` (`CREATE_DUMB`: width 4096, 32 bits per pixel, 2,032 MiB at most, lower in 16 MiB
 steps) is that memory, and `MAP_DUMB` plus `mmap` give the CPU a mapping of it (`engram/display.{h,cpp}`).
 
 Only memory the CPU alone touches may live there. Measured on a Spark: the CPU mapping is write-combined (writes post, reads go
@@ -342,7 +342,7 @@ uses the smallest rank's size. When any rank cannot, all keep the cache in ordin
 the buffer are released at exit.
 
 Measured on the four Sparks through rank 0's socket, freshly started, one conversation of real text, 4 lines and `--pool-free-gib
-10`, with `on` and with `off`: the pool held 8,337 and 7,575 chunks (+762, +2.07 GiB, +2.5M positions a rank), the memory left to
+10`, with `on` and with `off`: the pool held 8,337 and 7,575 chunks (+762, +2.07 GiB, +2.5M positions per rank), the memory left to
 the host kept in both; prompts of 24K, 1M, 2M and 4M processed and decoded within 0.6 % of the `off` run; outputs bit-equal
 (`server/tests/engram_vram_test.py`).
 
@@ -374,7 +374,7 @@ or abliteration file start once with `--cache-wipe`.
 **The front-end's table.** dsfront saves its session table while serving and at its own stop (`--table-file`;
 `run/front.table` under the units): each session's cut points, with no text and no ids
 ([protocol.md](protocol.md#a-request-with-only-its-suffix)), by which a restarted dsfront sends a conversation's next turn to
-the same session. It saves when the table has changed, at most every `--table-save-s` seconds (30; 0: only at the stop), whole
+the same session. It saves when the table has changed, at most every `--table-save-s` seconds (30; 0 means only at the stop), whole
 or not at all (a temporary file, synced, renamed over it, the directory synced), off the request path.
 
 ## Formats

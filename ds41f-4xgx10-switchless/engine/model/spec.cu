@@ -1107,7 +1107,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     }
     sync();
     if (rank == 0)
-      std::printf("draft body as MXFP4 (DSGB10_DRAFT_FP4=%d): %.1f MiB a Spark beside the FP8 weights, read by batch passes of 2 or 3 sessions\n", fp4,
+      std::printf("draft body as MXFP4 (DSGB10_DRAFT_FP4=%d): %.1f MiB per Spark beside the FP8 weights, read by batch passes of 2 or 3 sessions\n", fp4,
                   bytes / 1048576.0);
   }
   sync();
@@ -1200,7 +1200,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
                     copy::copy_rows() >= 64 ? 63 : 31);
     }
     if (rank == 0)
-      std::printf("copy: drafting on, %.1f MiB of the %d MiB arena a rank (an estimate of one session's lookup: a few us a step, "
+      std::printf("copy: drafting on, %.1f MiB of the %d MiB arena per rank (an estimate of one session's lookup: a few us per step, "
                   "not timed)\n", (double)sp.copy->bytes() / 1048576.0, opt.copy_mib);
   }
   sp.pf_rows = kSpecPfRows + 2 * kSnapRows, sp.pf_groups = 128;
@@ -1738,8 +1738,8 @@ void Model::Impl::spec_graphs() {
   // buffers beside it (the one-pass drafter's arena is sized by kWideRows). Compare it with the line of the engine before this build (the
   // same start, 16 entries): the difference comes out of the pool's side of the start-up promise.
   if (rank == 0)
-    std::printf("spec: batch step graphs: %.1f MiB a rank for %zu graph%s; each graph holds %d row bodies, %d draft-pass bodies (1 to %d "
-                "entries, one each) and %d accepts; draft module's batch buffers %.1f MiB a rank (kWideRows %d); row limit %d (DSGB10_WIDE), "
+    std::printf("spec: batch step graphs: %.1f MiB per rank for %zu graph%s; each graph holds %d row bodies, %d draft-pass bodies (1 to %d "
+                "entries, one each) and %d accepts; draft module's batch buffers %.1f MiB per rank (kWideRows %d); row limit %d (DSGB10_WIDE), "
                 "build limit %d (DSK_WIDE_ROWS), widest body %d rows\n",
                 ((double)free1 - (double)free2) / 1048576.0, spec->bgraphs.size(), spec->bgraphs.size() == 1 ? "" : "s",
                 (opt.bgraph_bodies > 0 ? std::min(kDecodeRows, opt.bgraph_bodies) : kDecodeRows) +

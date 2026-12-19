@@ -50,11 +50,11 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 | Option | Served | Bare | What it does |
 |---|---|---|---|
 | `--max-ctx N` | 4194304 | 65536 | The largest window. 1M, 2M and 4M open on demand. |
-| `--extend on\|off` | on | on | Allow growth past 1,048,576 positions. Off: longer prompts are refused and an output that reaches 1M ends with reason `context`. Live from the dashboard. |
+| `--extend on\|off` | on | on | Allow growth past 1,048,576 positions. When off, longer prompts are refused and an output that reaches 1M ends with reason `context`. Live from the dashboard. |
 | `--slots N` | 32 | 1 | Lines (session slots). 1 to 64. |
-| `--big-slots B` | 0 | 0 | Lines `[0, B)` hold `--max-ctx`, the others `--max-ctx / 8`. 0: every line holds the whole context. |
+| `--big-slots B` | 0 | 0 | Lines `[0, B)` hold `--max-ctx`, the others `--max-ctx / 8`. 0 means every line holds the whole context. |
 | `--slot S` | | 0 | The slot a golden mode runs in. |
-| `--window-idle-s S` | 0 | 0 | Free a 2M or 4M window after S seconds with no request of its factor. 0: only when the store needs the room. |
+| `--window-idle-s S` | 0 | 0 | Free a 2M or 4M window after S seconds with no request of its factor. 0 means only when the store needs the room. |
 | `--snap-every N` | 1024 | 1024 | Positions between window bookmarks. |
 | `--snap-all` | off | off | Keep every window bookmark (no thinning with distance from the end). |
 | `--small-rows N` | 8 | 8 | A turn of at most N new positions runs as one decode step (0 to 8). |
@@ -69,7 +69,7 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 | `--pool-pick smaller\|larger` | smaller | smaller | With both of the above, which store to take. |
 | `--pool-slack-gib G` | 0.75 | 0.75 | The kernel's own growth, a line outside the store that nothing enforces. |
 | `--front-mib N` | 840 | 0 | The front-end process's cap (rank 0). Give `dsfront serve` the same value. A `--pool-free-gib` start refuses 0. |
-| `--front-now-mib N` | 0 | 0 | What the front-end holds at the read. 0: the whole cap comes off the store. |
+| `--front-now-mib N` | 0 | 0 | What the front-end holds at the read. 0 means the whole cap comes off the store. |
 | `--media-mib N` | 2048 | 2048 | The media worker's line outside the store when nothing lends it memory. |
 | `--media-idle-mib N` | 128 | 128 | With `--leases` and the helper: the media worker's line between image requests; each request's share is lent. |
 | `--encoder-mib N` | 1260 | 1260 | The encoder container's line outside the store (the container encoder only). |
@@ -99,15 +99,15 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 
 | Option | Served | Bare | What it does |
 |---|---|---|---|
-| `--disk-gib G` | 512 | 32 | The SSD tier's size at most. Each rank offers its free space less 32 GiB; all take the smallest. 0: no tier. A start that offers less than the existing cache files' size makes new files; the dashboard changes the size live. |
+| `--disk-gib G` | 512 | 32 | The SSD tier's maximum size. Each rank offers its free space minus 32 GiB; all take the smallest. 0 means no tier. A start that offers less than the existing cache files' size makes new files; the dashboard changes the size live. |
 | `--disk-dir DIR` | the fleet file's `RANK<r>_SPILL` | the same | The tier's directory. |
 | `--disk-tag T` | none (the units pass `service`) | none | Names the files `rank<r>.T.spill`, so runs of another tag never touch them. At most 32 of a-z, 0-9, `_`, `-`. |
 | `--keep-gib G` | none | none | Accepted and ignored; a start that is given it says so. The cache file is always kept whole, and a planned stop (SIGTERM) writes every conversation to it and syncs it. |
 | `--keep-days D` | 30 | 30 | Drop a conversation unused this long, while nothing runs (a start does not look at age). Live from the dashboard. |
 | `--ssd-flush-s S` | 30 | 30 | While nothing runs and the store's images changed, the conversations on idle lines are saved to the store, and so written to the SSD, at most this often (at least 1 s). |
-| `--ssd-sync-ms N` | 5000 | 5000 | The cache file is synced by a thread of its own every N ms when anything was written since the last sync. 0: the file is never synced by this thread (a planned stop still syncs it), and `--ssd-sync-mib` does nothing. What was written and synced survives a crash. |
-| `--ssd-sync-mib N` | 1024 | 1024 | The file is also synced as soon as N MiB were written since the last sync; at most half the free-block reserve, so a small file syncs more often. 0: no bound by size. |
-| `--ssd-reserve-pct P` | 5 | 5 | The tier keeps P percent (0 to 25) of its blocks free (at least 2,048 blocks, at most a quarter of the file): a take that would leave fewer first drops the least recently used conversation, so a freed block is written over only after a reserve of newer writes. Rank 0's value is every rank's. 0: none. |
+| `--ssd-sync-ms N` | 5000 | 5000 | The cache file is synced by a thread of its own every N ms when anything was written since the last sync. 0 means the file is never synced by this thread (a planned stop still syncs it), and `--ssd-sync-mib` does nothing. What was written and synced survives a crash. |
+| `--ssd-sync-mib N` | 1024 | 1024 | The file is also synced as soon as N MiB were written since the last sync; at most half the free-block reserve, so a small file syncs more often. 0 means no bound by size. |
+| `--ssd-reserve-pct P` | 5 | 5 | The tier keeps P percent (0 to 25) of its blocks free (at least 2,048 blocks, at most a quarter of the file): a take that would leave fewer first drops the least recently used conversation, so a freed block is written over only after a reserve of newer writes. Rank 0's value is every rank's. 0 means none. |
 | `--cache-wipe` | off | off | One start with a new, empty cache file on all four ranks (a new file set); the start says so in one line. Remove it after that start, or every start empties the cache. Needed once after another checkpoint or abliteration file: the cache does not look at them. |
 | `--kv-split off\|tiered\|max` | tiered | off | `tiered` and `max` mark a conversation that is on no line and has no request in flight, so its pieces already on the SSD become free chunks with intact bytes. `off` marks nothing. `cache` is read as `max`. |
 | `--kv-split-budget P` | 16 | 16 | Blocks one idle imaging command writes (at least 3: the end marker of a conversation is 3 blocks of the disk tier, 2 without the draft module's windows; a lower value is raised and the start says so). |
@@ -123,14 +123,14 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 |---|---|---|---|
 | `--prefill-rows N` | 8192 | 4096 | Rows a prefill pass takes on the standing buffers. |
 | `--prefill-rows-max N` | 16384 | 0 | Rows a pass takes on the second set of buffers the store lends. 0, or equal to `--prefill-rows`: no second set. Serve only. |
-| `--interleave`, `--no-interleave` | on | on | Process long prompts in pieces between decode steps. Off: every prompt whole. |
+| `--interleave`, `--no-interleave` | on | on | Process long prompts in pieces between decode steps. When off, every prompt whole. |
 | `--interleave-whole-rows N` | 32768 | 32768 | With nobody decoding, a prompt of at most N rows to compute is processed whole. |
 | `--interleave-gap-ms N` | 600 | 600 | The longest a decoder waits between steps; the piece size follows from it (at least 100). |
-| `--interleave-rows N` | 0 | 0 | A fixed piece size instead (0: from the gap). |
+| `--interleave-rows N` | 0 | 0 | A fixed piece size instead (0 means from the gap). |
 | `--interleave-share P` | 40 | 40 | The decoders' share of the time, per cent (10 to 90). |
 | `--interleave-burst-max-ms N` | 1000 | 1000 | One decode window at most (at least 50). |
-| `--interleave-push-rows N` | 131072 | 131072 | A queued prompt of at most N rows starts beside the one being processed. 0: none. |
-| `--wait-bound-ms N` | 2000 | 2000 | The longest a request goes without a token while others decode (0: no turns; otherwise at least 100). |
+| `--interleave-push-rows N` | 131072 | 131072 | A queued prompt of at most N rows starts beside the one being processed. 0 means none. |
+| `--wait-bound-ms N` | 2000 | 2000 | The longest a request goes without a token while others decode (0 means no turns; otherwise at least 100). |
 | `--slice N` | unset | unset | A test control: the older turn rule, turns of N tokens. |
 | `--exact` | off | off | Every prompt processed whole and in place, for bit-level checks. Not with images. |
 | `--ced` | on unless `--exact` (serve does not read the flag) | off | CED prefill for turns of at least 128 new positions. |
@@ -142,7 +142,7 @@ The interleave settings change live from the dashboard.
 | Option | Served | Bare | What it does |
 |---|---|---|---|
 | `--spec`, `--no-spec` | on | off | DSpark drafts. They change the speed, never the tokens. |
-| `--draft-fp8`, `--draft-bf16` | FP8 | bf16 | The drafter's head GEMV on an FP8 copy of the vocabulary head (0.75 ms less a step). |
+| `--draft-fp8`, `--draft-bf16` | FP8 | bf16 | The drafter's head GEMV on an FP8 copy of the vocabulary head (0.75 ms less per step). |
 | `--draft-head4`, `--no-draft-head4` | on | off | That head as MXFP4. Not with `--draft-bf16`. |
 | `--draft-markov8`, `--no-draft-markov8` | on | off | The drafter's Markov head as FP8. |
 | `--spec-drafts N` | the draft pass's rows (`DSGB10_DRAFT_MAX`) | the same | The most drafts a step verifies. |
@@ -170,10 +170,10 @@ The interleave settings change live from the dashboard.
 
 | Option | Served | Bare | What it does |
 |---|---|---|---|
-| `--node-stats-port N` | 9760 | 9760 | The dashboard's node sampler on this rank's first link address. 0: none. |
+| `--node-stats-port N` | 9760 | 9760 | The dashboard's node sampler on this rank's first link address. 0 means none. |
 | `--step-timeout S` | 120 | 120 | Seconds a step may take before the rank stops. |
 | `--threads N` | 4 | 4 | Host threads. |
-| `--ring-cap BYTES` | 4194304 | 4194304 | The ring's collective buffer a rank. |
+| `--ring-cap BYTES` | 4194304 | 4194304 | The ring's collective buffer per rank. |
 | `--profile-from-req N` | 0 | 0 | Request N's first command opens nsys's capture range on every rank. |
 
 nsys's graph-node trace (`--cuda-graph-trace=node`) on an engine with 8 or more users generating has ended it with a GPU memory fault
@@ -190,9 +190,9 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 |---|---|---|
 | `--golden DIR` | all | The golden data. |
 | `--chunk N`, `--inject`, `--inject-sub`, `--per-position` | prefill | Chunk size (1 to 8 rows); each layer fed the golden input; logits at every position. |
-| `--prompt N`, `--k N`, `--limit N` | tf, spectf | Prompt length, rows a step (1 to 8), end position. |
+| `--prompt N`, `--k N`, `--limit N` | tf, spectf | Prompt length, rows per step (1 to 8), end position. |
 | `--gen N`, `--temp T`, `--top-p P`, `--top-k K`, `--seed S`, `--loop` | generate, decode | Tokens to generate and sampling; `--loop` runs generation through the decode loop. |
-| `--ctx N`, `--ctxs a,b`, `--steps N`, `--ks a,b`, `--bench-stride S`, `--bench-groups G,...` | bench, decode | Contexts, steps and rows a step for step-time measurement. |
+| `--ctx N`, `--ctxs a,b`, `--steps N`, `--ks a,b`, `--bench-stride S`, `--bench-groups G,...` | bench, decode | Contexts, steps and rows per step for step-time measurement. |
 | `--batch LIST`, `--batch-tf`, `--batch-rows G` | batch | Sessions decoding together, optionally teacher-forced. |
 | `--big`, `--ahead N`, `--onset N`, `--graph-sweep`, `--no-graphs` | several | The prefill path for long prompts; queued steps; graph controls. |
 | `--layers N`, `--first L`, `--quiet` | all | A subset of layers; less output. |
@@ -209,7 +209,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 |---|---|---|---|
 | `DSGB10_COPY` | 1 | off | Copy drafting. Every rank. |
 | `DSGB10_BUDGET` | 1 | off | A session may draft into the rows other sessions leave free. Every rank. |
-| `DSGB10_DRAFT1` | 4 | off | Batch steps of this many sessions or more draft them in one pass. Every rank. |
+| `DSGB10_DRAFT1` | 4 | off | A batch step of this many sessions or more makes all their drafts in one pass. Every rank. |
 | `DSGB10_DRAFT_MAX` | 7 | 5 | Block rows of a one-session draft pass (5 to 7). Every rank. |
 | `DSGB10_DRAFT_DYN` | 4 | off | With `DRAFT_MAX` above 5: the long block runs only after a step that accepted at least this many drafts. Every rank. |
 | `DSGB10_HEAD4_C1` | 1 | off | The 4-bit draft head serves one-user drafts only; batches use the FP8 copy. Every rank. |
@@ -220,24 +220,24 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_COPY_ROWS` | 64 | 8 | A request decoding alone that repeats text may verify up to 31 (`32`) or 63 (`64`) copy drafts in one exact step. 8, 32 or 64. Every rank. |
 | `DSGB10_WIDE` | 128 | off (16 rows) | Steps of 17 to N rows run through the prefill GEMMs. At most the build's row limit. Every rank. |
 | `DSGB10_WIDE_S` | 3 | 6 | The fewest sessions a step needs to take the wide rows. Every rank. |
-| `DSGB10_WIDE_COST` | 15.5,3.33,57,1.1 | 26,2.1,56,1.6 | The wide step's cost model in ms: a + b a row up to 16 rows, c + d a row above. |
+| `DSGB10_WIDE_COST` | 15.5,3.33,57,1.1 | 26,2.1,56,1.6 | The wide step's cost model in ms: a + b per row up to 16 rows, c + d per row above. |
 | `DSGB10_WIDE_SH` | 1 | off | Wide steps run the shared expert on the side stream. Same bits. |
 | `DSGB10_WIDE_AR` | 2 | 0 | Wide steps all-reduce as reduce-scatter + all-gather; 2 gathers the FFN's sums in bf16. Same bits. Every rank. |
 | `DSGB10_HEADG` | 2 | 1 | 1: a wide step's head in one read of its weights; 2: on rows normalised once; 0: 16-row groups. Same bits. |
 | `DSGB10_NORM_EXACT` | 1 | 0 | A row's RMSNorm sums in the fused kernels' order in steps of 9 rows or more. Every rank. |
 | `DSGB10_WIDE_EXACT` | 95 | 0 | Bit set of the families of a wide step computed with the 1-8-row arithmetic: 1 wq_a, wkv and wq_b; 2 wo_a and wo_b; 4 the gate; 8 the MoE; 16 the Engram GEMV; 64 through the row-group kernels. Every rank. |
-| `DSGB10_WIDE_EXACT_MT` | 2 | 1 | wo_b's row-group kernel: tiles of 8 weight rows a warp. Same bits. |
+| `DSGB10_WIDE_EXACT_MT` | 2 | 1 | wo_b's row-group kernel: tiles of 8 weight rows per warp. Same bits. |
 | `DSGB10_WIDE_EXACT_SH` | 1 | follows `DSGB10_WIDE_SH` | With bits 8 and 64: the shared expert on the side stream. Same bits. |
 | `DSGB10_WIDE_EXACT_RS` | 1 | 0 | With bit 64: the exact FP8 GEMVs on an activation tile with the slice-serial kernel. `2` chooses per site and step size. Same bits. |
-| `DSK_MOE_DOWN` | 1 | 0 | With bits 8 and 64: the exact MoE down projection with a tile a warp and bulk copies. Same bits. |
-| `DSGB10_DOWN_NCH` | 4 | 3 | The exact down kernel's form: 1 one bulk copy a unit, 3 three, 4 three with the up kernel's operand forms. Same bits. |
-| `DSK_DOWN16` | 1 | 0 | Steps of 9 to 16 rows: the experts' down kernel with one warp a tile (`3`: another form). Same bits. |
-| `DSK_DOWN128` | 7 | 4 | Steps of 97 to 128 rows: warps a block of the exact down kernel. Same bits. |
+| `DSK_MOE_DOWN` | 1 | 0 | With bits 8 and 64: the exact MoE down projection with one tile per warp and bulk copies. Same bits. |
+| `DSGB10_DOWN_NCH` | 4 | 3 | The exact down kernel's form: 1 one bulk copy per unit, 3 three, 4 three with the up kernel's operand forms. Same bits. |
+| `DSK_DOWN16` | 1 | 0 | Steps of 9 to 16 rows: the experts' down kernel with one warp per tile (`3`: another form). Same bits. |
+| `DSK_DOWN128` | 7 | 4 | Steps of 97 to 128 rows: warps per block of the exact down kernel. Same bits. |
 | `DSGB10_REUSE_EXACT` | 1 | off | A reused prompt's remainder of at most `--small-rows` positions takes the prefill path, so a regenerate equals the first reply bit for bit. |
 | `DSGB10_CERT` | 1 | off | The certified LM head. Every rank. |
-| `DSGB10_PF_DP` | 1 | off | PP passes of `DSGB10_PF_DP_ROWS` tokens or more (1,024) split attention by tokens over the ranks. Same bits. Holds 1,081 MiB more weights a rank, taken from the store. |
-| `DSGB10_PF_TUNE` | hc,small,down | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows a rank, small-row passes, and the column-group down kernel from 4,096 rows. Also `rs=N` (8) and `comb=N` (32), the blocks of the exchange kernels, and `hcr=R` (32), the rows a block of the whole hyper-connection kernel. `@FILE` reads the text from a file again whenever it changes. Same bits. |
-| `DSGB10_RING_DIRECT` | 2 | 0 | 1: on one switch every rank writes to every other directly; 2: also merged. Set 0 on a cabled ring: the served settings put 2 in force when it is missing. |
+| `DSGB10_PF_DP` | 1 | off | PP passes of `DSGB10_PF_DP_ROWS` tokens or more (1,024) split attention by tokens over the ranks. Same bits. Holds 1,081 MiB more weights per rank, taken from the store. |
+| `DSGB10_PF_TUNE` | hc,small,down | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows per rank, small-row passes, and the column-group down kernel from 4,096 rows. Also `rs=N` (8) and `comb=N` (32), the blocks of the exchange kernels, and `hcr=R` (32), the rows a block of the whole hyper-connection kernel. `@FILE` reads the text from a file again whenever it changes. Same bits. |
+| `DSGB10_RING_DIRECT` | 2 | 0 | 1: on one switch every rank writes to every other directly; 2: also merged. Set 0 on a cabled ring; the served settings put 2 in force when it is missing. |
 | `DSGB10_RING_RSBAL` | 1 | 0 | The prefill reduce-scatter spreads each neighbour's share over the card's two PCIe functions. Every rank. |
 | `DSGB10_MOVE_CHECK` | 1 | off | Each pair of chunks the store moves is summed on the device; a mismatch stops the rank. Costs time only inside a move. |
 
@@ -249,7 +249,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_WIDE_OEA=K0,KP` | `DSGB10_OEA`'s | The re-route's pair for wide steps. |
 | `DSGB10_RELAX=G`, `DSGB10_RELAX_P=P`, `DSGB10_RELAX_THRESH=T` | off | Lossy relaxed accepts for greedy one-session steps (a logit gap, a probability floor, a fixed survival threshold). Either of the first two turns the copy learner off. Every rank. |
 | `DSGB10_GSAMPLE=0\|1\|2`, `DSGB10_GCOUPLE=Td,...`, `DSGB10_GCOUPLE_CF=A,B` | off | Sampled requests without a seed draw through the Gumbel-max sampler, and the drafter picks drafts with the request's own noise ([batching.md](batching.md#sampled-requests-the-gumbel-path-and-coupled-drafts)). Every rank. |
-| `DSGB10_COPY_ADAPT=0\|1` | on with copy drafting | The copy learner. 0: the table alone decides. With a relaxed accept it is off; naming 1 beside one stops the start. |
+| `DSGB10_COPY_ADAPT=0\|1` | on with copy drafting | The copy learner. 0 means the table alone decides. With a relaxed accept it is off; naming 1 beside one stops the start. |
 | `DSGB10_COPY_TABLE=FILE` | the built-in table | A copy survival table: 4 lines of 7 numbers in (0, 1]. The same path on every rank. |
 | `DSGB10_COPY_MIN=N` | 8 | The shortest match copy drafting uses. |
 | `DSGB10_COPY_ENTER=N` | 32 | With `DSGB10_COPY_ROWS`: the match length (8 to 72) before the first long copy step. |
@@ -261,14 +261,14 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_NARROW_MOE=N` | 0 | Steps of N to 16 rows through the router and the wide experts' kernels (same bits). It bypasses `DSK_DOWN16`'s kernel; the two do not stack. |
 | `DSGB10_GATE_SEP=1[,LO,HI]` | off | In steps of LO to HI rows (2 to 4), an empty kernel between the router gate and the MoE. Same bits. |
 | `DSGB10_PF_DP_ROWS=N` | 1024 | The fewest tokens a PP pass needs for `DSGB10_PF_DP`. |
-| `DSGB10_PF_OVL_FFN=1` | served: 1 (0: off) | In a prefill pass of 1,024 rows or more the FFN's all-gather travels on the comm stream under the gate, the router and the shared expert of the rank's own rows, then the routes' under the shared expert of the other rows, in place of the main stream standing at one gather. The same bits: each row's shared expert is the same kernel's, and the MoE then runs without its shared-expert phase. Every rank (a difference is refused at the start). |
-| `DSGB10_PF_DEEPSELECT=N` | served: 1 (0: off) | The indexer's top 512 of a long prompt (a scan of 98,304 compressed positions or more, about 196K tokens) without writing the scores: 1 scores the blocks of positions in waves and keeps only those that can still reach the top 512 (a row's survivors outgrow their room only for ties and blocks of equal maxima: that row is selected exactly by a kernel of its own); 2 does it from 4,096 positions (for tests). The same positions and keys for every row, bit for bit. The candidates take the score buffer, as many rows at a time as it holds. Not for layer 20 (its pool) and not with scans of more than 16,777,216 positions. The ranks need not agree (nothing they exchange changes). A value outside 0 to 2 stops the start. |
-| `DSGB10_PF_DWS=N` | 4096 | The prefill down kernel with a mover warp from N rows (0: never). Not used when `DSGB10_PF_TUNE` has `down`. |
-| `DSGB10_PF_DOWN_CS=1` | served: 1 (0: off) | The prefill down kernel reads the coded scales (same bits). |
+| `DSGB10_PF_OVL_FFN=1` | served: 1 (0 means off) | In a prefill pass of 1,024 rows or more the FFN's all-gather travels on the comm stream under the gate, the router and the shared expert of the rank's own rows, then the routes' under the shared expert of the other rows, in place of the main stream standing at one gather. The same bits: each row's shared expert is the same kernel's, and the MoE then runs without its shared-expert phase. Every rank (a difference is refused at the start). |
+| `DSGB10_PF_DEEPSELECT=N` | served: 1 (0 means off) | The indexer's top 512 of a long prompt (a scan of 98,304 compressed positions or more, about 196K tokens) without writing the scores: 1 scores the blocks of positions in waves and keeps only those that can still reach the top 512 (a row's survivors outgrow their room only for ties and blocks of equal maxima: that row is selected exactly by a kernel of its own); 2 does it from 4,096 positions (for tests). The same positions and keys for every row, bit for bit. The candidates take the score buffer, as many rows at a time as it holds. Not for layer 20 (its pool) and not with scans of more than 16,777,216 positions. The ranks need not agree (nothing they exchange changes). A value outside 0 to 2 stops the start. |
+| `DSGB10_PF_DWS=N` | 4096 | The prefill down kernel with a mover warp from N rows (0 means never). Not used when `DSGB10_PF_TUNE` has `down`. |
+| `DSGB10_PF_DOWN_CS=1` | served: 1 (0 means off) | The prefill down kernel reads the coded scales (same bits). |
 | `DSGB10_DRAFT1_GEMM=0` | on | In the one-pass batch draft, wq_b, wo_a and wo_b as GEMV calls too. |
-| `DSGB10_DRAFT_HEAD4_BATCH=N` | served: 160 (0: off) | With `--draft-head4`: a batch draft pass of several sessions and at most N rows (N up to 160: 5 rows a session, 32 sessions) reads the 4-bit head once, as one GEMM, in place of the FP8 copy that batches read otherwise. The FP8 copy stays loaded (`DSGB10_HEAD4_C1`, the certified head). Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 160 stops the start. |
-| `DSGB10_DRAFT_FP4=BITS` | 0 | The draft model's own dense weights also as 4-bit, made at the start from its FP8 ones: a sum of 1 (shared experts), 2 (wo_b), 4 (wo_a) and 8 (wq_b), 0 to 15. A batch pass of 2 or 3 sessions reads the 4-bit copies. A pass of one session (4 bits gain nothing there), a pass of 4 sessions or more (its GEMMs exist in FP8 only) and the certified head read the FP8 weights, which stay: the start prints what the copies cost (about 55 MiB a Spark with all four). The shared experts' copy is read by the 9..16-row MoE kernels (not with `DSK_SEL16=1`). Drafts from 4-bit weights are accepted a little less often: measure before keeping it. Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 15 stops the start. |
-| `DSGB10_DRAFT_SPLITS=1` | served: 1 (0: off) | A batch draft pass of 48 rows or more (10 sessions or more) runs the attention in one split a row, with no merge pass, in place of 3 splits. Only drafts change, never a reply. Set on every rank for a clean measurement. |
+| `DSGB10_DRAFT_HEAD4_BATCH=N` | served: 160 (0 means off) | With `--draft-head4`: a batch draft pass of several sessions and at most N rows (N up to 160: 5 rows per session, 32 sessions) reads the 4-bit head once, as one GEMM, in place of the FP8 copy that batches read otherwise. The FP8 copy stays loaded (`DSGB10_HEAD4_C1`, the certified head). Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 160 stops the start. |
+| `DSGB10_DRAFT_FP4=BITS` | 0 | The draft model's own dense weights also as 4-bit, made at the start from its FP8 ones: a sum of 1 (shared experts), 2 (wo_b), 4 (wo_a) and 8 (wq_b), 0 to 15. A batch pass of 2 or 3 sessions reads the 4-bit copies. A pass of one session (4 bits gain nothing there), a pass of 4 sessions or more (its GEMMs exist in FP8 only) and the certified head read the FP8 weights, which stay: the start prints what the copies cost (about 55 MiB per Spark with all four). The shared experts' copy is read by the 9..16-row MoE kernels (not with `DSK_SEL16=1`). Drafts from 4-bit weights are accepted a little less often: measure before keeping it. Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 15 stops the start. |
+| `DSGB10_DRAFT_SPLITS=1` | served: 1 (0 means off) | A batch draft pass of 48 rows or more (10 sessions or more) runs the attention in one split per row, with no merge pass, in place of 3 splits. Only drafts change, never a reply. Set on every rank for a clean measurement. |
 | `DSGB10_RING_ACK_TIMEOUT=N` | 14 | The queue pairs' acknowledgement timeout exponent (1 to 31): a try waits 4.096 µs x 2^N (14: 67 ms, about 0.47 s for all seven tries). A link down longer than that with traffic in flight stops the engine. |
 | `DSGB10_RDMA_TC=N` | 0 | The traffic class of every queue pair's RoCE packets (0 to 255; a ring repair's rebuilt ones too): the switch can then give the ring its lossless class by its DSCP. 106 is DSCP 26 with ECT(0). 0 keeps the packets unmarked. Each rank reads its own: set it on every rank (`--setenv`). A value outside 0 to 255 stops the start. |
 | `DSGB10_RING_REPAIR=1`, `DSGB10_RING_REPAIR_S=S`, `DSGB10_RING_REPAIR_QUIET_MS=N` | off; 90; 1000 | When a queue pair fails, the four ranks rebuild every queue pair and resend instead of stopping. Needs the direct ring and the ring statistics off. Every rank. |
@@ -280,7 +280,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_CERT_BSCALE=S` | 1 | Widen the certified head's error bound (at least 1). |
 | `DSGB10_L2PF_SKIP=LO-HI[:WINDOWS]` | unset | A measuring control: the L2 weight prefetch off in steps of LO to HI rows, in the windows listed (1 the FFN's all-reduce, 2 the attention's all-gather, 3 the attention, 4 its all-reduce). Same bits. |
 | `DSK_PRE2=<mask>` | 3 | Decode GEMVs that fetch their second weight batch before the dependency wait: 1 wq_a + wkv, 2 the router gate. |
-| `DSK_HIDE2=<mask>` | 10 | Weight loads behind the collectives: 2 wq_b on two MMA tiles a warp at 2 to 8 rows, 8 an L2 prefetch behind the draft pass's collectives. |
+| `DSK_HIDE2=<mask>` | 10 | Weight loads behind the collectives: 2 wq_b on two MMA tiles per warp at 2 to 8 rows, 8 an L2 prefetch behind the draft pass's collectives. |
 | `DSK_AMOE=0` | on | At one row, the MoE down kernel and the FFN's closing all-reduce keep their 8-row launches. |
 | `DSK_MOE_UPF=0..3` | 3 | How the exact MoE's up kernel gives its MMAs their operands (3: the whole-word e2m1 expansion). Same bits. |
 | `DSK_SEL16=1`, `DSK_DOWN_F2=1`, `DSK_DOWN_F3=1` | off | Other forms of the expert kernels, each with the served form's bits. |
@@ -294,12 +294,12 @@ Each runs a comparison arm on one binary; none is for serving.
 
 | Variable | What it does |
 |---|---|
-| `DSGB10_YARN_MIX=0` | One YaRN factor a run, the factors taking turns. |
+| `DSGB10_YARN_MIX=0` | One YaRN factor per run, the factors taking turns. |
 | `DSGB10_SESS_MAX=N` | At most N entries in a run (the comparison with 16-entry steps). |
 | `DSGB10_STEP_GROUPS=1\|2` | Force the groups a run of more than 16 entries steps in. |
 | `DSGB10_NO_AHEAD=1` | No step queued behind the running one. |
 | `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step (the older rule). |
-| `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget a gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
+| `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget per gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
 | `DSGB10_RUN_EDGE=0\|1\|2\|3` | `3` (both bits) is the default, `0` neither. Bit 1: a unit of prompt work is charged the decoders' measured first step, plus the largest overrun of the last eight units, instead of a full step. Bit 2: the decoders' window between a reader's units is a count of steps the run ends itself, instead of milliseconds ended by the pause word. |
 | `DSGB10_REST_UNITS=N` | The budget of the copy at a request's end. |
 | `DSGB10_IMAGE_SCRATCH=1` | Make a piece's image through device scratch (the older path). |
@@ -308,7 +308,7 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_FUSED16=1` | Restore the fused prologues of 9 to 16-row steps. Same bits. |
 | `DSGB10_ACCEPT_ALL=1` | A batch step's accepts in one call at the start of each draft body. Same bytes. |
 | `DSGB10_R16_EXACT=N` | The 9 to 16-row families as two groups of 8 rows. |
-| `DSGB10_WIDE_EXACT_GQ=0\|2\|4 (+16)` | The exact row-group MoE's groups of 16 row slots a pass; +16 reads the raw scales. |
+| `DSGB10_WIDE_EXACT_GQ=0\|2\|4 (+16)` | The exact row-group MoE's groups of 16 row slots per pass; +16 reads the raw scales. |
 | `DSGB10_TF_SOLO=1`, `DSGB10_TF_SESSROWS` | Teacher-forced batch-mode controls. Never set in serve. |
 | `DSGB10_PF_STALL=1` | The prefill's join clock ([ring.md](ring.md)). |
 
@@ -359,8 +359,8 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--thinking`, `--no-thinking` | thinking on | Thinking for a request that does not say. The later of the two wins. |
 | `--temperature T`, `--top-p P` | 1.0, 1.0 | Sampling defaults for a request that names none (temperature 0 to 2; top_p above 0 and at most 1). DeepSeek's rules apply: thinking on, temperature 1.0 and top_p at least 0.95; thinking off, top_p 1.0. |
 | `--max-tokens N` | 1048576 | Default and cap for `max_tokens`. |
-| `--front-mib N` | 840 | The memory the process may hold, read every 10 s. The same number as the engine's. 0: not watched. |
-| `--front-table-mib N` | 0 | The session table's cap. 0 derives it from `--front-mib` (the cap divided by 1.1, less 107 MiB); with both 0, no limit. |
+| `--front-mib N` | 840 | The memory the process may hold, read every 10 s. The same number as the engine's. 0 means not watched. |
+| `--front-table-mib N` | 0 | The session table's cap. 0 derives it from `--front-mib` (the cap divided by 1.1, minus 107 MiB); with both 0, no limit. |
 | `--table-file PATH` | none | The session table, saved while serving and at a stop, read back at start (hashes and counts, never text). |
 | `--table-save-s S` | 30 | How often a changed table is saved. Needs `--table-file`. |
 | `--table-days N` | 7 | How long an unused session is kept. Needs `--table-file`. |
@@ -417,7 +417,7 @@ Each Spark's `~/dsgb10/media.env` holds `MEDIA_HOST` and `MEDIA_ALLOW` (where it
 | `DSGB10_FRONT_ARGS` | none | More front-end arguments. |
 | `DSGB10_KEY_FILE` | | The API key file. |
 | `DSGB10_ADDR`, `DSGB10_PORT` | 127.0.0.1, 18893 | The front-end's addresses (never 0.0.0.0) and port. |
-| `DSGB10_IMAGE_RESULTS` | on | `0`: no image's rows are stored in the SSD cache or read back from it, nothing is opened or started for them and a start recovers none (rank 0's value is every rank's; a test control; docs/vision.md "Stored image results"). |
+| `DSGB10_IMAGE_RESULTS` | on | `0` means no image's rows are stored in the SSD cache or read back from it, nothing is opened or started for them and a start recovers none (rank 0's value is every rank's; a test control; docs/vision.md "Stored image results"). |
 | `DSGB10_HOLD_S` | 600 | The front-end's `--hold-s`. |
 | `DSGB10_YIELD_IDLE_S` | 600 | Lend the ring to a waiting test job after this long without a request. |
 | `MIN_AVAIL_GIB` | 100 | As in `pico.env`. |

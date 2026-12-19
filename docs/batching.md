@@ -29,7 +29,7 @@ Three switches, each off unless set:
 
 | switch | what it does |
 |---|---|
-| `DSGB10_BATCH_CF=1` (with `DSGB10_CF_MLP`) | a batch pass runs the MLP over its entries' rows (`cf_scan_kernel`, one all-gather of 16 bytes a row, `cf_mlp_batch_kernel` on the one-session MLP's device function) and the batch step's draft count reads that survival |
+| `DSGB10_BATCH_CF=1` (with `DSGB10_CF_MLP`) | a batch pass runs the MLP over its entries' rows (`cf_scan_kernel`, one all-gather of 16 bytes per row, `cf_mlp_batch_kernel` on the one-session MLP's device function) and the batch step's draft count reads that survival |
 | `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=a,b` | the tokens-per-ms trim of the wide steps also within 16 rows, with a step costing a + b x rows ms (19, 2.9 measured for batch steps) |
 | `DSGB10_BATCH_CAL=a1,b1,..,a5,b5` | each depth's chance given the one before through sigmoid(a x logit + b) |
 
@@ -131,7 +131,7 @@ chance that the first j copy tokens are all accepted. A one-session step then ke
 batch step lists each entry as chain rows then copy rows (survival non-increasing), so the row budget and the tokens-per-ms
 trim treat a copy row as any draft and drop copy rows first; batch copy rows need the row budget (`DSGB10_BUDGET=1`). `T`
 has a built-in prior, derived from a greedy replay, that runs high under sampling. The built-in table is the default (no file is
-shipped); a table file (4 lines of 7 numbers in (0, 1], one line a match bucket) can be given instead, and
+shipped); a table file (4 lines of 7 numbers in (0, 1], one line per match bucket) can be given instead, and
 `DSGB10_COPY_TABLE` names it. The same file must be at the same path on every Spark: a Spark without it stops the engine at its start
 (`copy: DSGB10_COPY_TABLE=... cannot read it on this rank`), and neither the start helper nor the install copies it.
 
@@ -162,8 +162,8 @@ sessions 116.5 against 116.0 (thinking high) and 120.4 against 121.3 (thinking o
 | `DSGB10_COPY=1` | copy rows on, chosen by the survival rule above |
 | `DSGB10_COPY_ADAPT=0` | the survival rule reads the table alone; without it (the default) it reads chances learned from the traffic, the table being their starting values (above), whenever `DSGB10_COPY` is on; a relaxed accept (`DSGB10_RELAX`, `DSGB10_RELAX_P`) keeps the learner off unless it is set to `1` |
 | `DSGB10_COPY_MIN=N` | the shortest match a proposal needs (8 to 72; default 8) |
-| `DSGB10_COPY_TABLE=FILE` | T: 4 lines (match buckets) of 7 numbers in (0, 1]; unset: the built-in table |
-| `--copy-mib N` | the arena a rank for the histories and tables (default 512): 4 bytes a position for the mirror and a table of 4 entries a position at most; past the arena the tables shrink (older entries are displaced: a missed copy), then the mirrors, then a unit gets none. Never a failure. A mirror is a ring: a conversation longer than it keeps copy drafting from its latest positions (with 32 slots at `--max-ctx 4194304`, its last 2,097,152); a source older than that is not found |
+| `DSGB10_COPY_TABLE=FILE` | T: 4 lines (match buckets) of 7 numbers in (0, 1]; when unset, the built-in table |
+| `--copy-mib N` | the arena per rank for the histories and tables (default 512): 4 bytes per position for the mirror and a table of 4 entries per position at most; past the arena the tables shrink (older entries are displaced: a missed copy), then the mirrors, then a unit gets none. Never a failure. A mirror is a ring: a conversation longer than it keeps copy drafting from its latest positions (with 32 slots at `--max-ctx 4194304`, its last 2,097,152); a source older than that is not found |
 
 The learner's counts (proposals made and scored, the first token right, copy rows verified and accepted, the shared chance by match
 bucket) are carried in the engine's STATS frame (the dashboard does not show them); a proposal is scored a step later, and a proposal whose step did not
@@ -180,7 +180,7 @@ the step's grouping, so copy rows in a shared step change no response either.)
 
 **Cost, as an estimate (not timed).** Per step: one hash, one table load, one tail load, up to 64 backward compares and one
 load of at most 7 tokens, serial in the one thread of the kernel that picks the drafts (`k_spec_next`, and `k_spec_gate_batch_all` for a batch) (about four dependent global loads and a loop of
-independent ones: a few microseconds inside a step of tens of milliseconds); the host adds nothing. Memory: 4 bytes a
+independent ones: a few microseconds inside a step of tens of milliseconds); the host adds nothing. Memory: 4 bytes per
 position for the mirror and 16 for a table at its full size (a unit of 1M positions: 20 MiB; 16 such units: 320 MiB of the
 512 MiB default, computed from `plan_units` in `engine/model/copy.h`).
 
@@ -200,7 +200,7 @@ f2bafa4 by Pico. Each prints one line at its first use (`wide steps: ...`) so a 
   (`ops::allreduce_hc_bulk`), in place of `ops::allreduce_hc`, in which every Spark receives the other three partials whole. Each
   quarter is summed on one Spark in rank order and all-gathered: the same sums in the same order, the same rounding to bf16.
   `DSGB10_WIDE_AR=2`: the FFN's reduced quarter is rounded to bf16 on the Spark that sums it, before the all-gather
-  (`allreduce_bulk_f32_bf16`), so the gather carries 2 bytes an element in place of 4 and the separate conversion is gone.
+  (`allreduce_bulk_f32_bf16`), so the gather carries 2 bytes per element in place of 4 and the separate conversion is gone.
 - `DSGB10_HEADG=2` (`1` is the default, `0` the 16-row groups): the wide head's rows are normalised once into `hfin` by
   `k_gemv16_prenorm` (one CTA per group of 16 rows, the head kernel's thread count, so each row's squares add in the same order)
   and the row-group head kernel loads them. Not in a run that dumps `final_hidden`, which uses `hfin` for the dump.
@@ -217,16 +217,16 @@ measured on the build with steps of 64 rows: 16 users 6.0 % faster, 32 users 4.9
 `DSK_WIDE_ROWS=128` (the build's default; `-DDSK_WIDE_ROWS=96` builds the 96-row limit described below) makes
 `model::kMaxRows` and the kernels' widest row-group call 128 rows: bodies of 112 and 128 rows join the list, the engine's row tiers are
 8, 16, 64, 96 and 128, and `DSGB10_WIDE` may be set up to 128 (served: 128). `DSK_DOWN128=7` (served) runs the exact down kernel past 96
-rows in 7 warps a block; it says so at its first launch. Two checks guard the wider build: every wide sampler instance must fit at once
+rows in 7 warps per block; it says so at its first launch. Two checks guard the wider build: every wide sampler instance must fit at once
 on an idle GPU (occupancy x SMs) or the start stops, and the four ranks compare the build's row limit and the wide settings in force
 (`DSGB10_WIDE`, `_PRICE`, `_COST`, `_SMIN`, the trim) and refuse to start if they differ. Details:
 [`ds41f-4xgx10-switchless/docs/wide64.md`](../ds41f-4xgx10-switchless/docs/wide64.md).
 
 Measured on four GB10: gate B bits at 97 to 128 rows (1,934 rows ok); the 7-warp down kernel equal to the 8-row calls in 144 of 144
 cases and 25 % faster at 112 / 128 rows; collectives at 17 to 128 rows, 1,332 checks; 32 texts alone and together equal in 3 repeats,
-with 133 steps of 97 to 128 rows; against steps of 96 rows code at 32 users +6.3 to +7.6 % (tokens a wall millisecond, three runs),
+with 133 steps of 97 to 128 rows; against steps of 96 rows code at 32 users +6.3 to +7.6 % (tokens per wall millisecond, three runs),
 24 users +0.6 to +1.5 %, chat at 16 to 32 users within 0.5 %. Prompts that arrive together must be read whole for the wide steps to
-form ([`docs/interleave.md`](interleave.md)): read in pieces, 32 texts sent at once never passed 39 rows a step. The 128-row limit
+form ([`docs/interleave.md`](interleave.md)): read in pieces, 32 texts sent at once never passed 39 rows per step. The 128-row limit
 takes 128 more chunks (0.35 GiB, 0.5M positions) of every Spark's store: 10,304 chunks as served.
 
 ## Steps of up to 96 rows
@@ -237,7 +237,7 @@ rows: the exact kernels have bodies of 80 and 96 rows beside those of 64 and few
 `DSGB10_WIDE` may be set up to 96 (served: 96; a value above the build's limit is clamped and the start says so). The start line
 "row limit 96 (DSGB10_WIDE)" says which is in force. The limit costs 64 pool chunks (0.17 GiB) on every rank.
 
-Measured: the kernel gate 0.38 ms a row, 1,868 bit rows ok (`test_kernels rg` and `headrg` at 65, 80, 81 and 96 rows); a step's body
+Measured: the kernel gate 0.38 ms per row, 1,868 bit rows ok (`test_kernels rg` and `headrg` at 65, 80, 81 and 96 rows); a step's body
 takes 139.5 / 165.1 / 185.8 ms at 64 / 80 / 96 rows; 16 / 32 users 377.3 / 443.7 t/s against 371.4 / 378.1 t/s with steps of 64
 rows (+1.6 / +17.4 %); every text equal at 17, 21, 24 and 32 sessions. The draft tap's piece in a prompt's path stays 64 rows
 (`kFeatPiece`).
@@ -273,7 +273,7 @@ the decoders take turns by one rule (`server/turns.h`):
 - **Seats.** A seat that frees inside a run (a request that ended) is refilled when that pays, and a pause keeps the tokens of the
   step already queued. An entry that ends by its length in a run's last step is finished at once, its history ending before its
   last token, which is what its DONE reports.
-- **Bound.** `--wait-bound-ms` is the longest a request goes without a token while others decode (0: no turns; otherwise 100 or
+- **Bound.** `--wait-bound-ms` is the longest a request goes without a token while others decode (0 means no turns; otherwise 100 or
   more). `--slice N` is a test control that runs the older rule exactly: turns of N tokens, a request out of its prompt first, 0 for
   no turns.
 
@@ -294,9 +294,9 @@ The served defaults of the settings above, each with its measurement (seeded, wa
 | `DSGB10_DRAFT1` | 4 | a step of 4 or more sessions drafts in one pass; 4 / 5 users +1.8 % |
 | `DSGB10_DRAFT_MAX`, `DSGB10_DRAFT_DYN` | 7, 4 | one user checks up to 7 drafts, the long block only after a step that accepted at least 4; code +3.7 % |
 | `DSGB10_DOWN_NCH` | 4 | the down kernel's form: -1.0 ms of a 64-row step |
-| `DSK_DOWN16` | 1 | the down kernel of 9-16-row steps with one warp a tile: -1.0 to -1.2 ms a step |
+| `DSK_DOWN16` | 1 | the down kernel of 9-16-row steps with one warp per tile: -1.0 to -1.2 ms per step |
 | `DSGB10_WIDE` | 128 | steps of up to 128 rows: code at 32 users +6.3 to +7.6 % against 96 (96 against 64: +17.4 %) |
-| `DSK_DOWN128` | 7 | the down kernel past 96 rows in 7 warps a block: 25 % faster at 112 / 128 rows |
+| `DSK_DOWN128` | 7 | the down kernel past 96 rows in 7 warps per block: 25 % faster at 112 / 128 rows |
 | `--spec-cost` | 16.06,2.77,2.73 | the one-user gate's prices from the measured step: code -0.47 % decode time, chat equal |
 
 Together on the served build 16 / 24 / 32 users generate 418.7 / 494.7 / 528.3 t/s of code (TG: the tokens generated while every user generates, replies of 1-2K tokens). Tests: `served_test` (33 served variables).
@@ -328,7 +328,7 @@ Long steps run for a request that decodes alone; in shared steps copy rows are a
 
 Settings (on every Spark; a value outside its range stops the start): `DSGB10_COPY_ROWS` 8 (no long steps), 32 or 64 (the default; 32: the 32-row body,
 31 drafts; 64: both bodies, 63 drafts), `DSGB10_COPY_ENTER` 8 to 72, default 32. Memory: one more body each (a graph of the one-session
-step is about 33 MiB a body, the start prints the figure) and 0.75 MiB of saved projections. Test-only: `DSGB10_TF_SOLO=1` with
+step is about 33 MiB per body, the start prints the figure) and 0.75 MiB of saved projections. Test-only: `DSGB10_TF_SOLO=1` with
 `DSGB10_TF_SESSROWS=1` runs the tool's teacher-forced given steps of more than 16 rows as an exact body. Based on pico-dgx-ds4's
 `0580fe6` by Pico.
 
@@ -359,8 +359,8 @@ request alone (`DSGB10_EXACT_SOLO`).
   (`gemv_fp8_rows`, `gemv_woa_rows`, `gemv_bf16_rows`, `moe_rows`) read each weight once for all the rows and give each row the
   outputs of a call of at most 16 rows. 95 is the whole exact wide body. With the abliteration on, bit 8 needs bit 64 (the
   shared expert's activations are then read where `moe_rows` leaves them).
-- `DSGB10_WIDE_EXACT_MT=1|2`: wo_b's row-group kernel takes 1 or 2 tiles of 8 weight rows a warp; the same bits. `DSGB10_WIDE_EXACT_GQ`
-  (0, 2, 4, plus 16) sets how many groups of 16 row slots `moe_rows` keeps in registers a pass (0: by the step's rows).
+- `DSGB10_WIDE_EXACT_MT=1|2`: wo_b's row-group kernel takes 1 or 2 tiles of 8 weight rows per warp; the same bits. `DSGB10_WIDE_EXACT_GQ`
+  (0, 2, 4, plus 16) sets how many groups of 16 row slots `moe_rows` keeps in registers per pass (0 means by the step's rows).
 - `DSGB10_WIDE_EXACT_SH=0|1` (unset: `DSGB10_WIDE_SH`'s value; served: 1): with bits 8 and 64, `moe_rows`' shared-expert tasks (tasks 0 to 17 of
   `k_moe_up_rg`) are their own launch on the side stream `sb` from `ffn_norm` on, beside the gate and the router, as
   `DSGB10_WIDE_SH` places the plain body's shared expert. The shared tasks read no route (every row, slot `kWPicks + row`), so that
@@ -376,7 +376,7 @@ request alone (`DSGB10_EXACT_SOLO`).
   `ld.global.ca` (`__ldca`), never `ld.global.nc` (`__ldg`): ptxas may schedule an `.nc` load above `griddepcontrol.wait`, and with
   `__ldg` it did, for the first step's scales, which were then now and then the previous call's. `tools/sass_pdl_check.py` checks
   every kernel of a build for that (below). `2` takes each site in the step's row range where the slice-serial kernel is faster
-  (`rs_runs` in `model/exact_rule.h`, from the kernel test's timings on the 96-row build, ms a layer, row-group / slice-serial:
+  (`rs_runs` in `model/exact_rule.h`, from the kernel test's timings on the 96-row build, ms per layer, row-group / slice-serial:
   wq_a + wkv 0.013 / 0.023 at 17 rows, 0.023 / 0.028 at 48, 0.045 / 0.049 at 80, 0.050 / 0.049 at 96; the indexer's wq_b 0.065 /
   0.068 at 17, 0.074 / 0.069 at 48; wo_b 0.095 / 0.052 at 64): wq_a + wkv runs the slice-serial kernel above 80 rows, the indexer's
   wq_b above 32, wq_b alone, wo_b and the Engram's GEMV at every size; the other sizes run the row-group kernel. `1` takes the
@@ -385,7 +385,7 @@ request alone (`DSGB10_EXACT_SOLO`).
 - `DSK_MOE_DOWN=0|1` (unset: 0; served: 1): with bits 8 and 64, `moe_rows`' down kernel is `k_moe_down_ra` in place of `k_moe_down_rg`:
   the same units, rows, MMAs and sums (the same bits), with a tile's work in one warp (no fold, no block barrier: each warp adds its
   units' bf16-rounded outputs into its own fp32 sums in shared memory in the fold's order) and a unit's weights brought into shared
-  memory by bulk asynchronous copies (`cp.async.bulk`, a ring of three stages a warp, an mbarrier a stage), two blocks an SM.
+  memory by bulk asynchronous copies (`cp.async.bulk`, a ring of three stages per warp, one mbarrier per stage), two blocks per SM.
 - `DSGB10_DOWN_NCH=3|1|4` (unset: 3; served: 4): how `k_moe_down_ra` brings a unit's weights to shared memory. `3` takes them in three
   bulk copies, `1` in one (a unit's 9 steps, 4,608 contiguous bytes, are one stage), `4` in three with the operand forms of
   `k_moe_up_rg`'s form 3. The same units, rows, MMAs and sums: the same bits. Any other value stops the start. Measured: the kernel
@@ -396,8 +396,8 @@ request alone (`DSGB10_EXACT_SOLO`).
   byte out; 1 expands the word at once (`e2m1x8_split`: two masked shifts and two byte permutes, six instructions for twelve);
   2 hands the weight scale word to the MMA whole, its byte picked by the instruction's selector (`mma_e4m3_e2m1_sel`); 3 also
   reads the activation's two scale bytes of a step as one 16-bit word (two 8-bit loads fetched three times the sectors they
-  needed). Every form gives the MMA the same operand registers: the same bits. Measured (11-29, ncu source counters, the
-  served variant at 64 rows): 837 to 609 instructions a loop turn, the MMAs unchanged.
+  needed). Every form gives the MMA the same operand registers: the same bits. Measured (ncu source counters, the
+  served variant at 64 rows): 837 to 609 instructions per loop turn, the MMAs unchanged.
 
 Test-only settings: `DSGB10_R16_EXACT=bits` (0 to 63) runs the families of a 9 to 16-row step in two groups of 8 rows (bit 32 the
 head); `DSGB10_TF_SESSROWS=1` lets the tool's teacher-forced batch mode (`--batch-tf --batch-rows`) put up to 64 rows of one

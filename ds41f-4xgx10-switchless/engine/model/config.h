@@ -29,7 +29,7 @@ constexpr int kVocabPart = kVocab / kRanks;  // 32320 head rows per rank
 constexpr int kStdWideRows = 64;
 constexpr int kMaxRows = DSK_WIDE_ROWS;
 constexpr int kMidWideRows = kMaxRows < 96 ? kMaxRows : 96;
-static_assert(kMaxRows == 64 || kMaxRows == 96 || kMaxRows == 128, "DSK_WIDE_ROWS: 64, 96 or 128 rows a step");
+static_assert(kMaxRows == 64 || kMaxRows == 96 || kMaxRows == 128, "DSK_WIDE_ROWS: 64, 96 or 128 rows per step");
 // wide64 (docs/wide64.md): steps of 1..kDecodeRows rows run the decode kernels as before (bit for bit); steps of
 // kDecodeRows + 1 .. kMaxRows rows (several sessions' rows, launch_batch) run the wide body: the dense projections as
 // prefill GEMMs, the MoE as moe_prefill, the attention side in groups of kDecodeRows rows.

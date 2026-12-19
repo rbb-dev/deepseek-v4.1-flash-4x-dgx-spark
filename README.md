@@ -28,7 +28,7 @@ deploy all three. The engine builds on [pico-dgx-ds4](https://github.com/Picom-c
 - **Contexts that grow to 4M.** A request runs in the smallest window that holds it: 1M, 2M or 4M tokens. A conversation that
   outgrows its window moves to the next one, even mid-response, and is not refused for its length.
 - **Images and video in the engine.** The model's vision encoder runs on all four Sparks beside the decoding users. Up to 600
-  images a request, or video clips sampled into frames. Image memory is lent from the store per request.
+  images per request, or video clips sampled into frames. Image memory is lent from the store per request.
 - **A conversation cache on the SSDs.** Idle conversations are written to the SSDs in the background, a quarter on each
   Spark. A returning conversation comes back from memory, or from the four SSDs at once. The cache survives a restart, a crash and
   a new build.
@@ -212,12 +212,12 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 | `--slots N` | 32 | Lines (session slots). Up to 64; served and tested at 32. With `--big-slots 0` every line can grow to the whole context. |
 | `--pool-free-gib G` | 6.3 | Memory left to the host on every Spark, with every component outside the store at its cap. A larger G gives a smaller store: 3 gives 33.8M positions and leaves about 5.5 GiB available at idle; 6.3 gives 29.8M and leaves about 8.8 GiB. |
 | `--front-mib N` | 840 | The front-end's memory cap. Give the engine and `dsfront serve` the same value; an engine start with `--pool-free-gib` refuses 0. |
-| `--disk-gib G` | 512 | The SSD tier's size at most. Each Spark offers its free space less 32 GiB. 0: no tier. |
+| `--disk-gib G` | 512 | The SSD tier's maximum size. Each Spark offers its free space minus 32 GiB. 0 means no tier. |
 | `--keep-gib G` | none | Accepted and ignored: the cache file is always kept whole. |
 | `--engram-vram on\|off\|require` | on | Put the Engram cache in the display reservation. The engine's user must own `/dev/dri/card0` and no screen may be connected. |
 | `--engram-cache-mib N` | 2032 | The Engram row cache's size at start. Changes live from the dashboard. |
-| `--prefill-rows-max N` | 16384 | Long prompts processed 16,384 rows a pass on a second set of buffers lent by the store. 0: 8,192 rows only. |
-| `--ablit FILE`, `--vision-weights FILE` | files | The `-ablit` name; images and video. Leave out to serve without them. |
+| `--prefill-rows-max N` | 16384 | Long prompts are processed 16,384 rows per pass on a second set of buffers lent by the store. 0 means 8,192 rows only. |
+| `--ablit FILE`, `--vision-weights FILE` | files | Files for the `-ablit` name and for images and video. Leave them out to serve without those features. |
 | `DSGB10_RING_DIRECT=2` | 2 | On one switch every rank writes to every other directly. Set it to 0 on a cabled ring. |
 | `GPU_CLOCK` (`pico.env`) | 2200 | GPU clock limit in MHz, set at every start: 2400, 2200, 2000 or 1800. Never unlocked. |
 | `--thinking` / `--no-thinking` (front-end) | on | Thinking for a request that does not say. The default effort is `high`. |
@@ -231,18 +231,18 @@ Every other served default, grouped by what it does. Each turns off with its off
 | Area | Setting | What it does |
 |---|---|---|
 | Memory | `--big-slots 0` | Every line can grow to the whole context. |
-| | `--media-mib 2048`, `--media-idle-mib 128` | The image process's line outside the store; with leases the media worker holds 128 MiB between requests and each request's share is lent. |
+| | `--media-mib 2048`, `--media-idle-mib 128` | The image process's memory limit outside the store; with leases, the media worker holds 128 MiB between requests and each request's share is lent to it. |
 | | `--leases`, `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock` | Image memory lent per request, and each Spark's `pico-memlimit` helper that moves the media worker's memory limit with it. Images need both. |
 | | `DSGB10_MOVE_CHECK=1` | When the store moves chunks, each moved pair is summed on the device; a mismatch stops the rank. Costs time only inside a move. |
 | Cache | `--kv-split tiered` | The split cache's mode ([SSD tier](#the-ssd-tier-and-crash-recovery)). |
 | | `--pscan all` | The decode index scan split by positions over the four ranks, in every window. |
-| Drafting | `--draft-head4`, `--draft-markov8` | The drafter's head as 4-bit, its Markov head as FP8. |
+| Drafting | `--draft-head4`, `--draft-markov8` | The drafter's head in 4-bit, its Markov head in FP8. |
 | | `DSGB10_COPY=1` | Copy drafting. |
 | | `DSGB10_BUDGET=1` | A session may draft into the rows other sessions leave free. |
-| | `DSGB10_DRAFT1=4` | Steps of 4 or more sessions draft them in one pass. |
+| | `DSGB10_DRAFT1=4` | A step of 4 or more sessions makes all their drafts in one pass. |
 | | `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=4` | A request decoding alone verifies up to 7 draft-head drafts a step; the long block runs only after a step that accepted at least 4. |
 | | `DSGB10_HEAD4_C1=1` | The 4-bit draft head serves one-user drafts only; batches use the FP8 copy. |
-| | `DSGB10_CF_ALPHA=1.0`, `DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=19,2.9` | The confidence network's threshold, and the draft count for several sessions with its step cost (19 + 2.9 ms a row). |
+| | `DSGB10_CF_ALPHA=1.0`, `DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=19,2.9` | The confidence network's threshold, and the draft count for several sessions with its step cost (19 + 2.9 ms per row). |
 | | `DSGB10_COPY_ROWS=64` | A request decoding alone that repeats text may verify up to 63 copy drafts in one exact step. Every Spark. |
 | Batching | `DSGB10_WIDE=128`, `DSGB10_WIDE_S=3`, `DSGB10_WIDE_COST=15.5,3.33,57,1.1` | Steps of 17 to 128 rows run through the prefill GEMMs, from 3 sessions up, when the cost model says the drafts pay for it. Every Spark. |
 | | `DSGB10_WIDE_SH=1`, `DSGB10_WIDE_AR=2`, `DSGB10_HEADG=2` | Wide steps: the shared expert on a side stream, the all-reduce as reduce-scatter and all-gather (gather in bf16), the head reading rows normalised once. Same bits. Every Spark. |
@@ -250,7 +250,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | | `DSGB10_REUSE_EXACT=1` | A reused prompt's short remainder takes the prefill path, so a regenerate equals the first reply bit for bit. |
 | | `DSGB10_CERT=1` | The certified LM head: a coarse read of the whole head, the exact head only where the winner can lie; sampled rows too. |
 | Kernels | `DSK_DOWN16=1`, `DSK_DOWN128=7`, `DSGB10_DOWN_NCH=4` | Faster forms of the experts' down kernel for 9-16 rows, for 97-128 rows, and its weight-copy form. Same bits. |
-| | `DSGB10_PF_DP=1` | In PP passes of 1,024 tokens or more, each Spark computes attention for its quarter of the tokens with every head, so less crosses the network. Same bits. Holds 1,081 MiB more weights a Spark, taken from the store. |
+| | `DSGB10_PF_DP=1` | In PP passes of 1,024 tokens or more, each Spark computes attention for its quarter of the tokens with every head, so less crosses the network. Same bits. Holds 1,081 MiB more weights per Spark, taken from the store. |
 | | `DSGB10_PF_TUNE=hc,small,down` | Prefill kernel shapes per row count. |
 | Ring | `DSGB10_RING_RSBAL=1` | The prefill reduce-scatter spreads each neighbour's share evenly over the card's two PCIe functions. |
 
@@ -267,11 +267,11 @@ dsfront serve --listen 127.0.0.1:18890 --api-key-file KEYFILE --engine-socket /p
 | Option | What it does |
 |---|---|
 | `--listen ADDR:PORT` | Where it listens (127.0.0.1:18890 by default; repeat for more). `0.0.0.0` is refused. The units listen on loopback and `LAN_ADDR`, port `PORT` (8000). |
-| `--api-key-file PATH` | `/v1` and the dashboard require this key. Without it requests are not authenticated. |
+| `--api-key-file PATH` | `/v1` and the dashboard require this key. Without it, requests are not authenticated. |
 | `--tokenizer PATH` | The checkpoint's `tokenizer.json` (`~/dsgb10/model/tokenizer.json`, where the setup links it). |
 | `--engine-socket PATH` | Rank 0's socket. |
 | `--table-file PATH` | The session table, kept across restarts. `--table-save-s` (30) and `--table-days` (7) need it. |
-| `--media-addr ADDR:PORT,...` | The media workers, rank 0's first. Without it image requests are refused. |
+| `--media-addr ADDR:PORT,...` | The media workers, rank 0's first. Without it, image requests are refused. |
 | `--node-stats ADDR:PORT,...` | Each rank's node sampler (port 9760), for the dashboard's node health table. |
 | `--fan-tool PATH` | The fan and clock tool behind the dashboard's COOLING AND CLOCK box. |
 | `--hold-s N` | How long a request waits while the engine restarts (900 s), then a 503 with `Retry-After: 60`. |
@@ -309,23 +309,23 @@ routes: with thinking on, temperature is 1.0 and top_p at least 0.95, whatever t
 temperature outside 0 to 2, or a top_p outside (0, 1], is refused with 400; top_p 0 is an error, not greedy. A request without
 an effort gets `high`. A temperature above 0 samples at max(T, 1e-5), as DeepSeek's reference sampler does.
 
-**Log-probabilities.** On `/v1/chat/completions`, `logprobs: true` with `top_logprobs` 0 to 20 returns each answer token's in
+**Log-probabilities.** On `/v1/chat/completions`, `logprobs: true` with `top_logprobs` 0 to 20 returns each answer token's log-probability in
 `choices[].logprobs.content` and each reasoning token's in `logprobs.reasoning_content`. On `/v1/responses`,
-`include: ["message.output_text.logprobs"]` or `top_logprobs` above 0 returns the answer's. They are the model's own, at temperature 1
+`include: ["message.output_text.logprobs"]` or `top_logprobs` above 0 returns the answer's log-probabilities. They are the model's own, at temperature 1
 whatever temperature the request names, and taken before top-k and top-p. Tool-call tokens and `</think>` have none.
 
-**Images and video.** URLs, base64 data URLs and inline `file_data` in user, system and tool messages and in a Responses
+**Images and video.** Images are accepted as URLs, base64 data URLs and inline `file_data` in user, system and tool messages and in a Responses
 `function_call_output`. Limits are DeepSeek's:
 
 | Limit | Value |
 |---|---|
-| Images a request (video frames included) | 600 |
-| Pixels a side | 8,192; 4,096 when a request has 15 or more images |
-| Size | 32 MiB an image, 64 MiB of images a request, a 48 MiB JSON body (`--max-body-mb`) |
+| Images per request (video frames included) | 600 |
+| Pixels per side | 8,192; 4,096 when a request has 15 or more images |
+| Size | 32 MiB per image, 64 MiB of images per request, a 48 MiB JSON body (`--max-body-mb`) |
 | URL | 8,192 characters, downloaded within 60 s |
 | Formats | JPEG, PNG, GIF, WebP, detected by content. `detail: low` downscales to fit 512 x 512. |
-| Video (`video_url`) | Sampled to up to 32 frames (`max_frames` 1 to 100), each at most 768 x 768 with its timestamp, within 60 s; 128 MiB a clip. Audio is ignored. |
-| Image rows a request | `--max-image-rows` (614,400: 600 images of 1,024 rows) |
+| Video (`video_url`) | Sampled to up to 32 frames (`max_frames` 1 to 100), each at most 768 x 768 with its timestamp, within 60 s; 128 MiB per clip. Audio is ignored. |
+| Image rows per request | `--max-image-rows` (614,400: 600 images of 1,024 rows) |
 
 An image over a limit is refused with 400 before the engine sees it. An image in an assistant message and a `file_id` are
 refused with 400. In `count_tokens` an image counts as one token.
@@ -356,7 +356,7 @@ cancels such a reply. Loop Repair, on by default, turns a loop in the reasoning 
 2. A follow-up runs on the same conversation: the prompt, the reasoning the client received, then `</think>`, sampled at top_p
    1.0 with the rest of the reply's `max_tokens`. A client's seed becomes a fixed derived seed.
 3. Its output reaches the client in the same response; usage counts both parts.
-4. An answer that loops, or a loop after the reasoning ended, ends the reply. One repair a reply.
+4. An answer that loops, or a loop after the reasoning ended, ends the reply. One repair per reply.
 5. On the next turn the looped span is cut from that turn's reasoning before the model reads it (one sentence repeated at least
    8 times and making up at least 80 % of the rest of the turn). The client's copy is not touched.
 
@@ -509,17 +509,17 @@ are cached, so a cache is valid for one factor only.
 - **Windows opened on demand.** The engine starts with what factor 16 needs, so a 4M start has the same store as a 1M start. The
   2M and 4M windows' graphs and buffers (about a GiB of graphs each) are created when a request first needs them, from groups the
   store lends, and given back when something needs the room.
-- **Rotary values computed in the kernels** for factors 32 and 64, which saves tables of 0.5 and 1 GiB a rank.
+- **Rotary values are computed in the kernels** for factors 32 and 64, which saves tables of 0.5 and 1 GiB per rank.
 - **`--extend on|off`** (the dashboard's ALLOW 4M CONTEXT switch) allows or refuses growth past 1M.
 
 A crossing costs one PP pass over the whole conversation: about 115 s from 1M into 2M and about 256 s from 2M into 4M for one
-conversation of real text (measured before prompts were processed 16,384 rows a pass). At or under 1M, outputs are bit-equal to a
+conversation of real text (measured before prompts were processed 16,384 rows per pass). At or under 1M, outputs are bit-equal to a
 1M-window build, PP is equal and the TG median differs by -0.6 %, inside the bench's spread. Reference:
 [`docs/engine.md`](docs/engine.md#context-past-1m-a-yarn-factor-per-request).
 
 ### The SSD tier and crash recovery
 
-Each Spark writes its own file on its own NVMe (`O_DIRECT`), sized to the smallest Spark's free space less 32 GiB and at most
+Each Spark writes its own file on its own NVMe (`O_DIRECT`), sized to the smallest Spark's free space minus 32 GiB and at most
 `--disk-gib`. Every piece is stored as each Spark's own quarter.
 
 - **Written in the background.** Quarter images are written on a second CUDA stream, never during a decoding run or between a
@@ -564,7 +564,7 @@ engine: encoder beside the decoders (8 of 48 SMs, lowest priority) --> rows, a q
 - **Memory lent per request.** Before an image request is read, the front-end states what it needs and the engine lends it from
   the store, oldest request first. The request is admitted only on memory already held, so PP never waits for memory. The lease
   is given back when the request ends, however it ends. Each Spark's `pico-memlimit` helper raises its media worker's memory limit
-  after the room is lent and lowers it before the room goes back. The encoder's work area (472 MiB a Spark) is taken at the first
+  after the room is lent and lowers it before the room goes back. The encoder's work area (472 MiB per Spark) is taken at the first
   image request and given back when the last one ends.
 - **Asked as it is reached.** The engine asks for each image as PP nears it and never stalls on one. An image not received
   within `--pull-timeout-s` (120) ends its request with an error.
@@ -584,8 +584,8 @@ Measured through the API, the served settings:
 - **Cost to other users.** Four users decoding while 40 images arrive in six patterns, each beside a text request of the same
   length: in every pattern the tokens they lost stayed within what the text request cost plus the encoder's measured time, and
   their longest pause stayed under the text request's (472 ms against 485 ms with all 40 at once).
-- **The image user.** 15.9 to 18.0 ms a token against 21.3 to 29.1 ms for the text request in the same batch; first token 1.1 to
-  2.1 s after the request less the encoder's time, against 2.1 to 2.2 s for text.
+- **The image user.** 15.9 to 18.0 ms per token against 21.3 to 29.1 ms for the text request in the same batch; first token 1.1 to
+  2.1 s after the request, not counting the encoder's time, against 2.1 to 2.2 s for text.
 - **Text alone** decodes as fast as without the feature: 124.6, 147.2, 194.9 and 264.2 t/s at 1, 2, 4 and 8 users, 528.0 at 32.
 - **Exact.** Four users' replies with eight images encoded beside them equal their replies alone; a 600-image request's reply
   equals the reference build's; conversations with 1, 10 and 600 images come back from the split cache bit for bit.
@@ -603,7 +603,7 @@ cold 200K-token prompt. Instead, a long prompt is processed in pieces between th
   `--interleave-burst-max-ms` (1,000).
 - Long prompts wait in a first-come queue holding no line and no memory. A queued prompt of at most `--interleave-push-rows`
   (131,072) rows starts beside the one being processed, so a 60K prompt does not wait behind a 300K one. At most two long prompts
-  are processed at once: one pass already keeps the GPU busy (about 11,000 tokens a second).
+  are processed at once: one pass already keeps the GPU busy (about 11,000 tokens per second).
 - With nobody decoding, a prompt of at most `--interleave-whole-rows` (32,768) rows is processed whole; longer ones run back to
   back. Beside decoders, a lone prompt whose whole pass would exceed the gap is split into at least two pieces (a remainder of
   about 27K rows beside four sessions: their longest wait 0.66 s instead of 2.43 s, its own first token 4.3 s instead of 2.6 s).
@@ -619,8 +619,8 @@ first token 0.6 / 0.84 s median, 1.08 / 1.79 s slowest; the long prompt's own fi
 decoders has the tokens and log-probabilities of its run alone. Reference and measurements:
 [`docs/interleave.md`](docs/interleave.md).
 
-**16,384 rows a pass.** The standing prefill buffers hold 8,192 rows. With `--prefill-rows-max 16384` the engine keeps a second,
-complete set for 16,384 rows (23 groups, about 4,065 MiB a Spark) in memory the store lends, taken at start. It is the last
+**16,384 rows per pass.** The standing prefill buffers hold 8,192 rows. With `--prefill-rows-max 16384` the engine keeps a second,
+complete set for 16,384 rows (23 groups, about 4,065 MiB per Spark) in memory the store lends, taken at start. It is the last
 borrower to give way: it goes back only for a request that would otherwise wait for memory (an image request's lease or work
 areas included: no room is kept aside for images), and is not asked for again for 60 s,
 doubling up to 15 minutes if it keeps being sent back. A failed allocation on any Spark is undone on every Spark, and the engine
@@ -647,7 +647,7 @@ without a token goes first and a turn ends on the clock, so no request goes long
 token. With every session in the step the steady-state longest gap is 0.14 s at 24 users and 0.26 s at 32. Measurements of each
 step size: [`docs/batching.md`](docs/batching.md#every-session-in-the-step).
 
-**Drafting.** The engine verifies several tokens a step when it can guess them:
+**Drafting.** The engine verifies several tokens per step when it can guess them:
 
 - **The model's draft heads** (DeepSeek's DSpark drafter), with a learned confidence network that estimates how likely each draft
   is to be accepted and so how many a step checks. A request decoding alone checks up to 7 drafts a step; code at one user decodes
@@ -656,7 +656,7 @@ step size: [`docs/batching.md`](docs/batching.md#every-session-in-the-step).
   sessions (4.68M output tokens; not shipped), 31.1 % of output tokens sat in runs of 8 or more that a copy of the conversation
   predicts. When the last 8 tokens appeared earlier, the tokens that followed are offered as up to 7 extra drafts. How many are
   checked starts from a built-in table of acceptance rates and then follows the engine's own counts, with a quick correction per
-  conversation. The matcher runs on the GPU inside the step. `--copy-mib` (512) is its memory a rank.
+  conversation. The matcher runs on the GPU inside the step. `--copy-mib` (512) is its memory per rank.
 - **Several users at once.** Drafts are added in order of expected accepted tokens per millisecond of added step time, and the rest
   are dropped.
 
@@ -700,7 +700,7 @@ front-end sends the whole prompt once.
 
 - Ids in host memory are capped by `--ids-host-mib` (1,024). Past it, the ids of idle conversations that are on the SSDs leave memory;
   they are read back from the SSD pieces, each checked, before use.
-- The front-end's session table stores a mark every 32 tokens (8.7 B a token, measured live), capped by `--front-table-mib`.
+- The front-end's session table stores a mark every 32 tokens (8.7 B per token, measured live), capped by `--front-table-mib`.
 - A four-turn conversation answers the same with and without the suffix protocol, turn by turn.
 
 ### The Engram row cache
@@ -724,12 +724,12 @@ groups (178 MiB) left the pool"; 134 MiB resident, 100 % in huge pages). Referen
 The weights are the checkpoint's, converted without re-quantisation, one copy of each where possible:
 
 - Gathered weights (the attention's `wq_a`, `wq_b`, `wkv`, `wo_a` and `wo_b`, the Engram `wkv`, the router gate) load straight into
-  their slot of the gathered buffer (`DSGB10_ALIAS_CHECK=1` checks each slot's checksum after the load). This gives the store 0.75 GiB a rank.
-- The embedding is cut by vocabulary over the four ranks: 0.98 GiB a rank. The rank files are format version 3; the engine refuses
+  their slot of the gathered buffer (`DSGB10_ALIAS_CHECK=1` checks each slot's checksum after the load). This gives the store 0.75 GiB per rank.
+- The embedding is cut by vocabulary over the four ranks: 0.98 GiB per rank. The rank files are format version 3; the engine refuses
   another version.
 - The vision weights load without the loader's staging.
 
-In total about 1.7 GiB a Spark goes to the store instead of duplicate weights. Outputs are bit-equal and the store's digests agree
+In total about 1.7 GiB per Spark goes to the store instead of duplicate weights. Outputs are bit-equal and the store's digests agree
 on the four ranks.
 
 The prefill MoE up kernel uses a producer/consumer design (one warp moves data, four compute), the decode attention prefetches the

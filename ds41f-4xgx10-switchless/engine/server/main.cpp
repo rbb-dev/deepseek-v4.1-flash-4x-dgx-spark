@@ -1251,7 +1251,7 @@ int main(int argc, char** argv) {
         m.state_disk(disk_base, bytes, 512ull << 20, reuse, all[0][4]);
       }
       if (all[0][6]) m.results_open();  // the stored image results' file side and writer thread are made now, with the tier, never at a request; none are made when results are off
-      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-3: "
+      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space minus 32 GiB, ranks 0-3: "
                   "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
                   m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
                   all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
@@ -1847,7 +1847,7 @@ int main(int argc, char** argv) {
       die("batch: %zu sessions (--batch) in %d slots (--slots), through the prefill path (--big)", ss.size(), a.slots);
     const int per = a.batch_tf ? a.steps * a.batch_rows : a.steps;  // positions each session goes on by
     if (a.batch_tf && (int)ss.size() * a.batch_rows > model::kMaxRows)
-      die("batch: %zu sessions of %d rows a step: at most %d rows", ss.size(), a.batch_rows, model::kMaxRows);
+      die("batch: %zu sessions of %d rows per step: at most %d rows", ss.size(), a.batch_rows, model::kMaxRows);
     if (a.spec && (int)ss.size() > m.spec_batch_rows() / 2)  // a draft each at least
       die("batch: %zu sessions with drafts (--spec): at most %d", ss.size(), m.spec_batch_rows() / 2);
     for (size_t k = 0; k < ss.size(); ++k) {  // each session's prompt in its slot

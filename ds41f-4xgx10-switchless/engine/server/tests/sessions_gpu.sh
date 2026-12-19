@@ -50,7 +50,7 @@ gaps)
   done ;;
 graph)
   journal=$1 before=${2:-}
-  # The start line "spec: batch step graphs: X MiB a rank for N graphs; each graph holds R row bodies, P draft-pass bodies ..." (spec.cu)
+  # The start line "spec: batch step graphs: X MiB per rank for N graphs; each graph holds R row bodies, P draft-pass bodies ..." (spec.cu)
   # and the line before it, on every rank (rank 0's journal; the workers' logs have it too when --quiet is off).
   grep -h "spec: batch step graph" "$journal" | tail -4
   if [ -n "$before" ]; then

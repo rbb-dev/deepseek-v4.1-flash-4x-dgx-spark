@@ -43,7 +43,7 @@ Build and run it as [setup.md](setup.md#8-the-media-worker) describes: `docker b
 its memory and swap limit at `MEDIA_IDLE_MIB` (128) to start with (the memory-limit helper changes it while images are lent), its own
 cgroup namespace (it reads its own `memory.max`), an OOM score of 1000 (under a system-wide shortage it goes first), `MEDIA_MAX_SIDE` (8192, a knob only), `MEDIA_CPUS` (1-4: away from the engine's pinned and busy cores),
 `MEDIA_DECODES` PLAN decodes, `MEDIA_PIXEL_DECODES` PIXELS decodes and `MEDIA_FETCHES` downloads at once (`MEDIA_FETCHES_PER_REQUEST` of
-them one request's), listening on `MEDIA_HOST`
+them for one request), listening on `MEDIA_HOST`
 (127.0.0.1; a Spark's rail A address for a worker the front-end reaches over the fabric, with `MEDIA_ALLOW` naming rank 0's fabric
 addresses: any other peer's connection is closed unread), and the checkpoint's `inference/config.json` as its only mount. With every lane
 full the worker can hold several GiB (idle + `--intake-mib` (160) of call bodies + `MEDIA_FETCHES` x 32 MiB of downloads +
@@ -64,7 +64,7 @@ DeepSeek), and a decoded image must be the size its header said. `detail: low` d
 interpolation, deepseek-recipe's rounding) before the plan, and the detail is in the image's hash. PIXELS answers one image frame as
 below, decoded whole from the bytes. The calls are stateless: any worker answers any call.
 
-The lanes: a PLAN's URL is downloaded on one of `--fetches` slots (16, at most `--fetches-per-request` of them one request's), never in a
+The lanes: a PLAN's URL is downloaded on one of `--fetches` slots (16, at most `--fetches-per-request` of them for one request), never in a
 decode slot (the slot is held with its bytes until they are sent; the front-end took room for them before it sent the call and reads
 them at once; a reader that stalls is cut at the call's bound, --max-call-s for the whole send and TCP_USER_TIMEOUT for a peer gone); PLAN decodes on `--decodes` slots (3); PIXELS calls have a
 lane of their own, `--pixel-decodes` wide (2), which PLAN never takes, so the engine's pulls never wait behind other requests' PLANs; the
@@ -104,11 +104,11 @@ from its length to the end of its response.
 |---|---|---|
 | `--host`, `--port` | 127.0.0.1, 18950 | where it listens |
 | `--model DIR` | /model | only `inference/config.json` is read |
-| `--max-images N` | 600 | images (and frames) a request (DeepSeek's limit) |
+| `--max-images N` | 600 | images (and frames) per request (DeepSeek's limit) |
 | `--decodes N` | 3 | PLAN (and whole-request and video) calls decoded at once; one request holds two at most |
 | `--pixel-decodes N` | 2 | PIXELS calls decoded at once, a lane PLAN never takes |
 | `--fetches N` | 16 | URL downloads at once, outside the decode lanes |
-| `--fetches-per-request N` | 2 | the most of them one request holds |
+| `--fetches-per-request N` | 2 | the most of them that one request holds |
 | `--intake-mib N` | 160 | the PLAN lane's call bodies held at once (at least one `--max-request-bytes`) |
 | `--max-call-s S` | 90 | the most a call's deadline may be (the front-end's `timeout_ms` is used when lower) |
 | `--fetch-timeout-s S` | 60 | one URL's whole download (DeepSeek's) |
@@ -135,7 +135,7 @@ a worker that cannot be connected to, or answers nothing to anyone for 10 s and 
 and the hung one is skipped and tried last for 10 s (its first call after that is a probe); one that answers others, or the ping, is alive
 and its call waits its whole time, never sent again (a 60 s download, a clip); an answer is final. A worker whose connection ended before
 it answered (it died, or closed the connection) is not a slow one: it gets no call until it answers a ping (sent every 0.5 s), and the call
-goes to one other worker at most, the calls a worker's end cut one at a time (so an image that only shared a worker with a bad one is served). When that one ends too, the image is what ends workers: the request is answered 400 naming it ("cannot
+goes to one other worker at most, and the calls cut short by a worker's end are retried one at a time (so an image that only shared a worker with a bad one is served). When that one ends too, the image is what ends workers: the request is answered 400 naming it ("cannot
 read image 2: it ended two media workers while they read it, so it is refused for 10 minutes"), and the image (by its content: the SHA-256
 of its text or of the bytes that were fetched) is refused with the same answer, without a call, for 10 minutes; the list keeps 1,024
 images, the refusal that runs out first leaving when it is full. A call that ran out of time, a worker that hung, and an error a worker
@@ -143,8 +143,8 @@ answered are none of this. While every worker is up, each request
 has at most two calls in flight on each worker, sent where it has the fewest (with workers down the up ones take the rest, bounded by
 their own per-request lane shares), and a request's frames of
 pixels go to the engine behind every waiting control frame (a text request's SUBMIT never queues behind pulled images). DeepSeek's
-limits apply: 600 images a request (the engine's CAPS when lower), 8,192 pixels a side (4,096 at 15 images or more), 32 MiB an image and
-64 MiB of images a request, a URL of at most 8,192 characters downloaded within 60 s, a body of at most 48 MiB, the engine's own image
+limits apply: 600 images per request (the engine's CAPS when lower), 8,192 pixels per side (4,096 at 15 images or more), 32 MiB per image and
+64 MiB of images per request, a URL of at most 8,192 characters downloaded within 60 s, a body of at most 48 MiB, the engine's own image
 rows (its `CAPS`); there is no row cap and no cap of rows in flight of the front-end's own on this path, and the engine's admission
 decides when a request runs. While no engine is connected (a restart) a request takes the configured way (pulled, up to 600 images)
 and waits at the gate like any request; once it passes, the engine's own version decides. Inline images are checked before the request's stream opens (their count, bytes, and sides from their
@@ -195,13 +195,13 @@ groups go back at once (`linger_ms` is 0: nothing lingers for a next request).
   the headers of so far (one look when it has one image): a large still WebP beside a small image asks for the two looks' sum, never
   twice its own. When that sum, with F and E, passes the engine's largest lease, W is what the lease has room for instead (the largest
   look at the least: one that does not fit alone is refused), and a first look that does not fit beside those in flight waits for them,
-  so two large WebPs are served one after the other where they were refused. A WebP is charged 16 bytes a pixel and its file twice
+  so two large WebPs are served one after the other where they were refused. A WebP is charged 16 bytes per pixel and its file twice
   (Pillow's WebP plugin holds a second copy of it). F grows by 32 MiB for a URL image's download, then to what came. Asks made at once by one request's calls are computed
   and sent under one lock.
 - **The final size**, right before the `SUBMIT`: F its records, its URL images' bytes and two pixel answers on their way, E the engine's
   pull window, W the two largest pixel charges (the engine pulls two images at once). A clip's call grows W to a clip's charge and F to
   its answer's size.
-- **The worker** charges every call against its lease's W and its container's limit less its idle line, before it decodes anything; a
+- **The worker** charges every call against its lease's W and its container's limit minus its idle line, before it decodes anything; a
   call that does not fit is answered `over_lease` at once with its charge. The one wait: a call that would fit once the calls that are
   only sending their answers have given their charges back (the front-end sends its next call on the answer it has read, a moment before
   the worker's thread ends the call before it) waits for them, at most 5 s and never past its own deadline. A first look's claim is
@@ -209,7 +209,7 @@ groups go back at once (`linger_ms` is 0: nothing lingers for a next request).
   call again; after it the request ends with an error. The front-end calls an `over_lease` answer "a charge bug" only when the worker's
   charge is more than the call's claim; an answer that names the claim itself says the lease was full for the call just then. A lease's
   end is sent to every worker its calls reached (`{"lease": id, "end": true}`), and every 30 s each worker gets the leases open on the
-  front-end (`{"leases": [ids]}`): it drops a record two lists running left out with nothing charged.
+  front-end (`{"leases": [ids]}`): it drops a record that two consecutive lists left out, if nothing is charged to it.
 - **dsfront's own memory** for an image request is what F counts: the body's copies, the records, the downloads and two pixel answers
   on their way. Blocks of 1 MiB or more are their own
   mappings, given back to the system when freed; after an image request's lease ends, `malloc_trim` gives the free pages of every arena
@@ -217,8 +217,8 @@ groups go back at once (`linger_ms` is 0: nothing lingers for a next request).
 - **Refusals.** A lease past the engine's largest (`--lease-max-mib`, 1,434 MiB) is never asked for: the client gets 413. A lease the
   engine cannot lend now (the media workers' limits could not be set) is refused and the client gets 503. A refused lease has ended;
   nothing is submitted for it.
-- **Both sides agree on the open leases**: every 5 s the front-end sends its list and the engine answers with its own; a lease either side
-  left out of two lists running ends ([protocol.md](protocol.md#a-request-under-a-memory-lease)), so a lost frame never keeps memory lent.
+- **Both sides agree on the open leases**: every 5 s the front-end sends its list and the engine answers with its own; a lease that either side
+  left out of two consecutive lists ends ([protocol.md](protocol.md#a-request-under-a-memory-lease)), so a lost frame never keeps memory lent.
 
 ## The memory-limit helper
 
@@ -248,11 +248,11 @@ match their grid). The layout and its checks are in `engine/server/pixels.h`.
 - **Weights.** `--vision-weights FILE` names each rank's own quarter of the tower (a quarter of every large matrix, 232.80 MiB a
   rank), cut by `dsw_convert --vision`; the ranks check that the four files are one set. They load before the store is sized
   and are counted among the lines outside the store.
-- **The tower.** 32 blocks run split four ways over the ring, 131 in-place gathers an image: a bf16 tensor-core GEMM with fp32
+- **The tower.** 32 blocks run split four ways over the ring, 131 in-place gathers per image: a bf16 tensor-core GEMM with fp32
   accumulation and one rounding, dense attention with an fp32 online softmax, 2-D rotary, rmsnorm, swiglu and gelu
   (`engine/vision`). Each rank writes the image's span rows straight into the request's chunks, so no row crosses the fabric.
   Rank 0 copies the image's pixels through a pinned staging buffer (6 MiB) and a gather brings the image to every rank.
-- **The work area** is a tenant of the store ([store.md](store.md)): device memory, 472 MiB a rank (two image areas and the 16
+- **The work area** is a tenant of the store ([store.md](store.md)): device memory, 472 MiB per rank (two image areas and the 16
   output slots). It is taken at the first image request and given back right after the last (`--leases`, on in `--mode serve`;
   `--no-leases` turns it off, and a start with images is then refused); an image request waits for it as it waits for its lease.
   It is taken whole or not at all, on all four ranks together; the start prints "vision work area: ... taken at the first image
@@ -261,7 +261,7 @@ match their grid). The layout and its checks are in `engine/server/pixels.h`.
   another, waits for one of them to end, never for another request's
   whole Prompt Processing pass; a text request is never held.
 - **Paced beside the decoders.** An encode unit is the longest run of whole images whose time fits the interleave gap
-  (`--interleave-gap-ms`, 600) less one decode step while sessions decode, at least one image; an image longer than that goes in
+  (`--interleave-gap-ms`, 600) minus one decode step while sessions decode, at least one image; an image longer than that goes in
   ranges of blocks. With nobody decoding every image is encoded back to back. The image rows' processing is paced the same way
   ([interleave.md](interleave.md)).
 - **Which images, and when.** An image is encoded before the first row piece that reaches its span, in position order. Images

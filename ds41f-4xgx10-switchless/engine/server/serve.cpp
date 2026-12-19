@@ -953,14 +953,14 @@ class Server {
       init_split_marks(ps.number_bytes ? (int64_t)(room / ps.number_bytes) : 0);
       if (o.imager) {
         std::printf("serve: kv split %s: a conversation's blocks are written to each Spark's SSD as quarters when its request ends (at most %d units in that pause, "
-                    "the rest at the following ends and between decoding runs), by the idle engine (%d pieces a command), and for a consumer that is short (what it lacks, in its own "
+                    "the rest at the following ends and between decoding runs), by the idle engine (%d pieces per command), and for a consumer that is short (what it lacks, in its own "
                     "pause); nothing is written during a decoding run. They are then %s; a return takes them back when nobody used them, else reads the quarters "
                     "(--ssd-flush-s is the least time between two checkpoints while nothing runs; it starts no write of its own)\n",
                     o.kv_split_mode == 0 ? "off" : o.kv_split_mode == 1 ? "tiered" : "max", splitpace::kRestUnits, o.kv_split_budget,
                     o.kv_split_mode == 0 ? "evicted clean, writing nothing, when memory is wanted" : "marked free where they lie");
       } else
       std::printf("serve: kv split %s: demote at %.0f s idle with the spare numbers at the high mark of %lld, down to 0 s at the low mark of %lld "
-                  "(under it the split conversations go to the SSD first), a pass at most %d ms with requests in flight, %d pieces a command\n",
+                  "(under it the split conversations go to the SSD first), a pass at most %d ms with requests in flight, %d pieces per command\n",
                   o.kv_split_mode == 1 ? "tiered" : "max", o.kv_split_after_s, (long long)split_marks_.high, (long long)split_marks_.low,
                   o.kv_split_pass_ms, o.kv_split_budget);
     }
@@ -980,7 +980,7 @@ class Server {
       else if (pm_mode_ == pmirror::kAudit)
         std::printf("serve: %s=2 (the audit, a test setting): the prompt goes and is set as with 1; after a tail every rank reads its copy "
                     "mirror back (length, tokens, table hash), sets the whole prompt from 0 as 0 does and compares the two: one "
-                    "pmirror-audit line a rank a tail\n", pmirror::kEnv);
+                    "pmirror-audit line per rank per tail\n", pmirror::kEnv);
     }
 #ifdef DSGB10_TEST_FAULTS
     if (const char* g = std::getenv("DSGB10_LOAN_GATE")) {  // the same values as CONFIG test_loan_gate: 0 the build's rule, 1 not asked for, 2 the old gate
@@ -5675,7 +5675,7 @@ class Server {
     const uint64_t n = z.piece_ids + z.ids_missing + z.markers;
     if (n == zone_said_) return;
     zone_said_ = n;
-    std::printf("serve: SSD zones: ids in %llu pieces (%.1f MiB, %llu without: out in their file; mean %.1f us, longest %.1f us); records on %llu markers (%llu without a record: %llu a piece with no "
+    std::printf("serve: SSD zones: ids in %llu pieces (%.1f MiB, %llu without: out in their file; mean %.1f us, longest %.1f us); records on %llu markers (%llu without a record: %llu from a piece with no "
                 "image, %llu pieces too many, %llu other; %llu without the server's part; %.1f MiB, %.1f MiB of it the server's; %llu old window markers left out of a table; %llu tables made; "
                 "mean %.1f us, longest %.1f us); %llu sessions looked up\n",
                 (unsigned long long)z.piece_ids, z.id_bytes / 1048576.0, (unsigned long long)z.ids_missing, z.piece_ids ? z.ids_ns / 1e3 / z.piece_ids : 0.0, z.ids_max_ns / 1e3,
