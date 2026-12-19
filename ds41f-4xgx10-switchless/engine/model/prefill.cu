@@ -98,6 +98,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     p.ovl_ffn = exact::pf_ovl_ffn(std::getenv("DSGB10_PF_OVL_FFN")) == 1;  // a value outside 0 and 1 stops the start (exact::env_error)
     if (p.ovl_ffn)
       std::printf("rank %d: the FFN's all-gather under the shared expert (DSGB10_PF_OVL_FFN): passes of %d rows or more\n", rank, kOvlFfnRows);
+    p.wob_dist = std::max(0, exact::pf_wob_dist(std::getenv("DSGB10_PF_WOB_DIST")));  // a value outside 0 to 128 stops the start (exact::env_error)
+    if (p.wob_dist)
+      std::printf("rank %d: wo_b by every rank's own slice on all rows, the partials exchanged (DSGB10_PF_WOB_DIST): passes of up to %d rows\n", rank,
+                  p.wob_dist);
     const char* ps = std::getenv("DSGB10_PF_STALL");
     p.stall = ps && std::atoi(ps) != 0;
     if (p.stall) {
@@ -545,21 +549,35 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     rowattn::output(rw, n, Q, p.rs->o, p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st);
   } else {
     dsk::gemm_woa_p(p.rs->o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.rs->oq, p.rs->os, st);
-    cs_after(p, st, 0);
-    const comm::A2aSeg oa[2] = {{p.rs->oq, kOPart, p.rs->oqa, kOPart, kOPart},
-                                {p.rs->os, kOPart / 32, p.rs->osa, kOPart / 32, kOPart / 32}};
-    comm::alltoall_rows(ch, oa, 2, Q, p.cs, dsk::prefill_rs_blocks());
-    auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
-      const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
-                            p.rs->part + (size_t)k * Q * kDim, kDim};
-      dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
-    };
-    if (n > 0) wob(rank, p.rs->oq + (size_t)r0 * kOPart, p.rs->os + (size_t)r0 * (kOPart / 32));
-    rs_join(p, st, 0);
-    if (n > 0) {
-      for (int k = 0; k < kRanks; ++k)
-        if (k != rank) wob(k, p.rs->oqa + (size_t)k * Q * kOPart, p.rs->osa + (size_t)k * Q * (kOPart / 32));
-      dsk::sum4_bf16_p(p.rs->part, (size_t)Q * kDim, (size_t)n * kDim, p.rs->sub, st);
+    // DSGB10_PF_WOB_DIST (Adapted from tu95/tu95-dgx-ds4.1, MIT), passes of up to p.wob_dist rows: each rank multiplies EVERY row of its wo_a
+    // output by its own slice of wo_b (one read of 10.5 MB instead of the four slices' 42 MB), the bf16 partials travel in one all-to-all
+    // on the main stream (the queries' q buffer holds them, dead since wo_a; the rows a rank has past M are never summed), and the rank
+    // adds the four partials of its own rows in rank order: the partials are the served form's (one gemm_fp8_p output row depends only on
+    // its row, its slice and K, whatever the row count: test_kernels wobdist) and so is the sum.
+    if (p.wob_dist > 0 && M <= p.wob_dist && (size_t)4 * Q * kDim <= (size_t)p.rs->cap * kQ &&
+        (size_t)Q * kDim * 2 * kRanks <= ch.cap) {
+      const dsk::Fp8Seg mine{g.wob + (size_t)rank * kDim * kOPart, g.sob + (size_t)rank * (kDim / 32) * (kOPart / 32), p.rs->q, kDim};
+      dsk::gemm_fp8_p(p.rs->oq, p.rs->os, M, &mine, 1, kOPart, st);
+      const comm::A2aSeg wseg{p.rs->q, (size_t)kDim * 2, p.rs->part, (size_t)kDim * 2, (size_t)kDim * 2};
+      comm::alltoall_rows(ch, &wseg, 1, Q, st, dsk::prefill_rs_blocks());
+      if (n > 0) dsk::sum4_bf16_p(p.rs->part, (size_t)Q * kDim, (size_t)n * kDim, p.rs->sub, st);
+    } else {
+      cs_after(p, st, 0);
+      const comm::A2aSeg oa[2] = {{p.rs->oq, kOPart, p.rs->oqa, kOPart, kOPart},
+                                  {p.rs->os, kOPart / 32, p.rs->osa, kOPart / 32, kOPart / 32}};
+      comm::alltoall_rows(ch, oa, 2, Q, p.cs, dsk::prefill_rs_blocks());
+      auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
+        const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                              p.rs->part + (size_t)k * Q * kDim, kDim};
+        dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
+      };
+      if (n > 0) wob(rank, p.rs->oq + (size_t)r0 * kOPart, p.rs->os + (size_t)r0 * (kOPart / 32));
+      rs_join(p, st, 0);
+      if (n > 0) {
+        for (int k = 0; k < kRanks; ++k)
+          if (k != rank) wob(k, p.rs->oqa + (size_t)k * Q * kOPart, p.rs->osa + (size_t)k * Q * (kOPart / 32));
+        dsk::sum4_bf16_p(p.rs->part, (size_t)Q * kDim, (size_t)n * kDim, p.rs->sub, st);
+      }
     }
   }
   if (n > 0) {

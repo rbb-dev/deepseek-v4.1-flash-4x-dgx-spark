@@ -23,6 +23,8 @@
 //      env_error names it
 //  H15 DSGB10_MOE_UP_V2 and DSGB10_MOE_DN_V2 (kernels/moe_v2_rule.h): unset, empty, 0 and 1 are values; 2, signs, spaces, text and a
 //      second digit are refused; env_error names each with its text, and each setting is checked on its own
+//  H16 DSGB10_PF_WOB_DIST (model/exact_rule.h): unset and empty are 128 (the default), 0 is off, 1 to 128 are the most rows of a pass that takes the
+//      distributed wo_b; 129, signs, spaces and text are refused; env_error names it; the four ranks must agree on it (kAgreeEnv)
 //  H17 DSGB10_MOE_RSV_SM (kernels/moe_rsv_rule.h): unset, empty and 0 are off, 1 to 8 are the SMs left free; 9, signs, spaces and text are
 //      refused; env_error names it. It is not one of the settings the ranks must share: it moves no byte any rank sends
 //  H18 DSGB10_MOE_DN54, DSGB10_MOE_UP_R16B and DSGB10_MOE_FUSED16 (kernels/moe_v2_rule.h, the same parser): the values of H15; env_error
@@ -250,8 +252,8 @@ int main() {
           "H9 ablit red: a rank whose variant files differ is named");
     a[1].ablit_print = a[0].ablit_print;
     check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
-    static_assert(kAgreeEnvN == 18, "the agreement's names: each one needs its case below");
-    for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN"}) {  // each one is compared
+    static_assert(kAgreeEnvN == 19, "the agreement's names: each one needs its case below");
+    for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN", "DSGB10_PF_WOB_DIST"}) {  // each one is compared
       int i = 0;
       while (i < kAgreeEnvN && std::strcmp(kAgreeEnv[i], name) != 0) ++i;
       check(i < kAgreeEnvN, "H9 env: the name is in the agreement");
@@ -259,7 +261,7 @@ int main() {
       const uint32_t keep = a[2].env[i];
       a[2].env[i] = env_text_hash("7");
       check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, kAgreeEnv[i]) && std::strstr(msg, "rank 2") &&
-                std::strstr(msg, a[0].env[i] ? "another value" : "unset on rank 0"), "H9 env red: a rank's own DSGB10_CF_TAIL / _WIDE_AR / _RING_RSBAL / _PF_OVL_FFN is named");
+                std::strstr(msg, a[0].env[i] ? "another value" : "unset on rank 0"), "H9 env red: a rank's own DSGB10_CF_TAIL / _WIDE_AR / _RING_RSBAL / _PF_OVL_FFN / _PF_WOB_DIST is named");
       a[2].env[i] = keep;
     }
     a[1].env[2] = 0, a[0].env[2] = env_text_hash("1");  // set on rank 0, unset on rank 1
@@ -387,6 +389,36 @@ int main() {
       if (old) setenv(name, keep.c_str(), 1);
       else unsetenv(name);
     }
+  }
+
+  // H16 DSGB10_PF_WOB_DIST
+  {
+    check(pf_wob_dist("0") == 0 && pf_wob_dist("1") == 1 && pf_wob_dist("64") == 64 && pf_wob_dist("128") == 128, "H16 0 (off), 1, 64, 128");
+    check(pf_wob_dist(nullptr) == 128 && pf_wob_dist("") == 128, "H16 unset or empty is the default, every pass of up to 128 rows");
+    int bad = 0;
+    for (int v = 1; v <= 128; ++v) bad += pf_wob_dist(std::to_string(v).c_str()) != v;
+    check(bad == 0, "H16 every row count 1..128 is a value", bad);
+    for (const char* t : {"129", "1000", "-1", "+8", " 8", "8 ", "8x", "x", "0x10", "8.5", "99999999999999999999"}) check(pf_wob_dist(t) == -1, t);
+    const char* old = std::getenv("DSGB10_PF_WOB_DIST");
+    const std::string keep = old ? old : "";
+    char msg[200];
+    setenv("DSGB10_PF_WOB_DIST", "129", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_PF_WOB_DIST=129"), "H16 env_error names it");
+    setenv("DSGB10_PF_WOB_DIST", "128", 1);
+    check(env_error(msg, sizeof msg) == 0, "H16 env_error: 128 is good");
+    if (old) setenv("DSGB10_PF_WOB_DIST", keep.c_str(), 1);
+    else unsetenv("DSGB10_PF_WOB_DIST");
+    // the controls: one set of probes through the real parser passes; through a parser with no upper bound, and through one that refuses 128,
+    // it fails
+    int (*real)(const char*) = +[](const char* e) { return pf_wob_dist(e); };
+    int (*no_range)(const char*) = +[](const char* e) { return e && *e ? std::atoi(e) : 128; };
+    int (*refuse_top)(const char*) = +[](const char* e) { const int v = pf_wob_dist(e); return v == 128 ? -1 : v; };
+    auto probes = [](int (*f)(const char*)) {
+      return f(nullptr) == 128 && f("") == 128 && f("0") == 0 && f("128") == 128 && f("129") == -1 && f("-1") == -1 && f("x") == -1;
+    };
+    check(probes(real), "H16 probes pass on the real parser");
+    check(!probes(no_range), "H16 control rejected: a parser with no upper bound passes the probes");
+    check(!probes(refuse_top), "H16 control rejected: a parser that refuses 128 passes the probes");
   }
 
   // H17 DSGB10_MOE_RSV_SM

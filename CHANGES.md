@@ -179,6 +179,11 @@ under the gate, the router and the shared expert. Adapted from tu95/tu95-dgx-ds4
 - Setting: `DSGB10_PF_OVL_FFN` (`1`; `0` turns it off; every rank).
 - Measured: a 117K-token prompt 1.2 % faster. Bit-equal.
 
+**wo_b of a short prompt pass by every rank's own slice.** In a prefill pass of up to 128 rows (a short prompt, the replay of the last
+128 positions) each rank can multiply every row by its own slice of wo_b and send the partials, instead of receiving every rank's wo_a
+output and reading all four slices. Same partials, same sum order: the bytes are the served form's. Adapted from tu95/tu95-dgx-ds4.1.
+- Setting: `DSGB10_PF_WOB_DIST=N` (the most rows of a pass, 1 to 128, every rank; 128 by default, 0 off). Measured on four Sparks: a conversation's turns of 1 to 128 new rows prefill 4.1 ms faster (median of 77 turns, 76 faster), replies equal.
+
 **A launch bound for the decode sparse attention, as a build option.** `attn_kernel` can be compiled with `__launch_bounds__(128, 1)`
 (one block an SM is enough), as tu95/tu95-dgx-ds4.1 does. It changes the register budget, never a sum. Build option only, so two builds can
 be compared.

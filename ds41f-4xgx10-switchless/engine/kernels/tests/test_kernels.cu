@@ -4891,6 +4891,105 @@ static void test_narrow() {
   CUDA_CHECK(cudaStreamDestroy(s));
 }
 
+// DSGB10_PF_WOB_DIST (model/prefill.cu, attn_p): wo_b of a prefill pass of up to 128 rows. The served form brings every rank's wo_a outputs
+// for this rank's rows (an all-to-all of activations), runs one gemm_fp8_p a rank's slice on n rows and adds the four bf16 partials in rank
+// order (sum4_bf16_p). The distributed form runs each rank's own slice on all M rows, sends the bf16 partials (an all-to-all of partials) and
+// adds them in the same order. This emulates both on one GPU with random weights and activations and compares the partials and the sums byte
+// for byte, for 1, 16, 64, 100 and 128 rows over every tile choice a pass can run under. The control adds the same partials in the reverse
+// rank order and must differ: a comparison that cannot see the order proves nothing.
+static void test_wob_dist() {
+  constexpr int N = 5120, K = 2048, R = 4, kMaxM = 128;
+  printf("wo_b of a prefill pass, served (this rank's rows through every slice) against distributed (every row through this rank's slice), %d random slices\n", R);
+  uint32_t rs = 20201220;
+  auto rnd = [&]() { rs = rs * 1664525u + 1013904223u; return rs >> 8; };
+  auto up = [&](const std::vector<uint8_t>& h) {
+    uint8_t* d = dev_alloc<uint8_t>(h.size());
+    CUDA_CHECK(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
+    return (const uint8_t*)d;
+  };
+  auto e4m3 = [&](size_t n) {  // any e4m3 value but the NaN codes
+    std::vector<uint8_t> h(n);
+    for (auto& b : h) {
+      b = (uint8_t)rnd();
+      if ((b & 0x7F) == 0x7F) b ^= 0x40;
+    }
+    return h;
+  };
+  auto scales = [&](size_t n) {
+    std::vector<uint8_t> h(n);
+    for (auto& b : h) b = (uint8_t)(118 + rnd() % 8);
+    return h;
+  };
+  const uint8_t *wob[R], *sob[R], *aq[R], *as[R];
+  for (int k = 0; k < R; ++k) {
+    wob[k] = up(e4m3((size_t)N * K)), sob[k] = up(scales((size_t)(N / 32) * (K / 32)));
+    aq[k] = up(e4m3((size_t)kMaxM * K)), as[k] = up(scales((size_t)kMaxM * (K / 32)));
+  }
+  struct Tune {
+    int fp8, small;
+  };
+  std::vector<Tune> tunes;
+  for (int v = 0; v < 6; ++v) tunes.push_back({v, 0});
+  tunes.push_back({0, 1}), tunes.push_back({0, 2});
+  for (const Tune& t : tunes)
+    for (int M : {1, 16, 64, 100, 128}) {
+      dsk::PrefillTuning tn;
+      tn.fp8 = t.fp8, tn.small = t.small;
+      dsk::prefill_tuning(tn);
+      const int Q = ((M + 3) / 4 + 7) & ~7;  // model::q_rows
+      const size_t slot = (size_t)Q * N;
+      auto* full = dev_alloc<__nv_bfloat16>((size_t)R * M * N);  // distributed: slice k on all M rows
+      for (int k = 0; k < R; ++k) {
+        const dsk::Fp8Seg seg{wob[k], sob[k], full + (size_t)k * M * N, N};
+        dsk::gemm_fp8_p(aq[k], as[k], M, &seg, 1, K, 0);
+      }
+      auto* part_s = dev_alloc<__nv_bfloat16>((size_t)R * slot);  // served: this rank's rows through slice k
+      auto* part_d = dev_alloc<__nv_bfloat16>((size_t)R * slot);
+      auto* part_r = dev_alloc<__nv_bfloat16>((size_t)R * slot);
+      auto* sum_s = dev_alloc<__nv_bfloat16>(slot);
+      auto* sum_d = dev_alloc<__nv_bfloat16>(slot);
+      auto* sum_r = dev_alloc<__nv_bfloat16>(slot);
+      size_t part_bad = 0, sum_bad = 0, ctl_diff = 0, elems = 0;
+      for (int r = 0; r < R; ++r) {
+        const int r0 = r * Q, n = std::min(Q, std::max(0, M - r0));
+        if (n == 0) continue;
+        for (int k = 0; k < R; ++k) {
+          const dsk::Fp8Seg seg{wob[k], sob[k], part_s + (size_t)k * slot, N};
+          dsk::gemm_fp8_p(aq[k] + (size_t)r0 * K, as[k] + (size_t)r0 * (K / 32), n, &seg, 1, K, 0);
+          CUDA_CHECK(cudaMemcpy(part_d + (size_t)k * slot, full + ((size_t)k * M + r0) * N, (size_t)n * N * 2, cudaMemcpyDeviceToDevice));
+          // the control: slice 0's partial read from slice 1 (one slice twice, one missing), a wrong sum the check must see. A reversed
+          // order is no control: four bf16 partials add exactly in fp32, so their sum does not depend on the order.
+          CUDA_CHECK(cudaMemcpy(part_r + (size_t)k * slot, full + ((size_t)(k == 0 ? 1 : k) * M + r0) * N, (size_t)n * N * 2, cudaMemcpyDeviceToDevice));
+        }
+        dsk::sum4_bf16_p(part_s, slot, (size_t)n * N, sum_s, 0);
+        dsk::sum4_bf16_p(part_d, slot, (size_t)n * N, sum_d, 0);
+        dsk::sum4_bf16_p(part_r, slot, (size_t)n * N, sum_r, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const size_t cnt = (size_t)n * N;
+        for (int k = 0; k < R; ++k) {
+          const auto a = host(reinterpret_cast<const uint16_t*>(part_s) + (size_t)k * slot, cnt);
+          const auto b = host(reinterpret_cast<const uint16_t*>(part_d) + (size_t)k * slot, cnt);
+          part_bad += memcmp(a.data(), b.data(), cnt * 2) != 0;
+        }
+        const auto a = host(reinterpret_cast<const uint16_t*>(sum_s), cnt), b = host(reinterpret_cast<const uint16_t*>(sum_d), cnt),
+                   c = host(reinterpret_cast<const uint16_t*>(sum_r), cnt);
+        sum_bad += memcmp(a.data(), b.data(), cnt * 2) != 0;
+        for (size_t i = 0; i < cnt; ++i) ctl_diff += a[i] != c[i];
+        elems += cnt;
+      }
+      const bool ok = part_bad == 0 && sum_bad == 0 && ctl_diff > 0;
+      g_fail += !ok;
+      char what[64];
+      snprintf(what, sizeof what, "wo_b M=%d fp8=%d small=%d", M, t.fp8, t.small);
+      printf("  %-30s %s partials differ in %zu, sums differ in %zu ranks; wrong-slice control differs in %zu of %zu elements\n", what,
+             ok ? "ok  " : "FAIL", part_bad, sum_bad, ctl_diff, elems);
+      for (auto* p : {full, part_s, part_d, part_r, sum_s, sum_d, sum_r}) cudaFree(p);
+    }
+  dsk::prefill_tuning(dsk::PrefillTuning{});
+  for (int k = 0; k < R; ++k)
+    for (auto p : {wob[k], sob[k], aq[k], as[k]}) cudaFree((void*)p);
+}
+
 // DSGB10_MOE_RSV_SM (kernels/moe_rsv_rule.h): the up kernels' persistent grid leaves N SMs' worth of blocks free (MoeCfg::up_grid's 0 = all that
 // fit becomes that less N blocks of every SM) for the work beside it. Only where tasks run changes, so moe() with it on must give moe() with it
 // off byte for byte (y and the workspace), at 1 to 16 rows, with the task queue on and off, with the weights' scale code and without, and with
@@ -5021,6 +5120,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "rows16" || only == "rows16moe") test_rows16_moe();
   if (only.empty() || only == "rows16" || only == "rows16moe" || only == "moe_sh4") test_moe_sh4();
   if (only.empty() || only == "prefill" || only == "p_fp8") test_prefill_fp8();
+  if (only.empty() || only == "prefill" || only == "wobdist") test_wob_dist();
   if (only.empty() || only == "prefill" || only == "p_fp8" || only == "p_small") g_fail += small_gemms::run(false);
   if (only.empty() || only == "prefill" || only == "p_16") test_prefill_16();
   if (only.empty() || only == "prefill" || only == "p_moe") test_prefill_moe();

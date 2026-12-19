@@ -112,6 +112,8 @@ struct Prefill {
   static constexpr int kJoinMax = 4 * kLayers;
   // DSGB10_PF_OVL_FFN, read once at the allocation: the FFN of a pass of kOvlFfnRows rows or more gathers while its own work runs
   bool ovl_ffn = false;
+  // DSGB10_PF_WOB_DIST, read once at the allocation: a pass of at most this many rows (0: none) runs wo_b by the distributed form
+  int wob_dist = 0;
   bool stall = false;  // the switch, read once at allocation
   bool jn_on = false;  // the chunk's encoder layers are running: rs_join records its pair
   int jn_n = 0;        // pairs recorded in the chunk in progress (reset at its start)
