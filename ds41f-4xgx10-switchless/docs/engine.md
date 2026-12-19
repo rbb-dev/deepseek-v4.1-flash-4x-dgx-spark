@@ -683,7 +683,13 @@ the design, steps B1 and B2).
   request as in the speculative loop; a request that ends keeps its rows in the step already queued
   (their KV counts, their tokens do not); the last one decoding pauses to go on alone with its five
   drafts. Larger runs take the plain batch loop. The batch log line adds `drafts: T tokens and R rows
-  per step, A of V drafts accepted; GPU ms by rows: …`.
+  per step, A of V drafts accepted, copied rows past the first reject X of Y (sampled); GPU ms by rows: …`.
+  The per-request `drafts:` line carries the same `, copied rows past the first reject X of Y (sampled)` after its gate figures. Y is
+  the copied rows that copy drafting's learner scored (a step whose chain drafts did not all land is not scored), summed over the
+  sampled requests without a client seed; X is those verified after the first rejected row of their run, the rows a noise-aware cut
+  of the run (design U1b) could save. Observation only: the count is taken on the host from the gate's per-step word
+  (`SampleOut::copy_obs`, `copy::rows_past_first_reject`), so it exists only while copy drafting's learner is on, and the batch line
+  prints only with `DSGB10_LOG_DETAIL`.
 - **Turns.** While more requests decode than a run holds, the turn rule runs (`server/turns.h`; `--wait-bound-ms`, 2,000): the request
   longest without a token decodes first, and a turn ends on the clock so that no request goes longer than the bound without a token
   (this repository's [batching.md](../../docs/batching.md#turns)). `--slice N` is a test control that runs the older rule: a run is a turn of

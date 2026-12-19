@@ -905,6 +905,7 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
   a.vsteps += b.vsteps, a.verified += b.verified, a.accepted += b.accepted;
   a.copy_proposals += b.copy_proposals, a.copy_scored += b.copy_scored, a.copy_first_right += b.copy_first_right;
   a.copy_rows_verified += b.copy_rows_verified, a.copy_rows_accepted += b.copy_rows_accepted;
+  a.copy_rows_past_reject += b.copy_rows_past_reject;
   if (b.copy_rho256) a.copy_rho256 = b.copy_rho256;
   if (b.copy_chance[0] | b.copy_chance[1] | b.copy_chance[2] | b.copy_chance[3]) std::copy(b.copy_chance, b.copy_chance + 4, a.copy_chance);
   for (int r = 0; r <= model::ops::kDrafts; ++r) a.rows_hist[r] += b.rows_hist[r];
@@ -5496,11 +5497,16 @@ class Server {
       std::sort(d.begin(), d.end());
       std::string dr;
       if (drafts) {
-        int ver = 0, acc = 0;
-        for (int k = 0; k < n; ++k) ver += dend[k].verified, acc += dend[k].accepted;
-        char b[160];
-        std::snprintf(b, sizeof b, "; drafts: %.2f tokens and %.2f rows per step, %d of %d drafts accepted; GPU ms by rows:",
-                      st.steps ? (double)st.emitted / st.steps : 0.0, st.steps ? (double)st.rows / st.steps : 0.0, acc, ver);
+        int ver = 0, acc = 0, past = 0, cverified = 0;  // past, cverified: copied rows (observation only) of the sampled entries without a client seed
+        for (int k = 0; k < n; ++k) {
+          ver += dend[k].verified, acc += dend[k].accepted;
+          const fe::SubmitHeader& hk = fl[k].rq.h;
+          if (hk.temperature > 0 && !(hk.flags & fe::kFlagSeed)) past += dend[k].copy_rows_past_reject, cverified += dend[k].copy_rows_verified;
+        }
+        char b[240];
+        std::snprintf(b, sizeof b,
+                      "; drafts: %.2f tokens and %.2f rows per step, %d of %d drafts accepted, copied rows past the first reject %d of %d (sampled); GPU ms by rows:",
+                      st.steps ? (double)st.emitted / st.steps : 0.0, st.steps ? (double)st.rows / st.steps : 0.0, acc, ver, past, cverified);
         dr = b;
         for (int r = 1; r <= model::kMaxRows; ++r)
           if (st.gpu_n[r]) {
@@ -5876,12 +5882,15 @@ class Server {
       char h67[48] = "";  // only with a longer block, so the default log line is as before
       if (dspark::draft_rows() > dspark::kDraftModel)
         std::snprintf(h67, sizeof h67, " 6..7: %d %d;", de->rows_hist[6], de->rows_hist[7]);
+      char pr[112] = "";  // a sampled request without a client seed: the copied rows verified past a run's first reject (the noise-aware cut's rows)
+      if (h.temperature > 0 && !(h.flags & fe::kFlagSeed))
+        std::snprintf(pr, sizeof pr, ", copied rows past the first reject %d of %d (sampled)", de->copy_rows_past_reject, de->copy_rows_verified);
       std::printf("serve: req %llu drafts: %d verify steps, %.2f drafts verified and %.2f accepted per step, "
-                  "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f); GPU ms by rows:",
+                  "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f)%s; GPU ms by rows:",
                   (unsigned long long)h.req_id, de->vsteps, (double)de->verified / de->vsteps,
                   (double)de->accepted / de->vsteps, de->rows_hist[0], de->rows_hist[1], de->rows_hist[2],
                   de->rows_hist[3], de->rows_hist[4], de->rows_hist[5], h67, de->gate_sum / std::max(1, de->gate_n),
-                  de->gate_min, de->gate_max);
+                  de->gate_min, de->gate_max, pr);
       for (int r = 1; r <= model::ops::kDrafts + 1; ++r)
         if (de->gpu_n[r]) std::printf(" %d: %.2f (%d)", r, de->gpu_ms[r] / de->gpu_n[r], de->gpu_n[r]);
       std::printf("\n");

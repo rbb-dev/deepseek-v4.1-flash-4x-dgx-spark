@@ -258,6 +258,10 @@ struct DecodeEnd {
   // copy token right, copy rows verified and accepted, the conversation's ratio at its last step (1/256) and the shared first-token
   // chances (1/65535) as the last step left them
   int copy_proposals = 0, copy_scored = 0, copy_first_right = 0, copy_rows_verified = 0, copy_rows_accepted = 0, copy_rho256 = 0;
+  // the same scored steps, for the noise-aware cut's decision (observation only): the copy rows verified after a run's first rejected
+  // row, and all copy rows verified (copy_rows_verified). Not split by sampling here: the request's line counts
+  // them only for a sampled request without a client seed.
+  int copy_rows_past_reject = 0;
   uint32_t copy_chance[4] = {};
   void copy_obs(uint32_t word, const uint32_t* chance) {
     const model::copy::Obs b = model::copy::unpack_obs(word);
@@ -265,6 +269,7 @@ struct DecodeEnd {
     if (b.taken) {
       ++copy_scored, copy_first_right += b.landed >= 1 || b.fr == 1 ? 1 : 0;
       copy_rows_verified += b.verified, copy_rows_accepted += b.landed;
+      copy_rows_past_reject += model::copy::rows_past_first_reject(b);
     }
     copy_rho256 = (int)(word >> 16);
     for (int i = 0; i < 4; ++i) copy_chance[i] = chance[i];

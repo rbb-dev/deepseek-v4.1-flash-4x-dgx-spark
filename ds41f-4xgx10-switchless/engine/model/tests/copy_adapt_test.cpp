@@ -489,6 +489,25 @@ bool switches_hold() {
   return ok;
 }
 
+// ---- 12. the copied rows verified past a run's first rejected row (what a noise-aware cut could save) ----
+bool rows_past_reject_holds() {
+  bool ok = true;
+  for (int n = 0; n < 8; ++n)
+    for (int landed = 0; landed <= n; ++landed) {
+      Taken t;
+      t.bucket = 1, t.landed = (int8_t)landed, t.n = (int8_t)n;
+      const Obs o = unpack_obs(pack_obs(t, 0, true, 1.f));
+      // every copied row landed: nothing was verified past a reject; else the rows after the first rejected one
+      const int want = landed == n ? 0 : n - landed - 1;
+      if (rows_past_first_reject(o) != want) ok = false;
+    }
+  ok = ok && rows_past_first_reject(unpack_obs(0)) == 0;  // a step with no scored outcome counts nothing
+  Taken t;
+  t.bucket = 0, t.landed = 0, t.n = 5;
+  ok = ok && rows_past_first_reject(unpack_obs(pack_obs(t, 0, true, 1.f))) == 4;  // the first row rejected: the other four were for nothing
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -516,6 +535,7 @@ int main() {
   green("9 the observation word", obs_hold);
   green("10 gaps between gate runs lose no outcome", gaps_do_not_lose_outcomes);
   green("11 the learner is on whenever copy drafting is", switches_hold);
+  green("12 copied rows past the first reject", rows_past_reject_holds);
   std::printf("copy_adapt_test: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

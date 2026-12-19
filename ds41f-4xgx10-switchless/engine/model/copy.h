@@ -523,6 +523,11 @@ CPY_HD inline Obs unpack_obs(uint32_t w) {
   return o;
 }
 
+// The copied rows a scored step verified after its run's first rejected row: rows that were checked and could not be kept, which
+// a gate that foresaw the miss would not have sent. 0 when every copied row landed and in a step with no scored outcome. Read on
+// the host from the word above; observation only, nothing on the device or in any step depends on it.
+CPY_HD inline int rows_past_first_reject(const Obs& o) { return o.taken && o.landed < o.verified ? o.verified - o.landed - 1 : 0; }
+
 // The settings every rank must hold alike (compared at start-up on the host all-gather): the mode bits, the shortest match, the long steps' rows and entry length and the
 // table file's bytes (0 without one). A rank that differs would verify other rows than the others and stop at the next collective.
 struct Settings {
