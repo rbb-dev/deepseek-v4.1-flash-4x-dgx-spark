@@ -1,12 +1,19 @@
 // The runtime abliteration's kernels (model/ablit.h) against a double-precision host reference: a file loads on every
 // rank with that rank's G rows; rows_bf16 and shexp project exactly the rows whose session asks for it (others keep their
-// bits); rows_bf16_lam and shexp_dots / shexp_apply_bf16 on the prefill path. One GB10, no ring, no weights.
+// bits); rows_bf16_lam and shexp_dots / shexp_apply_bf16 on the prefill path; v2 files (per-layer Q, row scale R, and bit 2, the full
+// FFN output) side by side in one batch, alone and combined; a bit-2 file with a G section refused; a bit-2 file's fingerprint.
+// One GB10, no ring, no weights.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
+
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -209,7 +216,7 @@ int main() {
   sc2[2 * L] = 4.0f;  // wo_b only (shexp = 0)
   for (int i = 0; i < kD; ++i) {
     q2_all[(size_t)L * kD + i] = (float)qd2[2 * i];
-    r2_all[(size_t)L * kD + i] = 0.985f + 0.03f * (float)(i % 17) / 16.f;
+    r2_all[(size_t)L * kD + i] = 0.9f + 0.2f * (float)(i % 17) / 16.f;  // far enough from 1 that the check sees R
   }
   const std::string path2 = "/tmp/ablit_test_v2.bin";
   {
@@ -327,6 +334,141 @@ int main() {
       expect(std::fabs(from_bits(y2[i]) - want) <= 0.01 * std::fabs(want) + 1e-2, "ffn_rows_bf16_lam: slot 3",
              from_bits(y2[i]), want);
     }
+    // the check can see a projection: the row moved by more than its tolerance somewhere (a no-op would pass the loop above only
+    // where the projection is below it)
+    double moved = 0;
+    for (int i = 0; i < kD; ++i) moved = std::max(moved, std::fabs((double)from_bits(y2[i]) - from_bits(y[i])) - (0.01 * std::fabs(from_bits(y[i])) + 1e-2));
+    expect(moved > 0, "ffn_rows_bf16_lam: slot 3 moved past the tolerance (the check can fail)", moved, 0);
+  }
+
+  // shexp() in a batch with the bit-2 slot: slot 3's rows and stock keep their bits, slot 1 is projected through its G as before.
+  // Slot 3 is given a real G buffer here (a bit-2 file has none, and k_shexp skips a null G anyway), so that only shexp()'s bit-2
+  // exclusion (G = null, s = 0 for a full-FFN slot) keeps the shared-expert edit off its rows
+  float* g3_dev;
+  {
+    std::vector<float> g3((size_t)kIR * ablit::kK);
+    for (int j = 0; j < kIR; ++j)
+      for (int c = 0; c < ablit::kK; ++c) g3[(size_t)j * ablit::kK + c] = G[((size_t)L * kI + 1 * kIR + j) * 2 + c];
+    CUDA_CHECK(cudaMalloc(&g3_dev, g3.size() * 4));
+    CUDA_CHECK(cudaMemcpy(g3_dev, g3.data(), g3.size() * 4, cudaMemcpyHostToDevice));
+  }
+  p.slots[2].G[L] = g3_dev;
+  in.samp[0].ablit = 3.f, in.samp[1].ablit = 0.f, in.samp[2].ablit = 1.f;
+  CUDA_CHECK(cudaMemcpy(in_d, &in, sizeof in, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(ym_d, ym.data(), ym.size() * 4, cudaMemcpyHostToDevice));
+  ablit::shexp(ym_d, R, kD, hq_d, kIR, hs_d, kIR / 32, p, L, in_d, 0);
+  CUDA_CHECK(cudaMemcpy(ym2.data(), ym_d, ym.size() * 4, cudaMemcpyDeviceToHost));
+  for (int r = 0; r < R; ++r) {
+    const int sl = ablit::slot_of(in.samp[sess[r]].ablit);
+    double c0, c1;
+    cdots(r, c0, c1);
+    for (int i = 0; i < kD; ++i) {
+      if (sl != 1) expect(std::memcmp(&ym2[r * kD + i], &ym[r * kD + i], 4) == 0, "shexp with a bit-2 slot: its rows and stock keep their bits", ym2[r * kD + i], ym[r * kD + i]);
+      else {
+        const double want = ym[r * kD + i] - sc[2 * L + 1] * (qd[2 * i] * c0 + qd[2 * i + 1] * c1);
+        expect(std::fabs(ym2[r * kD + i] - want) <= 1e-4 * std::fabs(want) + 1e-4, "shexp with a bit-2 slot: slot 1 projected", ym2[r * kD + i], want);
+      }
+    }
+  }
+  p.slots[2].G[L] = nullptr;  // as the loader left it
+  CUDA_CHECK(cudaFree(g3_dev));
+
+  // bit 2 with bits 0 and 1 (per-layer Q, row scale R, full FFN): Q, the scales, no G, then R; loaded into slot 4. wo_b's output gets
+  // R * (y - s0 q q^T y); the summed expert output gets y - s1 q q^T y (no R)
+  const std::vector<double> qd4 = basis(g);
+  std::vector<float> q4_all((size_t)kL * kD, 0.f), sc4(2 * kL, 0.f), r4_all((size_t)kL * kD, 1.f);
+  sc4[2 * L] = 2.0f, sc4[2 * L + 1] = 0.75f;
+  for (int i = 0; i < kD; ++i) q4_all[(size_t)L * kD + i] = (float)qd4[2 * i], r4_all[(size_t)L * kD + i] = 0.9f + 0.2f * (float)(i % 13) / 12.f;  // R far enough from 1 that the check sees it
+  const uint32_t flags4 = ablit::kFlagPerLayerQ | ablit::kFlagRowScale | ablit::kFlagFfnAll;
+  auto write4 = [&](const std::string& path, bool with_g, float last_scale, uint8_t sha0 = 0) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    const uint32_t h[6] = {2, (uint32_t)kL, (uint32_t)kD, (uint32_t)kI, 1, flags4};
+    std::fwrite("DSGB10AB", 1, 8, f);
+    std::fwrite(h, 4, 6, f);
+    uint8_t sha[32] = {};
+    sha[0] = sha0;
+    std::fwrite(sha, 1, 32, f);
+    std::fwrite(q4_all.data(), 4, q4_all.size(), f);
+    std::vector<float> s = sc4;
+    s.back() = last_scale;
+    std::fwrite(s.data(), 4, s.size(), f);
+    if (with_g) {  // a G section a bit-2 file must not have
+      const std::vector<float> gz((size_t)kL * kI, 0.f);
+      std::fwrite(gz.data(), 4, gz.size(), f);
+    }
+    std::fwrite(r4_all.data(), 4, r4_all.size(), f);
+    std::fclose(f);
+  };
+  const std::string path4 = "/tmp/ablit_test_bits012.bin";
+  write4(path4, false, 0.f);
+  expect(ablit::load(p, path4, 1) == 4, "load v2 bits 0+1+2 returns slot 4", 4, 4);
+  expect(p.slots[3].ffn_all && p.slots[3].Q[L] && p.slots[3].R[L] && p.slots[3].G[L] == nullptr && p.slot_ffn_all(4, L),
+         "slot 4: per-layer Q, R, full FFN, no G", 1, 1);
+  in.samp[0].ablit = 4.f, in.samp[1].ablit = 0.f, in.samp[2].ablit = 3.f;
+  CUDA_CHECK(cudaMemcpy(in_d, &in, sizeof in, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(y_d, y.data(), y.size() * 2, cudaMemcpyHostToDevice));
+  ablit::rows_bf16(y_d, R, kD, p, L, in_d, 0);
+  CUDA_CHECK(cudaMemcpy(y2.data(), y_d, y.size() * 2, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(ym_d, ym.data(), ym.size() * 4, cudaMemcpyHostToDevice));
+  ablit::ffn_rows_f32(ym_d, R, kD, p, L, in_d, 0);
+  CUDA_CHECK(cudaMemcpy(ym2.data(), ym_d, ym.size() * 4, cudaMemcpyDeviceToHost));
+  for (int r = 0; r < R; ++r) {
+    const int sl = ablit::slot_of(in.samp[sess[r]].ablit);
+    double d0 = 0, e0 = 0;
+    for (int i = 0; i < kD; ++i) d0 += qd4[2 * i] * from_bits(y[r * kD + i]), e0 += qd4[2 * i] * ym[r * kD + i];
+    double e3 = 0;
+    for (int i = 0; i < kD; ++i) e3 += qd3[2 * i] * ym[r * kD + i];
+    for (int i = 0; i < kD; ++i) {
+      if (sl == 4) {
+        const double want = r4_all[(size_t)L * kD + i] * (from_bits(y[r * kD + i]) - sc4[2 * L] * qd4[2 * i] * d0);
+        expect(std::fabs(from_bits(y2[r * kD + i]) - want) <= 0.01 * std::fabs(want) + 1e-2, "slot 4 wo_b: R (y - s0 q q^T y)", from_bits(y2[r * kD + i]), want);
+        const double wf = ym[r * kD + i] - sc4[2 * L + 1] * qd4[2 * i] * e0;
+        expect(std::fabs(ym2[r * kD + i] - wf) <= 1e-4 * std::fabs(wf) + 1e-4, "slot 4 full FFN: y - s1 q q^T y, no R", ym2[r * kD + i], wf);
+      } else if (sl == 0) {
+        expect(y2[r * kD + i] == y[r * kD + i], "slot 4 batch: stock wo_b keeps its bits", 0, 0);
+        expect(std::memcmp(&ym2[r * kD + i], &ym[r * kD + i], 4) == 0, "slot 4 batch: stock FFN keeps its bits", 0, 0);
+      } else {  // slot 3: wo_b by s0 = 1 (shared Q), its full FFN by s1 = 1
+        const double wf = ym[r * kD + i] - sc3[2 * L + 1] * qd3[2 * i] * e3;
+        expect(std::fabs(ym2[r * kD + i] - wf) <= 1e-4 * std::fabs(wf) + 1e-4, "slot 4 batch: slot 3 full FFN unchanged by slot 4", ym2[r * kD + i], wf);
+      }
+    }
+  }
+
+  // a bit-2 file that carries a G section is refused (trailing bytes): load ends the process, so a child runs it (the refusal comes
+  // before any GPU call)
+  const std::string path5 = "/tmp/ablit_test_bit2_with_g.bin";
+  write4(path5, true, 0.f);
+  {
+    std::fflush(nullptr);  // nothing buffered is written twice by the child
+    const pid_t pid = fork();
+    if (pid == 0) {
+      if (!std::freopen("/dev/null", "w", stderr)) _exit(3);
+      ablit::Pack q5;
+      ablit::load(q5, path5, 1);
+      _exit(0);  // loaded: wrong
+    }
+    int st = 0;  // waited for at most 30 s: a child that hangs (in its exit handlers, say) is killed and the check fails
+    pid_t got = 0;
+    for (int i = 0; i < 300 && (got = waitpid(pid, &st, WNOHANG)) == 0; ++i) usleep(100000);
+    if (got == 0) {
+      kill(pid, SIGKILL);
+      waitpid(pid, &st, 0);
+    }
+    expect(WIFEXITED(st) && WEXITSTATUS(st) == 1, "a bit-2 file with G is refused (the loader exits 1)", WIFEXITED(st) ? WEXITSTATUS(st) : -1, 1);
+  }
+
+  // the fingerprint covers a bit-2 file whole: the same file twice gives one print; one scale changed gives another
+  {
+    const std::string pa = "/tmp/ablit_test_print_a.bin", pb = "/tmp/ablit_test_print_b.bin", pc = "/tmp/ablit_test_print_c.bin";
+    write4(pa, false, 0.f);
+    write4(pb, false, 0.5f);
+    write4(pc, false, 0.f, 1);  // the header alone differs (one byte of its sha256 field)
+    ablit::Pack a1, a2, b1, c1;
+    ablit::load(a1, pa, 1), ablit::load(a2, pa, 1), ablit::load(b1, pb, 1), ablit::load(c1, pc, 1);
+    expect(a1.slots[0].print != c1.slots[0].print, "the header alone changed: another print", 0, 0);
+    expect(a1.slots[0].print == a2.slots[0].print && a1.slots[0].print != 0, "a bit-2 file's print is its own", 0, 0);
+    expect(a1.slots[0].print != b1.slots[0].print, "one scale changed: another print", 0, 0);
+    expect(a1.print() != b1.print(), "and another set print", 0, 0);
   }
 
   CUDA_CHECK(cudaDeviceSynchronize());

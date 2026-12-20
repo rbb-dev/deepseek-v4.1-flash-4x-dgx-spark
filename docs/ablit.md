@@ -73,7 +73,10 @@ an edit it was not made with.
 
 1. Find the publisher's file and pin it: the repository, the full commit of the revision, and the sha256 of the file.
 2. Choose its kind. An edit needs `Q` and `scales` arrays as in mrfakename's file; a bank needs `direction__boundary__ffn_input` (`[40][5120]`, one direction per layer; the tool normalises each) and, optionally,
-   the matching `valid_mask__...`. Only `.npz` and `.safetensors` files are read, and an `.npz` is never unpickled.
+   the matching `valid_mask__...`. A direction is one `[5120]` vector (SEAL's `direction_r.npy`, for one) applied to every writer
+   of the chosen layers, and makes a bit-2 file; setup's `deploy/ablit.conf` builds edits and banks only, so a direction's file is
+   built by hand (below) and installed beside the others. `.npz` and `.safetensors` files are read, and `.npy` for a direction;
+   an `.npz` or `.npy` is never unpickled.
 3. Build it once by hand (below), and note the built file's sha256. A bank's build reads `wo_b` of the edited layers from the checkpoint: from the Hub it is about 1 GB, over one connection.
 4. Add the line to `deploy/ablit.conf`, after the existing ones (the slot order is the file's order, and an existing alias keeps its slot only if the lines before it do not change).
 5. Tell `docs/setup.md` and this page the new file's sha256: `deploy/test_deploy.py` checks that both name it.
@@ -83,10 +86,15 @@ To build a file by hand, outside setup:
 ```bash
 python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz --ckpt ~/dsgb10/model --out ablit.bin
 python3 tools/ablit/make_ablit.py --bank bank.npz --alpha 4.0 --layers 14-39 --norm-restore row --ckpt ~/dsgb10/model --out derisked.bin
+python3 tools/ablit/make_ablit.py --direction direction_r.npy --alpha 1.0 --layers 0-39 --out lessthink.bin   # bit 2: one direction on wo_b and the summed expert output, no checkpoint
 # or straight from the Hub, reading only the tensors it needs (the 40 shared-expert w2 tensors, about 470 MB, or the 26 wo_b tensors and their scales, about 1 GB):
 python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz \
     --hf deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522 --out ablit.bin
 ```
+
+A direction file removes the direction from `wo_b`'s output and from each layer's summed expert output (routed and shared). A
+published edit that also changes other weights (CBNCBN's 1214 lessthink edit also edits the token embeddings and Engram's value rows) is
+reproduced only in those two places.
 
 The tool prints the size and the sha256 of what it wrote. A bank's projection is Blackfrost's own (`project_residual_write` with `norm_restore_mode="row"`): for each edited layer,
 `W` is `wo_b` dequantised in float32 (FP8 E4M3 values times their UE8M0 block scales), `d` the layer's direction normalised in float32, the edited weight `W - alpha d (d^T W)`, and every row
@@ -127,4 +135,4 @@ how many slots are loaded (up to 4), each a few microseconds; an edited row read
 
 ## Tests
 
-`model/tests/ablit_test` (one GB10): v1 per-rank G slices; v2 per-layer Q + per-row R loading; simultaneous mixed batches of stock (slot 0), v1 (slot 1), and v2 (slot 2) against a double-precision reference; rows at slot 0 bit for bit; prefill paths for both v1 and v2.
+`model/tests/ablit_test` (one GB10): v1 per-rank G slices; v2 per-layer Q + per-row R loading; simultaneous mixed batches of stock (slot 0), v1 (slot 1), and v2 (slot 2) against a double-precision reference; rows at slot 0 bit for bit; prefill paths for both v1 and v2; bit 2 (full FFN output) in decode and prefill, in a shared-expert batch where only its exclusion keeps the edit off its rows, and combined with bits 0 and 1 in slot 4; a bit-2 file with a G section refused; a bit-2 file's fingerprint, which changes with its header or any value. `tools/ablit/tests` (host, no GPU): make_ablit's files read back as the engine reads them, `--direction` included.

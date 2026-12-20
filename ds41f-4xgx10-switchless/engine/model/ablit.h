@@ -22,7 +22,7 @@ namespace ablit {
 constexpr int kK = 2;          // basis columns the kernels read (a k = 1 file is padded with a zero column)
 constexpr int kMaxSlots = 4;   // concurrent loaded variants (slot 0 = stock, slots 1..kMaxSlots = --ablit files)
 constexpr uint32_t kFlagPerLayerQ = 1u;  // v2: Q is [layers][5120][k] instead of shared [5120][k]
-constexpr uint32_t kFlagRowScale = 2u;   // v2: per-layer row scale R [layers][5120] follows G
+constexpr uint32_t kFlagRowScale = 2u;   // v2: per-layer row scale R [layers][5120], last (after G, or after the scales with bit 2)
 constexpr uint32_t kFlagFfnAll = 4u;     // v2: s[L][1] projects full FFN output (routed + shared experts) directly; G omitted
 
 struct Slot {

@@ -57,9 +57,10 @@ def read_like_ablit_cu(path, layers=40, dim=5120, inter=2304, kmax=4):
     if version == 1:
         assert flags == 0
     else:
-        assert flags & ~3 == 0
+        assert flags & ~7 == 0
     per_layer_q = version == 2 and flags & 1
     has_r = version == 2 and flags & 2
+    ffn_all = version == 2 and flags & 4
     pos = 64
 
     def take(count):
@@ -70,7 +71,7 @@ def read_like_ablit_cu(path, layers=40, dim=5120, inter=2304, kmax=4):
 
     q = take((layers if per_layer_q else 1) * dim * k).reshape(-1, dim, k)
     sc = take(layers * 2).reshape(layers, 2)
-    g = take(layers * inter * k).reshape(layers, inter, k)
+    g = None if ffn_all else take(layers * inter * k).reshape(layers, inter, k)
     r = take(layers * dim).reshape(layers, dim) if has_r else None
     assert pos == len(data), "trailing bytes"
     return dict(version=version, k=k, flags=flags, sha=data[32:64], q=q, sc=sc, g=g, r=r)
@@ -143,6 +144,80 @@ class FileLayout(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 M.parse_layers(spec)
         self.assertEqual(M.parse_layers("14-39"), list(range(14, 40)))
+
+
+class DirectionFile(unittest.TestCase):
+    """--direction: one residual direction on every writer of the chosen layers, a version 2 file with bit 2 (no G, no R)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.r = np.random.default_rng(5).standard_normal(5120).astype(np.float32) * 7.0  # not a unit vector
+        self.path = os.path.join(self.tmp.name, "direction_r.npy")
+        np.save(self.path, self.r)
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, TOOL, *args], capture_output=True, text=True)
+
+    def test_a_bit2_file_reads_back_field_by_field(self):
+        out = os.path.join(self.tmp.name, "lessthink.bin")
+        p = self.run_tool("--direction", self.path, "--alpha", "0.7", "--layers", "10-29", "--out", out)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        f = read_like_ablit_cu(out)
+        self.assertEqual((f["version"], f["k"], f["flags"]), (2, 1, 4))
+        self.assertEqual(f["sha"], hashlib.sha256(open(self.path, "rb").read()).digest())
+        self.assertEqual(os.path.getsize(out), 64 + 4 * (5120 + 80), "Q and the scales only: no G, no R")
+        self.assertIsNone(f["g"])
+        self.assertIsNone(f["r"])
+        np.testing.assert_array_equal(f["q"][0, :, 0], M.unit_direction(self.r))
+        for L in range(40):
+            np.testing.assert_array_equal(f["sc"][L], np.float32([0.7, 0.7]) if 10 <= L <= 29 else np.float32([0.0, 0.0]), err_msg=str(L))
+
+    def test_the_file_applied_as_the_engine_does_equals_editing_every_writer(self):
+        # the engine applies y' = y - s d (d^T y) with the file's Q and scales to a writer's output; that must equal the published
+        # edit W' = W - r^ r^T W (r^ = r / |r|, worked out here in float64 from the raw direction) for alpha 1
+        out = os.path.join(self.tmp.name, "lessthink.bin")
+        p = self.run_tool("--direction", self.path, "--alpha", "1.0", "--layers", "0-39", "--out", out)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        f = read_like_ablit_cu(out)
+        d, s = f["q"][0, :, 0].astype(np.float64), float(f["sc"][20, 1])
+        r = self.r.astype(np.float64) / np.linalg.norm(self.r.astype(np.float64))
+        rng = np.random.default_rng(9)
+        for W in (rng.standard_normal((5120, 64)), rng.standard_normal((5120, 24))):
+            x = rng.standard_normal((W.shape[1], 3))
+            y = W @ x
+            np.testing.assert_allclose(y - s * np.outer(d, d @ y), (W - np.outer(r, r @ W)) @ x, rtol=1e-5, atol=1e-5)
+
+    def refused(self, args, says):
+        out = os.path.join(self.tmp.name, "x.bin")
+        if os.path.exists(out):
+            os.remove(out)
+        p = self.run_tool(*args, "--out", out)
+        self.assertNotEqual(p.returncode, 0, args)
+        self.assertIn(says, p.stderr + p.stdout, args)
+        self.assertFalse(os.path.exists(out), f"{args}: a refused run wrote a file")
+
+    def test_bad_input_is_refused(self):
+        bad = os.path.join(self.tmp.name, "bad.npy")
+        for arr, says in ((np.zeros(5120, dtype=np.float32), "not one finite non-zero vector"), (np.ones(100, dtype=np.float32), "has shape"),
+                          (np.full(5120, np.nan, dtype=np.float32), "not one finite non-zero vector")):
+            np.save(bad, arr)
+            self.refused(("--direction", bad, "--alpha", "1.0", "--layers", "0-39"), says)
+        for alpha in ("0", "-1", "nan", "inf"):
+            self.refused(("--direction", self.path, "--alpha", alpha, "--layers", "0-39"), "--alpha: a positive number")
+        for alpha in ("1e39", "1e-50"):
+            self.refused(("--direction", self.path, "--alpha", alpha, "--layers", "0-39"), "outside the file's float32 scales")
+        self.refused(("--direction", self.path, "--layers", "0-39"), "needs --alpha and --layers")
+        self.refused(("--direction", self.path, "--alpha", "1.0"), "needs --alpha and --layers")
+        self.refused(("--direction", self.path, "--alpha", "1.0", "--layers", "0-40"), "--layers 0-40")
+        self.refused(("--direction", self.path, "--alpha", "1.0", "--layers", "0-39", "--hf", "x@y"), "reads no checkpoint")
+        other = os.path.join(self.tmp.name, "d.txt")
+        open(other, "w").write("x")
+        self.refused(("--direction", other, "--alpha", "1.0", "--layers", "0-39"), ".npy, .npz or .safetensors only")
+
+    def test_edit_and_bank_still_need_a_checkpoint(self):
+        self.refused(("--edit", "e.npz"), "need --ckpt or --hf")
+        self.refused(("--bank", "b.npz", "--alpha", "4.0", "--layers", "14-39", "--norm-restore", "row"), "need --ckpt or --hf")
 
 
 class SourceFormats(unittest.TestCase):

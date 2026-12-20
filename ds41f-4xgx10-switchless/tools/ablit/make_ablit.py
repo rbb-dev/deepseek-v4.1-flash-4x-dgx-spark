@@ -17,6 +17,17 @@ G f32 [layers][inter][1] (all zero: no shared-expert edit), R f32 [layers][dim].
 dequantised FP8 `attn.wo_b` [dim][8192] and d the direction, the published method edits W to W - alpha d (d^T W) and restores
 every row's norm; the engine applies y' = R * (y - alpha d (d^T y)) to wo_b's output, which is the same map, with
 R[i] = ||W[i]|| / ||W_edited[i]||.
+
+One residual-stream direction applied to every writer of the chosen layers (the form of SEAL's overthinking direction,
+W' = W - r r^T W on wo_b and every expert's w2) makes a version 2 file with bit 2, and needs no checkpoint:
+
+  make_ablit.py --direction direction_r.npy --alpha 1.0 --layers 0-39 --out lessthink.bin
+
+Header: version 2, k 1, flags 4 (the full FFN output), the direction file's sha256. Q f32 [dim][1] (the direction made a unit
+vector), scales f32 [layers][2] (alpha on wo_b's output and on the layer's summed expert output, routed and shared, on the chosen
+layers; zero elsewhere); no G (bit 2 leaves it out) and no R. The engine applies y' = y - alpha d (d^T y) to both outputs, the same
+map as editing every writer. An edit that also changes other weights (the embeddings, Engram's value rows) is only reproduced in
+the parts this file can carry.
 """
 import argparse
 import hashlib
@@ -159,7 +170,7 @@ def unit_direction(v):
     v = np.asarray(v, dtype=np.float32)
     norm = float(np.sqrt(np.sum(v.astype(np.float64) ** 2))) if v.ndim == 1 else 0.0
     if v.ndim != 1 or not np.isfinite(v).all() or norm <= 1e-8:
-        sys.exit("bank: a direction is not one finite non-zero vector")
+        sys.exit("a direction is not one finite non-zero vector")
     return v / np.float32(norm)
 
 
@@ -197,6 +208,39 @@ def parse_layers(spec):
     if not 0 <= lo <= hi < LAYERS:
         sys.exit(f"--layers {spec}: expected LO-HI inside 0-{LAYERS - 1}")
     return list(range(lo, hi + 1))
+
+
+def load_direction(path):
+    """One residual-stream direction [dim] from a .npy (never unpickled), or the only array of a .npz / .safetensors file."""
+    if path.endswith(".npy"):
+        v = np.load(path, allow_pickle=False)
+    elif path.endswith((".npz", ".safetensors")):
+        arrays = load_arrays(path)
+        if len(arrays) != 1:
+            sys.exit(f"{path}: expected one array, it has {sorted(arrays)}")
+        v = next(iter(arrays.values()))
+    else:
+        sys.exit(f"{path}: a direction is read from .npy, .npz or .safetensors only")
+    v = np.asarray(v)
+    if v.shape != (DIM,):
+        sys.exit(f"{path}: a direction has shape {(DIM,)}, this one {v.shape}")
+    return unit_direction(v)
+
+
+def main_direction(a):
+    d = load_direction(a.direction)
+    layers = parse_layers(a.layers)
+    if not np.isfinite(a.alpha) or a.alpha <= 0:
+        sys.exit("--alpha: a positive number")
+    if a.alpha > float(np.finfo(np.float32).max) or float(np.float32(a.alpha)) == 0.0:
+        sys.exit("--alpha: outside the file's float32 scales (too large, or so small it is zero)")
+    Q = d.reshape(DIM, 1).astype(np.float32)
+    scales = np.zeros((LAYERS, 2), dtype=np.float32)
+    for L in layers:
+        scales[L, 0] = a.alpha  # wo_b's output
+        scales[L, 1] = a.alpha  # the summed expert output (bit 2)
+    head = MAGIC + struct.pack("<6I", 2, LAYERS, DIM, INTER, 1, 4) + hashlib.sha256(open(a.direction, "rb").read()).digest()
+    write_v2(a.out, head, [Q.tobytes(), scales.tobytes()])
 
 
 def write_v2(path, head, parts):
@@ -240,7 +284,8 @@ def main():
     m = ap.add_mutually_exclusive_group(required=True)
     m.add_argument("--edit")
     m.add_argument("--bank")
-    g = ap.add_mutually_exclusive_group(required=True)
+    m.add_argument("--direction")
+    g = ap.add_mutually_exclusive_group()
     g.add_argument("--ckpt")
     g.add_argument("--hf")
     ap.add_argument("--out", required=True)
@@ -250,6 +295,14 @@ def main():
     ap.add_argument("--bank-key", default=BANK_KEY)
     a = ap.parse_args()
 
+    if a.direction:
+        if a.alpha is None or not a.layers:
+            sys.exit("--direction needs --alpha and --layers")
+        if a.ckpt or a.hf or a.norm_restore:
+            sys.exit("--direction reads no checkpoint and takes no --norm-restore")
+        return main_direction(a)
+    if not (a.ckpt or a.hf):
+        sys.exit("--edit and --bank need --ckpt or --hf")
     if a.bank:
         if a.alpha is None or not a.layers or not a.norm_restore:
             sys.exit("--bank needs --alpha, --layers and --norm-restore")

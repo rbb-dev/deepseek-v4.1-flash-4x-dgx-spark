@@ -419,7 +419,8 @@ engine refuses a variant it did not load: neither ever runs as the stock model. 
 differ. The
 dashboard's SERVED AS tile lists every variant by its slot, `1: ablit  2: derisked`, marking one the engine did not load. A variant file can also
 remove its direction from each layer's whole expert output, routed and shared experts summed (format v2 bit 2), the
-form edits such as SEAL's less-thinking direction are made in. The
+form edits such as SEAL's less-thinking direction are made in; `make_ablit.py --direction` writes such a file from one direction
+(an edit that also changes the embeddings or Engram's value rows is reproduced only in wo_b's and the experts' outputs). The
 multi-variant engine and its file format are by Christopher A. Williamson (GitHub PR #4). [`docs/ablit.md`](docs/ablit.md)
 - Settings: engine `--ablit FILE` once per variant; front-end `--ablit-alias SUFFIX` in the same order.
 - Measured: the stock outputs are bit-equal with one or two variants loaded, beside variant requests in the same steps, and stock
