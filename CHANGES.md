@@ -417,7 +417,9 @@ source by revision and sha256, and setup builds the files and checks their sha25
 refused as a model this server does not have (404; 503 only while no engine is connected) and is not listed in /v1/models, and the
 engine refuses a variant it did not load: neither ever runs as the stock model. The four ranks refuse to start when their variant files
 differ. The
-dashboard's SERVED AS tile lists every variant by its slot, `1: ablit  2: derisked`, marking one the engine did not load. The
+dashboard's SERVED AS tile lists every variant by its slot, `1: ablit  2: derisked`, marking one the engine did not load. A variant file can also
+remove its direction from each layer's whole expert output, routed and shared experts summed (format v2 bit 2), the
+form edits such as SEAL's less-thinking direction are made in. The
 multi-variant engine and its file format are by Christopher A. Williamson (GitHub PR #4). [`docs/ablit.md`](docs/ablit.md)
 - Settings: engine `--ablit FILE` once per variant; front-end `--ablit-alias SUFFIX` in the same order.
 - Measured: the stock outputs are bit-equal with one or two variants loaded, beside variant requests in the same steps, and stock

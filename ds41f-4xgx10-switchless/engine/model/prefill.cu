@@ -675,6 +675,7 @@ void Model::Impl::ffn_p(int L, int M) {
   if (n == 0) return;
   if (fuses) ops::f32_to_bf16(p.ysum, p.rs->sub, n * kDim, st);
   if (ab_sh) ablit::shexp_apply_bf16(U(p.rs->sub), n, kDim, r0, M, ab, L, pf_ablit, st);
+  if (ab.slot_ffn_all(ab_slot, L)) ablit::ffn_rows_bf16_lam(U(p.rs->sub), n, kDim, ab, L, pf_ablit, st);
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;

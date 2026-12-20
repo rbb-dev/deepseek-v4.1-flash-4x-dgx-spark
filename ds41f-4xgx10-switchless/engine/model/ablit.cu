@@ -170,28 +170,31 @@ int load(Pack& p, const std::string& path, int rank) {
       inter != (uint32_t)kInterA || k < 1 || k > (uint32_t)kK)
     bad_file("unsupported version or shape", path);
   if (version == 1 && flags != 0) bad_file("v1 file with non-zero flags", path);
-  if (version == 2 && (flags & ~(kFlagPerLayerQ | kFlagRowScale)) != 0) bad_file("unsupported v2 flags", path);
+  if (version == 2 && (flags & ~(kFlagPerLayerQ | kFlagRowScale | kFlagFfnAll)) != 0) bad_file("unsupported v2 flags", path);
   const bool per_layer_q = version == 2 && (flags & kFlagPerLayerQ) != 0;
   const bool has_row_scale = version == 2 && (flags & kFlagRowScale) != 0;
+  const bool ffn_all = version == 2 && (flags & kFlagFfnAll) != 0;
 
   const size_t q_layers = per_layer_q ? (size_t)layers : 1u;
-  std::vector<float> q(q_layers * dim * k), sc((size_t)layers * 2), g((size_t)layers * inter * k);
+  std::vector<float> q(q_layers * dim * k), sc((size_t)layers * 2);
+  std::vector<float> g(ffn_all ? 0u : (size_t)layers * inter * k);
   std::vector<float> rscale(has_row_scale ? (size_t)layers * dim : 0u);
   if (std::fread(q.data(), 4, q.size(), f) != q.size() || std::fread(sc.data(), 4, sc.size(), f) != sc.size() ||
-      std::fread(g.data(), 4, g.size(), f) != g.size() ||
+      (!ffn_all && std::fread(g.data(), 4, g.size(), f) != g.size()) ||
       (has_row_scale && std::fread(rscale.data(), 4, rscale.size(), f) != rscale.size()))
     bad_file("short file", path);
   if (std::fgetc(f) != EOF) bad_file("trailing bytes", path);
   std::fclose(f);
 
   Slot& sl = p.slots[p.n_slots];
-  // the file's fingerprint: its bytes in the order read (head, Q, the scales, G, the row scale)
+  // the file's fingerprint: its bytes in the order read (head, Q, the scales, G (none with bit 2), the row scale)
   uint64_t print = ::ablit_print::fnv1a64(head, sizeof head);
   print = ::ablit_print::fnv1a64(q.data(), q.size() * 4, print);
   print = ::ablit_print::fnv1a64(sc.data(), sc.size() * 4, print);
   print = ::ablit_print::fnv1a64(g.data(), g.size() * 4, print);
   if (has_row_scale) print = ::ablit_print::fnv1a64(rscale.data(), rscale.size() * 4, print);
   sl.print = print;
+  sl.ffn_all = ffn_all;
   std::vector<float> q2((size_t)kDimA * kK, 0.f);
   if (!per_layer_q) {
     for (int i = 0; i < kDimA; ++i)
@@ -216,7 +219,7 @@ int load(Pack& p, const std::string& path, int rank) {
       CUDA_CHECK(cudaMalloc(&sl.R[L], (size_t)kDimA * 4));
       CUDA_CHECK(cudaMemcpy(sl.R[L], rscale.data() + (size_t)L * dim, (size_t)kDimA * 4, cudaMemcpyHostToDevice));
     }
-    if (sl.s[L][1] != 0.f) {
+    if (!ffn_all && sl.s[L][1] != 0.f) {
       std::fill(gr.begin(), gr.end(), 0.f);
       for (int j = 0; j < kInterR; ++j)  // rank r holds intermediate units [576 r, 576 r + 576) (weights/plan.cpp)
         for (uint32_t c = 0; c < k; ++c) gr[(size_t)j * kK + c] = g[((size_t)L * inter + (size_t)rank * kInterR + j) * k + c];
@@ -254,8 +257,25 @@ void shexp(float* y, int R, int ld, const uint8_t* hq, size_t hq_row, const uint
   if (!p.on || !p.any_shexp(L) || R <= 0) return;
   ShexpArg a{};
   a.n = p.n_slots;
-  for (int i = 0; i < p.n_slots; ++i) a.G[i] = p.slots[i].G[L], a.Q[i] = p.slots[i].Q[L], a.s[i] = p.slots[i].s[L][1];
+  for (int i = 0; i < p.n_slots; ++i) {
+    a.G[i] = p.slots[i].ffn_all ? nullptr : p.slots[i].G[L];
+    a.Q[i] = p.slots[i].Q[L];
+    a.s[i] = p.slots[i].ffn_all ? 0.f : p.slots[i].s[L][1];
+  }
   k_shexp<<<R, kThreads, 0, st>>>(y, ld, hq, hq_row, hs, hs_row, a, in);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void ffn_rows_f32(float* y, int R, int ld, const Pack& p, int L, const ops::StepIn* in, cudaStream_t st) {
+  if (!p.on || !p.any_ffn_all(L) || R <= 0) return;
+  RowsArg a{};
+  a.n = p.n_slots;
+  for (int i = 0; i < p.n_slots; ++i) {
+    a.Q[i] = p.slots[i].Q[L];
+    a.R[i] = nullptr;
+    a.s[i] = p.slots[i].ffn_all ? p.slots[i].s[L][1] : 0.f;
+  }
+  k_rows<float><<<R, kThreads, 0, st>>>(y, ld, a, in, 0);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -265,6 +285,20 @@ void rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit
   RowsArg a{};
   a.n = p.n_slots;
   for (int i = 0; i < p.n_slots; ++i) a.Q[i] = p.slots[i].Q[L], a.R[i] = p.slots[i].R[L], a.s[i] = p.slots[i].s[L][0];
+  k_rows<__nv_bfloat16><<<n, kThreads, 0, st>>>(reinterpret_cast<__nv_bfloat16*>(y), ld, a, nullptr, slot);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void ffn_rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit, cudaStream_t st) {
+  const int slot = slot_of(ablit);
+  if (!p.on || !p.slot_ffn_all(slot, L) || n <= 0) return;
+  RowsArg a{};
+  a.n = p.n_slots;
+  for (int i = 0; i < p.n_slots; ++i) {
+    a.Q[i] = p.slots[i].Q[L];
+    a.R[i] = nullptr;
+    a.s[i] = p.slots[i].ffn_all ? p.slots[i].s[L][1] : 0.f;
+  }
   k_rows<__nv_bfloat16><<<n, kThreads, 0, st>>>(reinterpret_cast<__nv_bfloat16*>(y), ld, a, nullptr, slot);
   CUDA_CHECK(cudaGetLastError());
 }

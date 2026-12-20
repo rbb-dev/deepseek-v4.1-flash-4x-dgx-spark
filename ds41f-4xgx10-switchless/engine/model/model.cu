@@ -1417,6 +1417,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     }
     ablit::shexp(ymoe, R, kDim, hq, 576, hs, 18, ab, L, in_d, st);
   }
+  if (ab.any_ffn_all(L)) ablit::ffn_rows_f32(ymoe, R, kDim, ab, L, in_d, st);
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
   join(sa);  // the mixes (posted: hc_project_post and mix_finish; nothing between takes a ring number)

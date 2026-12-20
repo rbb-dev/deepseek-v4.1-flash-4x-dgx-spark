@@ -99,11 +99,12 @@ scaled by the ratio of its norm before and after (norms in float64). The engine 
 Header (64 bytes, little-endian): magic `DSGB10AB`, six `u32` words `(version, layers, dim, inter, k, flags)`, and the 32-byte sha256 of the source edit.
 
 - **v1** (`flags == 0`): shared `Q f32 [dim][k]`, `scales f32 [layers][2]`, `G f32 [layers][inter][k]`.
-- **v2** (`flags` bitmask: `1` = per-layer `Q`, `2` = per-layer row-scale `R`):
+- **v2** (`flags` bitmask: `1` = per-layer `Q`, `2` = per-layer row-scale `R`, `4` = full FFN output projection):
   - `Q`: `f32 [layers][dim][k]` when bit 0 is set, else shared `f32 [dim][k]`.
   - `scales`: `f32 [layers][2]`.
-  - `G`: `f32 [layers][inter][k]` (all zero when shared experts are unedited).
+  - `G`: `f32 [layers][inter][k]` when bit 2 is **clear** (omitted when bit 2 is set).
   - `R` (when bit 1 is set): `f32 [layers][dim]`, static per-row L2 norm-restoration factor `‖W_stock[i]‖₂ / ‖W_proj[i]‖₂` applied to `wo_b`'s output (`y'_i = R[L][i] * (y_i - s Q_L[i] (Q_L^T y))`). Because `diag(R_L) (I - s Q_L Q_L^T)` is linear, it commutes with TP=4 all-reduce and runs in the same single `k_rows` kernel without FP8 weight requantization.
+  - Full FFN output projection (bit 2, `kFlagFfnAll`): `scales[L][1]` projects `Q` out of the combined FFN output (`ymoe` in decode/wide, `sub` in prefill — covering both shared and all routed experts simultaneously) directly via `k_rows`, with no `G` matrix or prefill all-gather.
 
 ## What the engine does
 

@@ -23,12 +23,14 @@ constexpr int kK = 2;          // basis columns the kernels read (a k = 1 file i
 constexpr int kMaxSlots = 4;   // concurrent loaded variants (slot 0 = stock, slots 1..kMaxSlots = --ablit files)
 constexpr uint32_t kFlagPerLayerQ = 1u;  // v2: Q is [layers][5120][k] instead of shared [5120][k]
 constexpr uint32_t kFlagRowScale = 2u;   // v2: per-layer row scale R [layers][5120] follows G
+constexpr uint32_t kFlagFfnAll = 4u;     // v2: s[L][1] projects full FFN output (routed + shared experts) directly; G omitted
 
 struct Slot {
-  float s[kLayers][2] = {};   // [layer][0: wo_b, 1: shared expert]
+  bool ffn_all = false;
+  float s[kLayers][2] = {};   // [layer][0: wo_b, 1: shared expert or full FFN when ffn_all]
   float* Q[kLayers] = {};     // device [5120][kK] per layer (shared pointer when v1 or !(flags & kFlagPerLayerQ))
   float* R[kLayers] = {};     // device [5120] per-row scale on wo_b output (nullptr when absent or s[L][0] == 0)
-  float* G[kLayers] = {};     // device [576][kK], this rank's rows; nullptr where s[L][1] is 0
+  float* G[kLayers] = {};     // device [576][kK], this rank's rows; nullptr where s[L][1] is 0 or ffn_all
   uint64_t print = 0;          // FNV-1a 64 of the whole file (ablit_print.h)
 };
 
@@ -54,11 +56,19 @@ struct Pack {
   }
   bool any_shexp(int L) const {
     for (int i = 0; i < n_slots; ++i)
-      if (slots[i].s[L][1] != 0.f) return true;
+      if (!slots[i].ffn_all && slots[i].s[L][1] != 0.f) return true;
+    return false;
+  }
+  bool any_ffn_all(int L) const {
+    for (int i = 0; i < n_slots; ++i)
+      if (slots[i].ffn_all && slots[i].s[L][1] != 0.f) return true;
     return false;
   }
   bool slot_shexp(int slot, int L) const {
-    return slot >= 1 && slot <= n_slots && slots[slot - 1].s[L][1] != 0.f;
+    return slot >= 1 && slot <= n_slots && !slots[slot - 1].ffn_all && slots[slot - 1].s[L][1] != 0.f;
+  }
+  bool slot_ffn_all(int slot, int L) const {
+    return slot >= 1 && slot <= n_slots && slots[slot - 1].ffn_all && slots[slot - 1].s[L][1] != 0.f;
   }
 };
 
@@ -78,9 +88,13 @@ void rows_bf16(uint16_t* y, int R, int ld, const Pack& p, int L, const ops::Step
 // the MoE kernels left them (e4m3 [R][576] with row stride hq_row; ue8m0 per 32 with row stride hs_row).
 void shexp(float* y, int R, int ld, const uint8_t* hq, size_t hq_row, const uint8_t* hs, size_t hs_row, const Pack& p,
            int L, const ops::StepIn* in, cudaStream_t st);
+// Full FFN output projection (kFlagFfnAll slots: projects routed + shared expert sum y in-place before all-reduce).
+void ffn_rows_f32(float* y, int R, int ld, const Pack& p, int L, const ops::StepIn* in, cudaStream_t st);
 
 // Prefill (one session a chunk, so one slot for every row; the caller skips all of it at slot 0):
 void rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit, cudaStream_t st);
+// Full FFN output projection on prefill sub-layer output (kFlagFfnAll slots, bf16 [n][ld]).
+void ffn_rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit, cudaStream_t st);
 // c_part [M][kK] = G^T h for the chunk's M rows (this rank's share of the dot products)
 void shexp_dots(const Pack& p, int L, int M, const uint8_t* hq, size_t hq_row, const uint8_t* hs, size_t hs_row,
                 cudaStream_t st, int slot = 1);
