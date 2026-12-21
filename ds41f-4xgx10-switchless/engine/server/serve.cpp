@@ -3288,8 +3288,7 @@ class Server {
       if (o_.leases) table_.encode_done(conn_key(f.rq.conn), f.rq.h.req_id);
       return 0;
     }
-    // an encode with the work areas not held ends the request, never a die on every rank (an admitted request holds them to its end,
-    // so this is the guard, not a path)
+    // an encode with the work areas not held ends the request, never a die on every rank
     if (m_.vision_state() != 1) {
       f.err = "the image encoder's work areas are not held: its images cannot be read";
       r.fail = true;
@@ -3365,10 +3364,12 @@ class Server {
     return 1;
   }
   // Whether the pixel request's read has encoded every image it reaches: each span from the first its rows hold is written (enc 1) or lies
-  // wholly behind the read position. An image queued beside decode (enc 2) or a stored one being read back is still owed. False when the
-  // flight has no encode state (no pixels, or its rows were freed at its read's end: the next read sets it again, images()).
+  // wholly behind the read position. An image queued beside decode (enc 2) or a stored one being read back is still owed. True when the
+  // read reaches no image. False when the flight has no encode state otherwise (no pixels, or its rows were freed at its read's end).
   bool encode_finished(const Flight& f, int pos) const {
-    if (!f.rq.pixel || f.rq.spans.empty() || f.enc.size() != f.rq.spans.size()) return false;
+    if (!f.rq.pixel || f.rq.spans.empty()) return false;
+    if ((size_t)f.img_first >= f.rq.spans.size()) return true;  // reaches no image: no encode state, nothing owed
+    if (f.enc.size() != f.rq.spans.size()) return false;
     for (size_t i = (size_t)f.img_first; i < f.rq.spans.size(); ++i) {
       const fe::ImageSpan& sp = f.rq.spans[i];
       if (f.enc[i] != 1 && (int)(sp.start + sp.rows) > pos) return false;
