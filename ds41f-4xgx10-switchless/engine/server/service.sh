@@ -612,6 +612,7 @@ cmd_forget() {
       d=$(fleet_rank "${dd:-$(fleet_get "RANK${r}_SPILL")}" "$r")
       [ -n "$d" ] || continue
       f="d=$d; rm -f \$d/rank[0-3].service.spill \$d/rank[0-3].service.index \$d/rank[0-3].service.index.new"
+      f="$f \$d/rank[0-3].service.want \$d/rank[0-3].service.want.new"
       f="$f \$d/server.service.index \$d/server.service.index.new; ls \$d 2> /dev/null | grep -c '[.]service[.]'"
       if [ "$r" = 0 ]; then
         n=$(bash -c "$f")

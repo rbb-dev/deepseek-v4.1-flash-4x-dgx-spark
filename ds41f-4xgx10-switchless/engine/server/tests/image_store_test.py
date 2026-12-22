@@ -58,14 +58,16 @@ Engine settings (engine-test.sh takes them as one string; as image_link_test.py 
 --v9: the served engine (leases and the helper as served). The requests are protocol 9 with pixels: each span is one image whose rows are
 as near the span's as an image may be (at most 1,024: a 1,100-row span is a 1,024-row image), the same text around them, each staging its
 lease's final size before its SUBMIT (pixel_client.enable_leases); the counts follow the images' own rows.
-  replies / leak / cancel / pair / ttft:  engine-test.sh BIN "--slots 4 --big-slots 0 --disk-gib 0 --disk-tag imgs" image_store_test.py --v9 ...
-  resume:  engine-test.sh BIN "--slots 2 --big-slots 0 --disk-gib 0 --disk-tag imgs" image_store_test.py --v9 resume --log ~/dsgb10/logs/...
+  (no disk tier: a start with none deletes its tag's files, so every run below is a cold-cache test: COLD_CACHE=1 TEST_DISK_GIB=0 and a temporary --disk-tag,
+  whose files go at once afterwards with the command the script prints)
+  replies / leak / cancel / pair / ttft:  COLD_CACHE=1 TEST_DISK_GIB=0 engine-test.sh BIN "--slots 4 --big-slots 0 --disk-tag imgs" image_store_test.py --v9 ...
+  resume:  COLD_CACHE=1 TEST_DISK_GIB=0 engine-test.sh BIN "--slots 2 --big-slots 0 --disk-tag imgs" image_store_test.py --v9 resume --log ~/dsgb10/logs/...
   (the store as served: the start's floor counts one largest image request and lease, which the old --pool-tokens no longer hold)
   move:  --v9 move --pixels.
 Without --v9 the requests send rows as rows (FLAG_IMAGES, version 4), which an engine that lends refuses on every connection; they run on a
 FAULT build (DSGB10_TEST_FAULTS) without leases and without the helper, images allowed in that untested mode:
   R="--no-leases --memlimit-socket off --setenv DSGB10_IMAGES_ANY_MODE=1"
-  engine-test.sh FAULT_BIN "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 0 $R --disk-tag imgs" image_store_test.py CASE ...
+  COLD_CACHE=1 TEST_DISK_GIB=0 engine-test.sh FAULT_BIN "--slots 4 --big-slots 0 --pool-tokens 1507328 $R --disk-tag imgs" image_store_test.py CASE ...
   move without --pixels (rows moved while read) has the rows route only.
 
   python3 engine/server/tests/image_store_test.py --socket S --tokens T.npy replies --save ref-installed.json     (one build)

@@ -30,8 +30,9 @@ bookmark 2 numbers, an end bookmark 3):
      the read-back inside them (the lists are read in position order, at 32,768 four of them start together). The room for F then:
      34 less the 10 lists of the base in the pool = 24 <= 34 - 10. When no size fits (spare >= 5, or none admitted) the run ends
      with exit 2 and the numbers.
-Engine settings (engine-test.sh takes them as one string; the context is lowered to what F needs):
-  MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 104000 --disk-gib 4 --snap-every 8192" fork_cut_test.py \\
+Engine settings (engine-test.sh takes them as one string; the context is lowered to what F needs; a 4 GiB tier of its own: a cold cache, COLD_CACHE=1 with a temporary --disk-tag, whose
+files go at once afterwards with the command the script prints):
+  COLD_CACHE=1 MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 104000 --disk-gib 4 --snap-every 8192 --disk-tag forkcut" fork_cut_test.py \\
       --log ~/dsgb10/logs/engine-fork_cut_test.log
 
   python3 engine/server/tests/fork_cut_test.py --socket S --tokens T.npy --log engine.log

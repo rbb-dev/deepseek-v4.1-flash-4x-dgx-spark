@@ -813,6 +813,331 @@ class CtlTests(unittest.TestCase):
         self.assertIn("tester@w1 did not answer ssh within 3 s", p.stderr)
 
 
+class CacheFilesTests(unittest.TestCase):
+    """pico-ctl.sh's cache and drop-tag verbs: the SSD cache files of every tag in each Spark's spill directory (the serving tag `service` and
+    the tests' and arms' own), run against a fleet of one worker whose home is a folder under a fake root (ssh is the stand-in of FAKES)."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.worker = os.path.join(self.root, "tester@w1")
+        for d in ("dsgb10/bin", "fakebin"):
+            os.makedirs(os.path.join(self.home, d))
+        os.makedirs(self.worker)
+        with open(os.path.join(self.home, "dsgb10", "bin", "fleet.sh"), "w") as f:
+            f.write("fleet_load() { FLEET_WORKERS=(tester@w1); }\n")
+        self.fakes = os.path.join(self.home, "fakebin")
+        self.stand_in("ssh", FAKES["ssh"])
+
+    def stand_in(self, name, text):
+        with open(os.path.join(self.fakes, name), "w") as f:
+            f.write(text)
+        os.chmod(os.path.join(self.fakes, name), 0o755)
+
+    def put(self, home, name, gib=0, folder=False):
+        """a cache file of `gib` GiB (sparse) in the spill directory of the Spark whose home is `home`, or an ids folder holding a file"""
+        d = os.path.join(home, "dsgb10", "spill")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, name)
+        if folder:
+            os.makedirs(path, exist_ok=True)
+            with open(os.path.join(path, "a.ids"), "w") as f:
+                f.write("x")
+        else:
+            with open(path, "wb") as f:
+                f.truncate(gib << 30)
+        return path
+
+    def ctl(self, *args, timeout=60):
+        env = dict(os.environ, HOME=self.home, USER="tester", FAKE_ROOT=self.root, PATH=self.fakes + ":" + os.environ["PATH"])
+        return subprocess.run(["bash", os.path.join(HERE, "pico-ctl.sh"), *args], env=env, capture_output=True, text=True, timeout=timeout)
+
+    def test_cache_lists_every_tags_files_on_every_spark_and_names_the_way_out(self):
+        files = [self.put(self.home, "rank0.service.spill", 2), self.put(self.home, "rank0.test.spill", 1), self.put(self.home, "rank0.old-arm.spill", 3),
+                 self.put(self.worker, "rank1.service.spill", 2), self.put(self.worker, "rank1.cold.spill", 5)]
+        p = self.ctl("cache")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        lines = [l for l in p.stdout.splitlines() if "cache files" in l]
+        l0 = [l for l in lines if "rank 0" in l]
+        l1 = [l for l in lines if "tester@w1" in l]
+        self.assertEqual((len(l0), len(l1)), (1, 1), p.stdout)
+        for want in ("service 2.00 GiB", "old-arm 3.00 GiB", "test 1.00 GiB", "other tags 4.00 GiB"):
+            self.assertIn(want, l0[0])
+        for want in ("service 2.00 GiB", "cold 5.00 GiB", "other tags 5.00 GiB"):
+            self.assertIn(want, l1[0])
+        self.assertIn("drop-tag", p.stdout)  # the note names how a finished tag's files go
+        self.assertTrue(all(os.path.exists(f) for f in files), "a note: nothing is removed")
+
+    def test_a_spark_with_only_the_serving_tags_file_says_so(self):
+        self.put(self.home, "rank0.service.spill", 2)
+        self.put(self.worker, "rank1.service.spill", 2)
+        p = self.ctl("cache")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.count("no other tag's files"), 2, p.stdout)
+        self.assertNotIn("drop-tag", p.stdout)
+
+    def test_cache_is_a_note_never_a_refusal(self):
+        self.put(self.home, "rank0.service.spill", 2)
+        self.stand_in("ssh", "#!/bin/bash\nexit 255\n")  # the worker does not answer
+        p = self.ctl("cache")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("tester@w1", p.stdout)
+        self.assertIn("not read", p.stdout)
+        self.assertIn("service 2.00 GiB", p.stdout)
+
+    def test_prepare_prints_the_cache_note_before_it_starts_the_ranks(self):
+        with open(os.path.join(HERE, "pico-ctl.sh")) as f:
+            text = f.read()
+        body = re.search(r"\nprepare\(\) \{\n(.*?)\n\}\n", text, re.S).group(1)
+        self.assertIn("cache_note", body)
+        self.assertLess(body.index("cache_note"), body.index("setsid nohup"), "the note comes before the ranks are started")
+
+    def test_drop_tag_removes_the_tags_files_on_every_spark_and_nothing_else(self):
+        gone = [self.put(self.home, n) for n in ("rank0.cold.spill", "rank0.cold.index", "rank0.cold.index.new", "rank0.cold.want", "rank0.cold.want.new", "server.cold.index")]
+        gone += [self.put(self.home, "ids.cold", folder=True), self.put(self.worker, "rank1.cold.spill"), self.put(self.worker, "rank1.cold.index"),
+                 self.put(self.worker, "ids.cold", folder=True)]
+        kept = [self.put(self.home, n) for n in ("rank0.service.spill", "rank0.cold2.spill", "rank0.cold2.want", "rank0.test.spill", "rank0.xcold.spill", "server.service.index")]
+        kept += [self.put(self.home, "ids.service", folder=True), self.put(self.worker, "rank1.service.spill"), self.put(self.worker, "rank1.cold2.spill")]
+        p = self.ctl("drop-tag", "cold")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([f for f in gone if os.path.exists(f)], [], "the tag's files are gone on every Spark")
+        self.assertEqual([f for f in kept if not os.path.exists(f)], [], "no other file is touched (another tag, one that merely contains the name, the serving tag's)")
+        self.assertIn("cold", p.stdout)
+        self.assertEqual(len([l for l in p.stdout.splitlines() if "removed" in l]), 2, p.stdout)  # one line a Spark
+
+    def test_drop_tag_refuses_the_serving_tag(self):
+        files = [self.put(self.home, "rank0.service.spill", 1), self.put(self.worker, "rank1.service.spill", 1)]
+        p = self.ctl("drop-tag", "service")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("service", p.stderr)
+        self.assertTrue(all(os.path.exists(f) for f in files))
+
+    def test_drop_tag_refuses_what_is_not_a_tag(self):
+        files = [self.put(self.home, "rank0.test.spill", 1), self.put(self.worker, "rank1.test.spill", 1)]
+        for bad in ("", "../x", "A", "a b", "a*", "x" * 33):
+            p = self.ctl("drop-tag", bad) if bad else self.ctl("drop-tag")
+            self.assertNotEqual(p.returncode, 0, "%r: %s" % (bad, p.stdout + p.stderr))
+            self.assertTrue(all(os.path.exists(f) for f in files), bad)
+        fine = self.put(self.home, "rank0.fine-1_x.spill", 1)  # the control: a tag of the allowed characters goes
+        p = self.ctl("drop-tag", "fine-1_x")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(fine))
+
+    def test_drop_tag_refuses_the_tag_the_running_engine_uses(self):
+        # the engine holds its files open: they go when it is stopped, not under it (a stand-in pgrep names a process whose command line is an engine's)
+        sleeper = subprocess.Popen(["python3", "-c", "import time; time.sleep(120)", "--disk-tag", "service", "--disk-tag", "cold"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        self.stand_in("pgrep", "#!/bin/bash\necho %d\n" % sleeper.pid)
+        files = [self.put(self.home, "rank0.cold.spill", 1), self.put(self.worker, "rank1.cold.spill", 1)]
+        p = self.ctl("drop-tag", "cold")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("running engine", p.stderr)
+        self.assertTrue(all(os.path.exists(f) for f in files))
+        other = self.put(self.home, "rank0.other.spill", 1)  # another tag is not the engine's: removed
+        p = self.ctl("drop-tag", "other")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(other))
+
+    # ---- what the next serving start will do with the kept file (the exact condition: free space plus the file itself, less 32 GiB, against the file)
+    def df(self, home, gib):
+        """a stand-in df that reports `gib` GiB available for the Spark whose home is `home` (the stand-in runs in each Spark's own home)"""
+        with open(os.path.join(home, ".df_avail"), "w") as f:
+            f.write(str(gib << 30))
+        self.stand_in("df", "#!/bin/bash\necho 'Filesystem 1-blocks Used Available Capacity Mounted on'\necho \"/dev/x 9999999999999 0 $(cat \"$HOME/.df_avail\") 1% /\"\n")
+
+    def pico_env(self, text):
+        with open(os.path.join(self.home, "dsgb10", "pico.env"), "w") as f:
+            f.write(text)
+
+    def test_cache_says_the_serving_start_will_cut_and_to_what(self):
+        self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)
+        self.df(self.home, 70), self.df(self.worker, 20)  # rank 0 offers 70 + 50 - 32 = 88 GiB, the worker 20 + 50 - 32 = 38 GiB: under the file
+        p = self.ctl("cache")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("will cut", p.stdout)
+        self.assertIn("50.00 GiB to 38.00 GiB", p.stdout)
+        self.assertIn("tester@w1", p.stdout)  # whose offer it is
+        l0 = [l for l in p.stdout.splitlines() if "cache files on rank 0" in l][0]
+        self.assertIn("offer 88.00 GiB", l0)
+
+    def test_cache_says_the_serving_start_holds_the_file(self):
+        self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)
+        self.df(self.home, 70), self.df(self.worker, 40)  # 40 + 50 - 32 = 58 GiB: the file stays
+        p = self.ctl("cache")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("will cut", p.stdout)
+        self.assertIn("holds", p.stdout)
+
+    def test_cache_counts_a_lowered_disk_gib_as_the_cut_too_and_a_short_disk_as_no_tier(self):
+        self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)
+        self.df(self.home, 500), self.df(self.worker, 500)
+        self.pico_env("ENGINE_ARGS=--weights w --disk-gib 40 --pool-free-gib 6\n")
+        p = self.ctl("cache")
+        self.assertIn("50.00 GiB to 40.00 GiB", p.stdout)
+        self.df(self.worker, 0)  # 0 + 50 - 32 = 18 GiB is a tier: cut to 18; with a smaller file it would be under 1 GiB
+        self.pico_env("ENGINE_ARGS=--weights w\n")
+        self.put(self.worker, "rank1.service.spill", 33)  # 0 + 33 - 32 = 1 GiB: still a tier
+        p = self.ctl("cache")
+        self.assertIn("will cut", p.stdout)
+        self.put(self.worker, "rank1.service.spill", 32)  # 0 + 32 - 32 = 0: no tier this start, the files are left
+        p = self.ctl("cache")
+        self.assertIn("no tier", p.stdout)
+        self.assertIn("left", p.stdout)
+
+    def test_cache_says_a_file_will_grow_back(self):
+        self.put(self.home, "rank0.service.spill", 40), self.put(self.worker, "rank1.service.spill", 40)
+        for home, name in ((self.home, "rank0.service.want"), (self.worker, "rank1.service.want")):
+            os.makedirs(os.path.join(home, "dsgb10", "spill"), exist_ok=True)
+            with open(os.path.join(home, "dsgb10", "spill", name), "w") as f:
+                f.write(str(50 << 30) + "\n")
+        self.df(self.home, 500), self.df(self.worker, 500)
+        p = self.ctl("cache")
+        self.assertIn("grow back", p.stdout)
+        self.assertIn("50.00 GiB", p.stdout)
+
+    def test_drop_tag_refuses_the_tag_a_worker_runs(self):
+        sleeper = subprocess.Popen(["python3", "-c", "import time; time.sleep(120)", "--disk-tag", "cold"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        # pgrep answers on the worker's Spark only: rank 0 runs nothing
+        self.stand_in("pgrep", "#!/bin/bash\n[[ $HOME == *w1 ]] && echo %d\n" % sleeper.pid)
+        files = [self.put(self.home, "rank0.cold.spill", 1), self.put(self.worker, "rank1.cold.spill", 1)]
+        p = self.ctl("drop-tag", "cold")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("running engine", p.stderr)
+        self.assertIn("tester@w1", p.stderr)
+        self.assertTrue(all(os.path.exists(f) for f in files))
+
+    def test_drop_tag_refuses_the_tag_the_installed_settings_name(self):
+        # the installed pico.env is what starts the engine next: its tag is the serving one, whatever it is called (a test's settings stay there until the serving ones are put back)
+        files = [self.put(self.home, "rank0.prod.spill", 1), self.put(self.worker, "rank1.prod.spill", 1)]
+        self.pico_env("ENGINE_ARGS=--weights w --disk-tag prod\n")
+        p = self.ctl("drop-tag", "prod")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("pico.env", p.stderr)
+        self.assertTrue(all(os.path.exists(f) for f in files))
+        other = self.put(self.home, "rank0.other.spill", 1)
+        p = self.ctl("drop-tag", "other")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(other))
+
+    # ---- the serving settings are what the verdict is about, not a test's
+    def test_cache_judges_the_serving_settings_while_a_test_holds_the_installed_ones(self):
+        self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)
+        self.df(self.home, 500), self.df(self.worker, 500)
+        self.pico_env("ENGINE_ARGS=--weights w --disk-tag test --disk-gib 48\n")  # what engine-test.sh installs for a test
+        with open(os.path.join(self.home, "dsgb10", "pico.env.serving"), "w") as f:
+            f.write("ENGINE_ARGS=--weights w --pool-free-gib 6\n")  # the serving ones: no --disk-gib, so the served 512
+        p = self.ctl("cache")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("will cut", p.stdout)  # a test's 48 GiB cap is not what the next serving start will use
+        self.assertIn("holds", p.stdout)
+        os.remove(os.path.join(self.home, "dsgb10", "pico.env.serving"))  # no test holds the settings: the installed ones are the serving ones
+        self.pico_env("ENGINE_ARGS=--weights w --disk-gib 40\n")
+        p = self.ctl("cache")
+        self.assertIn("50.00 GiB to 40.00 GiB", p.stdout)
+
+    def test_cache_reads_the_serving_tag_the_settings_name(self):
+        # the serving tag is the last --disk-tag of the settings, `service` only when they name none
+        self.put(self.home, "rank0.prod.spill", 50), self.put(self.worker, "rank1.prod.spill", 50), self.put(self.home, "rank0.test.spill", 1)
+        for home, name in ((self.home, "rank0.prod.want"), (self.worker, "rank1.prod.want")):
+            with open(os.path.join(home, "dsgb10", "spill", name), "w") as f:
+                f.write(str(60 << 30) + "\n")
+        self.df(self.home, 500), self.df(self.worker, 500)
+        self.pico_env("ENGINE_ARGS=--weights w --disk-tag prod --disk-gib 55\n")
+        p = self.ctl("cache")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        l0 = [l for l in p.stdout.splitlines() if "cache files on rank 0" in l][0]
+        self.assertIn("prod 50.00 GiB (the serving tag)", l0)
+        self.assertIn("other tags 1.00 GiB: test 1.00 GiB", l0)
+        self.assertNotIn("there is no kept file", p.stdout)
+        self.assertNotIn("no kept file", p.stdout)
+        self.assertIn("grow back", p.stdout)  # prod's record of 60 GiB, read from rank?.prod.want, as far as the offer (55) goes
+        self.assertIn("55.00 GiB", p.stdout)
+
+    def test_cache_says_the_record_of_a_larger_size_goes_when_disk_gib_holds_the_files(self):
+        self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)
+        for home, name in ((self.home, "rank0.service.want"), (self.worker, "rank1.service.want")):
+            with open(os.path.join(home, "dsgb10", "spill", name), "w") as f:
+                f.write(str(80 << 30) + "\n")
+        self.df(self.home, 500), self.df(self.worker, 500)
+        self.pico_env("ENGINE_ARGS=--weights w --disk-gib 50\n")
+        p = self.ctl("cache")
+        self.assertIn("holds", p.stdout)
+        self.assertIn("record", p.stdout)  # the size to grow back to is dropped: --disk-gib is the size now
+
+    def test_drop_tag_refuses_the_serving_settings_tag_too(self):
+        files = [self.put(self.home, "rank0.prod.spill", 1), self.put(self.worker, "rank1.prod.spill", 1)]
+        self.pico_env("ENGINE_ARGS=--weights w --disk-tag test --disk-gib 48\n")  # a test's settings are installed
+        with open(os.path.join(self.home, "dsgb10", "pico.env.serving"), "w") as f:
+            f.write("ENGINE_ARGS=--weights w --disk-tag prod\n")
+        p = self.ctl("drop-tag", "prod")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("pico.env.serving", p.stderr)
+        self.assertTrue(all(os.path.exists(f) for f in files))
+
+    # ---- tag-files: whether a tag has files anywhere (a cold cache is one nothing has written)
+    def test_tag_files_says_where_a_tags_files_are(self):
+        p = self.ctl("tag-files", "cold")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)  # none anywhere
+        self.put(self.worker, "rank1.cold.spill", 1)
+        p = self.ctl("tag-files", "cold")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("tester@w1", p.stdout)
+        self.assertIn("rank1.cold.spill", p.stdout)
+        self.put(self.home, "rank0.cold.want", 0)  # a record alone is a file of the tag too
+        os.remove(os.path.join(self.worker, "dsgb10", "spill", "rank1.cold.spill"))
+        p = self.ctl("tag-files", "cold")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("rank 0", p.stdout)
+        p = self.ctl("tag-files", "cold2")  # another tag's files are not this tag's
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_tag_files_refuses_what_is_not_a_tag_and_says_when_a_spark_was_not_read(self):
+        self.assertNotEqual(self.ctl("tag-files", "A b").returncode, 0)
+        self.assertNotEqual(self.ctl("tag-files").returncode, 0)
+        self.stand_in("ssh", "#!/bin/bash\nexit 255\n")
+        p = self.ctl("tag-files", "cold")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)  # not read: neither "none" nor "exist"
+        self.assertIn("not read", p.stdout + p.stderr)
+
+
+class ForgetTests(unittest.TestCase):
+    """service.sh forget: every file the engine keeps for the serving tag goes, on all four Sparks (ssh is the stand-in of FAKES)."""
+
+    def test_forget_removes_every_kept_file_of_the_serving_tag_and_nothing_else(self):
+        home, root = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (home, root):
+            self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(HERE, "fleet.conf.example")) as f:
+            fleet = re.sub(r"<rank(\d)-lan-address>", r"w\1", f.read())
+        fleet = re.sub(r"<rank(\d)-rail-([ab])-address>", lambda m: "10.255.%d.%d" % ("ab".index(m[2]), 1 + int(m[1])), fleet)
+        with open(os.path.join(home, "fleet.conf"), "w") as f:
+            f.write(re.sub(r"<rank(\d)-hostname>", r"spark\1", fleet))
+        os.makedirs(os.path.join(home, "fakebin"))
+        with open(os.path.join(home, "fakebin", "ssh"), "w") as f:
+            f.write(FAKES["ssh"])
+        os.chmod(os.path.join(home, "fakebin", "ssh"), 0o755)
+        gone, kept = [], []
+        for r in range(4):
+            spill = os.path.join(home if r == 0 else os.path.join(root, "w%d" % r), "dsgb10", "spill")
+            os.makedirs(spill)
+            for tag, files in (("service", gone), ("test", kept)):
+                files += [os.path.join(spill, "rank%d.%s.%s" % (r, tag, end)) for end in ("spill", "index", "index.new", "want", "want.new")]
+                files += [os.path.join(spill, "server.%s.index" % tag)] if r == 0 else []
+        for path in gone + kept:
+            open(path, "w").close()
+        env = dict(os.environ, HOME=home, FAKE_ROOT=root, FLEET=os.path.join(home, "fleet.conf"), PATH=os.path.join(home, "fakebin") + ":" + os.environ["PATH"])
+        service = os.path.join(HERE, "..", "ds41f-4xgx10-switchless", "engine", "server", "service.sh")
+        p = subprocess.run(["bash", service, "forget"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual([f for f in gone if os.path.exists(f)], [], p.stdout + p.stderr)
+        self.assertEqual([f for f in kept if not os.path.exists(f)], [], "another tag's files are not touched")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
 class AgreeTests(unittest.TestCase):
     def test_the_example_lists_a_media_worker_on_every_spark(self):
         front = next(l for l in read("deploy/pico.env.example").splitlines() if l.startswith("FRONT_ARGS="))

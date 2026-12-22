@@ -2,9 +2,12 @@
 // tests prove (host only). tests/serve_wiring_mutations.sh puts the defect
 // each row stands for into a copy of the tree: this test must fail.
 // Command: wiring_test (exit 0 = all pass)
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -45,6 +48,40 @@ std::string member(const std::string& src, const std::string& head) {
   return b == std::string::npos ? "" : src.substr(a, b - a);
 }
 
+// True when the `'` at `i` is a C++14 digit separator (`1'000`, `0xFF'FF`) and not the start of a character literal: the token before it is a number (it
+// starts with a digit), not a literal's prefix (`L'a'`, `u8'a'`) or nothing (`'a'`).
+bool digit_separator(const std::string& s, size_t i) {
+  size_t j = i;
+  while (j > 0 && (std::isalnum((unsigned char)s[j - 1]) || s[j - 1] == '_' || s[j - 1] == '.' || s[j - 1] == '\'')) --j;
+  return j < i && std::isdigit((unsigned char)s[j]);
+}
+
+// The index just past the `}` that closes the `{` at `open` (npos when it never closes); braces inside comments, strings and characters do not count.
+size_t block_end(const std::string& s, size_t open) {
+  if (open == std::string::npos) return std::string::npos;
+  int depth = 0;
+  for (size_t i = open; i < s.size(); ++i) {
+    const char c = s[i];
+    if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+      i = s.find('\n', i);
+      if (i == std::string::npos) return std::string::npos;
+    } else if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      i = s.find("*/", i + 2);
+      if (i == std::string::npos) return std::string::npos;
+      ++i;
+    } else if (c == '"' || c == '\'') {
+      if (c == '\'' && digit_separator(s, i)) continue;
+      for (++i; i < s.size() && s[i] != c; ++i)
+        if (s[i] == '\\') ++i;
+    } else if (c == '{') {
+      ++depth;
+    } else if (c == '}' && --depth == 0) {
+      return i + 1;
+    }
+  }
+  return std::string::npos;
+}
+
 std::vector<std::string> sources() {
   namespace fs = std::filesystem;
   std::vector<std::string> out;
@@ -59,6 +96,26 @@ std::vector<std::string> sources() {
       if (ext == ".cu" || ext == ".cpp" || ext == ".cuh" || ext == ".h") out.push_back(p.substr(std::string(ENGINE_SRC).size() + 1));
     }
   }
+  return out;
+}
+
+// Every CMakeLists.txt and *.cmake file under the engine directory, relative to it, in order. A build tree inside it (the directory `build`, or any folder that
+// holds a CMakeCache.txt) is not walked: its generated .cmake files name the definitions of every target.
+std::vector<std::string> cmake_files() {
+  namespace fs = std::filesystem;
+  std::vector<std::string> out;
+  const fs::path root(ENGINE_SRC);
+  for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
+    std::error_code ec;
+    if (it->is_directory() && it.depth() == 0 && (it->path().filename() == "build" || fs::exists(it->path() / "CMakeCache.txt", ec))) {
+      it.disable_recursion_pending();
+      continue;
+    }
+    if (!it->is_regular_file()) continue;
+    const std::string name = it->path().filename().string();
+    if (name == "CMakeLists.txt" || it->path().extension() == ".cmake") out.push_back(it->path().lexically_relative(root).generic_string());
+  }
+  std::sort(out.begin(), out.end());
   return out;
 }
 }  // namespace
@@ -177,6 +234,130 @@ int main() {
     }
     check(!io.empty() && has(io, "std::thread([this] {") && !has(io_code, "sess_") && !has(io_code, "Session") && !has(io_code, "Server") && !has(rest, "std::thread(") && !has(rest, "std::async(") && !has(rest, "pthread_create("),
           "W8 serve.cpp: the only threads are the front-end socket's (class Io), which names no session and no server: the sessions are the server thread's alone, so the store's callbacks read them with no lock");
+  }
+  {  // W9
+    // In the engine's build the store's paths for a disk tier without the imager cannot be reached (the host tests' build can: it defines STORE_CORE_TEST_RULES, which
+    // takes the core's refusal out): the tier is opened in one place, under the condition that turns the imager on, and the core refuses a tier without it.
+    // Every assignment to a field named imager is listed, whatever the receiver (`x.imager = v`, `p->imager = v`, `x.imager |= v`, `{.imager = v}`, and a default member initialiser):
+    // the model's option (mo), the server's copy of it (so), the store's flag (g), two fields of other structs (p: the stream levels, st: the room's state) and the
+    // defaults of the four structs that carry the flag (each off). A new one is a new way to have a tier without the imager. (A constructor's initialiser list or a setter
+    // function is not found by this row.)
+    static const std::regex set_re(R"(\b(\w+)\s*(?:\.|->)\s*imager\s*[-+|&^]?=[^=])");
+    static const std::regex desig_re(R"([{,]\s*\.imager\s*=[^=])");
+    static const std::regex init_re(R"((?:\b(?:bool|int|unsigned)\s+|,\s*)imager\s*=\s*(\w+))");
+    // the calls that open the tier, with or without a space before the parenthesis (the model's `state_disk`, the core's `disk` through a pointer or a reference of any name)
+    static const std::regex tier_re(R"(\bstate_disk\s*\()");
+    static const std::regex core_re(R"((?:->|\.)\s*disk\s*\()");
+    std::vector<std::string> setters;
+    size_t tier_calls = 0, core_calls = 0;
+    std::string tier_in, core_in;  // the files that hold the calls
+    for (const std::string& f : sources()) {
+      const std::string s = read(f);
+      for (std::sregex_iterator it(s.begin(), s.end(), set_re), end; it != end; ++it) setters.push_back(f + ":" + (*it)[1].str());
+      for (std::sregex_iterator it(s.begin(), s.end(), desig_re), end; it != end; ++it) setters.push_back(f + ":(init)");
+      for (std::sregex_iterator it(s.begin(), s.end(), init_re), end; it != end; ++it) setters.push_back(f + ":(default " + (*it)[1].str() + ")");
+      // Model::state_disk, whatever the receiver is called: every `state_disk(` but its definition (`Model::state_disk(`) and its declaration (`void state_disk(`)
+      for (std::sregex_iterator it(s.begin(), s.end(), tier_re), end; it != end; ++it) {
+        const size_t at = (size_t)it->position();
+        const bool definition = at >= 2 && s.compare(at - 2, 2, "::") == 0, declaration = at >= 5 && s.compare(at - 5, 5, "void ") == 0;
+        if (!definition && !declaration) ++tier_calls, tier_in += " " + f;
+      }
+      // StoreCore::disk, through a pointer or a reference of any name
+      for (std::sregex_iterator it(s.begin(), s.end(), core_re), end; it != end; ++it) ++core_calls, core_in += " " + f;
+    }
+    std::sort(setters.begin(), setters.end());
+    std::string all;
+    for (const std::string& t : setters) all += (all.empty() ? "" : " ") + t;
+    check(all == "common/stream_prio.h:p model/model.h:(default false) model/state.cu:g model/store_geom.h:(default false) server/img_room.h:(default false) server/main.cpp:mo server/main.cpp:so server/serve.cpp:st server/serve.h:(default false)",
+          "W9 the imager option is set in one place (main.cpp) and the store's flag in one (state.cu), no other source sets an imager field: " + all);
+    check(has(main_cpp, "mo.imager = a.mode == \"serve\" && a.disk_gib > 0;") && has(state, "g.imager = opt.imager,"),
+          "W9 the option is on exactly when a serve has a disk tier (--disk-gib above 0), and the store's flag is the option");
+    // the one call stands inside `if (disk)` (disk needs --disk-gib above 0), which stands inside the serve branch: by braces, not by the order of the lines
+    const size_t branch = main_cpp.find("if (a.mode == \"serve\") {", main_cpp.find("uint64_t store_numbers = 0;"));
+    const size_t branch_end = branch == std::string::npos ? std::string::npos : block_end(main_cpp, main_cpp.find('{', branch));
+    const size_t is_tier = main_cpp.find("const bool disk = a.disk_gib > 0 && !in_git_tree(disk_dir);", branch);
+    const size_t if_tier = main_cpp.find("if (disk) {", is_tier);
+    const size_t tier_end = if_tier == std::string::npos ? std::string::npos : block_end(main_cpp, main_cpp.find('{', if_tier));
+    const size_t call = main_cpp.find("m.state_disk(", if_tier);
+    const bool nested = branch != std::string::npos && branch_end != std::string::npos && is_tier != std::string::npos && if_tier != std::string::npos &&
+                        tier_end != std::string::npos && call != std::string::npos && is_tier < branch_end && if_tier < tier_end && call < tier_end && tier_end <= branch_end;
+    check(tier_calls == 1 && core_calls == 1 && tier_in == " server/main.cpp" && core_in == " model/state.cu" && nested,
+          "W9 the disk tier is opened by one call (main.cpp's `m.state_disk(`, inside `if (disk)` in the serve branch, where disk needs --disk-gib above 0) and the model's call is the core's only (" +
+              std::to_string(tier_calls) + " and " + std::to_string(core_calls) + " found:" + tier_in + " ;" + core_in + (nested ? "" : "; not nested as it must be") + ")");
+    const std::string core_disk = region(read("model/store_core.cpp"), "void StoreCore::disk(", "bytes = bytes / kPoolGrain * kPoolGrain;");
+    std::vector<std::string> directives;  // the function's preprocessor lines up to its next statement
+    {
+      std::istringstream in(core_disk);
+      for (std::string line; std::getline(in, line);)
+        if (!line.empty() && line[0] == '#') directives.push_back(line);
+    }
+    check(has(core_disk, "#ifndef STORE_CORE_TEST_RULES\n  if (bytes && !g.imager) die(\"state: the disk tier is written by the imager only") &&
+              directives == std::vector<std::string>{"#ifndef STORE_CORE_TEST_RULES", "#endif"},
+          "W9 StoreCore::disk ends the engine for a tier without the imager unless STORE_CORE_TEST_RULES is defined, and has no other preprocessor line around it");
+    // and no engine target defines it: each line of every CMakeLists.txt and .cmake file of the engine that names it is a comment or the definition of a host test
+    // (a build script's -D is not seen: tests/blind_old.sh builds a host test that way)
+    static const std::regex test_def_re(R"(^\s*(#|target_compile_definitions\(\w+_test PRIVATE ))");
+    std::string defines;
+    size_t host_tests = 0;
+    for (const std::string& rel : cmake_files()) {
+      std::istringstream in(read(rel));
+      for (std::string line; std::getline(in, line);) {
+        if (!has(line, "STORE_CORE_TEST_RULES")) continue;
+        if (std::regex_search(line, test_def_re)) host_tests += line[line.find_first_not_of(' ')] != '#';
+        else defines += std::string(" ") + rel + ": " + line;
+      }
+    }
+    check(host_tests > 0 && defines.empty(), "W9 STORE_CORE_TEST_RULES is defined by host tests only, never by an engine target, in any CMake file of the engine (" + std::to_string(host_tests) + " host tests define it)" + (defines.empty() ? "" : ":" + defines));
+  }
+  {  // W10: the start's cut of the disk tier. Its sequence is one function (model/start_cut.h) that main.cpp calls and store_crash_test runs behaviourally (K rows); what is read here is
+     // where main.cpp calls it, the order inside it, and that no refusal, abort or exit is in it
+    const std::string cmd = read("server/cmd.cpp"), gather = read("comm/host_gather.h"), cut = read("model/start_cut.h");
+    const auto in_order = [](const std::string& src, std::initializer_list<const char*> tokens) {
+      size_t at = 0;
+      for (const char* t : tokens) {
+        const size_t f = src.find(t, at);
+        if (f == std::string::npos) return false;
+        at = f + 1;
+      }
+      return true;
+    };
+    size_t opens = 0, applies = 0;
+    for (size_t f = main_cpp.find("m.results_open()"); f != std::string::npos; f = main_cpp.find("m.results_open()", f + 1)) ++opens;
+    for (size_t f = main_cpp.find("model::startcut::apply("); f != std::string::npos; f = main_cpp.find("model::startcut::apply(", f + 1)) ++applies;
+    check(in_order(main_cpp, {"m.state_disk(disk_base", "model::startcut::apply(", "m.results_open()"}) && opens == 1 && applies == 1,
+          "W10 main.cpp: the disk tier is opened (state_disk), the start's cut is made by the one function (startcut::apply), and only then the results' file side (results_open)");
+    check(has(main_cpp, "vote == model::startcut::kVotePlan ? comm::kCallMain0 + 8 : comm::kCallMain0 + 9"),
+          "W10 main.cpp: the function's two votes are the host calls kCallMain0 + 8 (the plans) and + 9 (the cut)");
+    check(in_order(cut, {"o.cut_plan(", "kVotePlan);", "model::diskwant::write(base", "o.resize((size_t)d.shrink_to)", "kVoteCut);", "o.resize((size_t)d.grow_to)"}),
+          "W10 start_cut.h: the cut is planned, the four plans are compared (kVotePlan), the record is written, the cut is made, the four agree it did what was planned (kVoteCut), then the growth");
+    size_t cuts = 0;
+    for (size_t f = cut.find("o.resize((size_t)d.shrink_to)"); f != std::string::npos; f = cut.find("o.resize((size_t)d.shrink_to)", f + 1)) ++cuts;
+    check(has(cut, "if (same) o.drain();"), "W10 start_cut.h: a cut's drops are told to nobody before the server lists the kept conversations (drain)");
+    check(cuts == 1, "W10 start_cut.h: one place makes the cut (plans that differ are cut the same way: to the smallest offer or file)");
+    const std::string tier = region(main_cpp, "bool keep_files = false;", "if (a.rank == 0) {  // what an earlier engine left beside the cache file");
+    check(!tier.empty() && !has(tier, "refuse_start(") && !has(cut, "refuse_start(") && !has(cut, "abort(") && !has(cut, "exit(") && !has(cut, "die("),
+          "W10 main.cpp, start_cut.h: nothing in the disk tier's start refuses, aborts or exits: a tier's trouble never keeps the engine from serving");
+    check(has(cut, "if (!same) {\n    r.freed = o.sessions().size();\n    o.forget();\n") && has(cut, "votes[i][0] == votes[0][0] && votes[i][1] == votes[0][1]"),
+          "W10 start_cut.h: plans that differ (the count or the digest) hand the server nothing kept (forget) and the start goes on");
+    const std::string after_cut = region(cut, "kVoteCut);", "o.resize((size_t)d.grow_to)");
+    check(has(after_cut, "goods[0] && goods[1] && goods[2] && goods[3]") && has(after_cut, "if (!all_good) {") && has(after_cut, "r.freed = o.sessions().size();\n      o.forget();"),
+          "W10 start_cut.h: after the cut the four vote, and if any rank differs from its plan all hand the server nothing kept (no rank leaves alone)");
+    check(has(cut, "} else if (d.clear_want) {") && has(cut, "if (d.grow_to && !d.shrink_to) {") && has(cut, "if (d.grow_full && o.capacity() + (1ull << 20) >= d.grow_to) model::diskwant::clear(base);"),
+          "W10 start_cut.h: a size chosen removes the record, a growth never follows a cut, a growth that reached its size removes the record");
+    check(has(main_cpp, "model::startrule::tier_opens(decision)"), "W10 main.cpp: a reused tier is opened whatever its size (tier_opens), not only when it is at least what a new tier is made of");
+    check(has(main_cpp, "if (!m.state_disk_capacity() && !keep_files) {") && has(main_cpp, "keep_files = decision.keep;"),
+          "W10 main.cpp: a start with no tier for want of room (every file fit and alike) does not delete the cache files");
+    check(has(main_cpp, "if (!reuse) model::diskwant::clear(disk_base);"), "W10 main.cpp: files made anew leave no record of an older file's size");
+    const std::string resize = region(cmd, "case kStDiskSize:", "case kStFactor:");
+    check(has(resize, "m.state_disk_resize(") && has(resize, "diskwant::clear(") && !has(resize, "if (m.state_disk_resize("),
+          "W10 cmd.cpp: a size chosen while serving (the dashboard's) removes the record of the size to grow back to, on every rank, whether or not the size changed");
+    const std::string idle = member(serve, "  void resize_idle() {");
+    check(has(serve, "    ssd_chosen_ = lendpace::ssd_chosen_after(c.ssd_gib, m_.state_disk_capacity(), ssd_chosen_);\n") && has(idle, "if ((!ssd_pending_ && !ssd_chosen_) ||") &&
+              has(idle, "lendpace::ssd_op_grains(pend, chosen, cap)") && has(idle, "state({{kStDiskSize, -1, grains, 0}});"),
+          "W10 serve.cpp: a CONFIG for the size in force waits as a size chosen (lendpace::ssd_chosen_after, behaviour in lend_pace_test) and is sent to every rank as the size in force itself (ssd_op_grains)");
+    check(has(idle, "lendpace::ssd_in_force(pend, cap)") && !has(idle, "ssd_tier_bytes(pend) == cap"),
+          "W10 serve.cpp: the size that waited is the size in force by now by the same rule as the CONFIG's (lendpace::ssd_in_force: the figure the dashboard shows), not by the exact block-rounded size");
+    check(has(gather, "case 18:") && has(gather, "case 19:"), "W10 host_gather.h: the start's two votes (kCallMain0 + 8 and + 9) have their names among the start-up calls");
   }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

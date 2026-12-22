@@ -3,10 +3,10 @@
 distributed wo_b (model/prefill.cu prints it only when the setting is on), so the line is what a start with the value 0 lacks and
 what a start with another value spells with its own number. Run it once on each start:
 
-  engine-test.sh BIN "--disk-tag wobdist --setenv DSGB10_PF_WOB_DIST=0"   pf_wob_dist_test.py --log LOG --expect 0
-  engine-test.sh BIN "--disk-tag wobdist --setenv DSGB10_PF_WOB_DIST=64"  pf_wob_dist_test.py --log LOG --expect 64
-  engine-test.sh BIN "--disk-tag wobdist"                                  pf_wob_dist_test.py --log LOG --expect 128   (unset: the default)
-  engine-test.sh BIN "--disk-tag wobdist --setenv DSGB10_PF_WOB_DIST=128"  pf_wob_dist_test.py --log LOG --expect 128
+  engine-test.sh BIN "--setenv DSGB10_PF_WOB_DIST=0"   pf_wob_dist_test.py --log LOG --expect 0
+  engine-test.sh BIN "--setenv DSGB10_PF_WOB_DIST=64"  pf_wob_dist_test.py --log LOG --expect 64
+  engine-test.sh BIN ""                                pf_wob_dist_test.py --log LOG --expect 128   (unset: the default)
+  engine-test.sh BIN "--setenv DSGB10_PF_WOB_DIST=128" pf_wob_dist_test.py --log LOG --expect 128
 
 LOG is rank 0's engine log, ~/dsgb10/logs/engine-pf_wob_dist_test.log under engine-test.sh. A mutation test: it passes the engine as
 built and fails a prefill that ignores the setting (it cannot be RED on main). The engine must also answer a request: the setting never

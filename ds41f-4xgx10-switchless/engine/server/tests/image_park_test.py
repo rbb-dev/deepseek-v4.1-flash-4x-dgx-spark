@@ -7,7 +7,8 @@ sized from STATS so that only --slack numbers stay free. Exit 2 (NOT REACHED) un
 that it was parked and went on from the SSD.
 
   engine-test.sh BIN "ARGS" image_park_test.py --text TOKENS.npy --log LOG
-  ARGS: --slots 5 --big-slots 0 --pool-tokens 2097152 --disk-gib 64 --disk-tag imgpark --grow-ahead 64
+  ARGS: --slots 5 --big-slots 0 --pool-tokens 2097152 --disk-tag imgpark --grow-ahead 64, run with COLD_CACHE=1 TEST_DISK_GIB=64 (a cold cache of 64 GiB under a
+  temporary tag, whose files go at once afterwards with the command the script prints)
   (MAXCTX=524288; TOKENS: at least 800,000 ids; LOG: ~/dsgb10/logs/engine-image_park_test.log)
 """
 import argparse

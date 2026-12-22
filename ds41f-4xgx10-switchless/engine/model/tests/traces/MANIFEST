@@ -21,6 +21,11 @@
 # marker names it): the core takes them from the file and a replay takes them from the recording, so a recording whose start found an image missing replays equal. `store_core_test
 # --rewrite IN OUT` adds them to older recordings (every recording here starts clean and takes none; a start that reuses a file is not replayed, as its conversations are the file's, read when it opens); the
 # core was followed through every record first and the D lines are the core's.
+# Recorded again with traces/record.sh (BIN [NAME...] on node1: one engine start a trace on a temporary disk tag, the four ranks' files compared with store_trace_check.py `same`,
+# rank 0's made neutral and gzipped); `record.sh finish STORE_CORE_TEST DIR` then follows each with the core (--rewrite), adds `o=` (--blind), places it here and replaces its line below.
+# The ten that opened a disk tier before the imager are recorded again with the same tests: cancel, lines, serve, engram_lend on the serving settings (serve: the plain run and the --ced run in one start, as before),
+# lazy_window and lazy_window_idle (the second with --window-idle-s 60), disk on the old start's shape (4 lines, 110000 positions) with the tight arm, the one arm of today's disk_test that runs there (the old run was the
+# compare arm, which now refuses more than one line), and image_link, image_link_pass, image_link_r1c as one recipe three times (the old three differed by the build that made them).
 b0206da7fdd2c29172cc93c3fb0d981d8aca44542bdfd667c4a1c8e1265e42f1  cancel.1.t1.gz
 979bbfa4c72155e92a4f7d0cca46d0eb8a76b194ccaead284782c2fbeefcb8de  crash_test.1.t1.gz
 ce3efe6209dfdb150dbbeade099586f2b9acdf13e49c95652c43e0553851070c  disk.1.t1.gz

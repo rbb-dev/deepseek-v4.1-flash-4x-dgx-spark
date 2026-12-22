@@ -8,11 +8,22 @@
 # (engine-test.held); copies older than the installation are refused, with both md5s and the two ways out.
 #
 #   engine-test.sh BIN "ENGINE ARGS" TEST.py [test args...]
-#   e.g. engine-test.sh engine/build/server/dsgb10_rank "--slots 4 --pool-tokens 300000 --disk-gib 32 --disk-tag test" \
-#          squeeze_test.py --n 300000 --agents 4
+#   e.g. engine-test.sh engine/build/server/dsgb10_rank "--slots 4 --pool-tokens 300000" squeeze_test.py --n 300000 --agents 4
 #
-# ENGINE ARGS are added after the serving ones (a later flag wins) and must name a --disk-tag of their own, so a test never touches
-# the conversations of the serving tag.
+# ENGINE ARGS are added after the serving ones (a later flag wins). Every test runs on ONE kept test cache, never the serving tag's (the
+# users' kept conversations) and never a cache file of its own that the run would leave behind (a full-size file on all four Sparks per
+# test filled node1's disk until the serving start could not keep its own): this script adds `--disk-tag test --disk-gib 48` after the
+# test's arguments, and the files stay for the next test. Refused, before anything is touched: ARGS that name a --disk-tag; a size other
+# than the kept cache's (TEST_DISK_GIB, or the test's own --disk-gib: 48 unless it names one; another size would cut the cache or leave it
+# as it is, and 0 is a start with no tier, which deletes its tag's files); another name than `test` in TEST_DISK_TAG (a second kept cache);
+# NOABLIT=1 and ARGS that change the weights or the abliteration files (--ablit, --weights, --draft-weights, --vision-weights, --hashmap:
+# the cache does not look at them and would replay conversations made under the serving ones).
+# COLD_CACHE=1: a test that needs a cold cache (prompt-processing speed, other abliteration files, another tier size) names a TEMPORARY
+# --disk-tag in its ARGS (or TEST_DISK_TAG; not the kept test cache's, never service) and runs on it, at the size of its own --disk-gib or
+# TEST_DISK_GIB (48 by default; 0 for no tier), which this Spark's free space (less 32 GiB, as the engine offers it) must hold. The last
+# lines print the command that removes that tag's files on all four Sparks (pico-ctl.sh drop-tag TAG): run it at once, when the engine
+# is stopped. The installed ~/dsgb10/bin/pico-ctl.sh must have drop-tag and tag-files (this tree's deploy/pico-ctl.sh does; pico-ctl.sh install puts it there). A cold tag must
+# be new: if it has files on any Spark (an earlier run's, an abort's) the run is refused, since the cache would be reused and the run would not be cold.
 # The test gets --socket and --tokens added: TOKENS names an int32 .npy of token ids (default ~/dsgb10/testdata/tokens.npy; most
 # tests need about 400K ids; golden/README.md says how to make one). Output: ~/dsgb10/logs/test-<name>.log; rank 0's log from the
 # engine's start: ~/dsgb10/logs/engine-<name>.log, for tests that read it.
@@ -32,8 +43,64 @@ LOG=$P/logs/test-${TEST%.py}.log
 ELOG=$P/logs/engine-${TEST%.py}.log
 FOLLOW=
 
-# the test's own disk tag, never the serving one (`service`): an engine on that tag with other settings starts clean over every kept conversation
-[[ "$ARGS" =~ .*--disk-tag\ ([a-z0-9_-]+) ]] && [ "${BASH_REMATCH[1]}" != service ] || { echo "engine-test: ARGS name no --disk-tag of their own: the kept conversations would be wiped (add --disk-tag NAME); nothing touched"; exit 2; }
+# the disk tag and size of the start (refused before anything is touched). Never the serving tag (`service`): an engine on that tag with other
+# settings starts clean over every kept conversation. The one kept test cache by default; with COLD_CACHE=1 the test's own temporary tag.
+fail() { echo "engine-test: $*; nothing touched"; exit 2; }
+tagok() { [[ "$1" =~ ^[a-z0-9_-]{1,32}$ ]]; }
+KEPT=test KEPTGIB=48 COLD=${COLD_CACHE:-0} ENVTAG=${TEST_DISK_TAG:-}
+[ "$COLD" = 0 ] || [ "$COLD" = 1 ] || fail "COLD_CACHE=$COLD: 1, or unset"
+[ -z "$ENVTAG" ] || tagok "$ENVTAG" || fail "TEST_DISK_TAG=$ENVTAG: a tag is 1 to 32 of a-z, 0-9, _ and -"
+[ "$ENVTAG" != service ] || fail "TEST_DISK_TAG=service is the serving tag, whose files are the users' kept conversations"
+OWN=$(grep -oE -- '--disk-tag [^ ]+' <<< "$ARGS" | tail -1 | cut -d' ' -f2 || true)  # the last one: the engine's
+OWNGIB=$(grep -oE -- '--disk-gib [^ ]+' <<< "$ARGS" | tail -1 | cut -d' ' -f2 || true)
+[ "$OWN" != service ] || fail "ARGS name --disk-tag service, the serving tag: its files are the users' kept conversations"
+if [ "$COLD" = 1 ]; then
+  TAG=${OWN:-$ENVTAG}
+  [ -n "$TAG" ] || fail "COLD_CACHE=1 needs ARGS (or TEST_DISK_TAG) that name a temporary --disk-tag NAME of their own (a cold cache for this test)"
+  tagok "$TAG" || fail "--disk-tag $TAG: a tag is 1 to 32 of a-z, 0-9, _ and -"
+  [ "$TAG" != "$KEPT" ] || fail "--disk-tag $TAG is the kept test cache: a cold-cache test names a temporary tag, which is removed after it (not $KEPT)"
+  # the cache is removed by pico-ctl.sh drop-tag, and a cold one must be a tag nothing has written (tag-files): the installed one must have both (an old one dies with its usage line,
+  # leaves the files on all four Sparks, and cannot say whether the tag is new)
+  { grep -q 'drop-tag' "$P/bin/pico-ctl.sh" 2> /dev/null && grep -q 'tag-files' "$P/bin/pico-ctl.sh" 2> /dev/null; } ||
+    fail "COLD_CACHE=1 removes its cache with pico-ctl.sh drop-tag and checks that its tag is new with tag-files, which $P/bin/pico-ctl.sh does not have both of: install this tree's (install -m 755 $(cd "$(dirname "$0")/../../../.." 2> /dev/null && pwd)/deploy/pico-ctl.sh $P/bin/pico-ctl.sh)"
+  # a file of this tag left by an earlier run, an abort or another test would be reused (same binary, same geometry): a prompt-processing bench would read its conversations
+  tfrc=0
+  tfout=$(bash "$P/bin/pico-ctl.sh" tag-files "$TAG" 2>&1) || tfrc=$?
+  case $tfrc in
+    0) ;;
+    1) fail "the temporary tag $TAG already has cache files ($(tr '\n' ';' <<< "$tfout" | cut -c1-300)): a cold cache is one nothing has written, or the run would read an earlier run's conversations. Remove them first, with the engine that holds them stopped: bash $P/bin/pico-ctl.sh drop-tag $TAG; or name another tag" ;;
+    *) fail "could not check that the temporary tag $TAG is new (pico-ctl.sh tag-files exit $tfrc: $(tr '\n' ';' <<< "$tfout" | cut -c1-300)): a Spark was not read" ;;
+  esac
+else
+  [ -z "$OWN" ] || fail "ARGS name --disk-tag $OWN of their own, but every test runs on the one kept test cache (--disk-tag $KEPT --disk-gib $KEPTGIB, added by this script). A test that needs a cold cache (prompt-processing speed, other abliteration files, another tier size) runs with COLD_CACHE=1 and names a temporary --disk-tag; the script then prints the command that removes it"
+  [ -z "$ENVTAG" ] || [ "$ENVTAG" = "$KEPT" ] || fail "TEST_DISK_TAG=$ENVTAG: the kept test cache is $KEPT, and a second kept cache is a cache to remove by hand; a test that needs one of its own runs with COLD_CACHE=1"
+  TAG=$KEPT
+  [ "${NOABLIT:-0}" != 1 ] || fail "NOABLIT=1 starts the engine without the serving abliteration files, but the kept test cache replays conversations made under them (the cache does not look at the abliteration files): run it with COLD_CACHE=1 and a temporary --disk-tag"
+  for f in --ablit --weights --draft-weights --vision-weights --hashmap; do
+    [[ " $ARGS " != *" $f "* ]] || fail "ARGS name $f, but the kept test cache replays conversations made under the serving weights and abliteration files (it does not look at them): run it with COLD_CACHE=1 and a temporary --disk-tag"
+  done
+fi
+if [ -n "${TEST_DISK_GIB:-}" ]; then SIZE=$TEST_DISK_GIB ASK="TEST_DISK_GIB=$TEST_DISK_GIB"
+elif [ -n "$OWNGIB" ]; then SIZE=$OWNGIB ASK="--disk-gib $OWNGIB"
+else SIZE=$KEPTGIB ASK="the default size"; fi
+[[ "$SIZE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "$ASK: a number of GiB"
+if [ "$COLD" != 1 ]; then
+  awk -v s="$SIZE" -v k="$KEPTGIB" 'BEGIN { exit !(s + 0 == k + 0) }' ||
+    fail "$ASK, but the kept test cache is $KEPTGIB GiB: a start at another size cuts it (a smaller one drops its conversations) or leaves it as it is, and 0 is a start with no tier, which deletes its files. A test that needs another size runs with COLD_CACHE=1 and a temporary --disk-tag (TEST_DISK_GIB=$SIZE)"
+else
+  if [ -n "${TEST_DISK_GIB:-}" ] && [ -n "$OWNGIB" ] && [ "$OWNGIB" != "$TEST_DISK_GIB" ]; then
+    echo "engine-test: NOTE: the test's own --disk-gib $OWNGIB is replaced by TEST_DISK_GIB=$TEST_DISK_GIB"
+  fi
+  # the engine offers this Spark's free space less 32 GiB and takes the smallest offer of the four: a cold cache that does not fit would be made smaller without a word
+  if [ -d "$P/spill" ] && awk -v s="$SIZE" 'BEGIN { exit !(s + 0 > 0) }'; then
+    avail=$(df -P -BG "$P/spill" 2> /dev/null | awk 'NR == 2 { gsub(/[^0-9]/, "", $4); print $4 }' || true)
+    if [ -n "$avail" ] && awk -v s="$SIZE" -v a="$avail" 'BEGIN { exit !(s + 32 > a + 0) }'; then
+      fail "a cold cache of $SIZE GiB (tag $TAG) needs $SIZE GiB and the engine's 32 GiB margin free in $P/spill, and $avail GiB are free: the engine would make it smaller (TEST_DISK_GIB, or free space)"
+    fi
+  fi
+fi
+ARGS="$ARGS${ARGS:+ }--disk-tag $TAG --disk-gib $SIZE"
+[ "$COLD" != 1 ] || echo "engine-test: COLD CACHE: tag $TAG is temporary, its files are removed at the end by hand: bash $P/bin/pico-ctl.sh drop-tag $TAG"
 [ -x "$BIN" ] && [ -r "$T" ] && [ -r "$TOKENS" ] || { echo "engine-test: $BIN, $T or $TOKENS missing"; exit 2; }
 
 # the serving copies, once. Copies left by an earlier test stand for the serving installation only while each installed file
@@ -86,6 +153,7 @@ held() {  # says what is held and how to serve again; changes nothing
   [ -z "$FOLLOW" ] || kill "$FOLLOW" 2>/dev/null || true
   echo "engine-test: HELD, nothing restored: engine $(systemctl --user is-active pico-engine.service || true) with the test's binary and settings, dsfront stopped."
   echo "engine-test: by hand, to serve again: systemctl --user stop pico-engine; cp -p $P/pico.env.serving $P/pico.env; cp -p $P/bin/dsgb10_rank.serving $P/bin/dsgb10_rank; rm $P/pico.env.serving $P/bin/dsgb10_rank.serving $HELD; systemctl --user start pico-engine pico-front"
+  [ "$COLD" != 1 ] || echo "engine-test: COLD CACHE: this run's tag $TAG left its cache files on all four Sparks; once the engine is stopped remove them at once: bash $P/bin/pico-ctl.sh drop-tag $TAG"
 }
 trap held EXIT
 

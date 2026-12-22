@@ -1,6 +1,7 @@
 // Rank 0's commands and what every rank runs alike (cmd.h).
 #include <cstdlib>
 #include "dspark/dspark.h"
+#include "model/disk_want.h"
 #include "server/cmd.h"
 #include "server/memlimit_client.h"
 #include "server/ride_wire.h"
@@ -204,7 +205,10 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStPin: break;  // apply_ops pinned its session
     case kStAttach: m.slot_attach(o.a, o.h, o.b > 0 ? o.b : INT32_MAX); break;
     case kStFlush: m.state_flush(o.h); break;
-    case kStDiskSize: m.state_disk_resize((size_t)(uint32_t)o.a << 16); break;
+    case kStDiskSize:  // a size chosen while serving (the dashboard's): there is no longer a size to grow back to, on any rank, whether or not it differs from the size in force
+      m.state_disk_resize((size_t)(uint32_t)o.a << 16);
+      if (!m.state_disk_path().empty()) model::diskwant::clear(model::diskwant::base_of_spill(m.state_disk_path()));
+      break;
     case kStFactor:
       m.set_slot_factor(o.a, o.b);
       if (o.h > 0) m.state_set_factor(o.h, o.b);

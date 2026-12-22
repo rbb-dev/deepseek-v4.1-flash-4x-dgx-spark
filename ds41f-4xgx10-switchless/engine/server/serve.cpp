@@ -1365,13 +1365,17 @@ class Server {
 
   // The disk tier's size the dashboard asked for (CONFIG ssd_gib), when no request is in flight or paused between turns:
   // a smaller size drops the conversations that need a piece past it (state_disk_resize; forget_evicted), and none of
-  // them may be one a flight still uses.
+  // them may be one a flight still uses. A size equal to the one in force (ssd_chosen_) changes nothing and still goes to every
+  // rank, as the size in force itself: each drops its record of the size to grow back to (model/disk_want.h).
   void resize_idle() {
-    if (!ssd_pending_ || !flying_.empty() || !rot_.empty() || !pfq_.empty()) return;
-    const int64_t g = ssd_pending_;
-    ssd_pending_ = 0;
-    if (lendpace::ssd_tier_bytes(g) == m_.state_disk_capacity()) return;  // the tier consists of whole blocks, so its size in force is the block-rounded one
-    state({{kStDiskSize, -1, (int32_t)(g << 14), 0}});  // in 64 KiB grains, every rank alike
+    if ((!ssd_pending_ && !ssd_chosen_) || !flying_.empty() || !rot_.empty() || !pfq_.empty()) return;
+    const uint64_t cap = m_.state_disk_capacity();  // whole blocks: the size in force is the block-rounded one
+    int64_t pend = ssd_pending_, chosen = ssd_chosen_;
+    if (pend && lendpace::ssd_in_force(pend, cap)) chosen = pend, pend = 0;  // the size that waited is the size in force by now
+    ssd_pending_ = 0, ssd_chosen_ = 0;
+    const int32_t grains = lendpace::ssd_op_grains(pend, chosen, cap);
+    state({{kStDiskSize, -1, grains, 0}});  // 64 KiB grains, every rank alike
+    if (!pend) return;
     forget_evicted();
     published_ = 0;
   }
@@ -2805,6 +2809,8 @@ class Server {
       if (sp) std::printf("serve: the disk tier goes to %lld GiB when no request is in flight\n", (long long)sp);
       else std::printf("serve: the disk tier stays at %lld GiB: the size that waited is not applied\n", (long long)c.ssd_gib);
     }
+    // the size in force asked for again is a size chosen: its record of a size to grow back to goes (resize_idle)
+    ssd_chosen_ = lendpace::ssd_chosen_after(c.ssd_gib, m_.state_disk_capacity(), ssd_chosen_);
     if ((c.lossy == 0 || c.lossy == 1) && (c.lossy == 1) != lossy_want_) {  // the expert re-route: between two commands (lossy_apply)
       lossy_want_ = c.lossy == 1;
       std::printf("serve: the expert re-route goes %s between two steps\n", lossy_want_ ? "on (lossy)" : "off");
@@ -7100,6 +7106,7 @@ class Server {
   double keep_age_s_;  // --keep-days, changed live (CONFIG keep_days)
   bool extend_;  // --extend, changed live (CONFIG extend): a prompt is admitted, and a response crosses its window, under the setting of that moment
   int64_t ssd_pending_ = 0;  // a disk tier size the dashboard asked for (GiB), applied when nothing runs (resize_idle)
+  int64_t ssd_chosen_ = 0;   // the size in force, asked for again (GiB): nothing to apply, its record goes when nothing runs (resize_idle)
   bool lossy_want_ = model::lossy_on();  // the expert re-route the dashboard asked for (CONFIG lossy), applied between two commands (lossy_apply)
   double ckpt_at_ = 0;      // when the last checkpoint was written (checkpoint())
   uint64_t ckpt_ver_ = 0;   // the store's version it saw (Model::state_version)

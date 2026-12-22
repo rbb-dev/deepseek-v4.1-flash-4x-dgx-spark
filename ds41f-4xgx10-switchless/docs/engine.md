@@ -53,8 +53,9 @@ read batch. Startup ([main.cpp](../engine/server/main.cpp)), in order:
    `--session-margin-gib` (default 2) and its MemAvailable less the margin and the Engram row cache
    still to grow; one all-gather, and every rank reserves the smallest offer, at most `--session-gib`
    (default 12). Rank 0 logs the size and every rank's offer. Then the store's disk tier: each rank
-   offers its spill directory's free space less 32 GiB, at most `--disk-gib` (default 32), and every
-   rank makes a file of the smallest offer.
+   offers its spill directory's free space less 32 GiB (its own cache file counted as free), at most
+   `--disk-gib` (default 32), and every rank makes a file of the smallest offer; with kept files it
+   reuses them (see [The start](#kept-sessions)).
 7. A barrier, then the main thread pins itself to CPU 15, and each rank logs its free device memory,
    MemAvailable and resident size (again at `done` / `stopped`). A watchdog thread kills the process
    when one step runs longer than `--step-timeout` seconds (a collective whose peer died spins
@@ -534,10 +535,11 @@ prefill's log-probability); at the defaults it passes 17 of 17, and `--exact` 9 
 **The disk tier.** A session that leaves the store is spilled to disk rather than freed (unless
 `--disk-gib 0`). Each rank writes its own slice to its own disk: `rank<r>.spill` in `--disk-dir`,
 by default the fleet file's `RANK<r>_SPILL`: `/data/dsgb10/spill` on rank 0 (its USB4 SSD) and `~/dsgb10/spill` on the others (NVMe).
-- At startup each rank removes any earlier file and offers its free space less 32 GiB, at most
-  `--disk-gib` (default 32). Every rank makes a file of the smallest offer (none under 1 GiB) with
+- At startup each rank offers its free space (its own cache file counted as free) less 32 GiB, at most
+  `--disk-gib` (default 32). With no kept file every rank makes a file of the smallest offer (none under 1 GiB) with
   `posix_fallocate`, opened `O_DIRECT`, mode 0600 in a directory of mode 0700. The file stays at
-  exit: the next start opens it as it is and takes its conversations from it ([Kept sessions](#kept-sessions)).
+  exit: the next start opens it as it is and takes its conversations from it ([Kept sessions](#kept-sessions)); a smaller
+  offer cuts it, an offer under 1 GiB leaves it alone.
   On 2026-10-12 the boxes had 209 GiB, 178 GiB, 1.3 TiB and 831 GiB free, so the cap could go to
   about 145 GiB.
   32 GiB holds about 170 thinned sessions of 128k, or 110 of 250k.
@@ -1222,8 +1224,11 @@ restarted dsfront sends a conversation's next turn to the same session. During a
 
 **The start.** Each rank checks its file: a regular file of this user, mode 0600, whole blocks, with a header that is whole, written with this
 build's sizes and for this rank. The four ranks share what they found (one all-gather: the offer of space, whether the file is fit, its size and
-the header's identity: the file set and the three version numbers) and reuse their files only when every one is fit, the sizes and identities are
-the same and the file fits the smallest offer; otherwise every rank makes a new file. Then the scan below chooses the conversations.
+the header's identity: the file set and the three version numbers, and the size the file had before a start cut it for want of room) and reuse their files when every one is fit and the identities are
+the same, whatever the sizes and the offers: after the scan below has chosen the conversations, every file above the smaller of the shortest file and the smallest offer is cut
+to it (the conversations with a piece past the cut are dropped, the others stay whole; the four ranks compare which they would drop before anything is cut, and if they differ nothing is recorded, the server is handed nothing kept and the engine serves, the tiers cut only to the shortest file or the smallest offer). When the offer is the free space (not `--disk-gib`) the cut is recorded beside each file (`rank<r>.<tag>.want`), and a later start with
+room grows the tier back to that size, as far as the smallest offer allows; a size chosen (the dashboard's, or `--disk-gib` lowered) removes the record. A smallest offer under 1 GiB is no tier for
+that start, and fit files are left as they are for the next one. Otherwise (a file not fit, another file set, `--cache-wipe`) every rank makes a new file. Then the scan below chooses the conversations.
 
 Anything else makes new files, and every rank starts empty:
 - **A new build keeps everything.** Nothing about the program, the weights, the abliteration file or the options decides: only the

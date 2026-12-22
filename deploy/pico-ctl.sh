@@ -2,9 +2,15 @@
 # The helper the systemd units call (deploy/README.md). pico-engine.service runs rank 0 in the foreground as its main
 # process; this script is its ExecStartPre (prepare: the GPU clock, the workers' files, the page cache, the memory check,
 # ranks 1-3), its ExecStartPost (ready: waits for the engine's socket) and its ExecStopPost (reap: what is left of ranks
-# 1-3). install puts the built binaries and the units in place and enables and starts nothing.
+# 1-3). install puts the built binaries and the units in place and enables and starts nothing. cache prints, for every Spark, the SSD cache
+# file of each tag in its spill directory (prepare prints it too, before the ranks start): the serving tag's and every other tag's, which
+# take the space the serving tag's offer is made from, and what the next serving start will do with the kept file (hold it, cut it to the offer,
+# grow it back, or leave it under a disk too short for a tier). drop-tag TAG removes a finished temporary tag's files on all four Sparks (never
+# the tag the installed settings serve from, never a tag an engine runs on any Spark).
 #
-#   pico-ctl.sh prepare | ready | reap | install SRC_TREE | status
+# tag-files TAG says whether a tag has files on any Spark (exit 0: none anywhere, 1: some, 2: a Spark was not read): a cold-cache run needs a tag nothing has written.
+#
+#   pico-ctl.sh prepare | ready | reap | install SRC_TREE | status | cache | drop-tag TAG | tag-files TAG
 #
 # Settings: ~/dsgb10/pico.env (pico.env.example). Every file lives under ~/dsgb10 on every Spark. SSH_WAIT_S (default 600): how long
 # prepare waits, for all workers together, for them to answer ssh (at boot they may still be starting); then the start stops.
@@ -36,6 +42,220 @@ engine_args() { echo "--mode serve --socket $RUN/engine.sock --disk-tag service 
 # shell text for a box: wait up to $1 s for its ranks to exit, then pkill -x, 10 s more, then -9 (the process name exactly)
 reap_text() {
   echo "for i in \$(seq $((2 * $1))); do pgrep -x $NAME > /dev/null || exit 0; sleep 0.5; done; pkill -x $NAME; for i in \$(seq 20); do pgrep -x $NAME > /dev/null || exit 0; sleep 0.5; done; pkill -9 -x $NAME"
+}
+
+# ---- the SSD cache files in each Spark's spill directory: rank<r>.<tag>.spill (and .index) for the serving tag (`service`, or the last --disk-tag of
+# the serving settings) and for every other tag a test or an arm used. The serving start offers each Spark's free space minus 32 GiB with its own file counted as free, so the other
+# tags' files are what can make it offer less than its kept file (docs/engine.md, "Start-up").
+
+# rank $1's spill directory as the fleet file writes it ({rank} replaced; a leading ~/ is that Spark's home, which its own shell expands)
+spill_dir() {
+  local d= def='~/dsgb10/spill'
+  if declare -F fleet_get > /dev/null; then
+    d=$(fleet_get "RANK${1}_SPILL")
+    [ -z "$d" ] || d=$(fleet_rank "$d" "$1")
+  fi
+  echo "${d:-$def}"
+}
+# a path as this Spark's own shell reads it: ~/ is $HOME
+home_path() { case $1 in "~/"*) echo "$HOME/${1#\~/}" ;; *) echo "$1" ;; esac; }
+
+# shell text for a box: "TAG BYTES" for every cache file in directory $1 (as that box's shell reads it; "-" is an untagged file), "@free BYTES" for the
+# directory's free space and "@want BYTES" for the size the serving tag's ($2) file is to grow back to (recorded beside it by a start that cut it for want of room)
+cache_text() {
+  local d=$1 tag=${2:-service}
+  cat <<EOF
+cd $d 2>/dev/null || exit 0
+for f in rank?.*.spill; do [ -f "\$f" ] || continue; t=\${f#rank?.}; echo "\${t%.spill} \$(stat -c %s "\$f")"; done
+for f in rank?.spill; do [ -f "\$f" ] && echo "- \$(stat -c %s "\$f")"; done
+echo "@free \$(df -P -B1 . 2>/dev/null | awk 'NR == 2 { print \$4 }')"
+for f in rank?.$tag.want; do [ -f "\$f" ] && echo "@want \$(head -c 40 "\$f" | tr -d '\n')"; done
+exit 0
+EOF
+}
+
+# one Spark's lines from its "TAG BYTES" lines on stdin: the line to show, then "@S\tlabel\tfile\toffer\twant\tbyroom" for the summary. The serving start's offer is the
+# free space plus its own file (the engine counts it as free), less 32 GiB, at most --disk-gib ($2, in GiB); $3 is the serving tag; byroom: the offer is the free space
+cache_line() {
+  sort | awk -v label="$1" -v cap="$2" -v tag="${3:-service}" '
+    function gib(b) { return sprintf("%.2f GiB", b / 1073741824) }
+    NF < 2 { next }
+    $1 == "@free" { free = $2 + 0; hasfree = 1; next }
+    $1 == "@want" { want = ($2 ~ /^[0-9]+$/) ? $2 + 0 : 0; next }
+    $1 == tag { sv = $2 + 0; have = 1; next }
+    { oth += $2; list = list (list == "" ? "" : ", ") ($1 == "-" ? "(untagged)" : $1) " " gib($2); n++ }
+    END {
+      room = free + sv - 34359738368; if (room < 0) room = 0
+      offer = cap * 1073741824; byroom = 0; if (room < offer) { offer = room; byroom = 1 }
+      printf "pico-ctl: cache files on %s: %s %s (the serving tag)", label, tag, have ? gib(sv) : "none"
+      if (n) printf "; other tags %s: %s", gib(oth), list
+      else printf "; no other tag\047s files"
+      if (hasfree) printf "; free %s, offer %s\n", gib(free), gib(offer)
+      else printf "\n"
+      printf "@S\t%s\t%d\t%d\t%d\t%d\n", label, have ? sv : -1, hasfree ? offer : -1, want, byroom
+    }'
+}
+
+# what the next serving start will do with the kept files, from every Spark's "@S" line on stdin (the rule of model/start_rule.h); the serving size
+# is the installed settings' --disk-gib (the served default, 512, when they give none)
+cache_verdict() {
+  awk -F'\t' '
+    function gib(b) { return sprintf("%.2f GiB", b / 1073741824) }
+    $1 != "@S" { next }
+    { n++; lab[n] = $2; f[n] = $3 + 0; o[n] = $4 + 0; w[n] = $5 + 0; br[n] = $6 + 0 }
+    END {
+      if (!n) exit
+      for (i = 1; i <= n; i++) { if (f[i] < 0) nofile = nofile (nofile == "" ? "" : ", ") lab[i]; if (o[i] < 0) { unk = 1 } }
+      if (unk) { print "pico-ctl: the next serving start: the free space of a Spark was not read"; exit }
+      if (nofile != "") { print "pico-ctl: the next serving start makes new cache files on every Spark: there is no kept file on " nofile; exit }
+      sm = lg = f[1]; mo = o[1]; who = lab[1]; wl = (w[1] > f[1] ? w[1] : f[1])
+      for (i = 2; i <= n; i++) {
+        if (f[i] < sm) sm = f[i]; if (f[i] > lg) lg = f[i]
+        if (o[i] < mo) { mo = o[i]; who = lab[i] }
+        e = (w[i] > f[i] ? w[i] : f[i]); if (e < wl) wl = e
+      }
+      if (mo < 1073741824) {
+        printf "pico-ctl: the next serving start has no tier (the smallest offer, %s on %s, is under 1 GiB): the kept files are left as they are for the next start\n", gib(mo), who
+      } else if (mo < sm || lg > sm) {
+        t = (mo < sm ? mo : sm)
+        printf "pico-ctl: the next serving start will cut the tier from %s to %s (%s): the conversations with a piece past the cut are dropped, the others stay\n", gib(lg), gib(t),
+               (mo < sm ? "the smallest offer, on " who : "the smallest file")
+      } else if (wl > sm) {
+        g = (wl < mo ? wl : mo)
+        for (i = 1; i <= n; i++) if (o[i] == mo && br[i]) room = 1
+        if (g <= sm + 1048576 && !room) printf "pico-ctl: the next serving start holds every Spark\047s kept file (%s; the smallest offer, %s on %s): --disk-gib is the size now, so the record of the larger size it grows back to is dropped\n", gib(sm), gib(mo), who
+        else if (g > sm + 1048576) printf "pico-ctl: the next serving start will grow back the tier from %s to %s (the size it had before a cut for want of room, as far as the smallest offer, %s on %s, goes)\n", gib(sm), gib(g), gib(mo), who
+        else printf "pico-ctl: the next serving start holds every Spark\047s kept file (%s; the smallest offer, %s on %s)\n", gib(sm), gib(mo), who
+      } else {
+        printf "pico-ctl: the next serving start holds every Spark\047s kept file (%s; the smallest offer, %s on %s)\n", gib(sm), gib(mo), who
+      }
+    }'
+}
+
+# the ENGINE_ARGS of the serving settings: pico.env.serving while a test holds the installed ones (engine-test.sh keeps the serving copy), else the installed pico.env
+serving_args() {
+  local f=$PICO/pico.env
+  [ ! -r "$PICO/pico.env.serving" ] || f=$PICO/pico.env.serving
+  grep -m1 '^ENGINE_ARGS=' "$f" 2> /dev/null | cut -d= -f2- || true
+}
+
+# the tag the serving start's cache files carry: the last --disk-tag of the serving settings, as the engine takes it, else `service`
+serving_tag() {
+  local t
+  t=$(grep -oE -- '--disk-tag [a-z0-9_-]+' <<< "$(serving_args)" | tail -1 | cut -d' ' -f2 || true)
+  echo "${t:-service}"
+}
+
+# the cache files of every tag on every box, and what the serving start will do with its own: a note, never a refusal (a Spark that does not answer is said so)
+cache_note() {
+  local w out r=1 others=0 line res summary cap tag
+  tag=$(serving_tag)
+  cap=$(grep -oE -- '--disk-gib [0-9.]+' <<< "$(serving_args)" | tail -1 | cut -d' ' -f2 || true)
+  cap=${cap:-512}  # the served default (engine/server/served.h)
+  out=$(bash -c "$(cache_text "$(home_path "$(spill_dir 0)")" "$tag")" 2> /dev/null) || out=
+  res=$(printf '%s\n' "$out" | cache_line "rank 0" "$cap" "$tag") || res="pico-ctl: cache files on rank 0: not read"
+  line=$(head -n 1 <<< "$res")
+  summary=$(grep '^@S' <<< "$res" || true)
+  echo "$line"
+  case $line in *"; other tags "*) others=1 ;; esac
+  for w in "${FLEET_WORKERS[@]}"; do
+    if out=$("${SSH[@]}" "$w" "$(cache_text "$(spill_dir "$r")" "$tag")" 2> /dev/null); then
+      res=$(printf '%s\n' "$out" | cache_line "$w" "$cap" "$tag") || res="pico-ctl: cache files on $w: not read"
+    else
+      res="pico-ctl: cache files on $w: not read (ssh failed)"
+    fi
+    echo "$(head -n 1 <<< "$res")"
+    case $res in *"; other tags "*) others=1 ;; esac
+    summary="$summary${summary:+$'\n'}$(grep '^@S' <<< "$res" || true)"
+    r=$((r + 1))
+  done
+  if [ "$(grep -c '^@S' <<< "$summary" || true)" = "$((${#FLEET_WORKERS[@]} + 1))" ]; then
+    printf '%s\n' "$summary" | cache_verdict
+  else
+    echo "pico-ctl: the next serving start: not every Spark's cache files were read, so what it will do with them is not said"
+  fi
+  [ "$others" = 0 ] || log "note: the other tags' files take space the serving tag's offer is made from (free space plus its own file, less 32 GiB); pico-ctl.sh drop-tag TAG removes a finished tag's files"
+  return 0
+}
+
+# shell text for a box: the --disk-tag of the engine running on it ("" when none runs): the last one on its command line, as the engine takes it
+running_tag_text() {
+  cat <<EOF
+p=\$(pgrep -x $NAME 2> /dev/null | head -1)
+[ -n "\$p" ] && [ -r "/proc/\$p/cmdline" ] && tr '\0' '\n' < "/proc/\$p/cmdline" | awk '\$0 == "--disk-tag" { getline; t = \$0 } END { print t }'
+exit 0
+EOF
+}
+
+# shell text for a box: the cache files of tag $2 in directory $1 removed (its files only: rank<r>.TAG.spill, .index, .index.new, .want (the size to grow
+# back to), the server's index and the ids folder), then "N files, M MiB"
+drop_text() {
+  local d=$1 t=$2
+  cat <<EOF
+cd $d 2>/dev/null || { echo "no spill directory"; exit 0; }
+n=0; b=0
+for f in rank?.$t.spill rank?.$t.index rank?.$t.index.new rank?.$t.want rank?.$t.want.new server.$t.index server.$t.index.new; do
+  [ -f "\$f" ] || continue
+  b=\$((b + \$(stat -c %s "\$f"))); n=\$((n + 1)); rm -f -- "\$f"
+done
+if [ -d ids.$t ]; then rm -rf -- ids.$t; n=\$((n + 1)); fi
+echo "\$n files, \$((b >> 20)) MiB"
+EOF
+}
+
+# shell text for a box: the names of the cache files of tag $2 in directory $1 (none: nothing printed)
+tagfiles_text() {
+  local d=$1 t=$2
+  cat <<EOF
+cd $d 2>/dev/null || exit 0
+ls -1 -d rank?.$t.spill rank?.$t.index rank?.$t.index.new rank?.$t.want rank?.$t.want.new server.$t.index server.$t.index.new ids.$t 2> /dev/null
+exit 0
+EOF
+}
+
+# whether tag $1 has files on any Spark (a cold-cache test needs a tag nothing has written): 0 none anywhere, 1 some (named, per Spark), 2 a Spark was not read
+tag_files() {
+  local t=${1:-} w out r=1 found=0 unread=0
+  [[ $t =~ ^[a-z0-9_-]{1,32}$ ]] || die "tag-files TAG: a tag is 1 to 32 of a-z, 0-9, _ and -"
+  load_fleet
+  out=$(bash -c "$(tagfiles_text "$(home_path "$(spill_dir 0)")" "$t")" 2> /dev/null) || out=
+  if [ -n "$out" ]; then echo "pico-ctl: tag $t: files on rank 0: $(tr '\n' ' ' <<< "$out")"; found=1; fi
+  for w in "${FLEET_WORKERS[@]}"; do
+    if out=$("${SSH[@]}" "$w" "$(tagfiles_text "$(spill_dir "$r")" "$t")" 2> /dev/null); then
+      if [ -n "$out" ]; then echo "pico-ctl: tag $t: files on $w: $(tr '\n' ' ' <<< "$out")"; found=1; fi
+    else
+      echo "pico-ctl: tag $t: $w was not read (ssh failed)"; unread=1
+    fi
+    r=$((r + 1))
+  done
+  [ "$unread" = 0 ] || return 2
+  [ "$found" = 0 ] || return 1
+  return 0
+}
+
+# a temporary tag's files removed on all four Sparks (a cold-cache test's: engine-test.sh prints this command): never the tag the installed settings
+# serve from (the serving tag, whatever it is called), never a tag an engine holds open on any Spark
+drop_tag() {
+  local t=${1:-} w out r=1 failed=0 inst
+  [[ $t =~ ^[a-z0-9_-]{1,32}$ ]] || die "drop-tag TAG: a tag is 1 to 32 of a-z, 0-9, _ and -; nothing was removed"
+  [ "$t" != service ] || die "drop-tag: service is the serving tag, whose files are the users' kept conversations; nothing was removed"
+  inst=$(grep -oE -- '--disk-tag [a-z0-9_-]+' <<< "${ENGINE_ARGS:-}" | tail -1 | cut -d' ' -f2 || true)
+  [ "$inst" != "$t" ] || die "drop-tag: the installed settings (pico.env) name the tag $t: it is the tag the next start serves from; put the serving settings back first; nothing was removed"
+  inst=$(grep -oE -- '--disk-tag [a-z0-9_-]+' <<< "$(grep -m1 '^ENGINE_ARGS=' "$PICO/pico.env.serving" 2> /dev/null || true)" | tail -1 | cut -d' ' -f2 || true)
+  [ "$inst" != "$t" ] || die "drop-tag: the serving copy of the settings (pico.env.serving) names the tag $t: it is the serving tag; nothing was removed"
+  load_fleet
+  out=$(bash -c "$(running_tag_text)" 2> /dev/null || true)
+  [ "$out" != "$t" ] || die "drop-tag: the running engine on rank 0 uses the tag $t: its files go after it is stopped (systemctl --user stop pico-engine), never under it; nothing was removed"
+  for w in "${FLEET_WORKERS[@]}"; do
+    out=$("${SSH[@]}" "$w" "$(running_tag_text)" 2> /dev/null || true)
+    [ "$out" != "$t" ] || die "drop-tag: the running engine on $w uses the tag $t: its files go after it is stopped, never under it; nothing was removed"
+  done
+  if out=$(bash -c "$(drop_text "$(home_path "$(spill_dir 0)")" "$t")"); then log "tag $t: removed on rank 0: $out"; else echo "pico-ctl: tag $t: rank 0's files could not be removed" >&2; failed=1; fi
+  for w in "${FLEET_WORKERS[@]}"; do
+    if out=$("${SSH[@]}" "$w" "$(drop_text "$(spill_dir "$r")" "$t")"); then log "tag $t: removed on $w: $out"; else echo "pico-ctl: tag $t: $w did not answer: its files are NOT removed" >&2; failed=1; fi
+    r=$((r + 1))
+  done
+  [ "$failed" = 0 ] || exit 1
 }
 
 prepare() {
@@ -103,6 +323,8 @@ prepare() {
     [ "${a:-0}" -ge "${MIN_AVAIL_GIB:-100}" ] || low="$low${low:+, }$w ${a:-?} GiB"
   done
   [ -z "$low" ] || die "MemFree under ${MIN_AVAIL_GIB:-100} GiB after the cache drop on $low (another model loaded, or other files cached?)"
+  # the SSD cache files of every tag on every box (the serving start's offer is what they leave of the disk): a note
+  cache_note
   # ranks 1-3, then the unit's ExecStart runs rank 0. Only the rank goes to the background, every descriptor of it away
   # from ssh's (an & over the whole && chain keeps a shell holding ssh's output: ssh then waits for the rank to end)
   rm -f "$RUN/engine.sock"
@@ -191,5 +413,8 @@ case "${1:-}" in
   reap) reap ;;
   install) shift; do_install "$@" ;;
   status) status ;;
-  *) die "prepare | ready | reap | install SRC_TREE | status" ;;
+  cache) load_fleet; cache_note ;;
+  drop-tag) shift; drop_tag "$@" ;;
+  tag-files) shift; tag_files "$@" ;;
+  *) die "prepare | ready | reap | install SRC_TREE | status | cache | drop-tag TAG | tag-files TAG" ;;
 esac

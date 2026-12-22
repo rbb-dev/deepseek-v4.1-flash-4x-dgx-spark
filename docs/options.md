@@ -99,7 +99,7 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 
 | Option | Served | Bare | What it does |
 |---|---|---|---|
-| `--disk-gib G` | 512 | 32 | The SSD tier's maximum size. Each rank offers its free space minus 32 GiB; all take the smallest. 0 means no tier. A start that offers less than the existing cache files' size makes new files; the dashboard changes the size live. |
+| `--disk-gib G` | 512 | 32 | The SSD tier's maximum size. Each rank offers its free space minus 32 GiB; all take the smallest. 0 means no tier, and a start with no tier **deletes** its tag's cache files. A start that offers less than the existing cache files' size (and every file is fit) reuses them and cuts the tier to the offer: only the conversations with a piece past the cut are dropped (an offer under 1 GiB is no tier for that start, and fit files are left alone); the dashboard changes the size live. |
 | `--disk-dir DIR` | the fleet file's `RANK<r>_SPILL` | the same | The tier's directory. |
 | `--disk-tag T` | none (the units pass `service`) | none | Names the files `rank<r>.T.spill`, so runs of another tag never touch them. At most 32 of a-z, 0-9, `_`, `-`. |
 | `--keep-gib G` | none | none | Accepted and ignored; a start that is given it says so. The cache file is always kept whole, and a planned stop (SIGTERM) writes every conversation to it and syncs it. |

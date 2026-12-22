@@ -9,7 +9,9 @@ those two calls. Make it, then start the engine with only that file (NOABLIT=1 t
 settings; the argument adds this one, which becomes variant 1):
 
   python3 engine/server/tests/ablit_ffn_test.py --make /tmp/ffn-only.ablit [--alpha 8]
-  NOABLIT=1 engine/server/tests/engine-test.sh BIN "--ablit /tmp/ffn-only.ablit --disk-tag ablitffn" ablit_ffn_test.py
+  COLD_CACHE=1 NOABLIT=1 engine/server/tests/engine-test.sh BIN "--ablit /tmp/ffn-only.ablit --disk-tag ablitffn" ablit_ffn_test.py
+  (a cold cache: the kept test cache would replay conversations of the serving abliteration files; COLD_CACHE=1 and a temporary --disk-tag, whose
+  files go at once afterwards with the command the script prints)
 
 Run with no front-end connected, and without the batch switches (as ablit_batch_test.py), one request at a time.
 

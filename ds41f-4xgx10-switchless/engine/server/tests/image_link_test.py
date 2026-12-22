@@ -21,8 +21,9 @@ disk, images written, read-backs); a step that did not happen ends the run with 
 Exit 0: every step ran and the turn is bit-equal to cold. Exit 1: it ran and the turn differs (or a piece failed its
 checksum).
 
-Engine settings (engine-test.sh takes them as one string; the context is lowered to what the pool holds):
-  MAXCTX=200000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1" image_link_test.py \\
+Engine settings (engine-test.sh takes them as one string; the context is lowered to what the pool holds; a 1 GiB tier of its own: a cold cache, COLD_CACHE=1 with a temporary --disk-tag,
+whose files go at once afterwards with the command the script prints):
+  COLD_CACHE=1 MAXCTX=200000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1 --disk-tag imglink" image_link_test.py \\
       --log ~/dsgb10/logs/engine-image_link_test.log [--n 60000 --q 49152]
 - --slots 2: B keeps one line. The line a request takes is a free one first (serve.cpp pick_slot), else the least recently
   used idle one. Step 3's fillers are not kept, so each frees the line it took and the next takes it again: B's line is

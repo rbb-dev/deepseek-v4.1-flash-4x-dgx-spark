@@ -16,7 +16,9 @@ reach it proves nothing).
            the window of the return, the engine's "back from disk" line (MiB, ms, GB/s) and the return turn's time to its first
            token. No pass line: it records the read-back with the split off, and whether a one-command read-back passes the
            gap setting. Settings (the caller's; MAXCTX >= --size + 2,048):
-             MAXCTX=4200000 engine-test.sh BIN "--slots 12 --big-slots 0 --disk-gib 600 --pool-tokens P" split_test.py --arm load ...
+             COLD_CACHE=1 MAXCTX=4200000 engine-test.sh BIN "--slots 12 --big-slots 0 --disk-gib 600 --pool-tokens P --disk-tag splitload" split_test.py --arm load ...
+           (600 GiB is a cold cache of its own: COLD_CACHE=1 and a temporary --disk-tag, which this Spark must have the room for, and whose files go at once afterwards with the
+           command the script prints; every split_test start below that names a --disk-gib is the same)
            with P = --size + (--sessions x (4,096 + --decode-new)) + 65,536, so that two conversations of --size do not fit.
              split_test.py --arm load --socket S --tokens T.npy --log ~/dsgb10/logs/engine-split_test.log --size 1000000 [--sessions 8]
              (run again with --size 4000000)
@@ -1088,7 +1090,8 @@ def ext_run(e, T, k, hist, tail, new, n_top=1, session=None):
 
 
 def cmd_ext(a, e, T, log):
-    """Row ext (a standstill parks one request on the SSD and continues it; nothing is ended). Start `--slots 4 --big-slots 0 --pool-tokens 3093300 --disk-gib 256
+    """Row ext (a standstill parks one request on the SSD and continues it; nothing is ended). Start (COLD_CACHE=1 and a temporary --disk-tag, for the 256 GiB tier)
+    `--slots 4 --big-slots 0 --pool-tokens 3093300 --disk-gib 256
     --kv-split off --grow-ahead 256 --max-ctx 1048576 --max-image-rows 8000 --engram-cache-mib 1` (944 numbers, of
     which the Engram cache takes 1 group and the vision work area 3 (two areas: two images in flight) at the start, leaving the row's 688 for
     conversations; the pool is never smaller than one whole conversation of --max-ctx). The row sends no image, but engine-test.sh

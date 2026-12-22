@@ -20,6 +20,13 @@ journalctl on the PATH; no engine, no GPU, no Spark.
   copy cut   the very first test cut off while it makes the copies (a stand-in cp that fails on the binary): the next run
              makes the copies again from the installation (untouched), and both are the installed files
   old record a record of fcb81f4's form ("BIN ENV", no key) is read as what the last test left
+  disk tag   every test runs on the one kept test cache: `--disk-tag test --disk-gib 48` is added after the test's own arguments; a test's own
+             --disk-tag is refused unless COLD_CACHE=1 names a temporary tag for a test that needs a cold cache (then the exact command that
+             removes that tag's files on the four Sparks is printed, and the installed pico-ctl.sh must have it); the serving tag, a tag the
+             engine would refuse, a start with no tier on the kept test cache (the start deletes its tag's files), another size than the
+             kept cache's (the start would cut it) and other weights or abliteration files than the cache's (it would replay conversations made
+             under the others) are refused too, each before anything is touched. A test's own --disk-gib is kept when it names one: on the
+             kept cache it must be its size, on a cold cache it is the cold cache's
 """
 import hashlib
 import os
@@ -63,6 +70,8 @@ class CopiesTests(unittest.TestCase):
         self.write('bin/dsgb10_rank', '#!/bin/true\ninstalled release\n', 0o755)
         self.write('pico.env', 'ENGINE_ARGS=--weights w\nKEEP_GIB=64\n')
         self.write('testdata/tokens.npy', 'x')
+        # the installed pico-ctl.sh: drop-tag removes a cold cache, tag-files says whether a tag has files (exit 0 none anywhere, 1 some, 2 not read: TAGFILES_RC)
+        self.write('bin/pico-ctl.sh', '#!/bin/bash\n# prepare | ready | reap | install | status | cache | drop-tag TAG | tag-files TAG\n[ "$1" != tag-files ] || exit ${TAGFILES_RC:-0}\nexit 0\n', 0o755)
         fakes = os.path.join(self.home, 'fakes')
         os.makedirs(fakes)
         for name, body in (('systemctl', SYSTEMCTL), ('journalctl', JOURNALCTL)):
@@ -94,8 +103,8 @@ class CopiesTests(unittest.TestCase):
             f.write(text)
         os.chmod(path, mode)
 
-    def run_tool(self, env=None, tag='copiestest'):
-        return subprocess.run(['bash', TOOL, self.binary, '--disk-tag ' + tag, 'noop_test.py'], env=env or self.env,
+    def run_tool(self, env=None, args='--slots 2'):
+        return subprocess.run(['bash', TOOL, self.binary, args, 'noop_test.py'], env=env or self.env,
                               capture_output=True, text=True, timeout=60)
 
     def cut_off_at_install(self):
@@ -105,7 +114,7 @@ class CopiesTests(unittest.TestCase):
         with open(os.path.join(cut, 'install'), 'w') as f:
             f.write('#!/bin/bash\nexit 1\n')
         os.chmod(os.path.join(cut, 'install'), 0o755)
-        p = self.run_tool(dict(self.env, PATH=cut + ':' + self.env['PATH']), tag='cutoff')  # another test's settings
+        p = self.run_tool(dict(self.env, PATH=cut + ':' + self.env['PATH']), args='--slots 7')  # another test's settings
         self.assertNotEqual(p.returncode, 0, 'the stand-in cut the run off')
         self.assertNotIn('noop ran', p.stdout)
 
@@ -124,7 +133,7 @@ class CopiesTests(unittest.TestCase):
         # before it), and keeps an --ablit the test adds itself, which then is variant 1
         self.write('pico.env', 'ENGINE_ARGS=--ablit /s/ablit.bin --weights w --ablit /s/derisked.bin\nKEEP_GIB=64\n')
         p = subprocess.run(['bash', TOOL, self.binary, '--ablit /t/test.ablit --disk-tag noablit', 'noop_test.py'],
-                           env=dict(self.env, NOABLIT='1'), capture_output=True, text=True, timeout=60)
+                           env=dict(self.env, NOABLIT='1', COLD_CACHE='1'), capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         args = [l for l in read(os.path.join(self.p, 'pico.env')).splitlines() if l.startswith('ENGINE_ARGS=')][0]
         self.assertEqual(re.findall(r'--ablit (\S+)', args), ['/t/test.ablit'], args)
@@ -189,7 +198,7 @@ class CopiesTests(unittest.TestCase):
         # install -m MODE SRC DST: the first 10 bytes of SRC written to DST, then a failure (a run killed while it writes)
         env = self.stand_in('install', '#!/bin/bash\nwhile [[ $1 == -* ]]; do case $1 in -m) shift 2;; *) shift;; esac; done\n'
                                        'head -c 10 "$1" > "$2"; exit 1\n')
-        p = self.run_tool(env, tag='cutoff')
+        p = self.run_tool(env, args='--slots 7')
         self.assertNotEqual(p.returncode, 0)
         p = self.run_tool()
         out = p.stdout + p.stderr
@@ -227,7 +236,7 @@ class CopiesTests(unittest.TestCase):
             self.assertEqual(self.run_tool().returncode, 0)
         self.cut_off_at_install()
         with open(os.path.join(self.p, 'pico.env')) as f:
-            self.assertIn('cutoff', f.read(), 'the cut-off run had edited pico.env')
+            self.assertIn('--slots 7', f.read(), 'the cut-off run had edited pico.env')
         p = self.run_tool()
         out = p.stdout + p.stderr
         self.assertEqual(p.returncode, 0, out)
@@ -242,6 +251,182 @@ class CopiesTests(unittest.TestCase):
 
     def test_interrupted_first(self):
         self.interrupted_case(after_a_test=False)
+
+
+    # ---- the one kept test cache (the disk tag and size every test start gets)
+    def engine_args(self):
+        """the ENGINE_ARGS line the tool left in pico.env"""
+        return [l for l in read(os.path.join(self.p, 'pico.env')).splitlines() if l.startswith('ENGINE_ARGS=')][0]
+
+    def last(self, flag):
+        found = re.findall(r'%s (\S+)' % re.escape(flag), self.engine_args())
+        return found[-1] if found else None
+
+    def refused_untouched(self, p, *words):
+        """a refusal: exit 2, each word named, and nothing touched (no unit stopped or started, no copies, pico.env as it was)"""
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 2, out)
+        self.assertNotIn('noop ran', out)
+        for w in words:
+            self.assertIn(w, out)
+        self.assertEqual(self.calls(), '', 'nothing stopped or started')
+        self.assertFalse(os.path.exists(os.path.join(self.p, 'pico.env.serving')), 'no serving copy made')
+        self.assertEqual(read(os.path.join(self.p, 'pico.env')), 'ENGINE_ARGS=--weights w\nKEEP_GIB=64\n', 'pico.env as it was')
+
+    def test_every_test_start_runs_on_the_kept_test_cache(self):
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.last('--disk-tag'), 'test')
+        self.assertEqual(self.last('--disk-gib'), '48')
+        self.assertTrue(self.engine_args().endswith('--slots 2 --disk-tag test --disk-gib 48'), self.engine_args())  # after the test's own arguments
+        self.assertEqual(re.findall(r'--disk-tag (\S+)', self.engine_args()).count('service'), 0)
+
+    def test_a_temporary_tag_may_come_from_the_environment_but_only_for_a_cold_cache(self):
+        self.refused_untouched(self.run_tool(dict(self.env, TEST_DISK_TAG='bigtest')), 'TEST_DISK_TAG', 'COLD_CACHE=1')  # a second kept cache is the sprawl the rule ended
+        p = self.run_tool(dict(self.env, TEST_DISK_TAG='bigtest', COLD_CACHE='1', TEST_DISK_GIB='24'))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.last('--disk-tag'), self.last('--disk-gib')), ('bigtest', '24'))
+        self.assertIn('pico-ctl.sh drop-tag bigtest', p.stdout)
+        p = self.run_tool(dict(self.env, TEST_DISK_TAG='test'))  # the kept cache's own name is no loophole
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.last('--disk-tag'), 'test')
+
+    def test_the_kept_cache_has_one_size(self):
+        # a test cache of another size would be cut (smaller: its conversations dropped) or left as it is: either way not the cache the next test expects
+        self.refused_untouched(self.run_tool(dict(self.env, TEST_DISK_GIB='24')), 'TEST_DISK_GIB', 'COLD_CACHE=1')
+        self.refused_untouched(self.run_tool(dict(self.env, TEST_DISK_GIB='96')), 'TEST_DISK_GIB', 'COLD_CACHE=1')
+        p = self.run_tool(dict(self.env, TEST_DISK_GIB='48'))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_tests_own_disk_gib_is_kept(self):
+        # a test that names a size has its size: on a cold cache it is the cold cache's; on the kept cache only its own size will do
+        self.refused_untouched(self.run_tool(args='--slots 2 --disk-gib 1'), '--disk-gib 1', 'COLD_CACHE=1')
+        self.refused_untouched(self.run_tool(args='--slots 2 --disk-gib 0'), '--disk-gib 0', 'COLD_CACHE=1')
+        p = self.run_tool(args='--slots 2 --disk-gib 48')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.last('--disk-tag'), self.last('--disk-gib')), ('test', '48'))
+        p = self.run_tool(dict(self.env, COLD_CACHE='1'), args='--slots 2 --disk-gib 4 --disk-tag tmpsmall')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.last('--disk-tag'), self.last('--disk-gib')), ('tmpsmall', '4'))
+        self.assertNotIn('replaced', p.stdout)
+        p = self.run_tool(dict(self.env, COLD_CACHE='1', TEST_DISK_GIB='8'), args='--slots 2 --disk-gib 4 --disk-tag tmpsmall')  # the environment names it too: it wins, and says so
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.last('--disk-gib'), '8')
+        self.assertIn('--disk-gib 4', p.stdout)
+
+    def test_other_weights_or_abliteration_files_need_a_cold_cache(self):
+        # the cache does not look at the weights or the abliteration files: the kept cache would replay conversations made under the serving ones
+        self.refused_untouched(self.run_tool(dict(self.env, NOABLIT='1')), 'NOABLIT', 'COLD_CACHE=1')
+        for flag in ('--ablit /t/x.ablit', '--weights /w/x.dsw', '--draft-weights /w/d.dsw', '--vision-weights /w/v', '--hashmap /w/h.bin'):
+            self.refused_untouched(self.run_tool(args='--slots 2 ' + flag), flag.split()[0], 'COLD_CACHE=1')
+        p = self.run_tool(dict(self.env, COLD_CACHE='1'), args='--weights /w/x.dsw --disk-tag tmpw')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_cold_cache_needs_the_installed_pico_ctl_to_remove_it(self):
+        # the printed command is pico-ctl.sh's drop-tag: an installation that does not have it would leave the files on all four Sparks
+        os.remove(os.path.join(self.p, 'bin', 'pico-ctl.sh'))
+        self.refused_untouched(self.run_tool(dict(self.env, COLD_CACHE='1'), args='--disk-tag tmpold'), 'drop-tag', 'pico-ctl.sh', 'install')
+        self.write('bin/pico-ctl.sh', '#!/bin/bash\n# prepare | ready | reap | install | status\n', 0o755)  # the old one
+        out = self.run_tool(dict(self.env, COLD_CACHE='1'), args='--disk-tag tmpold')
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn('drop-tag', out.stdout)
+        self.assertIn(os.path.join('deploy', 'pico-ctl.sh'), out.stdout)  # where the new one is in this tree
+        p = self.run_tool()  # the kept cache needs no removal command
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_cold_cache_is_a_tag_nothing_has_written(self):
+        # a file of that tag left by an earlier run, an abort or another test would be reused (same binary, same geometry) and a prompt-processing bench would read its conversations
+        out = self.run_tool(dict(self.env, COLD_CACHE='1', TAGFILES_RC='1'), args='--disk-tag tmpused')
+        self.refused_untouched(out, 'tmpused', 'drop-tag', 'already')
+        out = self.run_tool(dict(self.env, COLD_CACHE='1', TAGFILES_RC='2'), args='--disk-tag tmpused')
+        self.refused_untouched(out, 'tmpused', 'tag-files', 'not')
+        p = self.run_tool(dict(self.env, COLD_CACHE='1', TAGFILES_RC='0'), args='--disk-tag tmpnew')  # nothing of the tag anywhere: cold
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p = self.run_tool(dict(self.env, TAGFILES_RC='1'))  # the kept cache is meant to have files
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_pico_ctl_without_tag_files_cannot_vouch_for_a_cold_cache(self):
+        self.write('bin/pico-ctl.sh', '#!/bin/bash\n# prepare | ready | reap | install | status | cache | drop-tag TAG\n', 0o755)  # has drop-tag, not tag-files
+        self.refused_untouched(self.run_tool(dict(self.env, COLD_CACHE='1'), args='--disk-tag tmpnew'), 'tag-files', 'install')
+
+    def test_the_trace_recorders_calls_run_on_a_cold_cache(self):
+        # model/tests/traces/record.sh: one start per recording, on a temporary tag of its own (tr<HHMM><name>), the test's own --disk-gib (48, 32, 1, or 0 for no tier),
+        # --setenv for the trace and the store check after it, and the env TESTDIR TOKENS MAXCTX; it names COLD_CACHE=1 (a call without it is the kept cache's and is refused)
+        calls = [('--disk-gib 48', 'trserve', '48'), ('--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens 240000 --disk-gib 32', 'trdisk', '32'),
+                 ('--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1', 'trimagelinkr1c', '1'), ('--slots 2 --big-slots 0 --pool-tokens 2241331 --disk-gib 0', 'trresume', '0'),
+                 ('--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48', 'trfactor', '48')]
+        for args, tag, gib in calls:
+            full = args + ' --disk-tag ' + tag + ' --setenv DSGB10_STORE_TRACE=/home/x/traces/' + tag + '/tr --setenv DSGB10_STORE_CHECK=1 --setenv DSGB10_VMM_POISON=1'
+            env = dict(self.env, MAXCTX='1048576')
+            p = self.run_tool(dict(env, COLD_CACHE='1'), args=full)
+            self.assertEqual(p.returncode, 0, tag + ': ' + p.stdout + p.stderr)
+            self.assertEqual((self.last('--disk-tag'), self.last('--disk-gib')), (tag, gib), tag)
+            self.assertIn('pico-ctl.sh drop-tag ' + tag, p.stdout)
+        p = self.run_tool(dict(self.env, MAXCTX='1048576'), args=full)  # the same call without COLD_CACHE=1
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn('COLD_CACHE=1', p.stdout)
+
+    def test_a_cold_cache_must_fit_the_disk(self):
+        # the engine offers the free space less 32 GiB and takes the smaller: a cold cache larger than that would be made smaller without a word
+        os.makedirs(os.path.join(self.p, 'spill'))
+        df = os.path.join(self.home, 'fakes', 'df')
+
+        def free(gib):
+            with open(df, 'w') as f:
+                f.write('#!/bin/bash\necho "Filesystem 1G-blocks Used Available Capacity Mounted on"\necho "/dev/x 500 %d %d 96%% /"\n' % (500 - gib, gib))
+            os.chmod(df, 0o755)
+        free(60)
+        p = self.run_tool(dict(self.env, COLD_CACHE='1', TEST_DISK_GIB='48'), args='--disk-tag tmpbig')  # 48 + 32 > 60
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 2, out)
+        self.assertIn('free', out)
+        self.assertIn('tmpbig', out)
+        self.assertFalse(os.path.exists(os.path.join(self.p, 'pico.env.serving')), 'nothing touched')
+        free(100)
+        p = self.run_tool(dict(self.env, COLD_CACHE='1', TEST_DISK_GIB='48'), args='--disk-tag tmpbig')  # 48 + 32 <= 100
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p = self.run_tool()  # the kept cache is the Spark's own business: its file is there, counted free by the engine
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_tests_own_disk_tag_is_refused(self):
+        self.refused_untouched(self.run_tool(args='--slots 2 --disk-tag mine'), 'COLD_CACHE=1', '--disk-tag')
+
+    def test_the_serving_tag_is_always_refused(self):
+        self.refused_untouched(self.run_tool(args='--disk-tag service'), 'service')
+        self.refused_untouched(self.run_tool(dict(self.env, COLD_CACHE='1'), args='--disk-tag service'), 'service')
+        self.refused_untouched(self.run_tool(dict(self.env, TEST_DISK_TAG='service')), 'service')
+
+    def test_a_tag_the_engine_would_refuse_is_refused(self):
+        self.refused_untouched(self.run_tool(dict(self.env, TEST_DISK_TAG='Bad Tag')), 'TEST_DISK_TAG')
+        self.refused_untouched(self.run_tool(dict(self.env, COLD_CACHE='1'), args='--disk-tag ' + 'x' * 33), '32')
+
+    def test_a_cold_cache_test_names_its_temporary_tag_and_gets_the_command_that_removes_it(self):
+        p = self.run_tool(dict(self.env, COLD_CACHE='1'), args='--slots 2 --disk-tag tmpcold')
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(self.last('--disk-tag'), 'tmpcold')  # its own tag, not the kept test cache's
+        self.assertEqual(self.last('--disk-gib'), '48')
+        self.assertIn('COLD CACHE', out)
+        cmd = [l for l in out.splitlines() if 'pico-ctl.sh drop-tag tmpcold' in l]
+        self.assertTrue(cmd, 'the exact command that removes the tag\'s files on all four Sparks is printed:\n' + out)
+        self.assertIn(os.path.join(self.p, 'bin', 'pico-ctl.sh'), cmd[0])  # a path that runs as printed
+        self.assertIn('at once', out)
+
+    def test_a_cold_cache_test_without_a_tag_of_its_own_is_refused(self):
+        self.refused_untouched(self.run_tool(dict(self.env, COLD_CACHE='1')), 'COLD_CACHE=1', 'temporary')
+
+    def test_a_cold_cache_test_cannot_take_the_kept_test_cache_for_its_temporary_tag(self):
+        self.refused_untouched(self.run_tool(dict(self.env, COLD_CACHE='1'), args='--disk-tag test'), 'temporary')
+
+    def test_a_start_with_no_tier_needs_a_cold_cache(self):
+        # a start with no disk tier deletes its tag's cache files: never the kept test cache's
+        self.refused_untouched(self.run_tool(dict(self.env, TEST_DISK_GIB='0')), 'TEST_DISK_GIB', 'COLD_CACHE=1')
+        p = self.run_tool(dict(self.env, TEST_DISK_GIB='0', COLD_CACHE='1'), args='--disk-tag tmpnone')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.last('--disk-tag'), self.last('--disk-gib')), ('tmpnone', '0'))
+
+    def test_the_size_must_be_a_number(self):
+        self.refused_untouched(self.run_tool(dict(self.env, TEST_DISK_GIB='lots')), 'TEST_DISK_GIB')
 
 
 if __name__ == '__main__':

@@ -39,7 +39,7 @@ inline const char* host_call_name(uint32_t id) {
     case kCallMixSplitAgree: return "the FFN's mixes (DSGB10_MIX_SPLIT)";
     case kCallWideAgree: return "the settings of the steps' rows, gates and drafts (exact::WideAgree)";
     case kCallMirror: return "copy mirror records (a prompt's tail)";
-    case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17: return "start-up (main.cpp)";
+    case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17: case 18: case 19: return "start-up (main.cpp)";
     case kCallRecoverCount: return "kept conversations: candidates offered";
     case kCallRecoverEntries: return "kept conversations: candidates";
     case kCallRecoverMasks: return "kept conversations: whole in each file";

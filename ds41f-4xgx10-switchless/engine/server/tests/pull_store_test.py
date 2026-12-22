@@ -56,6 +56,8 @@ that room is 1 or more, none where it is 0. So every pool below is the KV store 
 (wait, standstill: 1; the one-decoder arm: 0); every image case first needs STATS tenant_groups_3 > 0, and STATS pool_numbers is
 the KV store. KV stores just above the floor (one --max-ctx line of 131,072 positions, 42 numbers, and the --max-image-rows request;
 5 numbers per 16,384 positions):
+  (every arm with a --disk-tag below is a cold-cache test: COLD_CACHE=1 and TEST_DISK_GIB set to its --disk-gib (64, or 0 for no tier), the tag a temporary one,
+  whose files go at once afterwards with the command engine-test.sh prints)
   wait:      MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1114112 --engram-cache-mib 1 --max-image-rows 8000 --disk-gib 64 --keep-gib 0
              --disk-tag pullst" (KV 84 numbers against a floor of 42 + 10; the giant 40 images of 184 rows, 9 numbers of a rank's quarters
              and its prompt's 3)

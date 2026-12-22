@@ -1395,6 +1395,13 @@ bool StoreCore::ids_on_disk(int h, size_t n) const {
   return true;
 }
 
+void StoreCore::forget_kept() {
+  Store& s = store_of();
+  s.kept.clear(), s.kept.shrink_to_fit();
+  s.reused = false;
+  for (const int h : sessions()) free_session(h);  // this rank's own: the server frees by rank 0's list, which another rank's store may not match
+}
+
 std::vector<StoreCore::KeptConv> StoreCore::take_kept() {
   Store& s = store_of();
   std::vector<KeptConv> v;
@@ -1751,8 +1758,44 @@ void StoreCore::flush(int h) {
   if (any) dev.disk_flush();
 }
 
-// The disk tier's size while serving (every rank alike). Smaller: images at or past the new end are given up first (a session that
-// needs one, a piece only on the disk, is dropped; otherwise only the copy), then the file is cut. Larger: the file is made that
+// Whether an image has a block at or past the new end `nb` (bytes) of the disk tier
+bool StoreCore::image_past(size_t o, size_t nb) const {
+  if (o == Pool::kNone) return false;
+  std::vector<size_t> blocks;
+  image_blocks(o, &blocks);
+  for (const size_t b : blocks)
+    if (b >= nb) return true;
+  return false;
+}
+
+// Whether a smaller tier of `nb` bytes drops session x: it has a piece, a window bookmark or its end bookmark whose image has a block at or past `nb` and which has no copy in memory to write
+// again. (One with a copy only loses the image.) disk_resize and cut_plan both go by this.
+bool StoreCore::cut_needs(const Store::Sess& x, size_t nb) const {
+  for (int k = 0; k < kKvSlots; ++k)
+    for (size_t i = 0; i < x.lists[k].size(); ++i)
+      if (i < x.dl[k].size() && image_past(x.dl[k][i], nb) && !x.lists[k][i]) return true;
+  for (const auto& [pos, off] : x.dsnaps)
+    if (image_past(off, nb) && x.snaps.count(pos) && x.snaps.at(pos).empty() && !x.qsnaps.count(pos)) return true;
+  return image_past(x.dend, nb) && x.end.empty() && x.qend.empty();
+}
+
+// The sessions disk_resize(bytes) would drop, by handle; nothing is changed (the start compares every rank's plan before it cuts).
+std::vector<int> StoreCore::cut_plan(size_t bytes) {
+  std::vector<int> drop;
+  Store& s = store_of();
+  if (!s.has_disk) return drop;
+  bytes = std::min(bytes / kPoolGrain * kPoolGrain, dev.disk_size());
+  const size_t nb = bytes / BlockPool::kBlock * BlockPool::kBlock;
+  if (!nb || nb >= s.dpool.size()) return drop;
+  for (const auto& [h, x] : s.sess)
+    if (cut_needs(x, nb)) drop.push_back(h);
+  return drop;
+}
+
+// The disk tier's size while serving (every rank alike), and right after the start when the smallest offer is below the kept files' size (model/start_rule.h).
+// Smaller: images at or past the new end are given up first (a session that needs one, a piece only on the disk, is dropped, and with it from the
+// conversations the start has to hand the server; otherwise only the copy), then the file is cut, to the block the tier ends at: nothing of a block that was cut is
+// left in the file for a later start to find. Larger: the file is made that
 // long first, as far as every rank's free space (less the start's margin) allows, the smallest offer taken. False if unchanged.
 bool StoreCore::disk_resize(size_t bytes) {
   store_trace::Scope sc(store_trace::Kind::disk_resize, this);
@@ -1776,14 +1819,7 @@ bool StoreCore::disk_resize(size_t bytes) {
   const size_t cur = s.dpool.size(), nb = bytes / BlockPool::kBlock * BlockPool::kBlock;  // the tier consists of whole blocks
   if (nb == cur || !nb) return false;
   if (nb < cur) {
-    const auto past = [&](size_t o) {  // whether an image has a block at or past the new end
-      if (o == Pool::kNone) return false;
-      std::vector<size_t> blocks;
-      image_blocks(o, &blocks);
-      for (const size_t b : blocks)
-        if (b >= nb) return true;
-      return false;
-    };
+    const auto past = [&](size_t o) { return image_past(o, nb); };  // whether an image has a block at or past the new end
     for (auto d = s.slot_disk.begin(); d != s.slot_disk.end();) {  // a slot's image the smaller file does not hold: the slot has none (it is written again)
       if (!past(d->second)) {
         ++d;
@@ -1802,27 +1838,20 @@ bool StoreCore::disk_resize(size_t bytes) {
       }
     std::vector<int> drop;
     for (auto& [h, x] : s.sess) {
-      bool needs = false;
-      for (int k = 0; k < kKvSlots; ++k) {
+      const bool needs = cut_needs(x, nb);  // a piece or bookmark that exists only on the disk is past the end: the session goes (decided first, by the one function cut_plan uses too)
+      for (int k = 0; k < kKvSlots; ++k) {  // what is past the end and has a copy in memory loses its image only
         x.dl[k].resize(x.lists[k].size(), Pool::kNone);
         for (size_t i = 0; i < x.dl[k].size(); ++i)
-          if (past(x.dl[k][i])) {
-            if (!x.lists[k][i]) needs = true;
-            else img_drop(x.dl[k][i]), x.dl[k][i] = Pool::kNone;
-          }
+          if (past(x.dl[k][i]) && x.lists[k][i]) img_drop(x.dl[k][i]), x.dl[k][i] = Pool::kNone;
       }
       for (auto d = x.dsnaps.begin(); d != x.dsnaps.end();) {
-        if (!past(d->second)) {
+        if (!past(d->second) || (x.snaps.count(d->first) && x.snaps.at(d->first).empty() && !x.qsnaps.count(d->first))) {  // not past, or a bookmark with no copy: the session goes with it
           ++d;
           continue;
         }
-        if (x.snaps.count(d->first) && x.snaps.at(d->first).empty() && !x.qsnaps.count(d->first)) needs = true, ++d;
-        else img_drop(d->second), d = x.dsnaps.erase(d);
+        img_drop(d->second), d = x.dsnaps.erase(d);
       }
-      if (past(x.dend)) {
-        if (x.end.empty() && x.qend.empty()) needs = true;
-        else img_drop(x.dend), x.dend = Pool::kNone;
-      }
+      if (past(x.dend) && !(x.end.empty() && x.qend.empty())) img_drop(x.dend), x.dend = Pool::kNone;
       if (needs) drop.push_back(h);
     }
     for (const int h : drop) {
@@ -1830,6 +1859,8 @@ bool StoreCore::disk_resize(size_t bytes) {
       ++tier_loss.freed_for_room;
       free_session(h);
       s.evicted.push_back(h);
+      // a conversation the start's scan returned and the server has not taken yet (a cut right after the start): it is no longer the store's to hand over (take_kept)
+      s.kept.erase(std::remove_if(s.kept.begin(), s.kept.end(), [h](const Store::Kept& k) { return k.h == h; }), s.kept.end());
     }
     for (const imgres::Key& k : s.res.beyond((uint32_t)(nb / BlockPool::kBlock))) {  // a stored image result with a block that the smaller file does not hold
       result_free(k);
@@ -1843,11 +1874,11 @@ bool StoreCore::disk_resize(size_t bytes) {
   refresh_reserve();
   account(s);
   if (rank == 0)
-    std::printf("state: the disk tier is now %.1f GiB (was %.1f; %.2f GiB in images)\n", bytes / 1073741824.0, cur / 1073741824.0,
+    std::printf("state: the disk tier is now %.1f GiB (was %.1f; %.2f GiB in images)\n", nb / 1073741824.0, cur / 1073741824.0,
                 s.dbytes / 1073741824.0);
-  if (bytes < cur) {  // the smaller tier's file is cut too: the disk's space is given back, not held until the next start
+  if (nb < cur) {  // the smaller tier's file is cut too, to the block it ends at: the disk's space is given back, not held until the next start
     const size_t was = dev.disk_size();
-    if (was > bytes && dev.disk_shrink(bytes) && rank == 0)
+    if (was > nb && dev.disk_shrink(nb) && rank == 0)
       std::printf("state: the disk tier's file is now %.1f GiB (was %.1f)\n", dev.disk_size() / 1073741824.0, was / 1073741824.0);
   }
   return true;

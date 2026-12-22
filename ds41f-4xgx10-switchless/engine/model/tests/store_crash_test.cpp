@@ -7,7 +7,9 @@
 //
 // What the rows hold: whatever comes back reads back exactly as it was written, at every crash point and every cut; a conversation comes
 // back only when it is whole in every rank's file; a rank that lacks a piece makes all four ranks choose the older marker; a file that
-// is missing on one rank starts all four clean; and row L covers the reserve's loss table.
+// is missing on one rank starts all four clean; row K covers a start whose smallest offer is below the kept files' size (the files are reused and the tier is cut to the offer,
+// the cut is planned and recorded, undone when room returns, made at a block boundary, applied to stored image results and to files of different sizes);
+// and row L covers the reserve's loss table.
 //
 //   store_crash_test            every row
 //   STORE_CRASH_LOSS=1          also prints row L's table for a small and a large file
@@ -33,8 +35,11 @@
 
 #include "common/keepfile.h"
 #include "model/chunks.h"
+#include "model/disk_want.h"
+#include "model/img_results.h"
 #include "model/scan_compare.h"
 #include "model/scan_recover.h"
+#include "model/start_cut.h"
 #include "model/start_rule.h"
 #include "model/store_core.h"
 #include "model/tests/scan_survey.h"
@@ -43,6 +48,8 @@
 
 using namespace model;
 using namespace model::detail;
+namespace ir = model::imgres;
+static std::set<int> handles_of(StoreCore& c);
 
 static int g_fail = 0, g_checks = 0;
 static void check(bool ok, const std::string& what) {
@@ -172,7 +179,52 @@ struct Hooks {
   std::function<void(int, Spark&)> before_check, before_disk;
   std::set<int> no_file;  // ranks whose file is missing at the start
   bool wipe = false;      // --cache-wipe
+  std::vector<uint64_t> offers;  // each rank's offer of space for the tier (a rank not listed offers more than any file)
+  std::set<int> by_room;         // ranks whose offer is their free space (not --disk-gib): a cut that their offer makes is a loss of room
+  std::map<int, size_t> file_blocks;  // ranks whose file is this many blocks long at the start (a cut that reached the others first), not the length it had
+  std::function<void(int, std::vector<int>*)> tamper_plan;  // a rank's plan of the cut made to differ from the others' (a store that is not the same on every rank)
+  std::set<int> bad_cut;  // ranks that find, after the cut, other conversations than the ones they planned to keep
+  std::function<void(int, Spark&)> after_disk;  // a rank's store after the scan, before the cut: a store that really is not the same on every rank (a conversation one rank lacks)
+  uint64_t floor = 0;     // decide()'s floor for an offer to make a tier (the engine's is 1 GiB; the files here are small)
+  std::function<void(model::startrule::Decision*)> tamper_decision;  // the decision changed after decide() (a decision decide() never makes)
 };
+
+// One rank's side of the start's cut (model/start_cut.h, the function main.cpp calls too): the core's calls, and the four ranks' all-gather through the harness's byte collective.
+// The hooks make a plan differ, or make the survivors differ from the plan.
+struct CutOps {
+  StoreCore& c;
+  ByteMeet& bmeet;
+  int rank;
+  const Hooks& hooks;
+  bool cut = false;
+  std::vector<int> sessions() {
+    std::vector<int> v = c.sessions();
+    if (cut && hooks.bad_cut.count(rank)) v.push_back(99999);  // this rank finds a conversation it did not plan to keep
+    return v;
+  }
+  std::vector<int> cut_plan(size_t bytes) {
+    std::vector<int> p = c.cut_plan(bytes);
+    if (hooks.tamper_plan) hooks.tamper_plan(rank, &p);
+    return p;
+  }
+  void resize(size_t bytes) { c.disk_resize(bytes), cut = true; }
+  void drain() {}
+  size_t capacity() { return c.store_of().dpool.size(); }
+  void forget() { c.forget_kept(); }
+  __attribute__((format(printf, 2, 3))) void log(const char*, ...) {}
+  void gather(const void* mine, size_t bytes, void* all, int) {
+    std::vector<uint8_t> out;
+    bmeet.meet(rank, (const uint8_t*)mine, bytes, &out);
+    std::memcpy(all, out.data(), 4 * bytes);
+  }
+};
+
+// No conversation is left in any of the four stores (what a start that hands the server nothing kept must end with: each rank frees its own, whatever rank 0 lists)
+static bool stores_empty(const std::vector<std::unique_ptr<Spark>>& sp) {
+  bool none = true;
+  for (const std::unique_ptr<Spark>& s : sp) none = none && s->core->sessions().empty();
+  return none;
+}
 
 // A run: four Sparks with `blocks` file blocks each, doing the same operations in the same order, or the four Sparks of a start after a crash
 // (Run::after), which go on from the file as the crash left it.
@@ -190,6 +242,12 @@ struct Run {
   bool reused = false;             // after(): whether the files of the run before were reused
   std::string why;                 // after(): why a rank's file was refused
   std::vector<DiskScan> scans;     // after(): what each rank's scan of the file's heads found and kept
+  uint64_t cut_to = 0;             // after(): the size the start cut the tier to (the smallest offer was below the files' size), else 0
+  uint64_t grew_to = 0;            // after(): the size the start grew the tier back to, else 0
+  bool forgot = false;             // after(): the start handed the server nothing kept (the plans differed, or the cut did not do what was planned)
+  bool kept_only = false;          // after(): no tier this start (the offer is under the floor): the files were left as they are and nothing was opened
+  std::vector<size_t> freed;                     // after(), per rank: the conversations a start that handed the server nothing kept freed from the rank's store
+  std::vector<std::vector<int>> plan, dropped;  // after(), per rank: the conversations the cut was planned to drop (before it), and those it dropped
   explicit Run(const std::string& d) : dir(d) {
     for (int k = 0; k < 4; ++k) sp.push_back(std::make_unique<Spark>(k, meet, bmeet));
   }
@@ -247,6 +305,69 @@ struct Run {
     });
     if (image) done_at[h] = events();
   }
+  // conversation h forks `base` at `upto` (the numbers wholly below it are shared by count) and goes on to `pos`, writing only its own numbers; its save adopts the base's images for
+  // the shared ones (store_core_test's image link). Its own images are written after everything written so far.
+  void fork_turn(int h, int base, int upto, int pos) {
+    phase([&](int k) {
+      StoreCore& c = *sp[k]->core;
+      FakeDev& d = sp[k]->dev;
+      c.slot_reserve(0, 40, 0), c.slot_attach(0, h);
+      if (!c.store_of().sess.at(h).conv) c.set_conv(h, 0x1000 + (uint64_t)h);
+      c.load(base, upto, 0, 0);
+      c.ensure(0, pos);
+      const Store::Sess& x = c.store_of().sess.at(h);
+      for (const Refs& l : x.lists)
+        for (const Ref r : l)
+          if (r && c.refs[r.num()] == 1) d.wrote(r.num());
+      c.save(h, 0, pos, 0);
+      for (int at = kEvery; at <= pos; at += kEvery)
+        if (const Nums* b = c.snap_buf(h, at))
+          for (const uint32_t n : *b)
+            if (c.refs[n] == 1) d.wrote(n);
+      c.slot_unreserve(0);
+      c.slot_release(0);
+      if (k == 0) {
+        Expect::mapped_type e(kKvSlots);
+        for (int l = 0; l < kKvSlots; ++l)
+          for (const Ref r : x.lists[l]) e[l].push_back(d.tag_of(r.num()));
+        exp[h] = e;
+      }
+      const int q = c.image(h, 1000, {});
+      c.settle(c.image_seq(), {});
+      if (k == 0) queued[h] = q;
+    });
+    done_at[h] = events();
+  }
+  // conversation h, already saved to `from`, goes on to `pos`, writing only the numbers that are its own alone (the others are shared with a fork)
+  void extend_own(int h, int from, int pos) {
+    phase([&](int k) {
+      StoreCore& c = *sp[k]->core;
+      FakeDev& d = sp[k]->dev;
+      c.slot_reserve(0, 40, 0), c.slot_attach(0, h);
+      c.ensure(0, pos);
+      const Store::Sess& x = c.store_of().sess.at(h);
+      for (const Refs& l : x.lists)
+        for (const Ref r : l)
+          if (r && c.refs[r.num()] == 1) d.wrote(r.num());  // the numbers that are its own alone (the shared ones are the fork's too and are not touched)
+      c.save(h, from, pos, 0);
+      for (int at = kEvery; at <= pos; at += kEvery)
+        if (const Nums* b = c.snap_buf(h, at))
+          for (const uint32_t n : *b)
+            if (c.refs[n] == 1 && d.tag_of(n) == 0) d.wrote(n);
+      c.slot_unreserve(0);
+      c.slot_release(0);
+      if (k == 0) {
+        Expect::mapped_type e(kKvSlots);
+        for (int l = 0; l < kKvSlots; ++l)
+          for (const Ref r : x.lists[l]) e[l].push_back(d.tag_of(r.num()));
+        exp[h] = e;
+      }
+      const int q = c.image(h, 1000, {});
+      c.settle(c.image_seq(), {});
+      if (k == 0) queued[h] = q;
+    });
+    done_at[h] = events();
+  }
   // a planned stop, as the server's keep() does it: every conversation is written out (spilled: what has no image gets one, then it leaves memory), then every rank syncs its file
   void stop() {
     phase([&](int k) {
@@ -302,11 +423,12 @@ struct Run {
     mkdir(run->dir.c_str(), 0700);
     run->exp = prev.exp;
     run->next_gen = prev.next_gen;
-    std::vector<uint64_t> gen(4, 0), ident(4, 0);
+    std::vector<uint64_t> gen(4, 0), ident(4, 0), want_was(4, 0);
     std::vector<size_t> kb(4, 0);
     std::vector<std::string> why(4);
     for (int k = 0; k < 4; ++k) {
       Spark& x = *run->sp[k];
+      want_was[k] = model::diskwant::read(prev.dir + "/rank" + std::to_string(k));  // the size the last start recorded beside this rank's file, if it did
       const FakeFile::Media m = prev.sp[k]->file.crash(n[k], cut);
       x.dev.adopt(prev.sp[k]->file, m);
       x.file = prev.sp[k]->file.after(m);
@@ -314,25 +436,61 @@ struct Run {
       unlink((base + ".index").c_str()), unlink((base + ".spill").c_str());
       if (!hooks.no_file.count(k)) {  // the file as the crash left it: ours, private, of the size it had (a sparse file, because the blocks are the fake's)
         const int spill = open((base + ".spill").c_str(), O_CREAT | O_WRONLY, 0600);
-        if (spill >= 0) (void)!ftruncate(spill, (off_t)prev.sp[k]->dev.file_size), close(spill);
+        const size_t len = hooks.file_blocks.count(k) ? hooks.file_blocks.at(k) * kBlock : prev.sp[k]->dev.file_size;
+        if (spill >= 0) (void)!ftruncate(spill, (off_t)len), close(spill);
       }
       if (hooks.before_check) hooks.before_check(k, x);
       gen[k] = x.core->kept_check(base, kRun, 30 * 86400, &kb[k], &why[k], &ident[k]);
     }
-    // main.cpp's rule: every rank's file is fit for reuse (none with --cache-wipe), and the size and the file set are the same
+    // main.cpp's rule: every rank's file is fit for reuse (none with --cache-wipe) and the file set is the same, whatever the sizes
     model::startrule::Check checks[4];
-    for (int k = 0; k < 4; ++k) checks[k] = {1ull << 40, hooks.wipe ? 0 : gen[k], kb[k], ident[k]};
-    const bool reuse = model::startrule::decide(checks).reuse;
+    for (int k = 0; k < 4; ++k)
+      checks[k] = {k < (int)hooks.offers.size() ? hooks.offers[k] : 1ull << 40, hooks.wipe ? 0 : gen[k], kb[k], ident[k], want_was[k], hooks.by_room.count(k) ? 1u : 0u};
+    model::startrule::Decision decision = model::startrule::decide(checks, hooks.floor);  // the files here are small: no floor unless a row asks for the engine's
+    if (hooks.tamper_decision) hooks.tamper_decision(&decision);
+    const bool reuse = decision.reuse;
+    if (decision.keep) {  // no tier this start (the smallest offer is under the floor): fit files are left as they are and nothing is opened (main.cpp)
+      run->kept_only = true;
+      for (int k = 0; k < 4; ++k) run->sp[k]->dev.file_size = hooks.file_blocks.count(k) ? hooks.file_blocks.at(k) * kBlock : prev.sp[k]->dev.file_size;
+      for (const std::string& w : why)
+        if (!w.empty() && run->why.empty()) run->why = w;
+      return run;
+    }
     if (!reuse)  // with new files, nothing of the old ones is on them
       for (int k = 0; k < 4; ++k) run->sp[k] = std::make_unique<Spark>(k, run->meet, run->bmeet);
     run->reused = reuse;
     for (const std::string& w : why)
       if (!w.empty() && run->why.empty()) run->why = w;
-    const size_t bytes = reuse ? kb[0] : prev.sp[0]->dev.file_size;
+    const size_t fresh = prev.sp[0]->dev.file_size;
     if (hooks.before_disk)
       for (int k = 0; k < 4; ++k) hooks.before_disk(k, *run->sp[k]);
-    // the four cores open the file together: the scan, the counters (one all-gather), the choice of the conversations (its calls)
-    run->phase([&](int k) { run->sp[k]->core->disk(run->dir + "/rank" + std::to_string(k), bytes, 512 << 20, reuse, kRun, hooks.wipe ? 0xFEED : 0); });
+    const auto base = [&](int k) { return run->dir + "/rank" + std::to_string(k); };
+    // the four cores open the file together, each at its own file's size: the scan, the counters (one all-gather), the choice of the conversations (its calls)
+    run->phase([&](int k) { run->sp[k]->core->disk(base(k), reuse ? kb[k] : fresh, 512 << 20, reuse, kRun, hooks.wipe ? 0xFEED : 0); });
+    if (reuse) {
+      run->plan.assign(4, {}), run->dropped.assign(4, {}), run->freed.assign(4, 0);
+      if (hooks.after_disk)
+        for (int k = 0; k < 4; ++k) hooks.after_disk(k, *run->sp[k]);
+      std::vector<std::set<int>> before(4);
+      for (int k = 0; k < 4; ++k) {
+        before[k] = handles_of(*run->sp[k]->core);
+        if (want_was[k]) model::diskwant::write(base(k), want_was[k]);  // this run's folder is new: the record that stood beside the file
+      }
+      const uint64_t offers[4] = {checks[0].offer, checks[1].offer, checks[2].offer, checks[3].offer};
+      std::vector<model::startcut::Result> res(4);
+      run->phase([&](int k) {  // the sequence main.cpp runs, one rank per thread
+        CutOps ops{*run->sp[k]->core, run->bmeet, k, hooks};
+        res[k] = model::startcut::apply(ops, decision, base(k), k, kb[k], offers);
+      });
+      for (int k = 0; k < 4; ++k) {
+        run->plan[k] = res[k].plan, run->freed[k] = res[k].freed;
+        run->forgot = run->forgot || res[k].forgot;
+        run->cut_to = std::max<uint64_t>(run->cut_to, res[k].cut_to), run->grew_to = std::max<uint64_t>(run->grew_to, res[k].grew_to);
+        const std::set<int> now = handles_of(*run->sp[k]->core);
+        for (const int h : before[k])
+          if (!now.count(h)) run->dropped[k].push_back(h);
+      }
+    }
     for (int k = 0; k < 4; ++k) run->scans.push_back(run->sp[k]->core->disk_scan());
     return run;
   }
@@ -421,6 +579,56 @@ static std::map<size_t, blockhead::BlockHead> heads_at(const Run& r, int k, size
   d.rank = k, d.file_size = blocks * BlockPool::kBlock;
   d.adopt(r.sp[k]->file, r.sp[k]->file.crash(n, cut));
   return d.latest;
+}
+
+// the highest block of each conversation of a core's store: its pieces' images, its window bookmarks' and its end bookmark's, with the tails of those that take more than one block
+static std::map<int, size_t> top_blocks(StoreCore& c) {
+  std::map<int, size_t> top;
+  const Store& st = c.store_of();
+  const auto note = [&](int h, size_t off) {
+    if (off == Pool::kNone) return;
+    size_t t = off / kBlock;
+    if (const auto it = st.tail.find(off); it != st.tail.end())
+      for (const size_t o : it->second) t = std::max(t, o / kBlock);
+    top[h] = std::max(top[h], t);
+  };
+  for (const auto& [h, x] : st.sess) {
+    if (h <= 0) continue;
+    for (int k = 0; k < kKvSlots; ++k)
+      for (const size_t o : x.dl[k]) note(h, o);
+    for (const auto& [pos, o] : x.dsnaps) note(h, o);
+    note(h, x.dend);
+  }
+  return top;
+}
+
+// a stored image result planted on a rank's media as the start's scan will find it (img_results_store_test's put_entry): its blocks' heads and the first block's zone
+static ir::Key result_key(int seed, uint16_t nh, uint16_t nw) {
+  ir::Key k;
+  for (int i = 0; i < 32; ++i) k.sha[(size_t)i] = (uint8_t)(seed * 7 + i);
+  k.nh = nh, k.nw = nw, k.low = 0;
+  const uint64_t lh = (nh + 2u) / 3, lw = (nw + 2u) / 3;
+  k.rows = (uint32_t)(lh * (lw + 1) + 2);
+  return k;
+}
+static void plant_result(int rank, Spark& x, const ir::Key& k, uint64_t save, uint64_t used, const std::vector<uint32_t>& blocks) {
+  std::vector<uint8_t> zone(blockhead::kAfterStampBytes, 0);
+  ir::zone_pack(k, (uint32_t)blocks.size(), zone.data());
+  for (uint32_t i = 0; i < blocks.size(); ++i) {
+    blockhead::BlockHead h = ir::head_for(k, save, used, (uint32_t)rank, blocks[i], i, (uint32_t)blocks.size(), ir::data_in(k.rows, i), 1, 1);
+    h.zone_len = i == 0 ? (uint32_t)ir::kZoneLen : 0;
+    h.zone_sum = i == 0 ? blockhead::zone_sum_of(zone.data(), blockhead::kAfterStampBytes) : blockhead::empty_zone_sum();
+    x.dev.latest[(size_t)blocks[i] * kBlock] = h;
+    if (i == 0) x.dev.zones[(size_t)blocks[i] * kBlock] = zone;
+  }
+}
+
+// the conversations in a core's store
+static std::set<int> handles_of(StoreCore& c) {
+  std::set<int> hs;
+  for (const auto& [h, x] : c.store_of().sess)
+    if (h > 0) hs.insert(h);
+  return hs;
 }
 
 struct Churn {
@@ -1051,6 +1259,506 @@ int main() {
       std::vector<int32_t> v2;
       const bool ok2 = b0.read_ids(2, (size_t)kPos, &v2, &why);
       check(ok2 && v2 == hist[2], "I: and the rewound one's, with the new tokens: " + why);
+    }
+  }
+
+  // ---- K: the smallest offer is below the kept files' size. Five conversations fill most of a 120-block file and a planned stop keeps them. The start's smallest offer (one rank's) is a few
+  // blocks past the end of conversation 3's images. Every file is fit and the four are alike, so the files are reused (never made anew: every kept conversation would be lost for a few
+  // blocks) and the tier is cut to the offer once the scan has taken the conversations back (main.cpp: the decision's shrink_to, then the dashboard's resize). The conversations wholly
+  // below the cut are back and read as written; the others are dropped, on all four ranks alike (each rank plans the drops before it cuts: main.cpp compares the plans), and the server is
+  // never handed one of them (take_kept). The file is cut to the block the tier ends at, so nothing of a dropped conversation can be found by a later start. An offer too small for any
+  // of them drops them all. A cut forced by free space is recorded beside each file and undone at the next start with room; a cut because the offer is --disk-gib is not. Files of
+  // different sizes (a cut that reached only some ranks) are reused and cut alike. A stored image result with a block past the cut goes, the others stay.
+  {
+    const std::string d = dir + "/k";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 120, 0, 6);
+    for (int h = 1; h <= 5; ++h) run.turn(h);
+    run.stop();
+    const size_t N = run.events();
+    mkdir((d + "/whole").c_str(), 0700);
+    std::map<int, size_t> top;
+    {
+      const std::unique_ptr<Run> whole = Run::after(run, {N, N, N, N}, kCuts[1], d + "/whole");
+      top = top_blocks(*whole->sp[0]->core);
+      check(whole->reused && whole->cut_to == 0 && whole->grew_to == 0 && top.size() == 5 && whole->sp[0]->core->store_of().dpool.size() == 120 * kBlock,
+            "K: the control: with every offer above the file the files are reused whole and not cut: five conversations back, the tier " + std::to_string(whole->sp[0]->core->store_of().dpool.size() / kBlock) + " blocks");
+    }
+    const size_t cut_blocks = top.count(3) ? top.at(3) + 1 + 3 : 0;
+    const uint64_t offer = cut_blocks * kBlock + 100000;  // not a whole number of blocks, and more than a grain over one: the file is cut to the block, not to the offer's grain
+    // what a later start may find of a conversation the cut dropped: only blocks that were below the cut are left, and the scan takes the newest marker that is whole in all four files, an
+    // older window marker included. So a dropped conversation comes back whole at an older, shorter marker whose blocks all lie below the cut, or not at all; never longer than it was
+    // and never with anything of the block that was cut
+    std::set<int> expect;  // the conversations with every block below the cut
+    std::vector<int> expect_drop;
+    for (const auto& [h, t] : top) {
+      if (t < cut_blocks) expect.insert(h);
+      else expect_drop.push_back(h);
+    }
+    std::string want;
+    for (const int h : expect) want += " " + std::to_string(h);
+    check(expect.size() >= 1 && expect.size() <= 4, "K: the premise: a cut at block " + std::to_string(cut_blocks) + " keeps some of the five conversations and loses some (whole below it:" + want + ")");
+    Hooks hk;
+    hk.offers = {1ull << 40, 1ull << 40, 1ull << 40, offer};
+    hk.by_room = {3};
+    mkdir((d + "/cut").c_str(), 0700);
+    const std::unique_ptr<Run> r = Run::after(run, {N, N, N, N}, kCuts[1], d + "/cut", hk);
+    check(r->reused, "K: one rank's offer is " + std::to_string(offer - cut_blocks * kBlock) + " bytes over " + std::to_string(cut_blocks) + " blocks and the files are 120: they are reused, not made anew");
+    check(r->cut_to == offer, "K: the tier is cut to the smallest offer (" + std::to_string(r->cut_to) + " bytes)");
+    bool tier = true, file = true, alike = true;
+    for (int k = 0; k < 4; ++k) {
+      StoreCore& c = *r->sp[k]->core;
+      tier = tier && c.store_of().dpool.size() == cut_blocks * kBlock;
+      file = file && r->sp[k]->dev.file_size == cut_blocks * kBlock;
+      alike = alike && handles_of(c) == handles_of(*r->sp[0]->core);
+    }
+    check(tier, "K: every rank's tier is " + std::to_string(cut_blocks) + " blocks");
+    check(file, "K: every rank's file is cut to the block the tier ends at (" + std::to_string(cut_blocks * kBlock) + " bytes), not to the offer's grain: the part of a block that was cut is not left in the file");
+    check(alike && handles_of(*r->sp[0]->core) == expect, "K: the same conversations stay on all four ranks, the ones wholly below the cut (" + std::to_string(handles_of(*r->sp[0]->core).size()) + " of 5)");
+    bool plan_ok = !expect_drop.empty();
+    for (int k = 0; k < 4; ++k) plan_ok = plan_ok && r->plan[k] == expect_drop && r->dropped[k] == expect_drop;
+    check(plan_ok, "K: each rank's plan, made before the cut, names exactly the conversations the cut dropped, the same on all four ranks (the start compares them before it cuts)");
+    bool rec = true;
+    for (int k = 0; k < 4; ++k) rec = rec && model::diskwant::read(r->dir + "/rank" + std::to_string(k)) == 120 * kBlock;
+    check(rec, "K: the cut was forced by free space (rank 3's offer is its room): every rank recorded the size its file had, 120 blocks, beside the file");
+    bool handed_ok = true;
+    for (int k = 0; k < 4; ++k) {
+      std::set<int> handed;
+      bool parts = true;
+      for (const StoreCore::KeptConv& c : r->sp[k]->core->take_kept()) handed.insert(c.h), parts = parts && (k == 0) == !c.part.empty();
+      handed_ok = handed_ok && handed == expect && parts && r->sp[k]->core->take_kept().empty();
+    }
+    check(handed_ok, "K: the server is handed exactly the conversations that stayed, once, and none the cut dropped");
+    const Back b = r->recover();
+    bool whole_ok = !b.wrong && b.convs.size() == expect.size();
+    for (const int h : expect) whole_ok = whole_ok && b.positions.count(h) && b.positions.at(h) == kPos;
+    check(whole_ok, "K: every conversation that stayed reads back whole (" + std::to_string(kPos) + " positions) and as written");
+
+    // the next start, with room: the files grow back to the size they had and the survivors are whole. A conversation that was dropped may be found again at an older marker whose
+    // blocks were all below the cut (whole, as written, shorter), but nothing of the block that was cut is in the file
+    r->stop();
+    const size_t N2 = r->events();
+    mkdir((d + "/again").c_str(), 0700);
+    const std::unique_ptr<Run> s2 = Run::after(*r, {N2, N2, N2, N2}, kCuts[1], d + "/again");
+    const auto back_ok = [&](const std::set<int>& got) {  // everything that stayed is back, and anything else is one of the five that were dropped
+      for (const int h : expect)
+        if (!got.count(h)) return false;
+      for (const int h : got)
+        if (!top.count(h)) return false;
+      return true;
+    };
+    bool grown = s2->reused && s2->cut_to == 0 && s2->grew_to == 120 * kBlock, free_ok = true, rec2 = true;
+    for (int k = 0; k < 4; ++k) {
+      StoreCore& c = *s2->sp[k]->core;
+      grown = grown && c.store_of().dpool.size() == 120 * kBlock && s2->sp[k]->dev.file_size == 120 * kBlock && back_ok(handles_of(c)) && handles_of(c) == handles_of(*s2->sp[0]->core);
+      free_ok = free_ok && c.store_of().dpool.free_blocks() >= 120 - cut_blocks;  // every block it grew by is free
+      rec2 = rec2 && model::diskwant::read(s2->dir + "/rank" + std::to_string(k)) == 0;  // the record is done with
+    }
+    check(grown, "K: the next start with room grows the tier back to 120 blocks, the file with it; the conversations that stayed are in it, the same on all four ranks, and nothing that was not one of the five");
+    check(free_ok && rec2, "K: the blocks it grew by are free, and the record beside each file is removed");
+    const Back b2 = s2->recover();
+    bool whole2 = !b2.wrong;
+    for (const int h : expect) whole2 = whole2 && b2.positions.count(h) && b2.positions.at(h) == kPos;
+    std::string older;
+    for (const auto& [h, pos] : b2.positions)
+      if (!expect.count(h)) {  // a dropped conversation that came back: an older marker's positions, shorter than before, read back whole
+        whole2 = whole2 && pos > 0 && pos < kPos;
+        older += " " + std::to_string(h) + "@" + std::to_string(pos);
+      }
+    check(whole2, "K: after the cut, the stop and the start with room, every conversation that stayed reads back whole (" + std::to_string(kPos) + " positions) and as written; a dropped one that is found again is an older marker, shorter and whole (back at an older marker:" + (older.empty() ? " none" : older) + ")");
+
+    // a cut because --disk-gib is below the file (the offer is not the room): no record, and the next start does not grow
+    Hooks hd;
+    hd.offers = {1ull << 40, 1ull << 40, 1ull << 40, offer};
+    mkdir((d + "/cutdisk").c_str(), 0700);
+    const std::unique_ptr<Run> c3 = Run::after(run, {N, N, N, N}, kCuts[1], d + "/cutdisk", hd);
+    c3->stop();
+    const size_t N3 = c3->events();
+    mkdir((d + "/stays").c_str(), 0700);
+    const std::unique_ptr<Run> s3 = Run::after(*c3, {N3, N3, N3, N3}, kCuts[1], d + "/stays");
+    bool stays = c3->reused && s3->reused && s3->grew_to == 0;
+    for (int k = 0; k < 4; ++k)
+      stays = stays && model::diskwant::read(c3->dir + "/rank" + std::to_string(k)) == 0 && s3->sp[k]->core->store_of().dpool.size() == cut_blocks * kBlock;
+    check(stays, "K: a cut because --disk-gib is lower records nothing: the next start with room keeps the size that was chosen, " + std::to_string(cut_blocks) + " blocks");
+
+    // an offer below what any conversation needs: they all go, the tier is what the offer allows
+    Hooks tiny;
+    tiny.offers = {1ull << 40, 7 * kBlock + 1, 1ull << 40, 1ull << 40};
+    mkdir((d + "/tiny").c_str(), 0700);
+    const std::unique_ptr<Run> t = Run::after(run, {N, N, N, N}, kCuts[1], d + "/tiny", tiny);
+    bool none = t->reused && t->cut_to == 7 * kBlock + 1;
+    for (int k = 0; k < 4; ++k) {
+      none = none && t->sp[k]->core->store_of().dpool.size() == 7 * kBlock && handles_of(*t->sp[k]->core).empty() && t->sp[k]->core->take_kept().empty() && t->sp[k]->dev.file_size == 7 * kBlock;
+    }
+    check(none, "K: an offer of 7 blocks, below what any conversation needs: the files are reused and cut, every conversation is dropped on all four ranks and none is handed to the server");
+
+    // the boundary: one block more or less decides a conversation. Cut at conversation 3's last block (the one block of it past the cut): it goes; one block later: it stays
+    bool edge = top.count(3) > 0;
+    std::string edge_what;
+    for (int more = 0; more <= 1 && edge; ++more) {
+      const size_t cb = top.at(3) + (size_t)more;
+      Hooks hb;
+      hb.offers = {1ull << 40, cb * kBlock, 1ull << 40, 1ull << 40};
+      mkdir((d + "/edge" + std::to_string(more)).c_str(), 0700);
+      const std::unique_ptr<Run> e = Run::after(run, {N, N, N, N}, kCuts[1], d + "/edge" + std::to_string(more), hb);
+      std::set<int> want_e;
+      for (const auto& [h, t3] : top)
+        if (t3 < cb) want_e.insert(h);
+      for (int k = 0; k < 4; ++k) edge = edge && e->reused && handles_of(*e->sp[k]->core) == want_e && want_e.count(3) == (size_t)more;
+      edge_what += " cut at block " + std::to_string(cb) + ": conversation 3 " + (want_e.count(3) ? "stays" : "goes") + ";";
+    }
+    check(edge, "K: the boundary is exact:" + edge_what);
+
+    // files of different sizes (a cut that reached the other ranks first, or only some): reused, every file cut to the shortest, nothing dropped for it
+    Hooks hu;
+    hu.file_blocks[2] = 119;
+    mkdir((d + "/unequal").c_str(), 0700);
+    const std::unique_ptr<Run> u = Run::after(run, {N, N, N, N}, kCuts[1], d + "/unequal", hu);
+    bool un = u->reused && u->cut_to == 119 * kBlock && u->grew_to == 0 && top.count(5) && top.at(5) < 119;  // the premise: all five conversations lie below the shorter file's end
+    for (int k = 0; k < 4; ++k)
+      un = un && u->sp[k]->core->store_of().dpool.size() == 119 * kBlock && u->sp[k]->dev.file_size == 119 * kBlock && handles_of(*u->sp[k]->core).size() == 5 && u->plan[k].empty();
+    const Back bu = u->recover();
+    check(un && !bu.wrong && bu.convs.size() == 5, "K: files of 120, 120, 119 and 120 blocks are reused (not made anew), all four are cut to 119 blocks, and all five conversations read back");
+  }
+
+  // ---- K2: stored image results at a cut. Two conversations and two stored results on every rank's file: one result wholly below the cut, one whose last block is past it. The cut frees the
+  // second result's blocks (those below the cut go back to the tier, the one past it leaves with the file) and keeps the first, with both conversations.
+  {
+    const std::string d = dir + "/kr";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 120, 0, 6);
+    run.turn(1), run.turn(2);
+    run.stop();
+    const size_t N = run.events();
+    const ir::Key r1 = result_key(1, 39, 39), r2 = result_key(2, 74, 74);
+    const size_t n2 = ir::blocks_for(r2.rows);
+    Hooks hr;
+    hr.offers = {72 * kBlock, 1ull << 40, 1ull << 40, 1ull << 40};
+    hr.before_disk = [&](int k, Spark& x) {
+      plant_result(k, x, r1, 5001, 3, {60});
+      plant_result(k, x, r2, 5002, 4, {70, 71, 72});
+    };
+    mkdir((d + "/cut").c_str(), 0700);
+    const std::unique_ptr<Run> r = Run::after(run, {N, N, N, N}, kCuts[1], d + "/cut", hr);
+    bool res = r->reused && r->cut_to == 72 * kBlock && n2 == 3;
+    for (int k = 0; k < 4; ++k) {
+      StoreCore& c = *r->sp[k]->core;
+      res = res && c.result_count() == 1 && c.result_peek(r1) != nullptr && c.result_peek(r2) == nullptr && c.res_counts.dropped_cut == 1;
+      res = res && c.store_of().dpool.in_use(60 * kBlock) && !c.store_of().dpool.in_use(70 * kBlock) && !c.store_of().dpool.in_use(71 * kBlock) && handles_of(c).size() == 2;
+    }
+    check(res, "K2: a stored result with its last block past the cut is dropped and its blocks below the cut are free again; the result below it and both conversations stay, on all four ranks");
+  }
+
+  // ---- K3: the files are kept when the offer is under the floor. A start whose smallest offer is under the engine's floor (1 GiB) has no tier, and every file is fit and alike: nothing
+  // is opened, nothing is deleted. The next start with room opens the files as they were and all five conversations are back.
+  {
+    const std::string d = dir + "/k3";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 120, 0, 6);
+    for (int h = 1; h <= 5; ++h) run.turn(h);
+    run.stop();
+    const size_t N = run.events();
+    Hooks hf;
+    hf.floor = 1ull << 30;
+    hf.offers = {1ull << 40, 50ull << 20, 1ull << 40, 1ull << 40};  // one Spark offers 50 MiB: under the floor
+    mkdir((d + "/short").c_str(), 0700);
+    const std::unique_ptr<Run> kept = Run::after(run, {N, N, N, N}, kCuts[1], d + "/short", hf);
+    bool nothing = kept->kept_only && !kept->reused && kept->cut_to == 0;
+    for (int k = 0; k < 4; ++k) nothing = nothing && !kept->sp[k]->dev.opened && kept->sp[k]->dev.file_size == 120 * kBlock;
+    check(nothing, "K3: the smallest offer is 50 MiB, under the floor: no tier is opened, and the four 120-block files are left as they are");
+    mkdir((d + "/room").c_str(), 0700);
+    const std::unique_ptr<Run> back = Run::after(*kept, {N, N, N, N}, kCuts[1], d + "/room");
+    const Back b = back->recover();
+    bool five = back->reused && !b.wrong && b.convs.size() == 5;
+    for (int h = 1; h <= 5; ++h) five = five && b.positions.count(h) && b.positions.at(h) == kPos;
+    check(five, "K3: the next start with room opens the files as they were: all five conversations are back whole");
+  }
+
+  // ---- K5: the four plans differ. A store that is not the same on every rank (here rank 2 plans no drops while the others plan some): the start does not refuse. Nothing is recorded,
+  // nothing kept is handed to the server (it frees what the store holds), the tiers are cut to the smallest offer, and the next start finds what lies below the cut.
+  {
+    const std::string d = dir + "/k5";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 120, 0, 6);
+    for (int h = 1; h <= 5; ++h) run.turn(h);
+    run.stop();
+    const size_t N = run.events();
+    mkdir((d + "/whole").c_str(), 0700);
+    std::map<int, size_t> top;
+    {
+      const std::unique_ptr<Run> whole = Run::after(run, {N, N, N, N}, kCuts[1], d + "/whole");
+      top = top_blocks(*whole->sp[0]->core);
+    }
+    const size_t cut_blocks = top.count(3) ? top.at(3) + 1 + 3 : 0;
+    Hooks hm;
+    hm.offers = {1ull << 40, 1ull << 40, 1ull << 40, cut_blocks * kBlock};
+    hm.by_room = {3};
+    hm.tamper_plan = [](int k, std::vector<int>* p) {
+      if (k == 2) p->clear();
+    };
+    mkdir((d + "/mismatch").c_str(), 0700);
+    const std::unique_ptr<Run> m = Run::after(run, {N, N, N, N}, kCuts[1], d + "/mismatch", hm);
+    bool kept_whole = m->forgot && m->reused && m->cut_to == cut_blocks * kBlock;
+    bool none = true, one_tier = true, norec = true;
+    for (int k = 0; k < 4; ++k) {
+      StoreCore& c = *m->sp[k]->core;
+      none = none && c.take_kept().empty() && !c.reused();
+      one_tier = one_tier && c.store_of().dpool.size() == cut_blocks * kBlock && m->sp[k]->dev.file_size == cut_blocks * kBlock;
+      norec = norec && model::diskwant::read(m->dir + "/rank" + std::to_string(k)) == 0;
+    }
+    check(kept_whole && none, "K5: plans that differ: the start goes on, hands the server nothing kept and says the files were not reused (no refusal)");
+    check(one_tier && norec, "K5: ...the four tiers are cut to the smallest offer, " + std::to_string(cut_blocks) + " blocks, never above it (all files were 120), and no record was written");
+    check(stores_empty(m->sp), "K5: ...and every rank frees the conversations its own store holds (none left on any rank), not only those rank 0 lists");
+    // the next start, from the files the plans-differ start left (cut to the offer): what lies wholly below the cut is back whole; a dropped conversation only as an older marker
+    std::set<int> below;
+    for (const auto& [h, t] : top)
+      if (t < cut_blocks) below.insert(h);
+    m->stop();
+    const size_t Nm = m->events();
+    mkdir((d + "/next").c_str(), 0700);
+    const std::unique_ptr<Run> nx = Run::after(*m, {Nm, Nm, Nm, Nm}, kCuts[1], d + "/next");
+    const Back b = nx->recover();
+    bool back = nx->reused && !b.wrong;
+    for (const int h : below) back = back && b.positions.count(h) && b.positions.at(h) == kPos;
+    for (const auto& [h, pos] : b.positions)
+      if (!below.count(h)) back = back && pos > 0 && pos < kPos;
+    check(back, "K5: the next start from the cut files finds every conversation that lay below the cut, whole (a dropped one only as an older, shorter marker)");
+    // files of different sizes and plans that differ, no offer below them: the four tiers still end one size (120/120/119/120 -> 119), or the stores' allocators would differ
+    // (no offer below the files: the plans are empty everywhere, so rank 2's plan gets a conversation: now it differs)
+    Hooks hu;
+    hu.tamper_plan = [](int k, std::vector<int>* p) {
+      if (k == 2) p->push_back(1);
+    };
+    hu.file_blocks[2] = 119;
+    mkdir((d + "/mismatch-unequal").c_str(), 0700);
+    const std::unique_ptr<Run> mu = Run::after(run, {N, N, N, N}, kCuts[1], d + "/mismatch-unequal", hu);
+    bool one_size = mu->forgot && mu->plan[2] == std::vector<int>({1}) && mu->plan[0].empty() && mu->plan[1].empty() && mu->plan[3].empty() && mu->cut_to == 119 * kBlock;  // the branch was taken
+    for (int k = 0; k < 4; ++k) one_size = one_size && mu->sp[k]->core->store_of().dpool.size() == 119 * kBlock && mu->sp[k]->core->take_kept().empty();
+    check(one_size, "K5: files of 120, 120, 119 and 120 blocks and a plan that differs (the branch is taken: forgotten): the four tiers are still cut to one size, 119 blocks");
+    check(stores_empty(mu->sp), "K5: ...and no conversation is left in any of the four stores");
+    // plans of one size that name different conversations (the counts agree, the digests do not): the same
+    Hooks hd2;
+    hd2.offers = hm.offers;
+    hd2.by_room = hm.by_room;  // a cut by room: without the digest vote it would write a record (the check below is not vacuous)
+    hd2.tamper_plan = [](int k, std::vector<int>* p) {
+      if (k == 2 && !p->empty() && p->front() > 1) p->front() -= 1;  // another conversation in its place, the count unchanged
+    };
+    mkdir((d + "/mismatch-digest").c_str(), 0700);
+    const std::unique_ptr<Run> md = Run::after(run, {N, N, N, N}, kCuts[1], d + "/mismatch-digest", hd2);
+    bool digest = md->forgot && md->plan[2].size() == md->plan[0].size() && md->plan[2] != md->plan[0];
+    for (int k = 0; k < 4; ++k) digest = digest && md->sp[k]->core->take_kept().empty() && model::diskwant::read(md->dir + "/rank" + std::to_string(k)) == 0;
+    check(digest, "K5: plans with as many conversations but not the same ones (only the digests differ) are told apart by the first vote: nothing kept is handed out and no record is written");
+    check(stores_empty(md->sp), "K5: ...and no conversation is left in any of the four stores");
+  }
+
+  // ---- K6: the cut did not do what was planned (one rank finds other conversations than it planned). The four ranks agree by one vote what to do: all hand the server nothing kept; the cut
+  // that was made stays (the files are cut), and the start goes on.
+  {
+    const std::string d = dir + "/k6";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 120, 0, 6);
+    for (int h = 1; h <= 5; ++h) run.turn(h);
+    run.stop();
+    const size_t N = run.events();
+    mkdir((d + "/whole").c_str(), 0700);
+    std::map<int, size_t> top;
+    {
+      const std::unique_ptr<Run> whole = Run::after(run, {N, N, N, N}, kCuts[1], d + "/whole");
+      top = top_blocks(*whole->sp[0]->core);
+    }
+    const size_t cut_blocks = top.count(3) ? top.at(3) + 1 + 3 : 0;
+    Hooks hb;
+    hb.offers = {1ull << 40, cut_blocks * kBlock, 1ull << 40, 1ull << 40};
+    hb.bad_cut = {1};
+    mkdir((d + "/badcut").c_str(), 0700);
+    const std::unique_ptr<Run> r = Run::after(run, {N, N, N, N}, kCuts[1], d + "/badcut", hb);
+    bool all_forgot = r->forgot && r->cut_to == cut_blocks * kBlock;
+    for (int k = 0; k < 4; ++k) all_forgot = all_forgot && r->sp[k]->core->take_kept().empty() && !r->sp[k]->core->reused() && r->sp[k]->core->store_of().dpool.size() == cut_blocks * kBlock;
+    check(all_forgot, "K6: one rank finds other conversations than it planned after the cut: all four hand the server nothing kept and say so; the cut stays made (" + std::to_string(cut_blocks) + " blocks)");
+    check(stores_empty(r->sp), "K6: ...and no conversation is left in any of the four stores");
+    // a store that really is not the same on every rank: three ranks lack conversation 5, the fourth holds it. The count differs, so the first vote refuses the kept conversations, and
+    // each rank frees what it holds itself (rank 0's list, which the server frees by, does not name the extra one)
+    {
+      const std::string da = dir + "/k6-asym";
+      mkdir(da.c_str(), 0700);
+      Hooks ha;
+      ha.after_disk = [](int k, Spark& x) {
+        if (k != 2) x.core->free_session(5);
+      };
+      mkdir((da + "/asym").c_str(), 0700);
+      const std::unique_ptr<Run> a = Run::after(run, {N, N, N, N}, kCuts[1], da + "/asym", ha);
+      check(a->forgot && a->freed == std::vector<size_t>({4, 4, 5, 4}), "K6: a rank that holds a conversation the others lack: the plans differ, nothing kept is handed out, and each rank says how many it freed (4 4 5 4)");
+      check(stores_empty(a->sp), "K6: ...and the extra conversation is gone from its rank too (no store keeps one)");
+    }
+  }
+
+  // ---- K7: a cut because --disk-gib is lower follows a cut by room, which recorded a size: the record goes (the size is the operator's now). K8: a decision with both a cut and a growth
+  // (decide() never makes one) grows nothing.
+  {
+    const std::string d = dir + "/k7";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 120, 0, 6);
+    for (int h = 1; h <= 5; ++h) run.turn(h);
+    run.stop();
+    const size_t N = run.events();
+    mkdir((d + "/whole").c_str(), 0700);
+    std::map<int, size_t> top;
+    {
+      const std::unique_ptr<Run> whole = Run::after(run, {N, N, N, N}, kCuts[1], d + "/whole");
+      top = top_blocks(*whole->sp[0]->core);
+    }
+    const size_t cut_blocks = top.count(3) ? top.at(3) + 1 + 3 : 0;
+    Hooks hr;
+    hr.offers = {1ull << 40, 1ull << 40, 1ull << 40, cut_blocks * kBlock};
+    hr.by_room = {3};
+    mkdir((d + "/room").c_str(), 0700);
+    const std::unique_ptr<Run> r = Run::after(run, {N, N, N, N}, kCuts[1], d + "/room", hr);
+    bool recorded = r->reused;
+    for (int k = 0; k < 4; ++k) recorded = recorded && model::diskwant::read(r->dir + "/rank" + std::to_string(k)) == 120 * kBlock;
+    check(recorded, "K7: the premise: a cut by room recorded the size, 120 blocks, beside every file");
+    r->stop();
+    const size_t N1 = r->events();
+    Hooks hl;
+    hl.offers = {1ull << 40, 1ull << 40, (cut_blocks - 4) * kBlock, 1ull << 40};  // lower again, and now --disk-gib's (not the room)
+    mkdir((d + "/lowered").c_str(), 0700);
+    const std::unique_ptr<Run> l = Run::after(*r, {N1, N1, N1, N1}, kCuts[1], d + "/lowered", hl);
+    bool gone = l->reused && l->cut_to == (cut_blocks - 4) * kBlock;
+    for (int k = 0; k < 4; ++k) gone = gone && model::diskwant::read(l->dir + "/rank" + std::to_string(k)) == 0;
+    check(gone, "K7: a cut because --disk-gib is lower removes the record of the size to grow back to, on every rank (the operator chose)");
+    Hooks hb;
+    hb.offers = {1ull << 40, cut_blocks * kBlock, 1ull << 40, 1ull << 40};
+    hb.tamper_decision = [](model::startrule::Decision* dc) { dc->grow_to = 120 * kBlock; };  // both a cut and a growth
+    mkdir((d + "/both").c_str(), 0700);
+    const std::unique_ptr<Run> bo = Run::after(run, {N, N, N, N}, kCuts[1], d + "/both", hb);
+    bool no_grow = bo->reused && bo->grew_to == 0 && !bo->forgot;
+    for (int k = 0; k < 4; ++k) no_grow = no_grow && bo->sp[k]->core->store_of().dpool.size() == cut_blocks * kBlock;
+    check(no_grow, "K8: a decision with a cut and a growth cuts and grows nothing (the tier is " + std::to_string(cut_blocks) + " blocks)");
+  }
+
+  // ---- K4: images shared between conversations at a cut. B forks A at 20,480 positions and its save adopts A's images for the shared pieces (the image link); the start takes both back and the
+  // shared image's holders are counted (drefs 2). Three starts: (1) the cut between A's last block and B's own tail: B is dropped, A stays, the shared image stays (one holder, its blocks in
+  // use) and B's own blocks are free; (2) the cut below the shared image: both are dropped, every block is given back once (no die), none is handed over; (3) the reverse, A's tail written after B's
+  // and the cut between: A is dropped, B stays with the shared prefix.
+  {
+    const std::string d = dir + "/k4";
+    mkdir(d.c_str(), 0700);
+    const auto shared_of = [](StoreCore& c) {  // the images two conversations name
+      std::set<size_t> v;
+      for (const auto& [off, n] : c.store_of().drefs)
+        if (n >= 2) v.insert(off);
+      return v;
+    };
+    // the images of conversation h in a core's store
+    const auto images_of = [](StoreCore& c, int h) {
+      std::set<size_t> v;
+      const Store::Sess& x = c.store_of().sess.at(h);
+      for (int k = 0; k < kKvSlots; ++k)
+        for (const size_t o : x.dl[k])
+          if (o != Pool::kNone) v.insert(o);
+      for (const auto& [pos, o] : x.dsnaps) v.insert(o);
+      if (x.dend != Pool::kNone) v.insert(x.dend);
+      return v;
+    };
+    {
+      mkdir((d + "/fwd").c_str(), 0700);
+      Run run(d + "/fwd", 120, 0, 6);
+      run.turn(1);
+      run.fork_turn(2, 1, 20480, kPos);
+      run.stop();
+      const size_t N = run.events();
+      mkdir((d + "/fwd/whole").c_str(), 0700);
+      std::map<int, size_t> top;
+      std::set<size_t> shared, a_imgs, b_imgs;
+      {
+        const std::unique_ptr<Run> whole = Run::after(run, {N, N, N, N}, kCuts[1], d + "/fwd/whole");
+        top = top_blocks(*whole->sp[0]->core);
+        if (whole->reused && top.size() == 2) {
+          shared = shared_of(*whole->sp[0]->core), a_imgs = images_of(*whole->sp[0]->core, 1), b_imgs = images_of(*whole->sp[0]->core, 2);
+        }
+      }
+      size_t shared_lo = SIZE_MAX, shared_hi = 0;
+      for (const size_t o : shared) shared_lo = std::min(shared_lo, o / kBlock), shared_hi = std::max(shared_hi, o / kBlock);
+      const bool premise = !shared.empty() && top.count(1) && top.count(2) && top.at(1) < top.at(2) && shared_hi <= top.at(1);
+      check(premise, "K4: the premise: B's save adopted A's images (" + std::to_string(shared.size()) + " shared, blocks " + std::to_string(shared_lo) + " to " + std::to_string(shared_hi) +
+                         "), A's last block " + std::to_string(top.count(1) ? top.at(1) : 0) + " is below B's " + std::to_string(top.count(2) ? top.at(2) : 0));
+      if (premise) {
+        // (1) the cut right above A's last block: B (its own tail past it) is dropped, A is not
+        const size_t cut1 = top.at(1) + 1;
+        Hooks h1;
+        h1.offers = {cut1 * kBlock, 1ull << 40, 1ull << 40, 1ull << 40};
+        mkdir((d + "/fwd/c1").c_str(), 0700);
+        const std::unique_ptr<Run> r = Run::after(run, {N, N, N, N}, kCuts[1], d + "/fwd/c1", h1);
+        bool ok = r->reused && !r->forgot;
+        for (int k = 0; k < 4; ++k) {
+          StoreCore& c = *r->sp[k]->core;
+          ok = ok && handles_of(c) == std::set<int>({1}) && c.take_kept().size() == 1;
+          for (const size_t o : shared) ok = ok && c.store_of().drefs.count(o) && c.store_of().drefs.at(o) == 1 && c.store_of().dpool.in_use(o);
+          for (const size_t o : b_imgs)
+            if (!shared.count(o) && o / kBlock < cut1) ok = ok && !c.store_of().dpool.in_use(o);  // B's own blocks below the cut are free again
+        }
+        const Back b1 = r->recover();
+        check(ok && !b1.wrong && b1.convs == std::vector<int>({1}) && b1.positions.at(1) == kPos,
+              "K4: (1) cut at block " + std::to_string(cut1) + ": B is dropped, A stays whole; the shared images have one holder left, are in use, and B's own blocks are free, on all four ranks");
+        r->stop();
+        const size_t N1 = r->events();
+        mkdir((d + "/fwd/c1/again").c_str(), 0700);
+        const std::unique_ptr<Run> again = Run::after(*r, {N1, N1, N1, N1}, kCuts[1], d + "/fwd/c1/again");
+        const Back ba = again->recover();
+        bool back = again->reused && !ba.wrong && ba.positions.count(1) && ba.positions.at(1) == kPos;
+        for (const auto& [h, pos] : ba.positions)
+          if (h != 1) back = back && h == 2 && pos > 0 && pos < kPos;  // B only as an older marker below the cut, whole
+        check(back, "K4: (1) a start after it finds A whole (and B, if at all, only as an older marker below the cut)");
+        // (2) the cut below the shared image: A and B both have a block past it
+        const size_t cut2 = shared_lo;
+        Hooks h2;
+        h2.offers = {1ull << 40, cut2 * kBlock, 1ull << 40, 1ull << 40};
+        mkdir((d + "/fwd/c2").c_str(), 0700);
+        const std::unique_ptr<Run> r2 = Run::after(run, {N, N, N, N}, kCuts[1], d + "/fwd/c2", h2);
+        bool both = r2->reused && !r2->forgot;
+        for (int k = 0; k < 4; ++k) {
+          StoreCore& c = *r2->sp[k]->core;
+          both = both && handles_of(c).empty() && c.take_kept().empty() && c.store_of().drefs.empty() && c.store_of().dpool.free_blocks() == cut2 - 1;
+        }
+        check(both, "K4: (2) cut at block " + std::to_string(cut2) + ", below the shared image: A and B are both dropped, every block is given back once (" + std::to_string(cut2 - 1) +
+                        " free), none is handed over, no image is left counted");
+      }
+    }
+    {
+      mkdir((d + "/rev").c_str(), 0700);
+      Run run(d + "/rev", 120, 0, 6);
+      run.turn(1, true, 0, 20480);
+      run.fork_turn(2, 1, 20480, kPos);
+      run.extend_own(1, 20480, kPos);
+      run.stop();
+      const size_t N = run.events();
+      mkdir((d + "/rev/whole").c_str(), 0700);
+      std::map<int, size_t> top;
+      std::set<size_t> shared, a_imgs;
+      {
+        const std::unique_ptr<Run> whole = Run::after(run, {N, N, N, N}, kCuts[1], d + "/rev/whole");
+        top = top_blocks(*whole->sp[0]->core);
+        if (whole->reused && top.size() == 2) shared = shared_of(*whole->sp[0]->core), a_imgs = images_of(*whole->sp[0]->core, 1);
+      }
+      const bool premise = !shared.empty() && top.count(1) && top.count(2) && top.at(2) < top.at(1);
+      check(premise, "K4: the premise of (3): A's tail was written after B's: B's last block " + std::to_string(top.count(2) ? top.at(2) : 0) + " is below A's " + std::to_string(top.count(1) ? top.at(1) : 0));
+      if (premise) {
+        const size_t cut3 = top.at(2) + 1;
+        Hooks h3;
+        h3.offers = {1ull << 40, 1ull << 40, cut3 * kBlock, 1ull << 40};
+        mkdir((d + "/rev/c3").c_str(), 0700);
+        const std::unique_ptr<Run> r = Run::after(run, {N, N, N, N}, kCuts[1], d + "/rev/c3", h3);
+        bool ok = r->reused && !r->forgot;
+        for (int k = 0; k < 4; ++k) {
+          StoreCore& c = *r->sp[k]->core;
+          ok = ok && handles_of(c) == std::set<int>({2}) && c.take_kept().size() == 1;
+          for (const size_t o : shared) ok = ok && c.store_of().drefs.count(o) && c.store_of().drefs.at(o) == 1 && c.store_of().dpool.in_use(o);
+          for (const size_t o : a_imgs)
+            if (!shared.count(o) && o / kBlock < cut3) ok = ok && !c.store_of().dpool.in_use(o);
+        }
+        const Back b3 = r->recover();
+        check(ok && !b3.wrong && b3.convs == std::vector<int>({2}) && b3.positions.at(2) == kPos,
+              "K4: (3) cut at block " + std::to_string(cut3) + ": A (its tail past the cut) is dropped, B stays whole with the shared prefix; the shared images have one holder, are in use, A's own blocks below the cut are free");
+      }
     }
   }
 

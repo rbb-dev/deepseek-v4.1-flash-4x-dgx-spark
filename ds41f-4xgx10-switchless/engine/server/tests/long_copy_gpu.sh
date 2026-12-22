@@ -106,7 +106,7 @@ ring)
   # and --ref on this one, its tokens and log-probabilities must be equal too. Needs: ENGINE_TEST (a script that starts the engine binary with these arguments, runs the test and stops it), TESTDIR
   # (this tree's server/tests on the Spark).
   ET=${ENGINE_TEST:?engine-test.sh} TD=${TESTDIR:?this tree\'s server/tests}
-  ARGS="--slots 32 --big-slots 0 --pool-free-gib 6.3 --setenv DSGB10_LOG_DETAIL=1 --disk-tag ringcp --disk-gib 32"
+  ARGS="--slots 32 --big-slots 0 --pool-free-gib 6.3 --setenv DSGB10_LOG_DETAIL=1"
   echo "+ MAXCTX=4194304 TESTDIR=$TD $ET $ENGINE_BIN \"$ARGS\" ring_copy_gpu.py --log ~/dsgb10/logs/engine-ring_copy_gpu.log --below 1000000 --max-new 1024"
   MAXCTX=4194304 TESTDIR="$TD" "$ET" "$ENGINE_BIN" "$ARGS" ring_copy_gpu.py --log "$HOME/dsgb10/logs/engine-ring_copy_gpu.log" --below 1000000 --max-new 1024
   ;;

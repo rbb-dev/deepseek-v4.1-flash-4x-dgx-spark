@@ -2,7 +2,7 @@
 # A start the engine must refuse, on the Sparks: the engine started through engine-test.sh with
 # settings it refuses does not come up, says its reason, and ends with exit 78 (kStartRefusedExit, common/die.h).
 #   bash start_refused.sh BIN "ENGINE ARGS" "TEXT"     (from the directory holding engine-test.sh; TESTDIR as for engine-test.sh)
-# engine-test.sh refuses ARGS without a --disk-tag of their own (exit 2, nothing started): ARGS without one get "--disk-tag refused".
+# engine-test.sh adds the kept test cache's --disk-tag and --disk-gib itself and refuses ARGS that name a --disk-tag (exit 2, nothing started): give none.
 # Examples:
 #   bash start_refused.sh dsgb10_rank "--leases --vit-beside-sms 9" "--vit-beside-sms 9 leaves"
 #   bash start_refused.sh dsgb10_rank "--no-leases" "images need --leases, the memory helper"
@@ -13,7 +13,6 @@
 BIN=$1
 ARGS=$2
 TEXT=$3
-[[ "$ARGS" == *--disk-tag\ * ]] || ARGS="$ARGS --disk-tag refused"
 t0=$(date +%s)
 out=$(bash engine-test.sh "$BIN" "$ARGS" serve_test.py 2>&1)
 rc=$?

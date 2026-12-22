@@ -218,6 +218,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -226,6 +227,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <iterator>
 #include <set>
 #include <string>
 #include <thread>
@@ -263,6 +265,8 @@
 #include "server/pull.h"
 #include "server/lease.h"
 #include "server/memlimit_client.h"
+#include "model/disk_want.h"
+#include "model/start_cut.h"
 #include "model/start_rule.h"
 #include "common/last_words.h"
 #include "server/serve.h"
@@ -371,7 +375,7 @@ Props read_props(const std::string& path) {
 }
 
 // Free bytes in dir (made if missing; mode 0700: the sessions' state is what conversations left), this
-// rank's file (base.spill) counted as free: it is either reused or made again.
+// rank's file (base.spill) counted as free: the start reuses it (cut to the offer when the offer is smaller: model/start_rule.h) or makes it again.
 uint64_t spill_free(const std::string& dir, const std::string& base) {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
@@ -393,6 +397,27 @@ bool in_git_tree(const std::string& dir) {
   }
   return false;
 }
+
+// this rank's calls for the start's cut of the disk tier (model/start_cut.h)
+struct StartCutOps {
+  model::Model& m;
+  comm::Ring& ring;
+  std::vector<int> sessions() { return m.state_sessions(); }
+  std::vector<int> cut_plan(size_t bytes) { return m.state_cut_plan(bytes); }
+  void resize(size_t bytes) { m.state_disk_resize(bytes); }
+  void drain() { (void)m.state_evicted(); }
+  size_t capacity() { return m.state_disk_capacity(); }
+  void forget() { m.state_forget_kept(); }
+  __attribute__((format(printf, 2, 3))) void log(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vprintf(fmt, ap);
+    va_end(ap);
+  }
+  void gather(const void* mine, size_t bytes, void* all, int vote) {
+    ring.allgather_host(mine, all, bytes, vote == model::startcut::kVotePlan ? comm::kCallMain0 + 8 : comm::kCallMain0 + 9);
+  }
+};
 
 struct Args {
   std::string fleet;  // the fleet file ("": fleet.conf beside this executable)
@@ -1218,9 +1243,13 @@ int main(int argc, char** argv) {
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's
     // free space less 32 GiB (its own file counted as free), at most --disk-gib; every rank takes the
-    // smallest offer (under 1 GiB means none). Kept sessions: when every rank's file checks out (state_kept_check:
-    // header, sizes, version numbers, file set) and fits every offer, every rank opens it as it is and the start's
-    // scan takes the conversations back; anything else starts clean (--cache-wipe too).
+    // smallest offer (under 1 GiB means no tier this start). Kept sessions: when every rank's file checks out (state_kept_check:
+    // header, version numbers, file set), every rank opens its file as it is, whatever the sizes (a cut that reached only some ranks), and the start's
+    // scan takes the conversations back. Then every file above the smaller of the smallest file and the smallest offer is cut to it (model/start_rule.h):
+    // the conversations with a piece past the cut are dropped, the others stay, the four ranks having compared their plans first. A cut forced by room is
+    // recorded beside each file and undone by a later start with room. An offer under 1 GiB leaves fit files alone (no tier this start). Anything else
+    // starts clean (--cache-wipe too).
+    bool keep_files = false;  // no tier this start for want of room, every file fit and alike: the removal below leaves them
     const bool disk = a.disk_gib > 0 && !in_git_tree(disk_dir);
     if (a.disk_gib > 0 && !disk) std::printf("rank %d: no disk tier: %s is in a git tree\n", a.rank, disk_dir.c_str());
     if (disk) {
@@ -1238,19 +1267,36 @@ int main(int argc, char** argv) {
       std::random_device rd;  // the file set of a new file: rank 0's number, used in all four files
       const uint64_t drawn = ((uint64_t)rd() << 32 | rd()) | 1;
       const char* results_env = std::getenv("DSGB10_IMAGE_RESULTS");  // rank 0's setting applies to every rank (a DSGB10_ line in rank 0's environment reaches no other rank)
-      const uint64_t mine[7] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct),
-                                (uint64_t)!(results_env && results_env[0] == '0')};
-      uint64_t all[4][7];
+      const uint64_t room = fr > margin ? fr - margin : 0, cap = (uint64_t)(a.disk_gib * gib);
+      const uint64_t mine[9] = {std::min<uint64_t>(cap, room), fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct), (uint64_t)!(results_env && results_env[0] == '0'),
+                                model::diskwant::read(disk_base), (uint64_t)(room < cap)};  // the size a cut for room took this file from; whether the offer is the room
+      uint64_t all[4][9];
       ring.allgather_host(mine, all, sizeof mine, comm::kCallMain0 + 3);
       model::startrule::Check checks[4];
-      for (int r = 0; r < 4; ++r) checks[r] = {all[r][0], all[r][1], all[r][2], all[r][3]};
+      for (int r = 0; r < 4; ++r) checks[r] = {all[r][0], all[r][1], all[r][2], all[r][3], all[r][7], all[r][8]};
       const model::startrule::Decision decision = model::startrule::decide(checks);
+      keep_files = decision.keep;
       const bool reuse = decision.reuse;
       const uint64_t bytes = decision.bytes;
-      if (bytes >= (1ull << 30)) {
+      bool all_fit = true, one_set = true;
+      for (int r = 0; r < 4; ++r) all_fit = all_fit && all[r][1] != 0, one_set = one_set && all[r][3] == all[0][3];
+      if (!reuse && all_fit && !one_set && a.rank == 0)
+        std::printf("kept sessions: every rank's file is fit, but they are not of one file set and version numbers (identities %016llx %016llx %016llx %016llx): they do not belong together, so new cache files\n",
+                    (unsigned long long)all[0][3], (unsigned long long)all[1][3], (unsigned long long)all[2][3], (unsigned long long)all[3][3]);
+      if (decision.keep) {
+        std::printf("rank %d: kept sessions: the smallest offer is %.2f GiB (free space minus 32 GiB or --disk-gib, ranks 0-3: %.2f %.2f %.2f %.2f GiB), under 1 GiB: no disk tier this start; "
+                    "every rank's cache file is fit and is left as it is (%.2f GiB here) for the next start\n",
+                    a.rank, bytes / gib, all[0][0] / gib, all[1][0] / gib, all[2][0] / gib, all[3][0] / gib, kbytes / gib);
+      } else if (model::startrule::tier_opens(decision)) {  // reused files are opened whatever their size; new ones when the offer makes a tier
         m.state_set_reserve((int)all[0][5]);  // rank 0's setting, so that the four ranks free the same conversations
         m.state_set_results(all[0][6] != 0);  // and recover the same stored image results, or none
-        m.state_disk(disk_base, bytes, 512ull << 20, reuse, all[0][4]);
+        m.state_disk(disk_base, reuse ? kbytes : bytes, 512ull << 20, reuse, all[0][4]);  // each rank opens its own file at its own size
+        if (!reuse) model::diskwant::clear(disk_base);  // new files: no size of an older file to grow back to
+        else {
+          const uint64_t offers[4] = {all[0][0], all[1][0], all[2][0], all[3][0]};
+          StartCutOps ops{m, ring};
+          (void)model::startcut::apply(ops, decision, disk_base, a.rank, kbytes, offers);  // the plans, the record, the cut, the votes, the growth
+        }
       }
       if (all[0][6]) m.results_open();  // the stored image results' file side and writer thread are made now, with the tier, never at a request; none are made when results are off
       std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space minus 32 GiB, ranks 0-3: "
@@ -1259,7 +1305,9 @@ int main(int argc, char** argv) {
                   all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
       if (a.rank == 0)
         std::printf("kept sessions: %s (every rank's file fit to reuse: %llu %llu %llu %llu; this rank's file's header checked in %.1f ms)\n",
-                    reuse && m.state_disk_capacity() ? "the cache files of the last run are reused" : "none, new cache files",
+                    reuse && m.state_disk_capacity() ? "the cache files of the last run are reused"
+                    : decision.keep                  ? "none this start (no disk tier): the cache files are left as they are"
+                                                     : "none, new cache files",
                     (unsigned long long)all[0][1], (unsigned long long)all[1][1], (unsigned long long)all[2][1], (unsigned long long)all[3][1], 1e3 * (tk2 - tk1));
     }
     if (a.rank == 0) {  // what an earlier engine left beside the cache file and nothing reads: the server's index and the ids files' directory
@@ -1276,11 +1324,12 @@ int main(int argc, char** argv) {
         std::filesystem::remove(dir, e2);  // only when empty
       }
     }
-    if (!m.state_disk_capacity()) {  // no disk tier: nothing kept stays
+    if (!m.state_disk_capacity() && !keep_files) {  // no disk tier (--disk-gib 0, or files that are not fit): nothing kept stays. With fit files and no room, the files stay for the next start
       std::error_code ec;
       std::filesystem::remove(disk_base + ".spill", ec);
       std::filesystem::remove(disk_base + ".index", ec);
       std::filesystem::remove(disk_base + ".index.new", ec);
+      model::diskwant::clear(disk_base);
     }
     // the chunk pool's size (docs/engine.md, "The chunk pool"): each rank's count from what it would leave free
     // (--pool-free-gib: of device memory and of available host memory, the Engram cache still to grow counted as

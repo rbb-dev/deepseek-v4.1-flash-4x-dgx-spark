@@ -130,6 +130,37 @@ int main() {
           "a field not sent or out of range keeps what waits");
     check(lendpace::ssd_pending_after(256, 0, 0) == 0, "no disk tier: nothing waits");
     check(lendpace::ssd_pending_after(128, gib128, 0) == 0, "the size in force with nothing waiting: nothing waits");
+    // a size equal to the one in force is still a size chosen: it is sent to the ranks (they drop the record of the size to grow back to), as the size in force itself
+    check(lendpace::ssd_chosen_after(128, gib128, 0) == 128 && lendpace::ssd_chosen_after(128, gib128, 77) == 128, "a config for the size in force is a size chosen: it waits");
+    check(lendpace::ssd_chosen_after(256, gib128, 128) == 0, "a different size takes the choice back (it waits as the pending size and does the same itself)");
+    check(lendpace::ssd_chosen_after(-1, gib128, 128) == 128 && lendpace::ssd_chosen_after(131072, gib128, 128) == 128 && lendpace::ssd_chosen_after(0, gib128, 128) == 128,
+          "a field not sent or out of range keeps what waits");
+    check(lendpace::ssd_chosen_after(128, 0, 0) == 0, "no disk tier: nothing is chosen");
+    bool both = true;
+    for (const int64_t g : {1, 2, 3, 128, 480, 1000, 131071}) {
+      const uint64_t cap = lendpace::ssd_tier_bytes(g);
+      int64_t pend = 0, chosen = 0;
+      pend = lendpace::ssd_pending_after(g, cap, pend), chosen = lendpace::ssd_chosen_after(g, cap, chosen);  // the same size asked: in force
+      both = both && pend == 0 && chosen == g;
+      const int32_t grains = lendpace::ssd_op_grains(pend, chosen, cap);
+      both = both && (uint64_t)grains * 65536 == cap;  // the op names the size in force exactly: the resize changes nothing and the file does not grow by part of a block
+      pend = lendpace::ssd_pending_after(g + 1 <= 131071 ? g + 1 : g - 1, cap, 0), chosen = lendpace::ssd_chosen_after(g + 1 <= 131071 ? g + 1 : g - 1, cap, g);  // another size asked
+      both = both && pend != 0 && chosen == 0 && lendpace::ssd_op_grains(pend, chosen, cap) == (int32_t)(pend << 14);
+    }
+    check(both, "the size the op carries: a different size as asked (GiB in 64 KiB grains), a size in force as the size in force exactly (whole blocks, so no growth of the file)");
+    check(lendpace::ssd_op_grains(0, 0, gib128) == 0 && lendpace::ssd_op_grains(256, 128, gib128) == (int32_t)(256 << 14), "nothing waiting sends nothing; a size waiting is sent as asked, before a choice");
+    // a tier cut at a start to the offer is no whole GiB; the dashboard shows it rounded to the nearest GiB, and that figure is the size in force
+    const uint64_t cut = ((47ull << 30) + (300ull << 20)) / blk * blk, up = ((47ull << 30) + (600ull << 20)) / blk * blk;  // 47.29 GiB, shown 47; 47.59 GiB, shown 48
+    check(cut % (1ull << 30) != 0 && up % (1ull << 30) != 0, "the sizes a start cuts to are not whole GiB");
+    check(lendpace::ssd_pending_after(47, cut, 0) == 0 && lendpace::ssd_pending_after(47, cut, 46) == 0 && lendpace::ssd_chosen_after(47, cut, 0) == 47,
+          "red: the size the dashboard shows (47 of a 47.29 GiB tier) is the size in force: it waits as no size, takes one back, and is a size chosen (no cut of 0.29 GiB)");
+    check(lendpace::ssd_pending_after(48, up, 0) == 0 && lendpace::ssd_chosen_after(48, up, 0) == 48,
+          "red: shown rounded up (48 of a 47.59 GiB tier) it is the size in force too (no grow of 0.41 GiB)");
+    check(lendpace::ssd_pending_after(48, cut, 0) == 48 && lendpace::ssd_pending_after(46, cut, 0) == 46 && lendpace::ssd_chosen_after(46, cut, 47) == 0 && lendpace::ssd_chosen_after(48, cut, 47) == 0,
+          "another figure than the one shown waits as asked, and takes a choice back");
+    check((uint64_t)lendpace::ssd_op_grains(0, 47, cut) * 65536 == cut && lendpace::ssd_op_grains(48, 0, cut) == (int32_t)(48 << 14), "the choice is sent as the size in force exactly, a different size as asked");
+    check(lendpace::ssd_in_force(47, cut) && lendpace::ssd_in_force(48, up) && !lendpace::ssd_in_force(48, cut) && !lendpace::ssd_in_force(46, cut) && lendpace::ssd_in_force(128, gib128),
+          "ssd_in_force: the figure shown for the tier, or its exact size");
   }
   {  // h6: a grow with no room pauses nothing and holds no queue; a busy answer backs off 1, 2, 4 ... 60 s
     // the server's tenants in queue order: the Engram cache's grow (no room), the prefill loan's give-back, a window's

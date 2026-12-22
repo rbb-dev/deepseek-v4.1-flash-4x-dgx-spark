@@ -20,8 +20,10 @@ sums): text and images alike differ from the fresh read, with --exact as without
 it must ask for every image, and with image 1's pixels changed (each byte inverted by this test's front-end) its reply must change (a
 reply depends on the image rows, so equal replies mean equal rows); its agreement with the twin is printed for information.
 
-Engine settings (engine-test.sh BIN "SETTINGS" recall_test.py ...):
-  memory: the served settings (--max-ctx 4194304): "--disk-tag recall", and "--exact --disk-tag recall"
+Engine settings (engine-test.sh BIN "SETTINGS" recall_test.py ...; memory needs a tier, not an empty one, so it runs on the kept test cache and names no --disk-tag; the others
+name a --disk-gib of their own and are cold-cache tests: COLD_CACHE=1 and TEST_DISK_GIB set to it (64, or 0 for no tier), the --disk-tag a temporary one, whose files go at once
+afterwards with the command the script prints):
+  memory: the served settings (--max-ctx 4194304), and "--exact"
   ssd:    MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1677722 --engram-cache-mib 1 --max-image-rows 110400 --kv-split off
           --disk-gib 64 --keep-gib 0 --disk-tag recall" (512 numbers: the encoder's work area takes 192 (three groups: two areas, two images in flight) after the start
           floor is checked, and the Engram cache takes every group the pool can lend unless it is held to one (--engram-cache-mib 1), so

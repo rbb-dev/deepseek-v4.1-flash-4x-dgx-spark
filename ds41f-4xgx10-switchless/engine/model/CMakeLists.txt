@@ -146,6 +146,10 @@ add_executable(four_rank_test tests/four_rank_test.cpp store_core.cpp chunks.cpp
 target_include_directories(four_rank_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_definitions(four_rank_test PRIVATE STORE_CORE_TEST_RULES)
 
+# The start's rule for the disk tier's files (start_rule.h): reuse, the tier's size, the cut to a smaller offer (host only)
+add_executable(start_rule_test tests/start_rule_test.cpp)
+target_include_directories(start_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # The disk tier's blocks (block_pool.h): the free queue, the retire list, the pool a kept index names, growing and shrinking; host only
 add_executable(block_pool_test tests/block_pool_test.cpp)
 target_include_directories(block_pool_test PRIVATE ${CMAKE_SOURCE_DIR})

@@ -162,18 +162,42 @@ inline uint64_t ssd_tier_bytes(int64_t asked) {
   return ((uint64_t)asked << 30) / model::sgeom::kQuarterDiskBytes * model::sgeom::kQuarterDiskBytes;
 }
 
+// Whether a size asked for (GiB) is the size in force (`cap_bytes`): the size the GiB gives (whole blocks), or the figure the dashboard shows for the tier (its size
+// rounded to the nearest GiB: a tier cut at a start to the offer is no whole GiB). PICO_OLD_RULES: the exact size only.
+inline bool ssd_in_force(int64_t asked, uint64_t cap_bytes) {
+#ifdef PICO_OLD_RULES
+  return ssd_tier_bytes(asked) == cap_bytes;
+#else
+  return ssd_tier_bytes(asked) == cap_bytes || (int64_t)((cap_bytes + (1ull << 29)) >> 30) == asked;
+#endif
+}
+
 // The disk tier's size waiting for a moment with no request in flight, after a CONFIG asks for `asked` GiB: `pending` the size already waiting
 // (0: none), `cap_bytes` the size in force (0: no disk tier). A field outside 1..131071 (not sent) changes nothing; a size other than the one in
 // force waits; the size in force takes back the one waiting, so the last size asked for is the one the tier ends at.
 // PICO_OLD_RULES: the size in force was ignored, and the size waiting was applied later all the same.
 inline int64_t ssd_pending_after(int64_t asked, uint64_t cap_bytes, int64_t pending) {
   if (asked < 1 || asked > 131071 || cap_bytes == 0) return pending;
-  if (ssd_tier_bytes(asked) != cap_bytes) return asked;
+  if (!ssd_in_force(asked, cap_bytes)) return asked;
 #ifdef PICO_OLD_RULES
   return pending;
 #else
   return 0;
 #endif
+}
+
+// A CONFIG for the size in force changes nothing, but it is a size chosen: it waits (`chosen`, GiB) for the moment with no request in flight, and the ranks then drop
+// the record of the size to grow back to (model/disk_want.h). A different size waits as `pending` and does the same itself, so it takes the choice back.
+inline int64_t ssd_chosen_after(int64_t asked, uint64_t cap_bytes, int64_t chosen) {
+  if (asked < 1 || asked > 131071 || cap_bytes == 0) return chosen;
+  return ssd_in_force(asked, cap_bytes) ? asked : 0;
+}
+
+// The kStDiskSize argument, in 64 KiB grains, for what waits: a different size as asked; a size in force as the size in force itself (the exact GiB would grow the
+// file by part of a block). 0: nothing waits.
+inline int32_t ssd_op_grains(int64_t pending, int64_t chosen, uint64_t cap_bytes) {
+  if (pending) return (int32_t)(pending << 14);
+  return chosen ? (int32_t)(cap_bytes >> 16) : 0;
 }
 
 // How long the loop may sleep on the io queue, at most `most` ms: to the nearest due step of the store;

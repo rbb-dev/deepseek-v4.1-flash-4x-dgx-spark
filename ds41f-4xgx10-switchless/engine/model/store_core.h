@@ -704,8 +704,13 @@ class StoreCore {
   uint64_t image_pending() const { return store_s ? store_s->jobs.size() : 0; }  // jobs queued, not settled (a replicated count: no collective)
   int image_todo(int h) const;  // pieces of h that have no image and none queued (what the imager still has to queue for it)
   bool disk_resize(size_t bytes);
+  // The sessions disk_resize(bytes) would drop, by handle (nothing is changed): the start's cut is planned first and the four ranks' plans compared
+  std::vector<int> cut_plan(size_t bytes);
+  // The conversations the start's scan returned are not handed to the server: take_kept() gives none and reused() says no, and this rank frees every conversation its store holds
+  // (the server frees by rank 0's list, which another rank's store may not match). The files are as they are.
+  void forget_kept();
   // *ident: what the four ranks' files must agree on (the file set and the three version numbers, file_header.h identity); 0 when there is no index
-  // to reuse. The start compares it across the ranks with the generation and the size, and a difference on one rank means a clean start on all four
+  // to reuse. The start compares it across the ranks with the generation; a difference on one rank means a clean start on all four (the sizes may differ: the start cuts every file to the shortest)
   uint64_t kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why, uint64_t* ident = nullptr);
   void recover_kept(const blockhead::ScanResult& found);
   bool encoder_stale() const { return store_s && store_s->encoder_stale; }  // true when the file's image-encoder number differs from this build's
@@ -895,6 +900,8 @@ class StoreCore {
   void img_drop(size_t off);
   void space_free(size_t off);
   void image_blocks(size_t off, std::vector<size_t>* out) const;  // the blocks of the image at off, in order
+  bool image_past(size_t off, size_t nb) const;                     // whether the image at off has a block at or past byte nb
+  bool cut_needs(const Store::Sess& x, size_t nb) const;            // whether a tier of nb bytes drops session x (disk_resize, cut_plan)
   size_t take_blocks(size_t bytes);                               // takes the file blocks for an image of `bytes` (kNone when not enough are free); the first block is the image's name
   // the head fields of a block written now that the host knows: the next save number, the writer's handle, factor and use number
   BlockHead head_info(int h, uint32_t kind, int list, int piece, int pos, int written);

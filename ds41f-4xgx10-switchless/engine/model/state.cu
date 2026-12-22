@@ -1014,6 +1014,8 @@ void Model::state_copy_snaps(int src, int dst, int upto) { d_->core->copy_snaps(
 void Model::state_drop_snap(int h, int pos) { d_->core->drop_snap(h, pos); }
 void Model::state_flush(int h) { d_->core->flush(h); }
 bool Model::state_disk_resize(size_t bytes) { return d_->core->disk_resize(bytes); }
+std::vector<int> Model::state_cut_plan(size_t bytes) { return d_->core->cut_plan(bytes); }
+void Model::state_forget_kept() { d_->core->forget_kept(); }
 uint64_t Model::state_kept_check(const std::string& base, size_t* bytes, std::string* why, uint64_t* ident) {
   return d_->core->kept_check(base, 0, 0, bytes, why, ident);  // (the trace's old run id and age: nothing decides by them)
 }

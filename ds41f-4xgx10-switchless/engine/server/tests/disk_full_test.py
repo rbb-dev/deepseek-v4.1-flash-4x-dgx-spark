@@ -34,8 +34,9 @@ with its head, store_geom.h: a list piece 786,432 B (0.75 MiB), a window bookmar
      bookmarks, the end): 20 x 0.75 = 15.0 MiB at the least, 15.0 + 9.0 + 2.25 = 26.25 MiB whole (measured with the end bookmark at two blocks, 1.5 MiB: 25.5 MiB a rank; to be measured again).
      --disk-gib 1 = 1,024 MiB = 68.3 conversations at 15.0 MiB, 40.2 at 25.5 MiB: the default of 72 conversations passes the file in
      every case; the run stops at the first drop (about the 41st).
-Engine settings (engine-test.sh takes them as one string):
-  MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1 --snap-every 4096 --disk-tag g5full" \\
+Engine settings (engine-test.sh takes them as one string; a cold cache of its own, 1 GiB: COLD_CACHE=1 TEST_DISK_GIB=1 and a temporary tag, whose files go at once
+  afterwards with the command the script prints, pico-ctl.sh drop-tag g5full):
+  COLD_CACHE=1 TEST_DISK_GIB=1 MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 250000 --snap-every 4096 --disk-tag g5full" \\
       disk_full_test.py --log ~/dsgb10/logs/engine-disk_full_test.log
 
   python3 engine/server/tests/disk_full_test.py --socket S --tokens T.npy --log engine.log [--conversations 72]
@@ -219,7 +220,7 @@ def run_flush(a):
     restores_total unchanged) and equals the same prompt prefilled cold (its history below the cut is prompt only: bit for bit).
     Settings (engine-test.sh takes them as one string; --prefill-rows-max 0: the prefill's second row set would hold 23 groups of the
     pool while it is free, the arithmetic leaves it out; --pool-tokens 10,000,000 = 3,052 numbers):
-      MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 10000000 --disk-gib 1 --snap-every 4096 --kv-split off \\
+      COLD_CACHE=1 TEST_DISK_GIB=1 MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 10000000 --snap-every 4096 --kv-split off \\
           --prefill-rows-max 0 --disk-tag g5flush" disk_full_test.py --arm flush --log ~/dsgb10/logs/engine-disk_full_test.log"""
     T = [int(x) for x in load_npy_i32(a.tokens)]
     assert len(T) >= 200000, 'the token file is too short'

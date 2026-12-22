@@ -524,7 +524,10 @@ conversation of real text (measured before prompts were processed 16,384 rows pe
 ### The SSD tier and crash recovery
 
 Each Spark writes its own file on its own NVMe (`O_DIRECT`), sized to the smallest Spark's free space minus 32 GiB and at most
-`--disk-gib`. Every piece is stored as each Spark's own quarter.
+`--disk-gib`. Every piece is stored as each Spark's own quarter. A start whose smallest offer is below the size of the kept files
+(other tags' files fill the disk, or `--disk-gib` was lowered) reuses them and cuts the tier to the offer: only the conversations with a
+piece past the cut are dropped, on every Spark alike; it never starts new files for a few GiB. A cut forced by free space is recorded beside
+each file and undone by a later start with room; an offer under 1 GiB is no tier for that start and leaves fit files alone.
 
 - **Written in the background.** Quarter images are written on a second CUDA stream, never during a decoding run or between a
   prompt's pieces: at a request's end, at an admission, when idle, and for a request that lacks chunks. Each has a checksum.

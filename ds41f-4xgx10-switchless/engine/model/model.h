@@ -670,6 +670,10 @@ class Model {
   // The disk tier's size while serving, at most the file made at the start (every rank alike; state.cu): false when
   // nothing changed.
   bool state_disk_resize(size_t bytes);
+  // The sessions state_disk_resize(bytes) would drop, by handle (nothing is changed): the start plans its cut first and compares the plans across the ranks.
+  std::vector<int> state_cut_plan(size_t bytes);
+  // Nothing the start's scan returned is handed to the server (state_take_kept gives none, state_reused says no): the server frees what the store holds. The files stay as they are.
+  void state_forget_kept();
   // The store's disk tier: base.spill of `bytes` (the same on every rank; an earlier file is removed
   // first, and this one at exit), with `staging` bytes of pinned memory for writes in flight. A session
   // the store evicts is then spilled to it: its blocks are copied out after the work queued on the
