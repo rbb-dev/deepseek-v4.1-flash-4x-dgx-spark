@@ -21,6 +21,7 @@ request = u32 len, JSON, one of
                                         encoder-container path): the frames below
   {"videos": [record, ...], "frame_budget": N}
 "req" (first) is the request's key: the lanes are shared fairly between requests; a call without it is a request of its own.
+{"fetch": record, "timeout_ms": T, ...} (the memory lend's URL path) is a download alone: the reply {"ok": true, "bytes": n} and the bytes.
 {"ping": 1} is answered {"ok": true} at once, before any lane (the front-end's liveness probe of a worker that has answered nothing
 for a while: busy, or hung).
 "timeout_ms" is the time the front-end gives the call (then it asks another worker): past it the call is dropped before its decode,
@@ -36,6 +37,39 @@ asked for "low": the image downscaled to fit 512 x 512 (area interpolation, as d
 in its hash (low and original of the same bytes are different images). "high", "original" and "auto" are the original (DeepSeek).
 "max_rows" (optional) lowers --max-rows for one request: the cap on the rows of all its images together.
 Over it the reply ends with {"ok": false, "code": "too_many_rows", "error"} and work stops at that image.
+
+An image by URL is asked of its origin again each turn it is in the conversation (RFC 9111's conditional request; the front-end keeps what
+a worker told it, so any worker may be asked). Every PLAN or fetch-only reply for an http(s) record carries "origin": {"sha": the content's
+SHA-256 (64 lowercase hex digits), "etag", "last_modified" (the last two as the origin sent them, when it did), "keep", "rules"}. "keep" is what
+the response's Cache-Control and Vary let a shared cache do (RFC 9111 5.2.2, 4.1): "none" (no-store, private without a field list,
+Vary: *: the front-end keeps nothing of the image), "no_stale" (no-cache without a field list, must-revalidate, proxy-revalidate,
+s-maxage: kept, but the stored plan is never used without the origin's word) or "plan"; a 304 that says nothing of them leaves "keep" out,
+and the stored word stands. "rules" is PLAN_RULES, the plan rules of this worker. The next such call may carry
+"revalidate": {"sha", "etag"?, "last_modified"?, "rules"}: the worker sends If-None-Match from the ETag and If-Modified-Since from the
+Last-Modified (RFC 9111 4.3.1), and answers one of
+  {"ok": true, "unchanged": true, "origin": {...}}   the origin said 304, or sent bytes whose SHA-256 is "sha": nothing is decoded and
+                                        no image or bytes come back (the front-end uses the plan it stored). A 304 that names another
+                                        ETag than the one asked about is no answer (RFC 9111 4.3.4): the worker asks again without
+                                        validators and the hash decides;
+  the usual reply                       a 200 with other bytes, read as new, with its new "origin";
+  {"ok": false, "code": "unreachable"}  the host could not be connected to (a plain read: the front-end asks another worker; a revalidation: it does not);
+  {"ok": false, "code": "disconnected"} the origin cannot give the file now, for a call that revalidates only: connected, then silent, cut
+                                        or out of its time, or a 500, 502, 503 or 504 answer (RFC 9111 4.3.3), in the words the plain
+                                        error has; a plain read of the same is a final error. The front-end may use its stored plan.
+                                        A revalidation gives its origin --revalidate-timeout-s (5 s; 1 s up to --fetch-timeout-s) to be
+                                        connected to and to begin its answer (status line and headers; the name's lookup, TLS, a redirect's
+                                        hops and a request made again after a 304 of another entity inside that one bound), else it is
+                                        disconnected at about that mark; the body has the download's time and per-read limit;
+  {"ok": false, "error"}                any other HTTP error answer (404, 410, the other 4xx, 501, 505), or bytes too large or no image:
+                                        final, as without "revalidate".
+A call whose "rules" are not this worker's PLAN_RULES (or that names none) is a plain read: a plan made under other rules is never used.
+Data URLs, uploaded bytes and the whole-request calls ("images") are never revalidated.
+A PIXELS call for a URL record, which the front-end sends when it holds no bytes for the image (it used a stored plan), may carry
+"want": {"sha", "bytes"} (the SHA-256 and size of the file the plan was made from). The worker does not hold the PIXELS lane while the
+origin sends the file: it gives its slot back, reads the file on a download slot within the call's time, the client's presence and the
+size the call may use (the planned size, and its lease claim), answers code "changed" when the file is not the planned one (before
+anything is decoded; a file past the claim but within the planned size is over_lease), answers over_lease when the real pixel charge of the file is over the claim, and takes the PIXELS slot again for
+the decode.
 
 DeepSeek's limits (api-docs.deepseek.com/guides/vision): JPEG, PNG, GIF and WebP only, told from the content (no other Pillow plugin
 opens a file); an image at most 8,192 pixels a side, 4,096 when a request has 15 or more images ("max_side" says which; an "images"
@@ -128,6 +162,15 @@ p.add_argument("--video-timeout-s", type=float, default=60)
 # The most one URL's download may take, whole: DeepSeek's 60 s (api-docs.deepseek.com/guides/vision). urllib's own timeout is per
 # socket operation: a server that sends a byte every few seconds never trips it.
 p.add_argument("--fetch-timeout-s", type=float, default=60)
+# A re-check (a call that names the validators of an image read before) gives its origin this long to be connected to and to begin its
+# answer (the lookup, connect, TLS, request, status line and headers, redirect hops, and a request made again after a 304 of another
+# entity, all inside it; the watch ticks each 0.25 s, so about this long); the body has the download's time and per-read limit, as a
+# plain read's. Without it a slow origin costs 20 s (urllib's per-operation limit) or the 60 s above on every turn. 5 s: the front-end
+# allows its own connect to a worker 3 s (vision.rs CONNECT_TIMEOUT, a LAN hop); an origin is across the internet (TCP and TLS
+# handshakes, the request, its own time to the first byte), so more, and far under the 20 s. Past it: "disconnected" (the front-end uses
+# its stored plan, the host is left alone for 30 s). At least 1 s (less would cut every re-check at the watch's first ticks and no image
+# would ever be refreshed); at most --fetch-timeout-s (a value at or over it, inf too, is no bound of its own).
+p.add_argument("--revalidate-timeout-s", type=float, default=5)
 # The peers answered (comma separated addresses; rank 0's fabric addresses when the worker listens on the fabric): any other peer's
 # connection is closed unread. Empty: any peer (the worker on loopback).
 p.add_argument("--allow", default="")
@@ -140,6 +183,8 @@ if not 1 <= a.max_side <= 8192 or a.decodes < 1 or a.pixel_decodes < 1 or a.fetc
 if not (a.allow or "").strip() and not (a.host == "localhost" or a.host == "::1" or a.host.startswith("127.")):
     # a worker beyond loopback with no allow list would answer any peer of that network (the fabric's, the office's)
     raise SystemExit("media worker: --host %s is not loopback: --allow must name the peers it answers (rank 0's fabric addresses)" % a.host)
+if not a.revalidate_timeout_s >= 1:  # (nan too)
+    raise SystemExit("media worker: --revalidate-timeout-s must be at least 1 (less ends every re-check at the watch's first ticks)")
 if a.intake_mib << 20 < a.max_request_bytes:
     raise SystemExit("media worker: --intake-mib must hold one request of --max-request-bytes")
 # PIL's own bomb check warns over this and refuses over twice it: the side rule refuses first, from the header
@@ -428,6 +473,164 @@ class NoConnect(OSError):
     """Raised by the fetch's connect (name resolution and the TCP connect): the one failure that is `Unreachable`."""
 
 
+class Slow(MediaError):
+    """A download that ran out of its time (--fetch-timeout-s): final for a plain read, `Disconnected` for a revalidation."""
+
+
+class TooLarge(MediaError):
+    """A download that passed the size it was allowed (--max-bytes, or less for a call that knows what it wants)."""
+
+
+class Changed(MediaError):
+    """The file at a URL is not the one the front-end planned (a PIXELS call that names the hash and size it wants): the error frame
+    says code "changed", and the front-end tells the client that the image changed while its request ran."""
+
+
+class Disconnected(MediaError):
+    """A revalidation (a call that names the validators and content hash of an image read before) whose origin could not be asked in
+    time or cut the connection after it was made: the error frame says code "disconnected" and the front-end keeps the plan it stored
+    (RFC 9111 4.2.4: a cache that cannot reach the origin may serve what it has). A plain read of the same failure is a final
+    `MediaError`; an origin that could not be connected to is `Unreachable` either way, and an HTTP error answer is the error it was."""
+
+
+# fetch's answer for an origin's 304 (Not Modified): the front-end's stored plan stands
+UNCHANGED = object()
+# the longest ETag or Last-Modified taken as a validator
+MAX_VALIDATOR = 512
+# The rules a stored plan was made under (grid, rows, hash, the size at detail low): the front-end stores it with the plan and sends it
+# back, and a call that carries another number is a plain read, so that a plan made by a worker of other rules is never used. Raise it
+# whenever plan_image_grid, low_size, digest_full or the check of the side rule changes what a plan says of the same bytes.
+PLAN_RULES = 1
+
+
+def validator(value):
+    """An ETag or Last-Modified (an origin's answer, kept by the front-end and sent back) as a request header's value: visible ASCII and
+    at most MAX_VALIDATOR characters, else None (it is not sent)."""
+    if isinstance(value, str) and 0 < len(value) <= MAX_VALIDATOR and all(0x20 <= ord(c) < 0x7F for c in value):
+        return value
+    return None
+
+
+def revalidation(call):
+    """What a PLAN or fetch-only call says of its image's last read: {"sha", "etag", "last_modified"} from its "revalidate" (the content's
+    SHA-256 as 64 lowercase hex digits, and the validators the origin gave), or None for a call that has none, or none that makes
+    sense (it is then a plain read). The validators are cleaned (`validator`)."""
+    r = call.get("revalidate") if isinstance(call, dict) else None
+    if not isinstance(r, dict):
+        return None
+    sha, rules = r.get("sha"), r.get("rules")
+    if not (isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)):
+        return None
+    if isinstance(rules, bool) or rules != PLAN_RULES:
+        return None  # a plan made under other rules (or by a worker that did not say): not one to use
+    return {"sha": sha, "etag": validator(r.get("etag")), "last_modified": validator(r.get("last_modified"))}
+
+
+def want_of(call):
+    """What a PIXELS call for a URL says it wants ("want": {"sha", "bytes"}: the content's SHA-256 and size the plan was made from), or
+    None when the call names none or a malformed one."""
+    w = call.get("want") if isinstance(call, dict) else None
+    if not isinstance(w, dict):
+        return None
+    sha, n = w.get("sha"), w.get("bytes")
+    if not (isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)):
+        return None
+    if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= a.max_bytes:
+        return None
+    return {"sha": sha, "bytes": n}
+
+
+def _directives(text):
+    """The directives of a Cache-Control value (RFC 9111 5.2) as (lower-cased name, value or None): the value is split at the commas that are
+    outside a quoted string (a quoted value may hold commas and escaped quotes)."""
+    parts, cur, quoted, escaped = [], [], False, False
+    for ch in text:
+        if quoted:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quoted = False
+        elif ch == '"':
+            quoted = True
+            cur.append(ch)
+        elif ch == ",":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    out = []
+    for d in parts:
+        d = d.strip()
+        if d:
+            name, eq, value = d.partition("=")
+            out.append((name.strip().lower(), value.strip() if eq else None))
+    return out
+
+
+def cache_keep(headers, said_nothing="plan"):
+    """What a response's Cache-Control and Vary let a shared cache do with what is made of it (RFC 9111 5.2.2 and 4.1), as one word:
+    "none": nothing of it may be kept (no-store; private without a field list; Vary: *, which no later request can select);
+    "no_stale": it may be kept, but never used without the origin's word (no-cache without a field list, must-revalidate,
+    proxy-revalidate, s-maxage), so an origin out of reach is then an error; "plan": the rest. The words with a field list
+    (private="x", no-cache="x") speak of header fields and change nothing here, since nothing of the headers is kept. The strongest word of
+    all the lines wins. A response with no directive (neither header, Vary alone, an empty Cache-Control) says nothing of keeping: `said_nothing`
+    ("plan" for a 200; None for a 304, whose stored word then stands)."""
+    lines, varies = headers.get_all("Cache-Control") or [], headers.get_all("Vary") or []
+    directives = [d for line in lines for d in _directives(line)]
+    if any(v.strip() == "*" for line in varies for v in line.split(",")):
+        return "none"
+    keep = "plan" if directives else said_nothing  # Vary alone, or no directive, says nothing of Cache-Control
+    for name, value in directives:
+        if name == "no-store" or (name == "private" and not value):
+            return "none"
+        if name in ("must-revalidate", "proxy-revalidate", "s-maxage") or (name == "no-cache" and not value):
+            keep = "no_stale"
+    return keep
+
+
+def note_validators(origin, headers, kept=None, fresh=True):
+    """The ETag and Last-Modified of a response (`headers`) into `origin`, and what its Cache-Control and Vary let a shared cache keep
+    ("keep", `cache_keep`); a 304 (`fresh` False) that leaves a validator out keeps the stored one (`kept`), and one that says nothing of
+    Cache-Control and Vary says no "keep" at all (the stored word stands), as RFC 9111 4.3.4 has the 304's fields update the stored
+    response's. `origin` None: nothing is noted."""
+    if origin is None:
+        return
+    for key, name in (("etag", "ETag"), ("last_modified", "Last-Modified")):
+        v = validator(headers.get(name)) or (validator(kept.get(key)) if kept else None)
+        if v is not None:
+            origin[key] = v
+    word = cache_keep(headers, "plan" if fresh else None)
+    if word is not None:
+        origin["keep"] = word
+
+
+def same_entity(asked, named):
+    """Whether two entity tags name the same entity under a weak comparison (RFC 9110 8.8.3.2): equal once a leading W/ is left out."""
+    return asked.removeprefix("W/") == named.removeprefix("W/")
+
+
+def settle(raw, have, origin):
+    """Whether what a URL's download gave is the content the front-end stored: the origin said 304 (`raw` is UNCHANGED), or the bytes'
+    SHA-256 is the stored one. The content's SHA-256 is put in `origin` as "sha" (for a 304, the stored one)."""
+    if raw is UNCHANGED:
+        origin["sha"] = have["sha"]
+        return True
+    origin["sha"] = hashlib.sha256(raw).hexdigest()
+    return have is not None and origin["sha"] == have["sha"]
+
+
+def origin_header(origin):
+    """A reply's "origin": the content's SHA-256, the validators the origin gave, what its Cache-Control lets a shared cache keep and the
+    plan rules of this worker, which the front-end stores for the next turn."""
+    out = {k: origin[k] for k in ("sha", "etag", "last_modified", "keep") if origin.get(k)}
+    out["rules"] = PLAN_RULES
+    return out
+
+
 class Dropped(Exception):
     """The call is past its deadline, or its client has gone: it is dropped before (more of) its work, and nothing is answered."""
 
@@ -471,10 +674,12 @@ class Watch:
     """One download's whole-time watch: at `until` (time.monotonic(), DeepSeek's 60 s or the call's deadline, the
     earlier) or once `gone()` says the call's client has left, every socket of the download is shut down, whatever it is doing:
     connecting, TLS, the status line, the headers, the body, a redirect. urllib's own timeout is per socket operation, so a host
-    that sends a byte every few seconds would otherwise hold the call (and its fetch slot) for good. `why` says what ended it."""
+    that sends a byte every few seconds would otherwise hold the call (and its fetch slot) for good. `why` says what ended it.
+    A re-check's watch starts with `until` its bound on the origin's first answer and `later` the download's end, which `extend` moves
+    it to once the status line and headers are in."""
 
-    def __init__(self, until, gone=None):
-        self.until, self.gone, self.why = until, gone, None
+    def __init__(self, until, gone=None, later=None):
+        self.until, self.later, self.gone, self.why = until, later, gone, None
         self.socks, self.lock, self.done = [], threading.Lock(), threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -490,9 +695,22 @@ class Watch:
     def left(self):
         return self.until - time.monotonic()
 
+    def left_after(self):
+        """The time to the end that stands once the first answer is in: `left()` for a watch with no bound of its own."""
+        return (self.until if self.later is None else self.later) - time.monotonic()
+
+    def extend(self, until):
+        """The watch ends at `until` (time.monotonic()) from now on, once the first answer is in (a re-check's own bound is over).
+        False when it has already ended (its sockets are cut), or ends in the tick that follows if `until` has passed."""
+        with self.lock:
+            if self.why is not None:
+                return False
+            self.until, self.later = until, None
+            return True
+
     def expired(self):
         """The download's end as its call's answer, once its time is up (fetch sets the real one: its 60 s, or the call's deadline)."""
-        return MediaError("the download took longer than its time")
+        return Slow("the download took longer than its time")
 
     def retire(self):
         """Every connection watched so far ends now (a redirect is taken: they are finished hops; the next has not connected yet):
@@ -514,13 +732,14 @@ class Watch:
 
     def _run(self):
         while not self.done.wait(0.25):
-            why = "time" if time.monotonic() >= self.until else ("gone" if self.gone is not None and self.gone() else None)
-            if why is not None:
-                with self.lock:
+            gone = self.gone is not None and self.gone()
+            with self.lock:  # the time is read under the lock `extend` takes: it ends the watch or moves its end, never both
+                why = "time" if time.monotonic() >= self.until else ("gone" if gone else None)
+                if why is not None:
                     self.why = why
                     for sock in self.socks:
                         self._cut(sock)
-                return
+                    return
 
     def close(self):
         self.done.set()
@@ -595,13 +814,16 @@ def _pinned(conn_class, kind, watch=None):
                     at = _resolve_within(name, kind, watch.left())
                     if at is _LATE:
                         raise watch.expired()
-                    timeout = max(0.01, min(timeout if isinstance(timeout, (int, float)) else 20, watch.left()))
+                    per_read = timeout if isinstance(timeout, (int, float)) else 20
+                    timeout = max(0.01, min(per_read, watch.left()))  # the connect: inside the watch's end, a re-check's bound too
+                    per_read = max(0.01, min(per_read, watch.left_after()))  # every read after it: inside the download's end only
                 sock = socket.create_connection((at or name, port), timeout, source_address)
             except OSError as e:  # no name, refused, unroutable, the connect timed out: this worker did not reach the host
                 if watch is not None and watch.left() <= 0:
                     raise watch.expired() from e  # the download's time ran out during the connect: its deadline, not "unreachable"
                 raise NoConnect(str(e)) from e
             if watch is not None:
+                sock.settimeout(per_read)  # create_connection leaves its own on the socket for good, and a body is no head
                 watch.add(sock)
             return sock
 
@@ -831,12 +1053,23 @@ class OverLease(Exception):
         self.charge = charge
 
 
-def fetch(record, max_bytes=None, kind="image", into=None, deadline=None, gone=None):
+def fetch(record, max_bytes=None, kind="image", into=None, deadline=None, gone=None, have=None, origin=None, clock=None):
     """Image (or, for kind "video", clip) bytes from a record (image_processor.load_image_bytes, with a
     size cap for URLs). The messages name the input by `kind`. With `into`, an open binary file, the bytes are
     written to it in pieces, never held whole, and the byte count is returned. A download stops, whatever it is doing (`Watch`),
     at DeepSeek's 60 s (--fetch-timeout-s, final), at the call's `deadline` (time.monotonic(); Dropped) or when `gone()` says its
-    client has left (Dropped)."""
+    client has left (Dropped).
+
+    `origin`, a dict, is given the ETag and Last-Modified of an http(s) URL's answer ("etag", "last_modified"). `have` (see
+    `revalidation`) makes the request conditional, RFC 9111 4.3.1: If-None-Match from its ETag and If-Modified-Since from its
+    Last-Modified; the origin's 304 is answered `UNCHANGED` (the answer's validators update `origin`, a field the 304 leaves out
+    keeps the stored one), any other answer as a plain read. With `have`, a download that ran out of its time, or an origin that
+    cut the connection or stayed silent after it was made, is `Disconnected`, not a final error; every other failure (an origin
+    that could not be connected to, an HTTP error answer, bytes too large) is what it is without `have`. With `have` too, the
+    origin has --revalidate-timeout-s (at most the download's time) to be connected to and to begin its answer (its status line and
+    headers, a redirect's hops included; the name's lookup inside it): past it, `Disconnected`. The body has the download's time and
+    the per-read limit of a plain read. `clock`, (the download's end, the re-check bound's end) of the call's first request, is what
+    the request made again after a 304 of another entity is given: the call has one download time and one bound, not one a request."""
     limit = a.max_bytes if max_bytes is None else max_bytes
     url = record.get("url")
     src = record.get("source")
@@ -852,8 +1085,12 @@ def fetch(record, max_bytes=None, kind="image", into=None, deadline=None, gone=N
         from urllib.request import (HTTPDefaultErrorHandler, HTTPErrorProcessor, HTTPHandler, HTTPRedirectHandler, HTTPSHandler,
                                     OpenerDirector, Request, UnknownHandler)
 
-        limit_at = time.monotonic() + a.fetch_timeout_s
-        watch = Watch(min(limit_at, deadline) if deadline is not None else limit_at, gone)
+        began = time.monotonic()
+        limit_at, head_at = clock if clock is not None else (began + a.fetch_timeout_s, began + a.revalidate_timeout_s)
+        whole_until = min(limit_at, deadline) if deadline is not None else limit_at
+        # a re-check: until the first answer is in, the watch ends at the re-check's own bound (when it is under the download's time)
+        waiting = have is not None and a.revalidate_timeout_s < a.fetch_timeout_s
+        watch = Watch(min(whole_until, head_at) if waiting else whole_until, gone, whole_until if waiting else None)
 
         class Http(HTTPHandler):
             def http_open(self, req):
@@ -887,10 +1124,12 @@ def fetch(record, max_bytes=None, kind="image", into=None, deadline=None, gone=N
             if watch.why == "time" or time.monotonic() >= watch.until:
                 if deadline is not None and deadline <= limit_at and time.monotonic() >= deadline:
                     return Dropped("the call's deadline passed during its download")
-                return MediaError("%s url took longer than %g s to download" % (kind, a.fetch_timeout_s))
+                if waiting:
+                    return Slow("%s url's origin did not begin its answer within %g s" % (kind, a.revalidate_timeout_s))
+                return Slow("%s url took longer than %g s to download" % (kind, a.fetch_timeout_s))
             return None
 
-        watch.expired = lambda: ended() or MediaError("%s url took longer than %g s to download" % (kind, a.fetch_timeout_s))
+        watch.expired = lambda: ended() or Slow("%s url took longer than %g s to download" % (kind, a.fetch_timeout_s))
 
         def piece(r, n):  # what has arrived (one receive, at most n bytes); past a deadline the download stops
             e = ended()
@@ -900,8 +1139,29 @@ def fetch(record, max_bytes=None, kind="image", into=None, deadline=None, gone=N
 
         from urllib.error import HTTPError, URLError
 
+        headers = {"User-Agent": "dsgx10-vision/1"}
+        asked = False  # a conditional request: a 304 answers it
+        if have is not None:
+            tag, stamp = validator(have.get("etag")), validator(have.get("last_modified"))
+            if tag:
+                headers["If-None-Match"] = tag
+            if stamp:
+                headers["If-Modified-Since"] = stamp
+            asked = bool(tag or stamp)
+
+        def cut(e):
+            """A failure of the transfer as the call's answer: with `have`, a download out of its time is a revalidation that could not
+            finish."""
+            return Disconnected(str(e)) if have is not None and isinstance(e, Slow) else e
+
+        again = False  # a 304 that is no answer to the request: asked once more without validators
         try:
-            with opener.open(Request(url, headers={"User-Agent": "dsgx10-vision/1"}), timeout=min(20, a.fetch_timeout_s)) as r:
+            with opener.open(Request(url, headers=headers), timeout=min(20, a.fetch_timeout_s)) as r:
+                if waiting:  # the answer began in time: the body has the download's time
+                    if not watch.extend(whole_until):
+                        raise watch.expired()  # the watch ended in this tick: words it as the bound's, so `waiting` is cleared only after this
+                    waiting = False
+                note_validators(origin, r.headers)
                 # one buffer that grows as the bytes come (never also their pieces joined: a download is held once)
                 total, held = 0, bytearray()
                 while True:
@@ -913,33 +1173,59 @@ def fetch(record, max_bytes=None, kind="image", into=None, deadline=None, gone=N
                         return held if into is None else total
                     total += len(b)
                     if total > limit:
-                        raise MediaError("%s larger than %d bytes" % (kind, limit))
+                        raise TooLarge("%s larger than %d bytes" % (kind, limit))
                     if into is None:
                         held += b
                     else:
                         into.write(b)
-        except (MediaError, Dropped):
+        except (MediaError, Dropped) as e:
+            c = cut(e)
+            if c is not e:
+                raise c from e
             raise
-        except HTTPError:
-            raise  # the host answered: final
+        except HTTPError as e:
+            if e.code == 304 and asked:  # not modified: the stored plan stands
+                named = validator(e.headers.get("ETag"))
+                if tag and named and not same_entity(tag, named):
+                    # a 304 for another entity than the one asked about is no answer for it, and updates nothing stored (RFC 9111
+                    # 4.3.4: a proxy with an ETag of its own for each node does this): ask again without validators, the hash decides
+                    e.close()
+                    if origin is not None:
+                        origin.clear()
+                    again = True
+                else:
+                    note_validators(origin, e.headers, kept=have, fresh=False)
+                    e.close()
+                    return UNCHANGED
+            elif have is not None and e.code in (500, 502, 503, 504):
+                # the origin cannot give it now (RFC 9111 4.3.3: a cache may act as if the server did not answer; RFC 5861 4)
+                raise Disconnected(str(e)) from e
+            else:
+                raise  # the host answered: final
         except URLError as e:
             if ended() is not None:  # the watch cut it (its time, its deadline, its client gone)
-                raise ended() from e
+                raise cut(ended()) from e
             if isinstance(e.reason, NoConnect):  # never connected: another worker may reach the host
                 raise Unreachable("%s url's host could not be reached: %s" % (kind, e.reason)) from e
-            if isinstance(e.reason, OSError):  # connected, then the request or its answer failed: final
-                raise MediaError("%s url's host did not answer: %s" % (kind, e.reason)) from e
+            if isinstance(e.reason, OSError):  # connected, then the request or its answer failed: final (a revalidation: disconnected)
+                lost = "%s url's host did not answer: %s" % (kind, e.reason)
+                raise (Disconnected(lost) if have is not None else MediaError(lost)) from e
             raise
         except (OSError, http.client.HTTPException) as e:  # connected, then cut or silent while its body was read: final
             if ended() is not None:
-                raise ended() from e
-            raise MediaError("%s url's download failed: %s" % (kind, e)) from e
+                raise cut(ended()) from e
+            lost = "%s url's download failed: %s" % (kind, e)
+            raise (Disconnected(lost) if have is not None else MediaError(lost)) from e
         finally:
             watch.close()
+        if again:
+            if waiting and time.monotonic() >= head_at:  # the first request used the call's bound
+                raise Disconnected("%s url's origin did not begin its answer within %g s" % (kind, a.revalidate_timeout_s))
+            return fetch(record, max_bytes, kind, into, deadline, gone, {"sha": have["sha"]}, origin, (limit_at, head_at))
     if isinstance(url, str) and url and not url.startswith("data:"):
         raise MediaError("%s url must be a data: URL or http(s)" % kind)  # no local paths over the API
     if isinstance(src, dict) and src.get("url") and not src.get("data"):
-        return fetch({"url": src["url"]}, limit, kind, into, deadline, gone)
+        return fetch({"url": src["url"]}, limit, kind, into, deadline, gone, have, origin)
     if into is not None:
         return _inline_into(record, into, limit, kind)
     raw = load_image_bytes(record)
@@ -1242,10 +1528,11 @@ def digest_of(raw, low=False):
     return int.from_bytes(digest_full(raw, low)[:8], "little")
 
 
-def plan_call(req, raw=None):
+def plan_call(req, raw=None, plain_sha=None):
     """PLAN: one image's grid, rows, hash and size, the file checked (verify). Returns (header, bytes): the fetched
     bytes of an http(s) record, none for an inline one (the front-end holds that). `raw`: the record's bytes, already
-    fetched (the lanes fetch outside the decode); else they are fetched here. At `detail: low` the grid is the
+    fetched (the lanes fetch outside the decode); else they are fetched here. `plain_sha`: the bytes' SHA-256 as hex, when the caller made
+    it already (the download's: it is the image's own hash unless the detail is low, whose mark makes another). At `detail: low` the grid is the
     downscaled image's (`low_size` of the header's size) and the hash says low; the width and height are the file's."""
     record = req.get("plan")
     if not isinstance(record, dict):
@@ -1258,21 +1545,22 @@ def plan_call(req, raw=None):
     rows, grid = grid_of(*(low_size(width, height) if low else (width, height)))
     ms = 1e3 * (time.time() - t0)
     log(f"plan {fmt} {width}x{height}{' low' if low else ''} {len(raw)} B -> {grid[2]}x{grid[3]} tokens ({rows} rows) in {ms:.0f} ms")
-    full = digest_full(raw, low)
+    full = bytes.fromhex(plain_sha) if plain_sha and not low else digest_full(raw, low)
     hdr = {"rows": rows, "hash": int.from_bytes(full[:8], "little"), "sha": full.hex(), "low": low, "grid": grid, "bytes": len(raw), "width": width,
            "height": height, "ms": round(ms, 1)}
     return hdr, raw if is_url(record) else b""
 
 
-def pixels_call(req, gone=None):
+def pixels_call(req, gone=None, held=None):
     """PIXELS: one image's padded pixels, read from the record: an inline record, or an image's bytes as the front-end sent them raw
     after the call's JSON (the record is then {"data": bytes}). Returns (header, padded u8 pixels). `gone`: whether the call's client
-    has gone, asked once the decode is done: a call nobody waits for is not padded or answered (Dropped)."""
+    has gone, asked once the decode is done: a call nobody waits for is not padded or answered (Dropped). `held`: a list holding the
+    bytes of a URL record, downloaded outside the PIXELS lane (the one reference to them is taken out of it, so the decode frees them)."""
     record = req.get("pixels")
     if not isinstance(record, dict):
         raise MediaError("a pixels call names one image record")
     t0 = time.time()
-    raw = fetch(record)
+    raw = held.pop() if held else fetch(record)
     low = is_low(record)
     size, digest = len(raw), digest_of(raw, low)
     image, rows, grid = plan(raw, limit=side_limit(req.get("max_side")), low=low)
@@ -1406,12 +1694,16 @@ def error_frame(s, e):
         hdr["code"] = "too_many_rows"
     if isinstance(e, Unreachable):
         hdr["code"] = "unreachable"  # the front-end asks another worker (a failure to connect is no answer of the host)
+    if isinstance(e, Disconnected):
+        hdr["code"] = "disconnected"  # a revalidation the origin did not finish: the front-end keeps its stored plan
+    if isinstance(e, Changed):
+        hdr["code"] = "changed"  # the file at the URL is not the one that was planned
     send_frame(s, hdr)
 
 
 def answer(s, n, t0, pixel_lane, req):
-    """Read one call of n bytes (and a PIXELS call's raw part) of request `req` and send its reply. `pixel_lane`: the call holds the
-    PIXELS lane already (taken before its body was read); otherwise its download, if any, runs on a fetch slot and its decode takes the PLAN
+    """Read one call of n bytes (and a PIXELS call's raw part) of request `req` and send its reply. `pixel_lane`: a `PixelSlot`, the
+    call holds the PIXELS lane already (taken before its body was read; a URL's download gives it back for its time); otherwise its download, if any, runs on a fetch slot and its decode takes the PLAN
     lane. A call past its deadline, or whose client has gone, is dropped before its decode: nothing is answered and the connection
     is closed. False when the connection is done (closed, out of step, or a call dropped)."""
     try:
@@ -1505,7 +1797,46 @@ def answer(s, n, t0, pixel_lane, req):
                 raise Dropped("its deadline passed" if time.monotonic() > deadline else "its client has gone")
             if "pixels" not in call:
                 raise MediaError("this connection's call is not a pixels call")
-            hdr, pixels = pixels_call(call, gone=lambda: client_gone(s))
+            held = None
+            record = call["pixels"]
+            if isinstance(record, dict) and is_url(record):
+                # An image by URL whose bytes the front-end does not hold (it used a plan stored from an earlier turn). Its download is
+                # network time, so it is not done in the PIXELS lane: the slot goes back, the file is read on a download slot within the
+                # call's time, the client's presence and the size the call may use (what the front-end said it wants, and its lease
+                # claim: the claim holds the file's bytes), it is checked against what was planned before anything is decoded, its real
+                # pixel charge is checked against the claim, and the PIXELS slot is taken again only for the decode. The download slot
+                # stays held until then, so the files waiting for a decode stay as few as the downloads allowed.
+                want = want_of(call)
+                cap, bound = a.max_bytes, None  # the size allowed, and the bound that set it below --max-bytes
+                if want is not None and want["bytes"] <= cap:
+                    cap, bound = want["bytes"], "planned"
+                if lease_id is not None and claim < cap:
+                    cap, bound = claim, "claim"
+                pixel_lane.give_back()
+                if not _fetch.acquire(req, max(0.0, deadline - time.monotonic())):
+                    raise Dropped("its deadline passed while it waited for a download slot")
+                fetching = True
+                try:
+                    raw = fetch(record, max_bytes=cap, deadline=deadline, gone=lambda: client_gone(s))
+                except TooLarge as e:
+                    if bound == "planned":
+                        raise Changed("the image at this URL is not the one that was planned") from e
+                    if bound == "claim":
+                        raise OverLease(cap + 1) from e  # more bytes than the claim holds
+                    raise
+                if want is not None and (len(raw) != want["bytes"] or hashlib.sha256(raw).hexdigest() != want["sha"]):
+                    raise Changed("the image at this URL is not the one that was planned")
+                if lease_id is not None:
+                    own = charge_of(charge_fields(raw))["pixel"]
+                    if own > claim:
+                        raise OverLease(own)
+                if not _pixel.acquire(req, max(0.0, deadline - time.monotonic())):
+                    raise Dropped("its deadline passed while it waited for a decode")
+                pixel_lane.on = True
+                _fetch.release(req)
+                fetching = False
+                held, raw = [raw], None
+            hdr, pixels = pixels_call(call, gone=lambda: client_gone(s), held=held)
             send({"ok": True, "image": hdr}, memoryview(pixels).cast("B"))
             return True
         if "fetch" in call:
@@ -1514,10 +1845,18 @@ def answer(s, n, t0, pixel_lane, req):
             if not _fetch.acquire(req, max(0.0, deadline - time.monotonic())):
                 raise Dropped("its deadline passed while it waited for a download slot")
             fetching = True
-            got = fetch(call["fetch"], deadline=deadline, gone=lambda: client_gone(s))
-            send({"ok": True, "bytes": len(got)}, got)
+            have, origin = revalidation(call), ({} if is_url(call["fetch"]) else None)
+            got = fetch(call["fetch"], deadline=deadline, gone=lambda: client_gone(s), have=have, origin=origin)
+            if origin is not None and settle(got, have, origin):
+                # the origin's 304, or the stored content again: the front-end has its plan, nothing is sent back
+                send({"ok": True, "unchanged": True, "origin": origin_header(origin)})
+                return True
+            reply = {"ok": True, "bytes": len(got)}
+            if origin is not None:
+                reply["origin"] = origin_header(origin)
+            send(reply, got)
         elif "plan" in call:
-            raw = None
+            raw, origin = None, None
             record = call.get("plan")
             if isinstance(record, dict) and is_url(record):
                 # the download on a fetch slot, never on a decode slot; the slot held with its bytes until they are sent (at once:
@@ -1526,16 +1865,25 @@ def answer(s, n, t0, pixel_lane, req):
                 if not _fetch.acquire(req, max(0.0, deadline - time.monotonic())):
                     raise Dropped("its deadline passed while it waited for a download slot")
                 fetching = True
-                raw = fetch(record, deadline=deadline, gone=lambda: client_gone(s))
+                have, origin = revalidation(call), {}
+                raw = fetch(record, deadline=deadline, gone=lambda: client_gone(s), have=have, origin=origin)
+                if settle(raw, have, origin):
+                    # the origin's 304, or the stored content again: the front-end has its plan; no decode slot is taken, and
+                    # no bytes go back
+                    send({"ok": True, "unchanged": True, "origin": origin_header(origin)})
+                    return True
             enter(_decode, s, deadline, req)
             lane = _decode
-            hdr, data = plan_call(call, raw)
+            hdr, data = plan_call(call, raw, origin.get("sha") if origin else None)
             raw = None
             lane.release(req, long)  # the check is done: the reply's send holds no decode slot
             lane = None
             # the front-end took room for the bytes before it sent the call and reads them at once; a reader that stalls is cut at
             # the socket's bound (--max-call-s for the whole send; TCP_USER_TIMEOUT for a peer gone), and the fetch slot is freed
-            send({"ok": True, "image": hdr}, data)
+            frame = {"ok": True, "image": hdr}
+            if origin is not None:
+                frame["origin"] = origin_header(origin)  # what the front-end stores to ask this URL again
+            send(frame, data)
         elif "pixels" in call:  # a PIXELS call that did not say so first (its JSON's first keys): the PLAN lane
             enter(_decode, s, deadline, req)
             lane = _decode
@@ -1720,6 +2068,20 @@ def linger_close(s):
         pass
 
 
+class PixelSlot:
+    """A PIXELS call's slot of the PIXELS lane: taken by the dispatcher before the body is read, given back for the time the call spends
+    downloading a URL's file (network time, on a download slot: the engine's pulls wait on this lane), taken again before the decode,
+    and given back at the call's end whatever its state."""
+
+    def __init__(self, req):
+        self.req, self.on = req, True
+
+    def give_back(self):
+        if self.on:
+            self.on = False
+            _pixel.release(self.req)
+
+
 class H(socketserver.BaseRequestHandler):
     def handle(self):
         s = self.request
@@ -1766,11 +2128,12 @@ class H(socketserver.BaseRequestHandler):
                     if not _pixel.acquire(req, a.max_call_s):
                         log("call dropped: no PIXELS lane within --max-call-s")
                         return
+                    slot = PixelSlot(req)
                     try:
-                        if not answer(s, n, t0, True, req):
+                        if not answer(s, n, t0, slot, req):
                             return
                     finally:
-                        _pixel.release(req)
+                        slot.give_back()
                     continue
                 if not _intake.take(req, n, t0 + a.max_call_s):  # the body's bytes, before it is read
                     log("call dropped: no room for its body within --max-call-s")

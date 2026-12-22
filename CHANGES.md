@@ -355,6 +355,12 @@ was still sending. Both ends now read the rest first, up to 64 MiB or 5 s.
 **Encoding no longer delays other requests' ends.**
 - Measured: copies at a request's end that took over 20 ms, 12 of 384 before and 0 of 274 after.
 
+**An image by URL is asked of its origin again each turn.** The front-end remembers what the origin said and the plan it made, and the media
+worker asks with If-None-Match and If-Modified-Since: a 304, or the same bytes, reuses the plan with no download, no decode and no new look;
+other bytes are read as new; an origin that cannot give the file (out of reach, or a 500, 502, 503, 504) gives the stored plan unless its
+Cache-Control forbids stale; 404, 410 and the other client errors are the errors they were; no-store, private and Vary: * keep nothing.
+A conversation whose URL has since gone no longer fails while the origin is only out of reach. Nothing is measured yet.
+
 ## The dashboard
 
 `/dashboard` on the front-end. [`docs/dashboard.md`](docs/dashboard.md)

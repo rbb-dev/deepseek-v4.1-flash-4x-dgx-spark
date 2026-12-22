@@ -162,6 +162,76 @@ quarter of every row) under the SHA-256 of the image's bytes, the detail and the
 decode, no encode. They are found at a start by the scan of the file's heads, are as old as their last read until the next start (a read moves the age in memory only) and as old as their write after it, and go with the oldest conversations when the file is full. A read is checked on every
 Spark (head, key, sum of the data) and decided by one vote; any no drops the entry and the image is encoded as before. `DSGB10_IMAGE_RESULTS=0` (rank 0's setting, which every rank takes at the start) turns it off: nothing is stored or read, no file side or thread is made, and a start recovers none.
 
+### Images by URL are asked of their origin again each turn
+
+A conversation that holds an image by URL carries the URL in every later turn. The front-end neither trusts what it read the first
+time nor downloads the image again: each turn it asks the origin whether the image is still the one it read, with HTTP's conditional
+request (RFC 9111 4.3). That is all it takes from HTTP caching: it is not a cache of the image (no bytes are kept), and it does not
+read freshness (`max-age`, `Expires`, `immutable`, `Pragma`): it asks every turn, whatever the origin says of how long the image
+stays fresh. What an origin says against keeping is honoured, as RFC 9111 says it for a shared cache (one front-end serves every user).
+
+For each URL image it has read, the front-end remembers what the origin said (the ETag and the Last-Modified it sent, and what its
+`Cache-Control` and `Vary` let a shared cache keep), the SHA-256 of the content, and the plan made from it (rows, grid, size and the
+image's key for the stored results above), with the plan rules of the media worker that made it. The next turn's call to the media worker
+carries these as `revalidate`; the worker sends the request with `If-None-Match` (from the ETag) and `If-Modified-Since` (from the
+Last-Modified), whichever the origin gave, and the origin's answer decides:
+
+| the origin | what happens |
+|---|---|
+| answers 304, or answers 200 with bytes whose SHA-256 is the remembered one | the remembered plan is used: nothing is decoded, no first look is made, no bytes come back, and the engine finds the image's rows under the same key. The validators of the answer replace the remembered ones, and so does what its `Cache-Control` now says (a 304 that says nothing of it leaves the remembered word) |
+| answers 304 naming another ETag than the one asked about | no answer for this image (RFC 9111 4.3.4): the worker asks again without validators and the content's hash decides, as for a 200 |
+| answers 200 with other bytes | the image is read as a new one (checked, planned, its bytes kept for its pixels), and what the origin now says is remembered |
+| cannot be reached (the name does not resolve, there is no connection), is silent, cuts the connection, runs out of the download's time, or answers 500, 502, 503 or 504 | the remembered plan is used, and kept (RFC 9111 4.3.3 and 4.2.4: a cache that cannot reach its origin, or gets a server error, may serve what it has). The log says so. Not when the origin said `no-cache`, `must-revalidate`, `proxy-revalidate` or `s-maxage` (RFC 9111 4.2.4: no stale response then): the image is an error, `cannot read the image: ...` as it was before this was built, and the plan is kept for the turn after |
+| answers 404, 410, 401, 403, any other 4xx (408 and 429 too), or 501 or 505 | the error, as for an image never read (`cannot read the image: HTTP Error 404: Not Found`, answered 400), and the remembered plan is dropped, so the next turn reads the image whole. A 401 or 403 is a withdrawn permission and never falls back |
+
+What an origin may say against keeping, by RFC 9111 5.2.2 and 4.1: `no-store`, `private` (without a field list: the front-end is a
+shared cache) and `Vary: *` (no later request can select the response): nothing is remembered of the image, so every turn reads it plainly
+as before this was built (a 304 that says one of these drops what was remembered, after this turn is served). `no-cache` (without a
+field list), `must-revalidate`, `proxy-revalidate` and `s-maxage`: remembered and asked every turn, never used stale. A field list
+(`private="x"`, `no-cache="x"`) speaks of header fields, and nothing of the headers is kept. A `Vary` that names headers changes nothing:
+the worker's request is the same every time (`User-Agent`, `Accept-Encoding: identity`, `Host`), so what it stored is always the response
+it would select. The engine's own store of the image's rows is keyed by the bytes' hash, not by the URL, and does not read these
+directives: an image of a `no-store` origin is still found there by its content.
+
+Only http(s) URLs are asked again. Data URLs and bytes sent in the request are never revalidated, nor are the whole-request calls of an
+engine of protocol 7 or of the encoder container (their pixels are needed every turn), nor are the URLs of video clips (a clip is read
+again every turn). An image at `detail: low` and the same URL at the original detail are two images, each remembered on its own. A worker
+that does not know `revalidate` is simply asked as before: nothing is remembered of what it reads, and a plan made by a worker of other
+plan rules (`PLAN_RULES` in `media_worker.py`) is never used: the call that carries other rules is a plain read.
+
+What is remembered is shared by every user of the front-end, keyed by the URL (and detail), and bounded: at most 4,096 images and 16 MiB
+of their text (URL, validators, hash; a plan is a few hundred bytes), the least recently used going first, one table for all users, and
+nothing survives a restart of the front-end. A user who names a URL another user read is asked the origin the same way, and gets the
+remembered plan if it answers 304 or the same bytes, which the origin itself vouched for to this request; when the origin cannot be
+reached he also gets it, unless the origin said `private`, `no-store` or the directives above: so a URL that is a capability (a signed
+address) is a capability for as long as the origin answers; during an outage whoever holds the URL gets the stored plan, and the engine's
+rows under it. That is how it is built.
+
+An outage costs one attempt an image a turn, whatever the number of workers (an unreachable origin is not asked again through another
+worker), one that does not begin its answer about the media worker's re-check bound (`--revalidate-timeout-s`, 5 s, to connect and
+begin its answer) an image a turn, then the stored plan is used (one that begins and then sends its body slowly has the download's
+time), and a host found out of reach, or one of whose images did not finish in time or answered 500, 502, 503 or 504, is not asked about
+its stored images again for 30 s (they use their plans at once, so an image of it that changed in that time is served from its old plan
+until its pixels are pulled and found other; at most 256 hosts are remembered so).
+
+The image's bytes are not kept. When the engine asks for the pixels of an image whose remembered plan was used (its stored rows are
+gone), the call names the URL and the file it wants (the SHA-256 and size the plan was made from). The worker gives its PIXELS slot
+back, reads the file on a download slot within the call's deadline, the client's presence and the lease claim's size, checks it against
+what was planned before decoding anything (another file is the answer `changed`: the request is told that the image changed while it
+ran, and the plan is dropped; a file past the lease claim but within the planned size is `over_lease`), checks the file's real pixel charge
+against the claim, and takes the PIXELS slot again for the decode. An origin out of reach at that moment is an error for that image. The
+read waits for a download slot behind other requests' downloads (up to 60 s each), so such a pull is not as fast as an inline one, and an
+origin that does not answer costs the call's time on each worker it is sent to.
+
+Two things the conditional request cannot do. It is answered by the nearest cache on the way (a CDN) from its own copy, which is HTTP
+working as designed, not validation at the origin itself. And an origin that gives a Last-Modified and no ETag answers 304 for a file
+replaced by an older one (RFC 9110 13.1.3: not modified when its date is not later than the one asked about). A user who knows a URL can
+tell whether someone read it before from the speed of the answer (no bytes come when it is unchanged).
+
+The protocol is described at the top of `tools/vision/media_worker.py`; its tests are `tools/vision/test_media_worker_revalidate.py` and
+`test_media_worker_url_pixels.py` and, in the front-end, `vision::tests` (`a_url_image_is_asked_again_and_unchanged_gives_its_stored_plan`
+and those after it) and `server_pixels_test` (`lend_a_url_image_is_asked_of_its_origin_again_each_turn` and the `lend_..origin..` tests).
+
 ## Running it
 
 Each chat-completions request accepts up to **100 images across all messages**, including prior

@@ -170,6 +170,26 @@ lay past its image encoded nothing. Its rows' chunks are still reserved for that
 is evicted and the prompt has to be processed again from the start, the image is encoded then, once, without asking a full store for
 room.
 
+**An image by URL, each turn.** The conversation carries the URL again, and the front-end asks the origin again whether the image is
+still the one it read, with HTTP's conditional request (RFC 9111 4.3). It remembers each URL image's ETag, Last-Modified, what the
+origin's `Cache-Control` and `Vary` let a shared cache keep, and content hash, with the plan it made (no bytes; at most 4,096 images and
+16 MiB of text, the least recently used going first), and the media worker sends `If-None-Match` and `If-Modified-Since` from them. A
+304, or a 200 with the same bytes, gives the remembered plan with no download, no first look and no bytes back, and the engine finds the
+image's rows under the same key; a 304 that names another ETag than the one asked about is no answer, and the worker asks again. A 200
+with other bytes is read as a new image. An origin that cannot give the file (no name, no connection, no answer in time, a cut
+connection, a 500, 502, 503 or 504) gives the remembered plan, which is kept, unless the origin said `no-cache`, `must-revalidate`,
+`proxy-revalidate` or `s-maxage`: then the image is the error it was. A 404, 410, 401, 403 or any other client error is the error it
+always was (`cannot read the image: HTTP Error 404: Not Found`, answered 400) and drops the remembered plan. `no-store`, `private` and
+`Vary: *` keep nothing of the image. The front-end does not read freshness (`max-age`, `Expires`): it asks every turn. A host found
+out of reach is not asked about its stored images again for 30 s, and an outage costs one attempt an image a turn, whatever the number of
+workers; an origin that does not begin its answer costs about the worker's re-check bound (`--revalidate-timeout-s`, 5 s: connecting
+and beginning its answer) an image a turn, then the stored plan is used (one that begins and then sends its body slowly has the
+download's time). Data URLs and uploaded bytes are never asked again, nor are whole-request calls and video URLs; an image at `detail: low` and
+the same URL at the original detail are two images. What is remembered is shared by all users (the URL is the key). If the engine later
+asks for the pixels of an image whose remembered plan was used, the call names the file it wants and the worker reads the URL outside its
+PIXELS lane and checks the file before decoding it; another file is an image that changed while the request ran, and the plan it was asked from is dropped (one a later turn stored since stays). The rule in full is in
+the engine directory's `docs/vision.md`; the calls are in [media.md](media.md#the-media-worker).
+
 ## The path of a clip
 
 1. A `video_url` part carries a public http(s) address or a base64 data URL, and optionally `max_frames` (1 to 100, 32 by default).
@@ -270,7 +290,7 @@ work area's 356 MiB, that leaves the conversations about 100 MiB more on every S
 | front-end | `--vision-addr HOST:PORT` | unset | the encoder container, with `--vision container` |
 | front-end | `--max-image-rows N` | 40,000 | the rows (image tokens) of all one request's images sent whole (an engine of version 7, or the container), 1 to 110,000; the media worker's own `--max-rows` has the same default, and the lower applies |
 | front-end | `--max-body-mb N` | 48 | the JSON body (DeepSeek's 48 MiB), 1 to 4,096 |
-| media worker | `--max-images`, `--decodes`, `--pixel-decodes`, `--fetches`, `--max-rows`, `--max-bytes`, `--max-request-bytes`, `--max-side`, `--fetch-timeout-s`, `--max-video-bytes`, `--video-timeout-s`, `--allow` | 600, 3, 2, 16, 40,000, 32 MiB, 72 MiB, 8,192, 60 s, 128 MiB, 60 s, any | [media.md](media.md) |
+| media worker | `--max-images`, `--decodes`, `--pixel-decodes`, `--fetches`, `--max-rows`, `--max-bytes`, `--max-request-bytes`, `--max-side`, `--fetch-timeout-s`, `--revalidate-timeout-s`, `--max-video-bytes`, `--video-timeout-s`, `--allow` | 600, 3, 2, 16, 40,000, 32 MiB, 72 MiB, 8,192, 60 s, 5 s, 128 MiB, 60 s, any | [media.md](media.md) |
 
 As served (`deploy/pico.env.example`): the engine gets `--vision-weights /home/<user>/dsgb10/vision/vision.rank{rank}.dsw`, and
 `--leases` and `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock` by default; the front-end gets `--media-addr` with the four workers

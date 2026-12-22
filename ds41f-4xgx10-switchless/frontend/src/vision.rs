@@ -14,6 +14,10 @@
 //! request may take are the engine's own (its CAPS frame). An engine of version 7 and the encoder container keep their limits: 100
 //! images a request, `--max-image-rows`.
 //!
+//! An image by URL is asked of its origin again each turn (docs/vision.md, "Images by URL are asked of their origin again each turn"):
+//! the front-end keeps, for each URL image it has read, what the origin said and the plan made (`Origins`), and a worker's "unchanged"
+//! answer, or an origin out of reach, gives that plan again with no download and no first look.
+//!
 //! Wire format (TCP, loopback): request u32 len + JSON {"images": [record, ...]}; reply u32 len + JSON
 //! {"ok", "error", "images": [{"rows", "hash", "grid", "ms", "bytes"}]}, then u64 len + the rows.
 //! The request also carries "max_rows", the cap on the rows of all its images together, so that an
@@ -591,6 +595,11 @@ pub struct Workers {
     refused_for: Duration,
     /// held by the one call that is tried again after a worker ended with it
     retry: tokio::sync::Mutex<()>,
+    /// what the origins of the URL images read so far said, and the plans made from them (`Origins`): the next turn asks each origin again
+    origins: std::sync::Mutex<Origins>,
+    /// the hosts found out of reach a moment ago: until when they are not asked about stored images, and what was said then
+    out: std::sync::Mutex<std::collections::HashMap<String, (Instant, String)>>,
+    out_for: Duration,
 }
 
 /// Images that ended two workers, and until when each is refused (at most `MAX_REFUSED`).
@@ -613,6 +622,181 @@ impl Refused {
             }
         }
         self.0.insert(key, until);
+    }
+}
+
+/// The most URL images whose origins are remembered, and the most bytes of text (URLs, validators, hashes) those take together.
+pub const MAX_ORIGINS: usize = 4096;
+pub const MAX_ORIGIN_BYTES: usize = 16 << 20;
+/// What an entry costs beyond its text: its plan and the table's room.
+const ORIGIN_OVERHEAD: usize = 256;
+/// The longest ETag or Last-Modified kept (the media worker sends none longer).
+const MAX_VALIDATOR: usize = 512;
+/// How long a host that could not be reached (or answered 500, 502, 503 or 504) is not asked again about the images stored of it, and
+/// the most hosts remembered so: an outage costs one attempt a host, not one for each of its images each turn.
+pub const ORIGIN_OUT_FOR: Duration = Duration::from_secs(30);
+const MAX_OUT_HOSTS: usize = 256;
+
+/// What the front-end remembers of a URL image it has read, to ask its origin again each turn (RFC 9111's conditional request, which
+/// the media worker sends: tools/vision/media_worker.py, "revalidate"): what the origin said (the validators it gave and the SHA-256 of
+/// the content that was read) and the plan made from that content, without its bytes. A pixel call that needs the bytes has the worker
+/// read the URL again, as it does for any image whose bytes the front-end does not hold.
+#[derive(Clone, Debug)]
+struct Origin {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    /// what the origin's Cache-Control and Vary let a shared cache do with the plan (RFC 9111 5.2.2, 4.1)
+    keep: Keep,
+    /// the plan rules of the worker that made the plan (media_worker.py PLAN_RULES), sent back so that a worker of other rules reads the image plainly
+    rules: Option<u64>,
+    /// the content's SHA-256, 64 lowercase hex digits, as the worker said it (not the engine's image key, which carries the detail too)
+    sha: String,
+    planned: Planned,
+    /// the plan was made under a lease (protocol 9), so its pixel charge is the lease's: a plan is used only in the same mode
+    leased: bool,
+}
+
+impl Origin {
+    /// This origin as a call names it.
+    fn revalidate(&self) -> Revalidate<'_> {
+        Revalidate { sha: &self.sha, etag: self.etag.as_deref(), last_modified: self.last_modified.as_deref(), rules: self.rules }
+    }
+}
+
+/// What an origin's Cache-Control and Vary let a shared cache do with what is made of its response, as the worker says it ("keep"):
+/// `Plan` (use the stored plan when the origin cannot be reached), `NoStale` (no-cache, must-revalidate, proxy-revalidate, s-maxage: keep
+/// it and ask each turn, but never use it without the origin's word: an origin out of reach is an error, RFC 9111 4.2.4), `Nothing`
+/// (no-store, private, Vary: *: keep nothing of the response, 5.2.2.5, 5.2.2.7, 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    Plan,
+    NoStale,
+    Nothing,
+}
+
+impl Keep {
+    fn parse(word: &str) -> Option<Keep> {
+        match word {
+            "plan" => Some(Keep::Plan),
+            "no_stale" => Some(Keep::NoStale),
+            "none" => Some(Keep::Nothing),
+            _ => None,
+        }
+    }
+}
+
+/// What a worker's reply says of a URL image's origin ("origin"): the validators the origin gave, the content's SHA-256, what its
+/// Cache-Control lets a shared cache keep (None: the reply says nothing of it: a 304 that left it out, the stored word stands) and the
+/// worker's plan rules.
+struct Seen {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    sha: String,
+    keep: Option<Keep>,
+    rules: Option<u64>,
+}
+
+/// The reply's "origin", cleaned: the hash must be 64 lowercase hex digits, a validator visible ASCII of at most `MAX_VALIDATOR`
+/// characters (it goes back to the worker in a request header). None: the worker said nothing usable (one that does not revalidate).
+fn seen_of(h: &Value) -> Option<Seen> {
+    let o = h.get("origin")?;
+    let sha = o.get("sha")?.as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))?;
+    let text = |k: &str| {
+        o.get(k).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= MAX_VALIDATOR && s.bytes().all(|b| (0x20..0x7f).contains(&b))).map(str::to_string)
+    };
+    let keep = o.get("keep").and_then(Value::as_str).and_then(Keep::parse);
+    Some(Seen { etag: text("etag"), last_modified: text("last_modified"), sha: sha.to_string(), keep, rules: o.get("rules").and_then(Value::as_u64) })
+}
+
+/// A plan without the bytes it carries: what is kept of an image (a stored plan holds none).
+fn bare(p: &Planned) -> Planned {
+    Planned { rows: p.rows, hash: p.hash, grid: p.grid, bytes: p.bytes, width: p.width, height: p.height, url_bytes: None, url_sha: None, raw_len: None, pixel_charge: p.pixel_charge, sha: p.sha }
+}
+
+/// A URL image's key among the remembered origins: its http(s) URL and whether it is read at detail low (low and original of one URL are
+/// two images). None for any other record: data URLs and uploaded bytes are never revalidated.
+fn origin_key(record: &Value) -> Option<(String, bool)> {
+    let url = record.get("url").and_then(Value::as_str).filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
+    Some((url.to_string(), record.get("detail").and_then(Value::as_str) == Some("low")))
+}
+
+/// The remembered origins, at most `max_entries` of them and `max_bytes` of text: past either the least recently used goes first, and
+/// reading an entry counts as using it.
+#[derive(Debug)]
+struct Origins {
+    map: std::collections::HashMap<(String, bool), (Origin, u64)>,
+    clock: u64,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for Origins {
+    fn default() -> Origins {
+        Origins::with_caps(MAX_ORIGINS, MAX_ORIGIN_BYTES)
+    }
+}
+
+impl Origins {
+    fn with_caps(max_entries: usize, max_bytes: usize) -> Origins {
+        Origins { map: std::collections::HashMap::new(), clock: 0, bytes: 0, max_entries, max_bytes }
+    }
+
+    /// What an entry takes: the text it holds and its overhead.
+    fn cost(key: &(String, bool), o: &Origin) -> usize {
+        key.0.len() + o.sha.len() + o.etag.as_ref().map_or(0, String::len) + o.last_modified.as_ref().map_or(0, String::len) + ORIGIN_OVERHEAD
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn get(&mut self, key: &(String, bool)) -> Option<Origin> {
+        self.clock += 1;
+        let now = self.clock;
+        self.map.get_mut(key).map(|e| {
+            e.1 = now;
+            e.0.clone()
+        })
+    }
+
+    fn put(&mut self, key: (String, bool), o: Origin) {
+        self.forget(&key);
+        self.clock += 1;
+        self.bytes += Origins::cost(&key, &o);
+        self.map.insert(key, (o, self.clock));
+        while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
+            let oldest = self.map.iter().min_by_key(|e| (e.1).1).map(|e| e.0.clone());
+            match oldest {
+                Some(k) => self.forget(&k),
+                None => break,
+            }
+        }
+    }
+
+    fn forget(&mut self, key: &(String, bool)) {
+        if let Some(e) = self.map.remove(key) {
+            self.bytes -= Origins::cost(key, &e.0);
+        }
+    }
+
+    /// Forgets the entry of `key` only while it holds the content `sha`.
+    fn forget_if(&mut self, key: &(String, bool), sha: &str) {
+        if matches!(self.map.get(key), Some(e) if e.0.sha == sha) {
+            self.forget(key);
+        }
+    }
+
+    /// A new ETag, Last-Modified and kept word for the entry of `key`, only while it still holds the content `sha` that was asked about:
+    /// a turn that read the origin before another turn replaced the entry must not put its older answer over the newer. An entry that
+    /// was forgotten is not brought back.
+    fn refresh(&mut self, key: &(String, bool), sha: &str, etag: Option<String>, last_modified: Option<String>, keep: Keep) {
+        let Some(mut o) = self.map.get(key).filter(|e| e.0.sha == sha).map(|e| e.0.clone()) else { return };
+        o.etag = etag;
+        o.last_modified = last_modified;
+        o.keep = keep;
+        self.put(key.clone(), o);
     }
 }
 
@@ -735,6 +919,9 @@ impl Workers {
             refused: Default::default(),
             refused_for: IMAGE_REFUSED_FOR,
             retry: Default::default(),
+            origins: Default::default(),
+            out: Default::default(),
+            out_for: ORIGIN_OUT_FOR,
         }
     }
 
@@ -752,6 +939,12 @@ impl Workers {
 
     pub fn with_refused_for(mut self, d: Duration) -> Workers {
         self.refused_for = d;
+        self
+    }
+
+    /// The same workers with another time for which a host found out of reach is not asked again (a test's short one, or none).
+    pub fn with_out_for(mut self, d: Duration) -> Workers {
+        self.out_for = d;
         self
     }
 
@@ -939,6 +1132,19 @@ impl Workers {
     /// most; when that one ends too the request gets an error that names the image.
     #[allow(clippy::too_many_arguments)]
     pub async fn call_image<B: serde::Serialize>(&self, load: &Load, body: &B, raw: RawPart<'_>, timeout: Duration, max_header: usize, max_data: usize, image: Option<ImageRef<'_>>) -> Result<(Value, Vec<u8>), String> {
+        self.call_image_once(load, body, raw, timeout, max_header, max_data, image, false).await
+    }
+
+    /// As `call_for`, for a call that asks the origin of a URL image again (a stored plan stands behind it): a worker's answer that the
+    /// origin could not be connected to is final, not a reason to ask the other workers, so that an outage costs one attempt an image a turn
+    /// whatever the number of workers.
+    pub async fn call_for_stored<B: serde::Serialize>(&self, load: &Load, body: &B, raw: RawPart<'_>, timeout: Duration, max_data: usize, image: Option<ImageRef<'_>>) -> Result<(Value, Vec<u8>), String> {
+        self.call_image_once(load, body, raw, timeout, MAX_HEADER, max_data, image, true).await
+    }
+
+    /// `call_image`; `unreachable_is_final`: a worker's code "unreachable" is the answer, the other workers are not asked.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_image_once<B: serde::Serialize>(&self, load: &Load, body: &B, raw: RawPart<'_>, timeout: Duration, max_header: usize, max_data: usize, image: Option<ImageRef<'_>>, unreachable_is_final: bool) -> Result<(Value, Vec<u8>), String> {
         if self.addrs.is_empty() {
             return Err("no media worker (--media-addr)".into());
         }
@@ -1010,6 +1216,10 @@ impl Workers {
                 }
                 match reply {
                     Reply::Answer(h, d) if h.get("code").and_then(Value::as_str) == Some("unreachable") => {
+                        if unreachable_is_final {
+                            eprintln!("media worker {}: it could not connect to the URL's host", self.addrs[i]);
+                            return Ok((h, d));
+                        }
                         eprintln!("media worker {}: it could not connect to the URL's host; the call goes to the next", self.addrs[i]);
                         unreachable = Some((h, d));
                     }
@@ -1060,6 +1270,153 @@ impl Workers {
                 Some(a) => Ok(a),
                 None => Err(format!("no media worker answered: {last}")),
             };
+        }
+    }
+}
+
+/// The host (authority, without user information, lower case, port kept) a URL is read from; None for a text that is no URL.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let end = rest.find(|c| matches!(c, '/' | '?' | '#')).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+impl Workers {
+    /// What is remembered of the URL image `record` read in the same mode (`leased`: under a lease): None for any other record, or an
+    /// image not read before.
+    fn origin_of(&self, record: &Value, leased: bool) -> Option<Origin> {
+        let key = origin_key(record)?;
+        let found = self.origins.lock().unwrap().get(&key);
+        found.filter(|o| o.leased == leased)
+    }
+
+    /// Forgets what is remembered of the URL image `record` (the URL at the detail it names).
+    pub fn forget_origin(&self, record: &Value) {
+        if let Some(key) = origin_key(record) {
+            self.origins.lock().unwrap().forget(&key);
+        }
+    }
+
+    /// The same while it is still the file `sha`, the one the caller's plan was made from: an entry a later turn stored for another file stays.
+    pub fn forget_origin_if(&self, record: &Value, sha: &str) {
+        if let Some(key) = origin_key(record) {
+            self.origins.lock().unwrap().forget_if(&key, sha);
+        }
+    }
+
+    /// The stored plan with the hash of the file it was made from: what an answer that says "unchanged", or an origin out of reach, gives.
+    fn stored_plan(o: &Origin) -> Planned {
+        Planned { url_sha: Some(o.sha.clone()), ..o.planned.clone() }
+    }
+
+    /// The host of the URL image `record` has been found out of reach (or answering 500, 502, 503, 504) `error`, for the time `out_for`.
+    fn mark_out(&self, record: &Value, error: &str) {
+        let Some(host) = record.get("url").and_then(Value::as_str).and_then(host_of) else { return };
+        let now = Instant::now();
+        let mut out = self.out.lock().unwrap();
+        out.retain(|_, v| v.0 > now);
+        if out.len() >= MAX_OUT_HOSTS && !out.contains_key(&host) {
+            let first = out.iter().min_by_key(|e| (e.1).0).map(|e| e.0.clone());
+            if let Some(first) = first {
+                out.remove(&first);
+            }
+        }
+        out.insert(host, (now + self.out_for, error.chars().take(300).collect()));
+    }
+
+    /// The host of the URL image `record` was reached: it is out of reach no more.
+    fn clear_out(&self, record: &Value) {
+        if let Some(host) = record.get("url").and_then(Value::as_str).and_then(host_of) {
+            self.out.lock().unwrap().remove(&host);
+        }
+    }
+
+    /// The answer for a stored URL image whose host was found out of reach a moment ago, without a call: its stored plan, or, when its
+    /// origin forbids stale, the error said then. None: the host is not known to be out of reach, ask.
+    fn short_circuit(&self, record: &Value, stored: Option<&Origin>) -> Option<Result<Planned, String>> {
+        let o = stored?;
+        let host = record.get("url").and_then(Value::as_str).and_then(host_of)?;
+        let (until, error) = self.out.lock().unwrap().get(&host).cloned()?;
+        if until <= Instant::now() {
+            return None;
+        }
+        Some(if o.keep == Keep::NoStale { Err(format!("cannot read the image: {error}")) } else { Ok(Workers::stored_plan(o)) })
+    }
+
+    /// A worker's reply `h` to a call about the URL image `record`, read against what was remembered of it (`stored`, from `origin_of`,
+    /// which the call named). Some(plan): the stored plan stands, because the origin said "unchanged" (a 304, or the same content again;
+    /// its current validators are kept, and what it now says of caching: a no-store drops the entry once this turn is served), or could
+    /// not give the file (not connected to; silent, cut or out of time; a 500, 502, 503 or 504: RFC 9111 4.3.3, 4.2.4), unless it forbids
+    /// stale. None: the reply is read as it is (new content, or any error); an error the origin itself answered (404, 410, any other 4xx)
+    /// drops what was stored, so that a later outage does not bring back what the origin last said it no longer has.
+    fn settle_origin(&self, record: &Value, stored: Option<&Origin>, h: &Value) -> Result<Option<Planned>, String> {
+        let Some(key) = origin_key(record) else { return Ok(None) };
+        let ok = h.get("ok").and_then(Value::as_bool) == Some(true);
+        if ok && h.get("unchanged").and_then(Value::as_bool) == Some(true) {
+            let Some(o) = stored else {
+                return Err("image encoder: a media worker said an image is unchanged that it was not asked about".into());
+            };
+            let (mut etag, mut last_modified, mut keep) = (o.etag.clone(), o.last_modified.clone(), o.keep);
+            if let Some(s) = seen_of(h) {
+                if s.sha == o.sha {
+                    etag = s.etag;
+                    last_modified = s.last_modified;
+                    keep = s.keep.unwrap_or(keep);
+                }
+            }
+            {
+                let mut origins = self.origins.lock().unwrap();
+                if keep == Keep::Nothing {
+                    origins.forget(&key);
+                } else {
+                    origins.refresh(&key, &o.sha, etag, last_modified, keep);
+                }
+            }
+            self.clear_out(record);
+            return Ok(Some(Workers::stored_plan(o)));
+        }
+        if !ok {
+            let code = h.get("code").and_then(Value::as_str);
+            let said = h.get("error").and_then(Value::as_str).unwrap_or("no reason given");
+            if matches!(code, Some("unreachable" | "disconnected")) {
+                self.mark_out(record, said);
+                if let Some(o) = stored {
+                    if o.keep == Keep::NoStale {
+                        return Ok(None); // the origin forbids stale: the error as it was before any plan was stored
+                    }
+                    eprintln!("media worker: the origin of an image could not be asked ({said}); the plan stored for it is used");
+                    return Ok(Some(Workers::stored_plan(o)));
+                }
+            } else if stored.is_some() && code.is_none() {
+                self.origins.lock().unwrap().forget(&key);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Remembers what a read of the URL image `record` came to: what its origin said (`seen`) and the plan made, in the mode `leased`;
+    /// or forgets the image when the worker said nothing usable of its origin, or the origin said to keep nothing of it (no-store,
+    /// private, Vary: *). A read is a host that was reached.
+    fn remember_origin(&self, record: &Value, seen: Option<&Seen>, planned: &Planned, leased: bool) {
+        let Some(key) = origin_key(record) else { return };
+        self.clear_out(record);
+        let mut origins = self.origins.lock().unwrap();
+        match seen {
+            Some(s) if s.keep != Some(Keep::Nothing) => origins.put(
+                key,
+                Origin {
+                    etag: s.etag.clone(),
+                    last_modified: s.last_modified.clone(),
+                    keep: s.keep.unwrap_or(Keep::Plan),
+                    rules: s.rules,
+                    sha: s.sha.clone(),
+                    planned: bare(planned),
+                    leased,
+                },
+            ),
+            _ => origins.forget(&key),
         }
     }
 }
@@ -1293,7 +1650,8 @@ async fn ping_at(addr: &str, wait: Duration) -> bool {
 
 /// One image as a worker planned it: its span rows, the hash of its bytes (as the worker made it), its grid in patches, its size in
 /// bytes and pixels, and for an http(s) image the bytes the worker fetched (PIXELS is given them: nothing is fetched twice, so the
-/// image the engine encodes is the image that was planned).
+/// image the engine encodes is the image that was planned). A URL image whose origin said "unchanged" (or could not be reached) has the
+/// plan made when it was read, with no bytes: its PIXELS call, if the engine asks for one, has the worker read the URL again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Planned {
     pub rows: u32,
@@ -1303,6 +1661,9 @@ pub struct Planned {
     pub width: u64,
     pub height: u64,
     pub url_bytes: Option<Vec<u8>>,
+    /// The SHA-256 of the file a stored plan was made from (hex, the plain content hash, not the engine's image key), for a URL image whose
+    /// plan came from the store: with no bytes held, its PIXELS call names this and `bytes` as the file it wants. None otherwise.
+    pub url_sha: Option<String>,
     /// an inline image's raw byte count, its base64 checked once at PLAN (PIXELS sends it raw the same way); None: not inline raw
     pub raw_len: Option<usize>,
     /// protocol 9: its pixel call's charge (charge.rs, from its header); 0 with no lease
@@ -1332,6 +1693,24 @@ struct PlanCall<'a> {
     lease: Option<LeaseField>,
     #[serde(skip_serializing_if = "Option::is_none")]
     charge: Option<u64>,
+    /// a URL image read before: what its origin said then; the worker asks the origin again with it (`Origin`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revalidate: Option<Revalidate<'a>>,
+}
+
+/// What the front-end remembers of a URL image's origin, as a PLAN or fetch-only call names it ("revalidate"): the worker sends
+/// If-None-Match from the ETag and If-Modified-Since from the Last-Modified, and answers "unchanged" when the origin says 304 or sends
+/// bytes with this SHA-256.
+#[derive(serde::Serialize)]
+struct Revalidate<'a> {
+    sha: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_modified: Option<&'a str>,
+    /// the plan rules of the worker that made the plan: a worker of other rules (or one that did not say) reads the image plainly
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -1344,6 +1723,18 @@ struct PixelsCall<'a> {
     lease: Option<LeaseField>,
     #[serde(skip_serializing_if = "Option::is_none")]
     charge: Option<u64>,
+    /// a URL image whose bytes the front-end does not hold (its stored plan was used): the file the plan was made from
+    #[serde(skip_serializing_if = "Option::is_none")]
+    want: Option<Want<'a>>,
+}
+
+/// The file a PIXELS call for a URL image wants: the content's SHA-256 and size the plan was made from. The worker reads the URL on a
+/// download slot (not in the PIXELS lane), within the planned size, and answers code "changed" before decoding anything if the file is
+/// another.
+#[derive(serde::Serialize)]
+struct Want<'a> {
+    sha: &'a str,
+    bytes: usize,
 }
 
 /// A fetch-only call (protocol 9's URL path): the URL's bytes, no decode.
@@ -1354,6 +1745,8 @@ struct FetchCall<'a> {
     timeout_ms: u64,
     lease: LeaseField,
     charge: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revalidate: Option<Revalidate<'a>>,
 }
 
 /// A call's lease, as the worker reads it: the request's lease id and its W (the most its calls may hold on one worker).
@@ -1428,23 +1821,40 @@ async fn plan_for(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Valu
         }
         None => (record, RawPart::None),
     };
-    let call = PlanCall { req: load.id, plan: named, max_side: side, timeout_ms: timeout.as_millis() as u64, lease: None, charge: None };
+    // a URL image read before is asked of its origin again, with what the origin said then (unless its host was found out of reach a
+    // moment ago: then its stored plan answers, or the error said then)
+    let stored = workers.origin_of(record, false);
+    if let Some(answer) = workers.short_circuit(record, stored.as_ref()) {
+        return answer;
+    }
+    let call = PlanCall { req: load.id, plan: named, max_side: side, timeout_ms: timeout.as_millis() as u64, lease: None, charge: None, revalidate: stored.as_ref().map(Origin::revalidate) };
     let image = content_of(record).map(|content| ImageRef { n: i + 1, content });
-    let (h, data) = workers.call_for(load, &call, raw, timeout, MAX_IMAGE_BYTES, image).await?;
+    let called = if stored.is_some() {
+        workers.call_for_stored(load, &call, raw, timeout, MAX_IMAGE_BYTES, image).await
+    } else {
+        workers.call_for(load, &call, raw, timeout, MAX_IMAGE_BYTES, image).await
+    };
+    let (h, data) = called?;
     if let Some(g) = grow {
         g.add(data.len()); // a URL image's bytes, counted as they came (the request keeps them for its pixels)
+    }
+    if let Some(p) = workers.settle_origin(record, stored.as_ref(), &h)? {
+        return Ok(p);
     }
     if h.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("cannot read the image: {}", h.get("error").and_then(Value::as_str).unwrap_or("unknown error")));
     }
     let (rows, hash, grid, _) = image_frame(&h)?;
+    let seen = seen_of(&h);
     let i = &h["image"];
     let num = |k: &str| i.get(k).and_then(Value::as_u64).ok_or_else(|| format!("image encoder: no {k} in its plan"));
     let (bytes, width, height) = (num("bytes")? as usize, num("width")?, num("height")?);
     if !data.is_empty() && data.len() != bytes {
         return Err("image encoder: the fetched bytes do not match the plan".into());
     }
-    Ok(Planned { rows, hash, grid, bytes, width, height, url_bytes: (!data.is_empty()).then_some(data), raw_len: raw_n, pixel_charge: 0, sha: sha_of(i) })
+    let planned = Planned { rows, hash, grid, bytes, width, height, url_bytes: (!data.is_empty()).then_some(data), url_sha: None, raw_len: raw_n, pixel_charge: 0, sha: sha_of(i) };
+    workers.remember_origin(record, seen.as_ref(), &planned, false);
+    Ok(planned)
 }
 
 /// `plan_for` under the request's lease: an inline image's first look is charged by its header (charge.rs)
@@ -1456,19 +1866,42 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
     let record = &recs[i];
     let lease = |l: &crate::lease::Lease| Some(LeaseField { id: l.req_id, w: l.w() });
     let mut fetched: Option<Vec<u8>> = None;
+    let mut seen: Option<Seen> = None;
     let (fields, raw_n) = if is_url_record(record) {
+        // a URL image read before is asked of its origin again, with what the origin said then (unless its host was found out of reach a
+        // moment ago: then its stored plan answers, or the error said then, and nothing is reserved for a download)
+        let stored = workers.origin_of(record, true);
+        if let Some(answer) = workers.short_circuit(record, stored.as_ref()) {
+            return answer;
+        }
         l.add_f(MAX_IMAGE_BYTES as i64).await?;
         l.need_w(2 * crate::charge::FETCH).await?;
-        let call = FetchCall { req: load.id, fetch: record, timeout_ms: timeout.as_millis() as u64, lease: LeaseField { id: l.req_id, w: l.w() }, charge: crate::charge::FETCH };
+        let call = FetchCall {
+            req: load.id,
+            fetch: record,
+            timeout_ms: timeout.as_millis() as u64,
+            lease: LeaseField { id: l.req_id, w: l.w() },
+            charge: crate::charge::FETCH,
+            revalidate: stored.as_ref().map(Origin::revalidate),
+        };
         let image = content_of(record).map(|content| ImageRef { n: i + 1, content });
-        let (h, data) = workers.call_for(load, &call, RawPart::None, timeout, MAX_IMAGE_BYTES, image).await?;
+        let called = if stored.is_some() {
+            workers.call_for_stored(load, &call, RawPart::None, timeout, MAX_IMAGE_BYTES, image).await
+        } else {
+            workers.call_for(load, &call, RawPart::None, timeout, MAX_IMAGE_BYTES, image).await
+        };
+        let (h, data) = called?;
         l.add_f(data.len() as i64 - MAX_IMAGE_BYTES as i64).await?;
         if let Some(g) = grow {
             g.add(data.len()); // a URL image's bytes, counted as they came
         }
+        if let Some(p) = workers.settle_origin(record, stored.as_ref(), &h)? {
+            return Ok(p); // unchanged, or its origin out of reach: the plan made before, no new first look
+        }
         if h.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(format!("cannot read the image: {}", h.get("error").and_then(Value::as_str).unwrap_or("unknown error")));
         }
+        seen = seen_of(&h);
         // the whole download is walked for its header: a JPEG's frame header may follow a large EXIF or ICC segment
         let f = fields_of(&data, data.len() as u64).ok_or_else(unsupported_header)?;
         let n = data.len();
@@ -1526,7 +1959,7 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
             }
             (None, None) => (record, RawPart::None),
         };
-        let call = PlanCall { req: load.id, plan: named, max_side: side, timeout_ms: timeout.as_millis() as u64, lease: lease(l), charge: Some(claim) };
+        let call = PlanCall { req: load.id, plan: named, max_side: side, timeout_ms: timeout.as_millis() as u64, lease: lease(l), charge: Some(claim), revalidate: None };
         let image = match &fetched {
             Some(b) => Some(Content::Bytes(b.as_slice())),
             None => content_of(record),
@@ -1548,7 +1981,9 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
         let num = |k: &str| im.get(k).and_then(Value::as_u64).ok_or_else(|| format!("image encoder: no {k} in its plan"));
         let (bytes, width, height) = (num("bytes")? as usize, num("width")?, num("height")?);
         let url_raw = fetched.is_some();
-        return Ok(Planned { rows, hash, grid, bytes, width, height, url_bytes: fetched, raw_len: if url_raw { None } else { raw_n }, pixel_charge: c.pixel, sha: sha_of(im) });
+        let planned = Planned { rows, hash, grid, bytes, width, height, url_bytes: fetched, url_sha: None, raw_len: if url_raw { None } else { raw_n }, pixel_charge: c.pixel, sha: sha_of(im) };
+        workers.remember_origin(record, seen.as_ref(), &planned, true);
+        return Ok(planned);
     }
     Err("cannot read the image: its charge does not fit its lease (a charge bug)".into())
 }
@@ -1739,7 +2174,9 @@ impl PulledImages {
     }
 
     /// Image k's 588 x n_h x n_w bytes from a worker, checked against its plan. A URL image's bytes (fetched at PLAN) go raw after the
-    /// call's JSON, as `{"raw": n}` with the image's detail: no base64 copy.
+    /// call's JSON, as `{"raw": n}` with the image's detail: no base64 copy. A URL image whose stored plan was used has no bytes here:
+    /// the call names its URL and the file it wants (`Want`), the worker reads the URL outside its PIXELS lane and checks the file
+    /// against the plan before decoding it, and a file that is another is an image that changed while the request ran.
     pub async fn pixels(&self, k: u32) -> Result<crate::engine::PixelBytes, String> {
         let held = self.held.clone();
         let p = held.planned.get(k as usize).ok_or_else(|| format!("the engine asked for image {} of {}", k + 1, held.planned.len()))?;
@@ -1756,6 +2193,9 @@ impl PulledImages {
             }
             (None, None) => (record, RawPart::None),
         };
+        // a URL image whose stored plan was used: no bytes are held, so the call names the file the plan was made from, which the worker
+        // reads from the URL (outside its PIXELS lane) and checks before it decodes anything
+        let want = if p.url_bytes.is_none() && is_url_record(record) { p.url_sha.as_deref().map(|sha| Want { sha, bytes: p.bytes }) } else { None };
         let (lease, charge) = match self.lease() {
             Some(l) => {
                 l.reaches(&self.workers);
@@ -1763,13 +2203,22 @@ impl PulledImages {
             }
             None => (None, None),
         };
-        let call = PixelsCall { req: self.load.id, pixels: named, max_side: self.side, timeout_ms: self.timeout.as_millis() as u64, lease, charge };
+        let call = PixelsCall { req: self.load.id, pixels: named, max_side: self.side, timeout_ms: self.timeout.as_millis() as u64, lease, charge, want };
         let image = match &p.url_bytes {
             Some(b) => Some(Content::Bytes(b.as_slice())),
             None => content_of(record),
         }
         .map(|content| ImageRef { n: k as usize + 1, content });
         let (h, data) = self.workers.call_for(&self.load, &call, raw, self.timeout, PATCH_BYTES * MAX_PATCHES, image).await?;
+        if h.get("code").and_then(Value::as_str) == Some("changed") {
+            // the file at the URL is not the one that was planned: the image changed while the request ran (the request's fault, not the
+            // worker's), and what is stored of it is no longer true
+            match p.url_sha.as_deref() {
+                Some(sha) => self.workers.forget_origin_if(record, sha),
+                None => self.workers.forget_origin(record),
+            }
+            return Err(format!("cannot read image {}: the image at its URL changed while the request ran", k + 1));
+        }
         if let Some(asked) = over_lease(&h) {
             // after the SUBMIT the lease never grows: a charge bug ends the request at once
             return Err(pixel_over_lease_error(k + 1, p.pixel_charge, asked));
@@ -3832,6 +4281,629 @@ pub(crate) mod tests {
         assert_eq!((MAX_IMAGE_BYTES, MAX_REQUEST_IMAGE_BYTES), (32 << 20, 64 << 20));
         assert_eq!((side_limit(14), side_limit(15), side_limit(600)), (8192, 4096, 4096));
         assert_eq!(MAX_TOTAL_IMAGE_ROWS, 110_000, "--max-image-rows (a whole frame's path) keeps the frame's bound");
+    }
+
+    // ------------------------------------------------------------------ URL images asked of their origin again each turn
+
+    const STAMP: &str = "Sat, 01 Jan 2028 00:00:00 GMT";
+    /// The plan rules of the stand-in workers (media_worker.py PLAN_RULES).
+    const RULES: u64 = 1;
+
+    type Said = (Value, Vec<u8>);
+    type Calls = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A stand-in worker that answers each call (but a ping) with what `f` makes of it, its JSON and bytes, and keeps every call it was
+    /// sent: a call's raw part (a PLAN or PIXELS call's bytes) is read and kept as "_raw", base64.
+    async fn fake_with(f: std::sync::Arc<dyn Fn(&Value) -> Said + Send + Sync>) -> (String, Calls) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let sent: Calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent2 = sent.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let (sent, f) = (sent2.clone(), f.clone());
+                tokio::spawn(async move {
+                    let mut n4 = [0u8; 4];
+                    if s.read_exact(&mut n4).await.is_err() {
+                        return;
+                    }
+                    let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                    s.read_exact(&mut body).await.unwrap();
+                    let mut req: Value = serde_json::from_slice(&body).unwrap();
+                    if let Some(n) = req.get("pixels").or_else(|| req.get("plan")).and_then(|r| r.get("raw")).and_then(Value::as_u64) {
+                        let mut raw = vec![0u8; n as usize];
+                        s.read_exact(&mut raw).await.unwrap();
+                        req["_raw"] = json!(base64(&raw));
+                    }
+                    let reply = if req.get("ping").is_some() {
+                        (json!({"ok": true}), Vec::new())
+                    } else {
+                        sent.lock().unwrap().push(req.clone());
+                        f(&req)
+                    };
+                    let h = reply.0.to_string().into_bytes();
+                    let mut out = (h.len() as u32).to_le_bytes().to_vec();
+                    out.extend(h);
+                    out.extend((reply.1.len() as u64).to_le_bytes());
+                    out.extend(reply.1);
+                    let _ = s.write_all(&out).await;
+                });
+            }
+        });
+        (addr, sent)
+    }
+
+    /// `fake_with`, answering the next of `replies` to each call: a test scripts what the origin said, turn by turn.
+    async fn fake_scripted(replies: Vec<Said>) -> (String, Calls) {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(replies)));
+        fake_with(std::sync::Arc::new(move |_req: &Value| {
+            let next = queue.lock().unwrap().pop_front();
+            next.expect("a scripted reply for every call")
+        }))
+        .await
+    }
+
+    /// Workers that are asked again at once about a host that was out of reach (no short circuit: that has its own test).
+    fn workers_asking_always(addrs: &[&str]) -> std::sync::Arc<Workers> {
+        std::sync::Arc::new(Workers::new(Some(&addrs.join(","))).with_out_for(Duration::ZERO))
+    }
+
+    /// A worker's PLAN reply for a URL image read from its origin: the plan of image `tag`, its fetched bytes, and what the origin said
+    /// (the content's hash, the ETag, a Last-Modified, "plan" kept, the plan rules).
+    fn url_plan(tag: u64, sha: &str, etag: &str) -> Said {
+        let data = format!("bytes-of-{tag}").into_bytes();
+        let h = json!({"ok": true,
+            "image": {"rows": rows_of_grid(39, 39), "hash": 0x5000 + tag, "sha": format!("{:064x}", 0x5000 + tag), "grid": [39, 39, 13, 13],
+                      "bytes": data.len(), "width": 600, "height": 400, "ms": 1.0},
+            "origin": {"sha": sha, "etag": etag, "last_modified": STAMP, "keep": "plan", "rules": RULES}});
+        (h, data)
+    }
+
+    /// `reply` with what the origin's Cache-Control lets a shared cache keep said as `word`.
+    fn with_keep(mut reply: Said, word: &str) -> Said {
+        reply.0["origin"]["keep"] = json!(word);
+        reply
+    }
+
+    /// The reply of an origin that said 304 (a 304 that says nothing of Cache-Control: no "keep").
+    fn unchanged_reply(sha: &str, etag: &str) -> Said {
+        (json!({"ok": true, "unchanged": true, "origin": {"sha": sha, "etag": etag, "last_modified": STAMP, "rules": RULES}}), Vec::new())
+    }
+
+    fn failed(code: Option<&str>, error: &str) -> Said {
+        let mut h = json!({"ok": false, "error": error});
+        if let Some(c) = code {
+            h["code"] = json!(c);
+        }
+        (h, Vec::new())
+    }
+
+    /// A worker's PIXELS reply for image `tag` (the plan `url_plan(tag, ..)` made: its grid and hash).
+    fn pixel_reply(tag: u64) -> Said {
+        let n = PATCH_BYTES * 39 * 39;
+        (json!({"ok": true, "image": {"rows": rows_of_grid(39, 39), "hash": 0x5000 + tag, "grid": [39, 39, 13, 13], "ms": 1.0, "bytes": n}}), vec![tag as u8; n])
+    }
+
+    /// What a call names of an origin it asked again about ("revalidate").
+    fn revalidate_of(sha: &str, etag: &str) -> Value {
+        json!({"sha": sha, "etag": etag, "last_modified": STAMP, "rules": RULES})
+    }
+
+    fn url_records(urls: &[&str]) -> std::sync::Arc<Vec<Value>> {
+        std::sync::Arc::new(urls.iter().map(|u| json!({"url": u})).collect())
+    }
+
+    fn one_url() -> std::sync::Arc<Vec<Value>> {
+        url_records(&["https://example.invalid/a.png"])
+    }
+
+    /// The second turn of a conversation holding a URL image: the call carries what the origin said the first time (its content hash,
+    /// ETag, Last-Modified and the worker's plan rules), and an "unchanged" answer gives the plan the first turn made, with no bytes and
+    /// no new look; it says which file it is (`url_sha`), for a pixel call that has to read the URL again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_url_image_is_asked_again_and_unchanged_gives_its_stored_plan() {
+        let sha = "a".repeat(64);
+        let (addr, sent) = fake_scripted(vec![url_plan(1, &sha, "\"v1\""), unchanged_reply(&sha, "\"v1\"")]).await;
+        let w = workers(&[&addr]);
+        let first = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        assert_eq!(first[0].url_bytes.as_deref(), Some(&b"bytes-of-1"[..]), "read the first time: its bytes come back with its plan");
+        assert_eq!(first[0].url_sha, None, "the bytes are held: no hash to read the URL by");
+        let second = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].get("revalidate").is_none(), "nothing stored yet: a plain call: {}", calls[0]);
+        assert_eq!(calls[1]["revalidate"], revalidate_of(&sha, "\"v1\""), "{}", calls[1]);
+        assert_eq!(second[0], Planned { url_bytes: None, url_sha: Some(sha.clone()), ..first[0].clone() }, "the first turn's plan, without its bytes");
+        assert_eq!(second[0].sha.map(|(_, low)| low), Some(false));
+    }
+
+    /// An "unchanged" answer brings the origin's current validators, and the next call carries those.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_validators_of_an_unchanged_answer_are_the_next_calls() {
+        let sha = "a".repeat(64);
+        let (addr, sent) = fake_scripted(vec![url_plan(1, &sha, "\"v1\""), unchanged_reply(&sha, "\"v2\""), unchanged_reply(&sha, "\"v2\"")]).await;
+        let w = workers(&[&addr]);
+        for _ in 0..3 {
+            plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        }
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls[1]["revalidate"]["etag"], "\"v1\"");
+        assert_eq!(calls[2]["revalidate"]["etag"], "\"v2\"", "the answer's ETag replaced the stored one: {}", calls[2]);
+    }
+
+    /// New content (a 200 whose bytes differ) is read as a new image: its own plan and bytes, and what is stored from then on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn changed_content_is_read_as_new_and_stored_anew() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let (addr, sent) = fake_scripted(vec![url_plan(1, &a, "\"v1\""), url_plan(2, &b, "\"v2\""), unchanged_reply(&b, "\"v2\"")]).await;
+        let w = workers(&[&addr]);
+        let first = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        let second = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        assert_ne!(second[0].hash, first[0].hash);
+        assert_eq!(second[0].url_bytes.as_deref(), Some(&b"bytes-of-2"[..]), "the new image's bytes");
+        let third = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        assert_eq!(third[0], Planned { url_bytes: None, url_sha: Some(b.clone()), ..second[0].clone() }, "the stored plan is the new image's");
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls[1]["revalidate"]["sha"], json!(a));
+        assert_eq!(calls[2]["revalidate"]["sha"], json!(b), "{}", calls[2]);
+    }
+
+    /// An origin that cannot give the file (no connection; silent, cut or out of time after it; a 500, 502, 503 or 504): the stored plan
+    /// is used, and kept. With nothing stored the same answer is the error it always was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_origin_that_cannot_give_the_file_gives_the_stored_plan() {
+        let sha = "a".repeat(64);
+        let unreachable = failed(Some("unreachable"), "image url's host could not be reached: [Errno -2] Name or service not known");
+        let slow = failed(Some("disconnected"), "image url took longer than 60 s to download");
+        let down = failed(Some("disconnected"), "HTTP Error 503: Service Unavailable");
+        let (addr, sent) = fake_scripted(vec![url_plan(1, &sha, "\"v1\""), unreachable.clone(), slow, down.clone(), unchanged_reply(&sha, "\"v1\"")]).await;
+        let w = workers_asking_always(&[&addr]);
+        let first = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        let want = Planned { url_bytes: None, url_sha: Some(sha.clone()), ..first[0].clone() };
+        assert_eq!(plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap()[0], want, "no connection to the origin");
+        assert_eq!(plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap()[0], want, "the origin did not finish its answer");
+        assert_eq!(plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap()[0], want, "the origin answered 503");
+        assert_eq!(plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap()[0], want, "and the plan is kept for the turn after");
+        assert!(sent.lock().unwrap().iter().skip(1).all(|c| c.get("revalidate").is_some()), "every turn asked the origin again");
+        let (addr, _sent) = fake_scripted(vec![unreachable]).await;
+        let e = plan_images(&workers(&[&addr]), &one_url(), PT, 614_400, None).await.unwrap_err();
+        assert!(e.starts_with("cannot read the image: image url's host could not be reached"), "nothing stored: the error as ever: {e}");
+        let (addr, _sent) = fake_scripted(vec![down]).await;
+        let e = plan_images(&workers(&[&addr]), &one_url(), PT, 614_400, None).await.unwrap_err();
+        assert_eq!(e, "cannot read the image: HTTP Error 503: Service Unavailable", "nothing stored: the words of the error as ever");
+    }
+
+    /// An origin that answers with an error (404, 410, 401, 403, any other 4xx): the same error as for an image never read, and the stored
+    /// plan goes, so that a later outage does not bring back what the origin last said it no longer has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_error_answer_is_the_error_and_the_stored_plan_goes() {
+        let sha = "a".repeat(64);
+        let (addr, sent) = fake_scripted(vec![
+            url_plan(1, &sha, "\"v1\""),
+            failed(None, "HTTP Error 404: Not Found"),
+            failed(Some("unreachable"), "image url's host could not be reached: x"),
+        ])
+        .await;
+        let w = workers_asking_always(&[&addr]);
+        plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        let e = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap_err();
+        assert_eq!(e, "cannot read the image: HTTP Error 404: Not Found");
+        assert!(is_request_error(&e), "the request's fault, as ever: {e}");
+        let e = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap_err();
+        assert!(e.contains("could not be reached"), "nothing stored any more: {e}");
+        let calls = sent.lock().unwrap().clone();
+        assert!(calls[1].get("revalidate").is_some() && calls[2].get("revalidate").is_none(), "{calls:?}");
+    }
+
+    /// The same URL at detail low and at the original are two images: each is stored, and asked, on its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn low_and_original_of_one_url_are_two_stored_images() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let (addr, sent) = fake_scripted(vec![url_plan(1, &a, "\"v1\""), url_plan(2, &b, "\"v2\""), unchanged_reply(&a, "\"v1\"")]).await;
+        let w = workers(&[&addr]);
+        let original = std::sync::Arc::new(vec![json!({"url": "https://example.invalid/a.png"})]);
+        let low = std::sync::Arc::new(vec![json!({"url": "https://example.invalid/a.png", "detail": "low"})]);
+        plan_images(&w, &original, PT, 614_400, None).await.unwrap();
+        plan_images(&w, &low, PT, 614_400, None).await.unwrap();
+        plan_images(&w, &original, PT, 614_400, None).await.unwrap();
+        let calls = sent.lock().unwrap().clone();
+        assert!(calls[1].get("revalidate").is_none(), "the low image was never read: a plain call: {}", calls[1]);
+        assert_eq!(calls[2]["revalidate"]["sha"], json!(a), "the original's own: {}", calls[2]);
+    }
+
+    /// A worker that says nothing of an origin (one that does not revalidate) leaves nothing stored: the next call is plain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_worker_that_does_not_say_its_origin_leaves_nothing_stored() {
+        let sha = "a".repeat(64);
+        let plain = |tag| {
+            let mut r = url_plan(tag, &sha, "\"v1\"");
+            r.0.as_object_mut().unwrap().remove("origin");
+            r
+        };
+        let (addr, sent) = fake_scripted(vec![plain(1), plain(1)]).await;
+        let w = workers(&[&addr]);
+        plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        assert!(sent.lock().unwrap().iter().all(|c| c.get("revalidate").is_none()));
+    }
+
+    /// An "unchanged" for an image that was not asked about is the worker's fault, not a plan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unchanged_for_an_image_not_asked_about_is_refused() {
+        let (addr, _sent) = fake_scripted(vec![unchanged_reply(&"a".repeat(64), "\"v1\"")]).await;
+        let e = plan_images(&workers(&[&addr]), &one_url(), PT, 614_400, None).await.unwrap_err();
+        assert!(e.contains("unchanged") && !is_request_error(&e), "{e}");
+    }
+
+    /// Data URLs and uploaded bytes are never revalidated: no stored state, no key in their calls, any number of turns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inline_images_are_never_revalidated() {
+        let (a, sent) = fake_worker(false).await;
+        let w = workers(&[&a]);
+        let recs = std::sync::Arc::new(vec![pimg(544, 544, 1000, 1), pimg(544, 544, 1000, 2)]);
+        for _ in 0..2 {
+            plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        }
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls.iter().filter(|c| c.get("plan").is_some()).count(), 4, "every turn plans every image again");
+        assert!(calls.iter().all(|c| c.get("revalidate").is_none()), "{calls:?}");
+    }
+
+    /// What the origin's Cache-Control lets a shared cache keep (RFC 9111 5.2.2): "none" (no-store, private, Vary: *) keeps nothing, at
+    /// the first read and when a 304 says it later; the image is read plainly the next turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_origin_that_says_keep_nothing_leaves_nothing_stored() {
+        let sha = "a".repeat(64);
+        let mut says_none = unchanged_reply(&sha, "\"v1\"");
+        says_none.0["origin"]["keep"] = json!("none");
+        let (addr, sent) = fake_scripted(vec![with_keep(url_plan(1, &sha, "\"v1\""), "none"), url_plan(1, &sha, "\"v1\""), says_none, url_plan(1, &sha, "\"v1\"")]).await;
+        let w = workers(&[&addr]);
+        for _ in 0..3 {
+            plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        }
+        let third = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        assert!(third[0].url_bytes.is_some(), "the turn after a 304 that said no-store read the image again");
+        let calls = sent.lock().unwrap().clone();
+        assert!(calls[1].get("revalidate").is_none(), "no-store at the first read: nothing stored: {}", calls[1]);
+        assert!(calls[2].get("revalidate").is_some(), "stored after a read that said nothing against it");
+        assert!(calls[3].get("revalidate").is_none(), "a 304 that said no-store dropped it: {}", calls[3]);
+    }
+
+    /// "no_stale" (no-cache, must-revalidate, proxy-revalidate, s-maxage): the image is remembered and asked again, but an origin that
+    /// cannot give the file is an error, never the stored plan (RFC 9111 4.2.4); the stored plan stays for the turn after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_of_an_origin_that_forbids_stale_is_never_served_stale() {
+        let sha = "a".repeat(64);
+        let (addr, sent) = fake_scripted(vec![
+            with_keep(url_plan(1, &sha, "\"v1\""), "no_stale"),
+            failed(Some("unreachable"), "image url's host could not be reached: x"),
+            failed(Some("disconnected"), "HTTP Error 502: Bad Gateway"),
+            unchanged_reply(&sha, "\"v1\""),
+        ])
+        .await;
+        let w = workers_asking_always(&[&addr]);
+        plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        let e = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap_err();
+        assert!(e.starts_with("cannot read the image: image url's host could not be reached"), "{e}");
+        let e = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap_err();
+        assert_eq!(e, "cannot read the image: HTTP Error 502: Bad Gateway");
+        let ok = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        assert!(ok[0].url_bytes.is_none(), "an answer of the origin itself still gives the stored plan");
+        assert!(sent.lock().unwrap().iter().skip(1).all(|c| c.get("revalidate").is_some()), "the plan was kept, and asked about each turn");
+    }
+
+    /// An outage costs one attempt for each image each turn, whatever the number of workers: another worker is not asked about an
+    /// origin one of them could not reach (a plain read still asks them all).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unreachable_origin_is_tried_once_for_a_stored_image_whatever_the_workers() {
+        let sha = "a".repeat(64);
+        let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (down2, sha2) = (down.clone(), sha.clone());
+        let f: std::sync::Arc<dyn Fn(&Value) -> Said + Send + Sync> = std::sync::Arc::new(move |req: &Value| {
+            if down2.load(std::sync::atomic::Ordering::SeqCst) {
+                failed(Some("unreachable"), "image url's host could not be reached: x")
+            } else if req.get("revalidate").is_some() {
+                unchanged_reply(&sha2, "\"v1\"")
+            } else {
+                url_plan(1, &sha2, "\"v1\"")
+            }
+        });
+        let (a, sa) = fake_with(f.clone()).await;
+        let (b, sb) = fake_with(f).await;
+        let w = workers_asking_always(&[&a, &b]);
+        let first = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let n = |s: &Calls| s.lock().unwrap().len();
+        let before = n(&sa) + n(&sb);
+        let second = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        assert_eq!(second[0].hash, first[0].hash, "the stored plan");
+        assert_eq!(n(&sa) + n(&sb) - before, 1, "one attempt, not one on each worker");
+        // nothing stored: the read is as it was, every worker asked before the error
+        let fresh = workers_asking_always(&[&a, &b]);
+        let before = n(&sa) + n(&sb);
+        assert!(plan_images(&fresh, &one_url(), PT, 614_400, None).await.is_err());
+        assert_eq!(n(&sa) + n(&sb) - before, 2, "a plain read asks every worker");
+    }
+
+    /// A host found out of reach is not asked about again for a while (the images stored of it use their plans at once, the others of
+    /// other hosts go on), and is asked again when the time is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_host_found_out_of_reach_is_not_asked_again_for_a_while() {
+        let (sa, sb, sc) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let (addr, sent) = fake_scripted(vec![
+            url_plan(1, &sa, "\"a\""),
+            url_plan(2, &sb, "\"b\""),
+            url_plan(3, &sc, "\"c\""),
+            failed(Some("unreachable"), "image url's host could not be reached: x"),
+            unchanged_reply(&sc, "\"c\""),
+            unchanged_reply(&sb, "\"b\""),
+        ])
+        .await;
+        let w = std::sync::Arc::new(Workers::new(Some(&addr)).with_out_for(Duration::from_millis(500)));
+        let (a, b, c) = (url_records(&["https://example.invalid/a.png"]), url_records(&["https://example.invalid/b.png"]), url_records(&["https://other.invalid/c.png"]));
+        let first = [plan_images(&w, &a, PT, 614_400, None).await.unwrap(), plan_images(&w, &b, PT, 614_400, None).await.unwrap(), plan_images(&w, &c, PT, 614_400, None).await.unwrap()];
+        let n = || sent.lock().unwrap().len();
+        assert_eq!(n(), 3);
+        assert_eq!(plan_images(&w, &a, PT, 614_400, None).await.unwrap()[0].hash, first[0][0].hash, "its stored plan");
+        assert_eq!(n(), 4, "the call that found the host out of reach");
+        assert_eq!(plan_images(&w, &b, PT, 614_400, None).await.unwrap()[0].hash, first[1][0].hash, "the same host: its stored plan, no call");
+        assert_eq!(n(), 4, "no call for an image of a host out of reach a moment ago");
+        assert_eq!(plan_images(&w, &c, PT, 614_400, None).await.unwrap()[0].hash, first[2][0].hash);
+        assert_eq!(n(), 5, "another host is asked");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        plan_images(&w, &b, PT, 614_400, None).await.unwrap();
+        assert_eq!(n(), 6, "asked again when the time is up");
+    }
+
+    /// Two turns of one conversation at once: both are answered the plan, and what is stored is not lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_turns_at_once_on_one_url_both_get_the_plan() {
+        let sha = "a".repeat(64);
+        let sha2 = sha.clone();
+        let f: std::sync::Arc<dyn Fn(&Value) -> Said + Send + Sync> = std::sync::Arc::new(move |req: &Value| {
+            if req.get("revalidate").is_some() {
+                unchanged_reply(&sha2, "\"v1\"")
+            } else {
+                url_plan(1, &sha2, "\"v1\"")
+            }
+        });
+        let (addr, sent) = fake_with(f).await;
+        let w = workers(&[&addr]);
+        let first = plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        let (u1, u2) = (one_url(), one_url());
+        let (x, y) = tokio::join!(plan_images(&w, &u1, PT, 614_400, None), plan_images(&w, &u2, PT, 614_400, None));
+        let want = Planned { url_bytes: None, url_sha: Some(sha.clone()), ..first[0].clone() };
+        assert_eq!((x.unwrap()[0].clone(), y.unwrap()[0].clone()), (want.clone(), want), "both got the stored plan");
+        plan_images(&w, &one_url(), PT, 614_400, None).await.unwrap();
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[1..].iter().all(|c| c["revalidate"]["sha"] == json!(sha)), "{calls:?}");
+    }
+
+    /// A turn that read the origin before another turn replaced what is stored must not put its older answer over the newer: the entry is
+    /// refreshed only if it still holds the content that turn asked about.
+    #[test]
+    fn a_slower_turns_unchanged_does_not_overwrite_a_newer_entry() {
+        let w = Workers::new(None);
+        let record = json!({"url": "https://example.invalid/a.png"});
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let planned = |hash: u64| Planned { rows: 184, hash, grid: (39, 39), bytes: 10, width: 600, height: 400, url_bytes: None, raw_len: None, url_sha: None, pixel_charge: 0, sha: None };
+        let seen = |sha: &str, etag: &str| Seen { etag: Some(etag.to_string()), last_modified: None, sha: sha.to_string(), keep: Some(Keep::Plan), rules: Some(RULES) };
+        w.remember_origin(&record, Some(&seen(&a, "\"va\"")), &planned(1), false);
+        let stored = w.origin_of(&record, false);
+        w.remember_origin(&record, Some(&seen(&b, "\"vb\"")), &planned(2), false);
+        let got = w.settle_origin(&record, stored.as_ref(), &unchanged_reply(&a, "\"va2\"").0).unwrap().unwrap();
+        assert_eq!(got.hash, 1, "that turn is answered the plan it asked about");
+        let now = w.origin_of(&record, false).unwrap();
+        assert_eq!((now.sha.as_str(), now.etag.as_deref(), now.planned.hash), (b.as_str(), Some("\"vb\""), 2), "the newer entry stands");
+        // and when it still holds what was asked about, the validators are refreshed
+        let stored = w.origin_of(&record, false);
+        w.settle_origin(&record, stored.as_ref(), &unchanged_reply(&b, "\"vb2\"").0).unwrap().unwrap();
+        assert_eq!(w.origin_of(&record, false).unwrap().etag.as_deref(), Some("\"vb2\""));
+    }
+
+    /// A plan is used only in the mode it was made in: one made without a lease holds no pixel charge a lease could rely on.
+    #[test]
+    fn a_plan_made_in_one_mode_is_not_used_in_the_other() {
+        let w = Workers::new(None);
+        let record = json!({"url": "https://example.invalid/a.png"});
+        let planned = Planned { rows: 184, hash: 1, grid: (39, 39), bytes: 10, width: 600, height: 400, url_bytes: None, raw_len: None, url_sha: None, pixel_charge: 0, sha: None };
+        let seen = Seen { etag: None, last_modified: None, sha: "a".repeat(64), keep: Some(Keep::Plan), rules: Some(RULES) };
+        w.remember_origin(&record, Some(&seen), &planned, false);
+        assert!(w.origin_of(&record, true).is_none(), "made without a lease, asked about under one");
+        assert!(w.origin_of(&record, false).is_some());
+        w.remember_origin(&record, Some(&seen), &planned, true);
+        assert!(w.origin_of(&record, true).is_some() && w.origin_of(&record, false).is_none(), "the later read replaced it");
+    }
+
+    /// The engine's PIXELS pull of an image whose stored plan was used: the worker has no bytes to be given, so the call names the file
+    /// it wants (the content's hash and size the plan was made from) beside the URL, for the worker to check before it decodes anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_pixels_of_a_stored_plan_name_the_file_they_want() {
+        let sha = "a".repeat(64);
+        let (addr, sent) = fake_scripted(vec![url_plan(1, &sha, "\"v1\""), pixel_reply(1), unchanged_reply(&sha, "\"v1\""), pixel_reply(1)]).await;
+        let w = workers(&[&addr]);
+        let recs = one_url();
+        let first = plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        // the first read holds the bytes: they go back raw, and nothing is "wanted"
+        let src = PulledImages::new(w.clone(), recs.clone(), first.clone(), PT);
+        src.pixels(0).await.unwrap();
+        let second = plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        let src = PulledImages::new(w.clone(), recs.clone(), second, PT);
+        let px = src.pixels(0).await.unwrap();
+        assert_eq!((px.len(), px[0]), (PATCH_BYTES * 39 * 39, 1));
+        let calls = sent.lock().unwrap().clone();
+        let pulls: Vec<&Value> = calls.iter().filter(|c| c.get("pixels").is_some()).collect();
+        assert_eq!(pulls.len(), 2);
+        assert!(pulls[0].get("want").is_none() && pulls[0]["_raw"].is_string(), "bytes held: sent back raw: {}", pulls[0]);
+        assert_eq!(pulls[1]["want"], json!({"sha": sha, "bytes": "bytes-of-1".len()}), "{}", pulls[1]);
+        assert_eq!(pulls[1]["pixels"]["url"], "https://example.invalid/a.png", "the record is the URL, no bytes: {}", pulls[1]);
+        assert!(pulls[1].get("_raw").is_none());
+    }
+
+    /// A worker that finds another file at the URL than the one planned answers "changed": the request is told that the image changed
+    /// while it ran (not that the worker is at fault), and the stored plan goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_changed_answer_to_a_pull_is_the_images_change_and_drops_its_plan() {
+        let sha = "a".repeat(64);
+        let (addr, sent) = fake_scripted(vec![
+            url_plan(1, &sha, "\"v1\""),
+            unchanged_reply(&sha, "\"v1\""),
+            failed(Some("changed"), "the image at this URL is not the one that was planned"),
+            url_plan(1, &sha, "\"v1\""),
+        ])
+        .await;
+        let w = workers(&[&addr]);
+        let recs = one_url();
+        plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        let second = plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        let src = PulledImages::new(w.clone(), recs.clone(), second, PT);
+        let e = src.pixels(0).await.unwrap_err();
+        assert!(e.contains("image 1") && e.contains("changed while the request ran"), "{e}");
+        assert!(is_request_error(&e) && !e.contains("media worker"), "the request's fault, not the worker's: {e}");
+        plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        assert!(sent.lock().unwrap().last().unwrap().get("revalidate").is_none(), "the stored plan went: the next turn reads the image plainly");
+    }
+
+    /// A "changed" answer to a pull drops the entry of the plan the pull was made from, not one a later turn stored for the file that is
+    /// at the URL now: the next turn asks about that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_changed_answer_leaves_the_entry_a_later_turn_stored() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let (addr, sent) = fake_scripted(vec![
+            url_plan(1, &a, "\"v1\""),
+            unchanged_reply(&a, "\"v1\""),
+            failed(Some("changed"), "the image at this URL is not the one that was planned"),
+            unchanged_reply(&b, "\"v2\""),
+        ])
+        .await;
+        let w = workers(&[&addr]);
+        let recs = one_url();
+        plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        let second = plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        // a later turn stored the plan of the file now at the URL before this turn's pull was answered
+        let (key, mut newer) = remembered("https://example.invalid/a.png", false, "\"v2\"");
+        newer.sha = b.clone();
+        w.origins.lock().unwrap().put(key, newer);
+        let src = PulledImages::new(w.clone(), recs.clone(), second, PT);
+        let e = src.pixels(0).await.unwrap_err();
+        assert!(e.contains("changed while the request ran"), "{e}");
+        let next = plan_images(&w, &recs, PT, 614_400, None).await;
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls.last().unwrap()["revalidate"]["sha"], json!(b), "the newer entry stayed: the next turn asks about it: {}", calls.last().unwrap());
+        assert!(next.is_ok(), "{next:?}");
+    }
+
+    /// What a pull made from a plan with no hash asks to forget it unconditionally, and one with a hash only while it is that file.
+    #[test]
+    fn forgetting_an_origin_by_its_hash_or_not() {
+        let w = Workers::new(None);
+        let record = json!({"url": "https://example.invalid/a.png"});
+        let planned = Planned { rows: 184, hash: 1, grid: (39, 39), bytes: 10, width: 600, height: 400, url_bytes: None, raw_len: None, url_sha: None, pixel_charge: 0, sha: None };
+        let seen = Seen { etag: None, last_modified: None, sha: "a".repeat(64), keep: Some(Keep::Plan), rules: Some(RULES) };
+        w.remember_origin(&record, Some(&seen), &planned, false);
+        w.forget_origin_if(&record, &"b".repeat(64));
+        assert!(w.origin_of(&record, false).is_some(), "another file's hash: the entry stays");
+        w.forget_origin_if(&record, &"a".repeat(64));
+        assert!(w.origin_of(&record, false).is_none(), "its own hash: forgotten");
+        w.remember_origin(&record, Some(&seen), &planned, false);
+        w.forget_origin(&record);
+        assert!(w.origin_of(&record, false).is_none(), "no hash to go by: forgotten whatever it holds");
+    }
+
+    fn remembered(url: &str, low: bool, tag: &str) -> ((String, bool), Origin) {
+        let planned = Planned { rows: 184, hash: 1, grid: (39, 39), bytes: 10, width: 600, height: 400, url_bytes: None, raw_len: None, url_sha: None, pixel_charge: 0, sha: None };
+        ((url.to_string(), low), Origin { etag: Some(tag.to_string()), last_modified: None, sha: "a".repeat(64), planned, leased: false, keep: Keep::Plan, rules: Some(RULES) })
+    }
+
+    /// What is remembered of origins is bounded: by the number of images and by the bytes of their text, the least recently used going
+    /// first, and what is read counts as used.
+    #[test]
+    fn the_remembered_origins_are_bounded_and_the_least_recently_used_goes_first() {
+        let at = |n: usize| remembered(&format!("https://example.invalid/{n}"), false, "x");
+        let mut o = Origins::with_caps(3, usize::MAX);
+        for n in 0..3 {
+            let (k, v) = at(n);
+            o.put(k, v);
+        }
+        assert!(o.get(&at(0).0).is_some(), "read: 0 is the most recently used now, 1 the least");
+        let (k, v) = at(3);
+        o.put(k, v);
+        assert_eq!(o.len(), 3);
+        assert!(o.get(&at(1).0).is_none(), "the least recently used went");
+        assert!(o.get(&at(0).0).is_some() && o.get(&at(2).0).is_some() && o.get(&at(3).0).is_some());
+        // the bytes: room for two and a half entries holds two
+        let (k, v) = at(0);
+        let cost = Origins::cost(&k, &v);
+        let mut b = Origins::with_caps(100, 2 * cost + cost / 2);
+        for n in 0..3 {
+            let (k, v) = at(n);
+            b.put(k, v);
+        }
+        assert_eq!(b.len(), 2, "the third did not fit: the oldest went");
+        assert!(b.get(&at(0).0).is_none() && b.get(&at(1).0).is_some() && b.get(&at(2).0).is_some());
+        // an image put again is one entry, counted once; forgetting it gives its bytes back
+        let (k, v) = at(2);
+        b.put(k.clone(), v);
+        assert_eq!(b.len(), 2);
+        b.forget(&k);
+        b.forget(&k);
+        assert_eq!(b.len(), 1);
+        let (k1, v1) = at(1);
+        b.forget(&k1);
+        assert_eq!((b.len(), b.bytes), (0, 0), "nothing counted for nothing held");
+        b.put(k1, v1);
+        assert_eq!(b.bytes, cost);
+        // low and original of one URL are two entries
+        let (lo, lv) = remembered("https://example.invalid/0", true, "x");
+        let (hi, hv) = remembered("https://example.invalid/0", false, "x");
+        let mut two = Origins::with_caps(10, usize::MAX);
+        two.put(lo, lv);
+        two.put(hi, hv);
+        assert_eq!(two.len(), 2);
+        // the stated caps
+        assert_eq!((MAX_ORIGINS, MAX_ORIGIN_BYTES), (4096, 16 << 20));
+    }
+
+    /// A refresh changes an entry only while it holds the content it was asked about, and its bytes are counted again.
+    #[test]
+    fn a_refresh_applies_only_to_the_entry_it_was_asked_about() {
+        let (k, v) = remembered("https://example.invalid/a.png", false, "v1");
+        let mut o = Origins::with_caps(10, usize::MAX);
+        o.put(k.clone(), v.clone());
+        o.refresh(&k, &"b".repeat(64), Some("\"other\"".to_string()), None, Keep::NoStale);
+        assert_eq!(o.get(&k).unwrap().etag.as_deref(), Some("v1"), "another content: untouched");
+        let before = o.bytes;
+        o.refresh(&k, &v.sha, Some("a-much-longer-validator".to_string()), Some("Sat".to_string()), Keep::NoStale);
+        let now = o.get(&k).unwrap();
+        assert_eq!((now.etag.as_deref(), now.last_modified.as_deref(), now.keep), (Some("a-much-longer-validator"), Some("Sat"), Keep::NoStale));
+        assert!(o.bytes > before && o.len() == 1, "counted again, still one entry");
+        o.forget(&k);
+        o.refresh(&k, &v.sha, None, None, Keep::Plan);
+        assert_eq!((o.len(), o.bytes), (0, 0), "a forgotten entry is not brought back");
+    }
+
+    /// What a worker's "origin" says is read with care: a hash of 64 lowercase hex digits, validators of visible ASCII, a known word.
+    #[test]
+    fn the_origin_a_worker_says_is_read_with_care() {
+        let sha = "a".repeat(64);
+        let seen = seen_of(&json!({"origin": {"sha": sha, "etag": "W/\"x\"", "last_modified": STAMP, "keep": "no_stale", "rules": 3}})).unwrap();
+        assert_eq!((seen.etag.as_deref(), seen.last_modified.as_deref(), seen.keep, seen.rules), (Some("W/\"x\""), Some(STAMP), Some(Keep::NoStale), Some(3)));
+        let seen = seen_of(&json!({"origin": {"sha": sha, "etag": "x\r\nInjected: 1", "last_modified": "é", "keep": "whatever"}})).unwrap();
+        assert_eq!((seen.etag, seen.last_modified, seen.keep, seen.rules), (None, None, None, None), "unclean validators, an unknown word, no rules");
+        assert!(seen_of(&json!({"origin": {"sha": "A".repeat(64)}})).is_none() && seen_of(&json!({"origin": {"sha": "ab"}})).is_none() && seen_of(&json!({})).is_none());
+        assert_eq!([Keep::parse("plan"), Keep::parse("no_stale"), Keep::parse("none"), Keep::parse("keep")], [Some(Keep::Plan), Some(Keep::NoStale), Some(Keep::Nothing), None]);
+    }
+
+    /// The host a URL is read from, for the hosts found out of reach: authority only, no user, lower case, the port kept.
+    #[test]
+    fn the_host_of_a_url_is_its_authority_alone() {
+        assert_eq!(host_of("https://Example.INVALID/a.png").as_deref(), Some("example.invalid"));
+        assert_eq!(host_of("http://user:pw@host.test:8080/x?y#z").as_deref(), Some("host.test:8080"));
+        assert_eq!(host_of("https://h?x").as_deref(), Some("h"));
+        assert_eq!(host_of("https://h#x").as_deref(), Some("h"));
+        assert_eq!((host_of("no host"), host_of("https:///a")), (None, None));
     }
 
     #[test]

@@ -349,6 +349,8 @@ Generators of the front-end's reference data: `gen_encoding_cases.py`, `gen_toke
 | `test_media_worker_pull.py` | PLAN and PIXELS calls and DeepSeek's limits. |
 | `test_media_worker_requests.py` | Limits, fairness between requests, pulled pixels, downloads. |
 | `test_media_worker_fetch.py` | URL fetches resolve once and refuse a rebinding name. |
+| `test_media_worker_revalidate.py` | A URL image read before is asked of its origin again with its validators: 304 and the same bytes are unchanged, other bytes are new, an origin out of reach or a 500, 502, 503, 504 is unreachable or disconnected, an error answer is the error it was, a 304 of another ETag is asked again, Cache-Control and Vary say what may be kept, the plan rules. |
+| `test_media_worker_url_pixels.py` | The PIXELS call of a URL image whose bytes the front-end does not hold: the PIXELS lane is free while the file is read, the read ends at the call's deadline and when the client goes, a file over the lease claim or another than the planned one is refused before any decode. |
 | `test_media_worker_lend.py` | The worker's side of the memory lend: the per-call charge, the lease each call names. |
 | `test_encoder_limits.py` | The worker's request limits. |
 | `test_video_frames.py`, `test_video_errors.py` | Video sampling, and what a client is told when a video or image is refused. |

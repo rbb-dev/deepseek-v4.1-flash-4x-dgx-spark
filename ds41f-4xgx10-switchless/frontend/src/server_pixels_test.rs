@@ -58,6 +58,40 @@ pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
                     // the URL names the header the "download" has: a GIF claiming 65,535 x 65,535 pixels, a baseline 8,192 x 8,192
                     // JPEG, else a 100 x 100 PNG; padded to 2,000 bytes
                     let url = rec.get("url").and_then(Value::as_str).unwrap_or("");
+                    // an origin the URL names ("origin-<mode>"): it says what it holds (content hash, ETag, Last-Modified, what its
+                    // Cache-Control lets a shared cache keep, the plan rules) and, asked again with that hash, answers by its mode:
+                    // 1 (and any other): unchanged; gone: unreachable; nostale: unreachable, and "no_stale" kept; 404: an HTTP error;
+                    // 503: disconnected; none: "none" kept (nothing may be stored of it)
+                    if let Some((_, rest)) = url.split_once("origin-") {
+                        let mode = rest.split('.').next().unwrap_or("");
+                        let sha = "b".repeat(64);
+                        let stamp = "Sat, 01 Jan 2028 00:00:00 GMT";
+                        let keep = match mode {
+                            "none" => "none",
+                            "nostale" => "no_stale",
+                            _ => "plan",
+                        };
+                        let asked_again = req.get("revalidate").and_then(|r| r.get("sha")).and_then(Value::as_str) == Some(sha.as_str());
+                        let (hdr, data) = if asked_again {
+                            match mode {
+                                "gone" | "nostale" => (json!({"ok": false, "code": "unreachable", "error": "image url's host could not be reached: [Errno -2] Name or service not known"}), Vec::new()),
+                                "404" => (json!({"ok": false, "error": "HTTP Error 404: Not Found"}), Vec::new()),
+                                "503" => (json!({"ok": false, "code": "disconnected", "error": "HTTP Error 503: Service Unavailable"}), Vec::new()),
+                                _ => (json!({"ok": true, "unchanged": true, "origin": {"sha": sha, "etag": "\"o1\"", "last_modified": stamp, "rules": 1}}), Vec::new()),
+                            }
+                        } else {
+                            let mut data = png_header(100, 100);
+                            data.resize(2000, 0);
+                            (json!({"ok": true, "bytes": data.len(), "origin": {"sha": sha, "etag": "\"o1\"", "last_modified": stamp, "keep": keep, "rules": 1}}), data)
+                        };
+                        let j = hdr.to_string().into_bytes();
+                        let mut out = (j.len() as u32).to_le_bytes().to_vec();
+                        out.extend(j);
+                        out.extend((data.len() as u64).to_le_bytes());
+                        out.extend(data);
+                        let _ = s.write_all(&out).await;
+                        return;
+                    }
                     let mut data = if url.contains("huge-gif") {
                         let mut g = b"GIF89a".to_vec();
                         g.extend(65535u16.to_le_bytes());
@@ -1238,6 +1272,148 @@ async fn lend_a_url_image_is_fetched_then_checked() {
     assert!(fetch < plan, "fetched before its first look");
     assert!(calls[plan]["plan"].get("raw").is_some(), "the first look on the raw bytes: {}", calls[plan]);
     assert!(calls[plan]["plan"].get("url").is_none());
+}
+
+/// `turns` chat requests holding the one image `url`; each one's status and body.
+async fn turns_with(r: &Rig, url: &str, turns: usize) -> Vec<(u16, Value)> {
+    let mut out = Vec::new();
+    for _ in 0..turns {
+        out.push(chat(r.addr, json!([user("look", &[url.to_string()])])).await);
+    }
+    out
+}
+
+/// The fetch-only calls the stand-in worker was sent, in order.
+fn fetches(r: &Rig) -> Vec<Value> {
+    r.workers.lock().unwrap().iter().filter(|c| c.get("fetch").is_some()).cloned().collect()
+}
+
+/// A URL image read in one turn is asked of its origin again in the next: the fetch-only call carries the content hash and validators
+/// the origin gave, "unchanged" ends the image's work (no first look), and the request goes on with the stored plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_a_url_image_is_asked_of_its_origin_again_each_turn() {
+    let r = rig_v("lend-origin", VisionKind::Engine, 0, VERSION_LEASE).await;
+    for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-1.png", 2).await.into_iter().enumerate() {
+        assert_eq!(status, 200, "turn {turn}: {body}");
+    }
+    let calls = r.workers.lock().unwrap().clone();
+    let f = fetches(&r);
+    assert_eq!(f.len(), 2, "every turn asks the origin: {calls:?}");
+    assert!(f[0].get("revalidate").is_none(), "nothing stored in the first turn: {}", f[0]);
+    assert_eq!(f[1]["revalidate"]["sha"], "b".repeat(64), "{}", f[1]);
+    assert_eq!(f[1]["revalidate"]["etag"], "\"o1\"", "{}", f[1]);
+    assert_eq!(f[1]["revalidate"]["rules"], 1, "{}", f[1]);
+    let looks = calls.iter().filter(|c| c.get("plan").is_some()).count();
+    assert_eq!(looks, 1, "the second turn had its plan from the first: no new first look");
+}
+
+/// The engine pulls the image of the second turn, whose plan was the stored one: the worker has no bytes to be given, so the PIXELS call
+/// names the URL and the file it wants (the first turn's content hash and size).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_the_pixels_of_a_stored_plan_name_the_file_they_want() {
+    let r = rig_v("lend-origin-pull", VisionKind::Engine, 0, VERSION_LEASE).await;
+    for (status, body) in turns_with(&r, "https://example.invalid/origin-1.png", 2).await {
+        assert_eq!(status, 200, "{body}");
+    }
+    let calls = r.workers.lock().unwrap().clone();
+    let pulls: Vec<&Value> = calls.iter().filter(|c| c.get("pixels").is_some()).collect();
+    assert_eq!(pulls.len(), 2, "the engine pulled the image in each turn: {calls:?}");
+    assert!(pulls[0].get("want").is_none() && pulls[0]["pixels"].get("raw").is_some(), "the first turn held the bytes and sent them back: {}", pulls[0]);
+    assert_eq!(pulls[1]["want"]["sha"], "b".repeat(64), "{}", pulls[1]);
+    assert_eq!(pulls[1]["pixels"]["url"], "https://example.invalid/origin-1.png", "{}", pulls[1]);
+    assert!(pulls[1]["want"]["bytes"].as_u64().is_some_and(|n| n > 0), "{}", pulls[1]);
+}
+
+/// The same through the Anthropic route, with the image given as `{"type": "image", "source": {"type": "url", "url": ...}}`, and
+/// through the Chat Completions route's `image_url`: the second turn of each carries what the origin said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_a_url_image_of_every_route_is_asked_again_on_its_second_turn() {
+    let r = rig_v("lend-origin-routes", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let url = "https://example.invalid/origin-1.png";
+    for _ in 0..2 {
+        let content = json!([{"type": "text", "text": "look"}, {"type": "image", "source": {"type": "url", "url": url}}]);
+        let (status, body) = post(r.addr, "/v1/messages", &anthropic(content), Duration::from_secs(20)).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let f = fetches(&r);
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert!(f[0].get("revalidate").is_none() && f[1]["revalidate"]["sha"] == "b".repeat(64), "Anthropic source.url: {f:?}");
+    // the image the Anthropic route stored is the one Chat Completions names too: one URL, one image
+    let (status, body) = chat(r.addr, json!([user("look", &[url.to_string()])])).await;
+    assert_eq!(status, 200, "{body}");
+    let f = fetches(&r);
+    assert_eq!(f.len(), 3);
+    assert!(f[2]["revalidate"]["sha"] == "b".repeat(64), "OpenAI image_url: {}", f[2]);
+}
+
+/// Under a lease, an origin that cannot be reached gives the stored plan: the request goes on, the origin is asked once, and the lease
+/// is not left holding the room a download would have taken (F is what the held bytes are, never the 32 MiB reserved for a fetch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_an_unreachable_origin_gives_the_stored_plan_and_the_lease_is_not_left_holding_a_download() {
+    let r = rig_v("lend-origin-gone", VisionKind::Engine, 0, VERSION_LEASE).await;
+    for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-gone.png", 2).await.into_iter().enumerate() {
+        assert_eq!(status, 200, "turn {turn}: {body}");
+    }
+    let f = fetches(&r);
+    assert_eq!(f.len(), 2, "one attempt in the second turn: {f:?}");
+    assert_eq!(f.iter().filter(|c| c.get("revalidate").is_some()).count(), 1);
+    let fin: Vec<_> = stages(&r).into_iter().filter(|s| s.flags & STAGE_FINAL != 0).collect();
+    assert_eq!(fin.len(), 2, "{fin:?}");
+    assert!(fin[1].f < crate::vision::MAX_IMAGE_BYTES as u64, "the second turn's lease holds no download's room: {fin:?}");
+}
+
+/// An origin that answers 404 under a lease: the error the origin gave (400, the request's fault), and the stored plan goes: the turn
+/// after reads the image plainly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_a_404_is_the_error_and_the_stored_plan_goes() {
+    let r = rig_v("lend-origin-404", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let t = turns_with(&r, "https://example.invalid/origin-404.png", 3).await;
+    assert_eq!(t[0].0, 200, "{}", t[0].1);
+    assert_eq!(t[1].0, 400, "{}", t[1].1);
+    assert!(t[1].1.to_string().contains("HTTP Error 404"), "{}", t[1].1);
+    assert_eq!(t[2].0, 200, "the turn after reads the image plainly: {}", t[2].1);
+    let f = fetches(&r);
+    assert!(f[1].get("revalidate").is_some() && f[2].get("revalidate").is_none(), "{f:?}");
+}
+
+/// A 503 under a lease is an origin that cannot give the file now: the stored plan is used, and kept: the turn after, which does not ask
+/// the host again so soon (it was found out of reach a moment ago), still has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_a_503_gives_the_stored_plan_and_keeps_it() {
+    let r = rig_v("lend-origin-503", VisionKind::Engine, 0, VERSION_LEASE).await;
+    for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-503.png", 3).await.into_iter().enumerate() {
+        assert_eq!(status, 200, "turn {turn}: {body}");
+    }
+    let f = fetches(&r);
+    assert_eq!(f.len(), 2, "turn 3 went straight to the stored plan: the host was found out of reach in turn 2: {f:?}");
+    assert!(f[1].get("revalidate").is_some(), "{f:?}");
+}
+
+/// An origin whose Cache-Control forbids stale (no_stale): an origin out of reach is an error (400), in the turn that found it so and in
+/// the next ones that do not ask again so soon (the error said then is said again), never the stored plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_an_origin_that_forbids_stale_is_an_error_when_out_of_reach() {
+    let r = rig_v("lend-origin-nostale", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let t = turns_with(&r, "https://example.invalid/origin-nostale.png", 3).await;
+    assert_eq!(t[0].0, 200, "{}", t[0].1);
+    assert_eq!(t[1].0, 400, "{}", t[1].1);
+    assert!(t[1].1.to_string().contains("could not be reached"), "{}", t[1].1);
+    assert_eq!(t[2].0, 400, "still out of reach: {}", t[2].1);
+    assert!(t[2].1.to_string().contains("could not be reached"), "{}", t[2].1);
+    let f = fetches(&r);
+    assert_eq!(f.len(), 2, "turn 3 did not ask a host found out of reach a moment ago: {f:?}");
+    assert!(f[1].get("revalidate").is_some(), "{f:?}");
+}
+
+/// An origin that says no-store (or private): nothing is stored of the image, so every turn reads it plainly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_an_origin_that_says_no_store_keeps_nothing() {
+    let r = rig_v("lend-origin-none", VisionKind::Engine, 0, VERSION_LEASE).await;
+    for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-none.png", 2).await.into_iter().enumerate() {
+        assert_eq!(status, 200, "turn {turn}: {body}");
+    }
+    let f = fetches(&r);
+    assert!(f.iter().all(|c| c.get("revalidate").is_none()), "{f:?}");
 }
 
 /// A body over T_read (the engine's window x 6 B: here 1,048,576 x 6 = 6 MiB) is leased as its bytes arrive: once 7 MiB have come

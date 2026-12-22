@@ -92,7 +92,27 @@ still sends is read and thrown away, at most `--linger-bytes` and for `--linger-
 closed with input unread is reset, and a client whose stack drops an answer it has not read when it sees a reset never reads it. A URL whose host the worker cannot connect to (its name does not resolve there, the connection is refused or
 unroutable, the connect times out) is answered with `"code": "unreachable"`, and the front-end asks the next worker; once connected,
 any failure (an HTTP error, a slow or cut body, a body over 32 MiB, bytes that are no image) is final, and when no worker reaches the
-host the client gets the last worker's answer (400). The response of an images call is a run
+host the client gets the last worker's answer (400). A URL image the front-end has read before is asked of its origin again: its PLAN
+(or fetch-only) call carries `"revalidate": {"sha", "etag"?, "last_modified"?, "rules"}`, what the worker's earlier reply said under
+`"origin"` (the content's SHA-256, the validators the origin sent, and the worker's plan rules; the reply also says `"keep"`, what the
+origin's `Cache-Control` and `Vary` let a shared cache keep: `"none"`, `"no_stale"` or `"plan"`), and the worker sends `If-None-Match` and
+`If-Modified-Since` from it. A call whose `rules` are not the worker's is a plain read. An origin that answers 304, or sends bytes with
+that SHA-256, is answered `{"ok": true, "unchanged": true, "origin": {...}}`: nothing is decoded and nothing comes back, and the
+front-end uses the plan it kept. A 304 that names another ETag than the one asked about is asked again without validators. Other bytes
+are read as new. For such a call only, an origin that was reached and then stays silent, or cuts the connection, or runs out of the
+download's time, or answers 500, 502, 503 or 504, is answered `"code": "disconnected"` with the words the plain error has (final for the
+worker: no other worker is asked) and the front-end uses its plan unless the origin forbids stale. Such a call also gives its origin only
+`--revalidate-timeout-s` (5 s; from 1 s up to `--fetch-timeout-s`) to be connected to and to begin its answer: the name's lookup, the
+connect, TLS, the request, the status line and headers, a redirect's hops, and a request made again after a 304 of another entity, all
+inside that one bound. An origin that does not begin its answer in time is answered `disconnected` at about that mark (the watch ticks
+every 0.25 s), so it costs a turn about 5 s an image (the origin's share: a call also waits for a download slot), not the 20 s of one
+socket operation or the download's 60 s. An origin that begins its answer in time and then sends its body slowly has the download's time,
+60 s whole and 20 s for each read, as a plain read has. `"unreachable"` keeps its meaning (the front-end asks no other worker when it
+holds a plan), and every other failure, an HTTP error answer included, is what it was. A PIXELS call
+for a URL image whose bytes the front-end does not hold names `"want": {"sha", "bytes"}`: the worker gives its PIXELS slot back, reads the
+file on a download slot (the call's deadline, the client's presence and the lease claim's size bound it), answers code `"changed"` before
+any decode when the file is not the planned one, answers `over_lease` when the file's real pixel charge is over the claim, and takes the
+PIXELS slot again for the decode. Data URLs, uploaded bytes and whole-request calls are never revalidated. The response of an images call is a run
 of frames, each `u32 len, JSON, u64 len, bytes`: for images one frame per image in order (`{"ok": true, "image": {rows, hash,
 grid, ms, bytes}}` and the padded `u8 [n_vit_h x 14][n_vit_w x 14][3]`), then an end frame `{"ok": true, "images": n}`; an
 error frame (`{"ok": false, "error", "code"}`) ends the response at any image and the images before it are dropped, so neither
@@ -112,6 +132,7 @@ from its length to the end of its response.
 | `--intake-mib N` | 160 | the PLAN lane's call bodies held at once (at least one `--max-request-bytes`) |
 | `--max-call-s S` | 90 | the most a call's deadline may be (the front-end's `timeout_ms` is used when lower) |
 | `--fetch-timeout-s S` | 60 | one URL's whole download (DeepSeek's) |
+| `--revalidate-timeout-s S` | 5 | what a re-check (a call with `revalidate`) gives its origin to be connected to and to begin its answer (status line and headers), about, from 1 to `--fetch-timeout-s` (a value at or over it is no bound of its own); its body has the download's time; past it the call is answered `disconnected` and the front-end uses its stored plan |
 | `--allow LIST` | (any, loopback only) | the peers answered, comma separated: rank 0's fabric addresses on a worker that listens on the fabric; a worker whose `--host` is not loopback does not start without it |
 | `--max-rows N` | 40,000 | rows (image tokens) of all a request's images; `dsfront` sends its own cap and the lower applies |
 | `--max-bytes N` | 32 MiB | one fetched image |
@@ -139,7 +160,10 @@ goes to one other worker at most, and the calls cut short by a worker's end are 
 read image 2: it ended two media workers while they read it, so it is refused for 10 minutes"), and the image (by its content: the SHA-256
 of its text or of the bytes that were fetched) is refused with the same answer, without a call, for 10 minutes; the list keeps 1,024
 images, the refusal that runs out first leaving when it is full. A call that ran out of time, a worker that hung, and an error a worker
-answered are none of this. While every worker is up, each request
+answered are none of this. For each URL image it has read the front-end also keeps what the origin said (the content's SHA-256, ETag and
+Last-Modified) and the plan it made, without the bytes, at most 4,096 images and 16 MiB of their text, the least recently used going
+first: the next turn's call asks the origin again with them ([the worker's protocol](#the-media-worker)), and an "unchanged" answer, or an
+origin out of reach, gives that plan again with no download and no first look. While every worker is up, each request
 has at most two calls in flight on each worker, sent where it has the fewest (with workers down the up ones take the rest, bounded by
 their own per-request lane shares), and a request's frames of
 pixels go to the engine behind every waiting control frame (a text request's SUBMIT never queues behind pulled images). DeepSeek's
@@ -304,5 +328,5 @@ cache and started in 0.25 s (the first turn, cold: 1.40 s; through the front-end
 `engine/vision/tests` (`vit_test`: split against unsplit in bytes on four grids, with ten deliberately wrong builds that must
 differ; `vit_ring_test`, `vit_gather_test`, `bench_vit`), `engine/server/tests` (`vit_engine_test.py`: bytes, ranges, two
 flights, cancel, vote, resume; `vit_sched_test.cpp`, `pixels_test.cpp`, `pixel_client.py`, `image_store_test.py`),
-`tools/vision` (`test_media_worker.py`, `test_video_frames.py`, `test_video_errors.py`, `test_encoder_limits.py`; against a
+`tools/vision` (`test_media_worker.py`, `test_media_worker_revalidate.py`, `test_video_frames.py`, `test_video_errors.py`, `test_encoder_limits.py`; against a
 running endpoint `smoke_100.py`, `smoke_video.py`, `imgtest.py`).
