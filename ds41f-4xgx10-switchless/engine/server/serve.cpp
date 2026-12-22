@@ -206,6 +206,9 @@ struct Request {
   // its images are not in the frame: each is asked for (kPull) when the read is about to encode it, and comes in a kPixels frame
   // (pull.h); `pix` stays empty
   bool pixel = false, pulling = false;
+  // admission found that its read reaches an image, or could not tell: it asks for the encoder's work areas (false: it reaches none and asks for none)
+  bool needs_areas = true;
+  bool must_encode = false;  // its begin found that its read reaches an image: it asks for the areas at every admission, whatever admission tells
   // what the request waits for while it waits for memory (wait_note.h); kept through every queue and into its flight. Mutable: done(),
   // which takes the request as it is, ends the wait of one that is cancelled or refused
   mutable waitnote::Rec wait;
@@ -808,16 +811,9 @@ int lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
 
 // The common prefix of a session's history and a prompt, stopped at the first image of the prompt that the session does not
 // hold with the same start, rows and hash: a different image of the same size has the same ids, and its state must not be reused.
-int lcp_img(const Session& s, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans) {
-  int p = lcp(s.hist, prompt);
-  for (const fe::ImageSpan& r : spans) {  // in order (checked at submit)
-    if ((int)r.start >= p) break;
-    bool held = false;
-    for (const fe::ImageSpan& t : s.img) held = held || (t.start == r.start && t.rows == r.rows && t.hash == r.hash);
-    if (!held) return (int)r.start;
-  }
-  return p;
-}
+// ... as far as `p` positions of the prompt equal the history (lcp_img's loop over the images, for a prompt not built yet)
+int lcp_img_to(const Session& s, int p, const std::vector<fe::ImageSpan>& spans) { return pull::covered_to(p, spans, s.img); }
+int lcp_img(const Session& s, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans) { return lcp_img_to(s, lcp(s.hist, prompt), spans); }
 
 // A request's prompt as the counts that size a restore read it: its ids and its images. A base's history is compared with
 // lcp_img there too, as the plan compares it, so a restore never prepares a fork point the plan will not use.
@@ -1891,6 +1887,23 @@ class Server {
     return true;
   }
 
+  // Whether a pulling request's read reaches no image, told at its admission from the history the server holds (pull::reads_no_image): the session's, else its
+  // base's, never while a request of the session is in flight (it rewrites the history), and a prompt not built yet covers its prefix. The restart is chosen at
+  // the begin: one lower than this that reaches an image takes the work areas there (pf_begin).
+  bool read_reaches_no_image(const Request& rq) {
+    const int n = (int)rq.len();
+    const bool in_flight = flying_.count(rq.h.session_id) > 0;
+    const Session* src = nullptr;
+    if (rq.pulling && !rq.spans.empty() && !in_flight && n >= 1) {
+      const int fac = factor_for((int64_t)n);
+      src = find_at(rq.h.session_id, fac);
+      if (!src && rq.h.base_session_id) src = find_at(rq.h.base_session_id, fac);
+    }
+    static const std::vector<fe::ImageSpan> none;
+    return pull::told_no_image(rq.pulling, rq.spans, in_flight, src != nullptr, rq.built, (int)rq.n_prefix, src ? (int)src->hist.size() : 0,
+                               src && rq.built ? lcp(src->hist, rq.prompt) : 0, n, src ? src->img : none);
+  }
+
   // A submit: held while its session is in flight (a session's requests run one at a time); waiting while
   // no slot can be had (every slot's session in flight, and no time-slicing); else started.
   uint64_t rescued_req_ = 0;  // the waiting request the idle engine last took off the queue
@@ -1937,7 +1950,8 @@ class Server {
       const uint64_t ck = conn_key(rq.conn);
       lease_conns_[ck] = rq.conn;
       if (!table_.has(ck, rq.h.req_id)) lease_stages();  // its kStages, read before its SUBMIT, may not be taken yet
-      switch (table_.admit(ck, rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1)) {
+      rq.needs_areas = lease::needs_areas(rq.must_encode, read_reaches_no_image(rq));  // a read that reaches no image owes the encoder nothing: its work areas are not taken for it
+      switch (table_.admit(ck, rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1, rq.needs_areas)) {
         case lease::Admit::NoLease: {  // no lease (never staged, refused, ended): it ends now, never waits
           const refusal::Why why = refusal::refused(fe::kError, "no image memory lease for this request (protocol 9: its kStage must come first and be granted)");
           done(rq, why.reason, 0, 0, now_s(), 0, why.text);
@@ -1949,7 +1963,7 @@ class Server {
           return Io::forget(rq);
         }
         case lease::Admit::Wait:  // its lease, and the encoder's work areas (taken at first use: lease_tick)
-          wait_say(rq, fe::kWaitLease, m_.vision_state() != 1 ? "the image encoder's work areas are being taken" : "its image memory is being lent");
+          wait_say(rq, fe::kWaitLease, rq.needs_areas && m_.vision_state() != 1 ? "the image encoder's work areas are being taken" : "its image memory is being lent");
           return lease_wait_.push_back(std::move(rq));
         case lease::Admit::SmallE: {  // its pull slots are its E's: a charge bug
           const refusal::Why why = refusal::refused(fe::kError, "image memory asked for after the request began: its lease's E does not hold its read's window");
@@ -3296,8 +3310,7 @@ class Server {
       if (o_.leases) table_.encode_done(conn_key(f.rq.conn), f.rq.h.req_id);
       return 0;
     }
-    // an encode with the work areas not held ends the request, never a die on every rank (an admitted request holds them to its end,
-    // so this is the guard, not a path)
+    // an encode with the work areas not held ends the request, never a die on every rank
     if (m_.vision_state() != 1) {
       f.err = "the image encoder's work areas are not held: its images cannot be read";
       r.fail = true;
@@ -3373,8 +3386,8 @@ class Server {
     return 1;
   }
   // Whether the pixel request's read has encoded every image it reaches: each span from the first its rows hold is written (enc 1) or lies
-  // wholly behind the read position. An image queued beside decode (enc 2) or a stored one being read back is still owed. False when the
-  // flight has no encode state (no pixels, or its rows were freed at its read's end: the next read sets it again, images()).
+  // wholly behind the read position. An image queued beside decode (enc 2) or a stored one being read back is still owed. True when the
+  // read reaches no image. False when the flight has no encode state otherwise (no pixels, or its rows were freed at its read's end).
   bool encode_finished(const Flight& f, int pos) const { return lease::encode_finished(f.rq.pixel, f.rq.spans, f.enc, f.img_first, pos); }
   // The image rows among a request's prompt positions [pos, pos + rows) (its spans: what a piece there reads as image rows)
   int img_rows_in(const Flight& f, int pos, int rows) const {
@@ -3703,9 +3716,11 @@ class Server {
       const uint64_t ck = conn_key(f.rq.conn);
       if (!img_go) {
         table_.encode_done(ck, h.req_id);  // a read that reaches no image never encodes: its work areas are not kept for it
-      } else if (f.rq.pulling && f.img.key == 0 && !table_.may_encode(ck, h.req_id)) {
+      } else if (lease::begin_asks_areas(f.rq.pulling, img_go, f.img.key != 0, table_.may_encode(ck, h.req_id))) {
         // its first read's encoding ended and its rows went back (release_read_images): this read encodes again what it reaches, so the
-        // work areas are taken again through admit, as for a new request: it waits for them here, never encodes without them
+        // work areas are taken again through admit, as for a new request: it waits for them here, never encodes without them. A read admission told
+        // it reaches no image is told so no more (must_encode): its ask for the areas stays while it waits
+        f.rq.must_encode = true;
         switch (table_.admit(ck, h.req_id, true, pull::kWindowBytes, m_.vision_state() == 1)) {
           case lease::Admit::Go: break;
           case lease::Admit::Wait: return begin_waits(f, "no work areas for its images", s, need, keep, sid, base, pref);
@@ -4722,12 +4737,32 @@ class Server {
       return ended;
     }
     for (auto it = lease_wait_.begin(); it != lease_wait_.end(); ++it) {
-      if (table_.peek(conn_key(it->conn), it->h.req_id, it->pulling, pull::kWindowBytes, true) == lease::Admit::Wait) continue;
+      if (!it->needs_areas || table_.peek(conn_key(it->conn), it->h.req_id, it->pulling, pull::kWindowBytes, true) == lease::Admit::Wait) continue;
       Request rq = std::move(*it);
       lease_wait_.erase(it);
       const refusal::Why why = refusal::refused(fe::kUnavailable, "the store has no memory for the image encoder's work areas now");
       done(rq, why.reason, 0, 0, now_s(), 0, why.text);
       Io::forget(rq);
+      return true;
+    }
+    // a request that waits at its begin for the areas (a read told it reaches no image that proved to reach one: pf_begin asks again) is refused the same way, as one
+    // that waits for them in lease_wait_ is: what it waits for cannot come. Not a read resumed (its reply has begun), which the begin's count never refuses either.
+    for (auto it = wait_.begin(); it != wait_.end(); ++it) {
+      if (!o_.leases || !table_.wants_areas(conn_key(it->conn), it->h.req_id)) continue;
+      Request rq = std::move(*it);
+      wait_.erase(it);
+      const refusal::Why why = refusal::refused(fe::kUnavailable, "the store has no memory for the image encoder's work areas now");
+      done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+      Io::forget(rq);
+      return true;
+    }
+    for (auto& L : pfq_) {
+      if (L->begun || L->resume || !o_.leases || !table_.wants_areas(conn_key(L->f.rq.conn), L->f.rq.h.req_id)) continue;
+      Long* x = L.get();
+      x->f.err = "the store has no memory for the image encoder's work areas now";
+      std::printf("serve: req %llu: %s; refused\n", (unsigned long long)x->f.rq.h.req_id, x->f.err.c_str());
+      end_queued(*x, fe::kUnavailable);
+      drop_long(x);
       return true;
     }
     return false;
@@ -7294,6 +7329,10 @@ class Server {
     apply_lease_effects();
   }
 
+  // Whether a request waits for the encoder's work areas: one that needs them and whose lease is not held yet, or one that waits for the areas alone (the table's).
+  bool areas_wanted() const {
+    return std::any_of(lease_wait_.begin(), lease_wait_.end(), [](const Request& rq) { return rq.needs_areas; }) || table_.any_wants_areas();
+  }
   // The leases' goals: tenant 2's size and the work areas'; set from lease_tick and the pause check.
   void lease_goals(double t) {
     (void)t;
@@ -7303,14 +7342,14 @@ class Server {
     const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * gb;
     if (table_.book().waiting() == 0) media_one_ = false;  // no ask waits: the sum is the goal again
     // (a request promoted to admission counts in any_wants_areas, so it keeps the work-areas failure count alive until it is admitted)
-    media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty() || table_.any_wants_areas());
+    media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, areas_wanted());
     // what the leases ask, as staged; with no room for the sum the goal falls to the first ask alone
     const uint64_t asks = media_one_ ? table_.book().want_first_bytes() : table_.book().want_bytes() + table_.book().reserve_want();
     const uint64_t want_g = model::lend::media_plan(memlimit::tenant_want(asks, table_.book().fe_largest(), g_limiter != nullptr), 0, 0, 1 << 30, gb).groups * gb;
     const memlimit::MediaSteer steer = memlimit::media_steer(have, lease::media_hold(want_g, have), g_limiter != nullptr, limit_hold_);
     media_goal_mib_ = steer.goal_mib, media_limit_mib_ = steer.limit_mib;
     const int64_t area_mib = (int64_t)model::Model::vision_area_mib(), area_cur = tenant_size_mib(model::lend::kTenantWork);
-    switch (lease::areas_goal(table_.any_may_encode(), !lease_wait_.empty() || table_.any_wants_areas(), m_.vision_state() == 1)) {
+    switch (lease::areas_goal(table_.any_may_encode(), areas_wanted(), m_.vision_state() == 1)) {
       case lease::Areas::Take: work_goal_mib_ = area_mib; break;
       case lease::Areas::GiveBack: work_goal_mib_ = 0; break;
       case lease::Areas::Keep: work_goal_mib_ = area_cur; break;
@@ -7339,7 +7378,7 @@ class Server {
     if (g_limiter && (now_s() >= limits_at_ || limits_raise_due(have)) && table_.book().grantable(have)) return true;
     for (Request& rq : lease_wait_) {
       if (Io::cancelled(rq)) return true;
-      const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1);
+      const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1, rq.needs_areas);
       if (a != lease::Admit::Wait) return true;  // !id ||: its lease went, a charge bug, or it may go: the loop answers it
     }
     return false;
@@ -7427,12 +7466,12 @@ class Server {
     table_.grant(lendable);
     apply_lease_effects();
     lease_goals(t);
-    m_.tenant_mark_idle(model::lend::kTenantWork, !table_.any_may_encode());
+    m_.tenant_mark_idle(model::lend::kTenantWork, lease::areas_idle(table_.any_may_encode(), areas_wanted()));
     for (size_t i = 0; i < lease_wait_.size();) {  // a request whose lease and areas are held now goes to be admitted, or to end
       Request& rq = lease_wait_[i];
-      const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1);
+      const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1, rq.needs_areas);
       if (Io::cancelled(rq) || a != lease::Admit::Wait) {  // admitted, or ended at admission (no lease, a charge bug, E too small)
-        if (a == lease::Admit::Go) table_.promoted(conn_key(rq.conn), rq.h.req_id);  // the areas are kept for it until its admission
+        if (a == lease::Admit::Go && rq.needs_areas) table_.promoted(conn_key(rq.conn), rq.h.req_id);  // the areas are kept for it until its admission
         ready_.push_back(std::move(rq));
         lease_wait_.erase(lease_wait_.begin() + (long)i);
       } else {

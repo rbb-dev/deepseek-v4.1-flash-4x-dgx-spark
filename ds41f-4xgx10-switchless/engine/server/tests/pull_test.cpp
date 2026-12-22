@@ -353,6 +353,44 @@ int main() {
           "a read from q reaches an image while a span ends after q (a resume past them takes no rows)");
   }
 
+  // ---- whether a read reaches no image, told at admission from how far the history covers the prompt
+  {
+    const std::vector<fe::ImageSpan> sp{{10, 184, 1}, {300, 184, 2}};
+    check(pull::reads_no_image(true, sp, 484) && pull::reads_no_image(true, sp, 9000) && !pull::reads_no_image(true, sp, 483) && !pull::reads_no_image(true, sp, 0),
+          "a pulling read whose history covers the prompt past every image's end reaches none: told at admission; one that stops inside or before an image does");
+    check(!pull::reads_no_image(true, sp, -1) && !pull::reads_no_image(false, sp, 9000) && !pull::reads_no_image(true, {}, 9000),
+          "nothing is told when the history is not known, for a request that does not pull, or for one with no image");
+  }
+
+  // ---- what admission tells of a read, from what the server holds of its conversation (the follow-up turn of an image conversation, restart past its images)
+  {
+    using Sp = std::vector<fe::ImageSpan>;
+    const Sp sp{{1000, 191, 7}};  // one image, ends at 1191
+    const Sp held = sp, none;
+    auto told = [&](bool pulling, const Sp& spans, bool in_flight, bool have, bool built, int n_prefix, int hist_len, int lcp, int n, const Sp& h) {
+      return pull::told_no_image(pulling, spans, in_flight, have, built, n_prefix, hist_len, lcp, n, h);
+    };
+    check(pull::covered_to(5000, sp, held) == 5000 && pull::covered_to(5000, sp, none) == 1000 && pull::covered_to(1000, sp, none) == 1000 && pull::covered_to(500, sp, none) == 500,
+          "covered_to: an image the history holds is covered; one it does not hold ends the cover at its start; one that starts at or past the cover does not matter");
+    check(pull::covered_to(5000, sp, Sp{{1000, 191, 8}}) == 1000 && pull::covered_to(5000, sp, Sp{{1000, 190, 7}}) == 1000 && pull::covered_to(5000, sp, Sp{{999, 191, 7}}) == 1000,
+          "covered_to: an image of another hash, size or place is not the one the history holds");
+    check(told(true, sp, false, true, false, 5000, 5000, 0, 5200, held) && told(true, sp, false, true, true, 0, 5000, 5000, 5200, held),
+          "told_no_image: the history covers the prompt past the image (unbuilt prefix, built prompt): told");
+    check(!told(false, sp, false, true, false, 5000, 5000, 0, 5200, held) && !told(true, Sp{}, false, true, false, 5000, 5000, 0, 5200, held) &&
+              !told(true, sp, true, true, false, 5000, 5000, 0, 5200, held) && !told(true, sp, false, false, false, 5000, 5000, 0, 5200, held) &&
+              !told(true, sp, false, true, false, 5000, 5000, 0, 0, held),
+          "told_no_image: not pulling, no image, a request of the session in flight, no history in memory, no prompt: not told (it asks for the areas)");
+    check(!told(true, sp, false, true, false, 5000, 0, 0, 5200, held) && !told(true, sp, false, true, true, 0, 0, 0, 5200, held), "told_no_image: the history's ids are out (length 0, lcp 0): not told");
+    check(told(true, sp, false, true, false, 90000, 5000, 0, 90100, held) && !told(true, sp, false, true, false, 90000, 1100, 0, 90100, held),
+          "told_no_image: a prefix longer than the history is cut to the history (a short history that ends inside the image: not told)");
+    check(!told(true, sp, false, true, false, 5000, 5000, 0, 5200, none) && !told(true, sp, false, true, true, 0, 5000, 5000, 5200, none),
+          "told_no_image: an image of the prompt the history does not hold: its restart is at the image, so not told");
+    check(told(true, sp, false, true, true, 0, 1300, 1191, 1300, held) && !told(true, sp, false, true, true, 0, 1300, 1190, 1300, held),
+          "told_no_image: the cover ending at the image's end is past it, one position less is not");
+    check(!told(true, sp, false, true, true, 0, 1191, 1191, 1191, held) && told(true, sp, false, true, true, 0, 1191, 1191, 1192, held),
+          "told_no_image: a prompt that ends with the image keeps its last position to read (the restart is below n): not told");
+  }
+
   // ---- a whole read over 600 small images: every image asked once, at most 2 held, in span order; the answers in two orders
   for (int order = 0; order < 2; ++order) {
     const Walk w = walk(imgs(600), 0, 4096, order);

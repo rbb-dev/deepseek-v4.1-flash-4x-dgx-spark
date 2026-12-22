@@ -48,7 +48,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `img_hold_test` | A request's image rows: taken once, held across resumes, freed at every end. |
 | `interleave_test` | Interleaved prefill's decisions against a table of cases. |
 | `join_wait_test` | A split conversation's return into a short pool waits beside the decoders, never in their way. |
-| `lease_table_test` | The image leases as one state machine: a randomized run over every event, the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends); the work areas follow the last image, and stay for a request promoted to admission until it is admitted. |
+| `lease_table_test` | The image leases as one state machine: a randomized run over every event, the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends); the work areas follow the last image, stay for a request promoted to admission until it is admitted, and are not asked for by a pulling request whose read reaches no image. |
 | `lease_test` | Image memory lent per request (protocol 9), and the predicate that says a read has encoded every image (`encode_finished`: its boundaries and what leaves the work areas owed). |
 | `lend_pace_test` | What pauses a decoding run (the memory watch does not). |
 | `limiter_test` | The memory-limit client against a stand-in helper: limits raised for what is lent, set back when the engine stops. |
@@ -304,7 +304,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `vit_engine_test.py` | The encoder in the engine: rows read back from every rank, the scheduler's units beside decoding sessions, the work area. |
 | `image_store_test.py` | A request's image rows are store chunks: taken once, read by every later piece, given back at every end. |
 | `image_park_test.py` | An image conversation parked on the SSD in the middle of its reply comes back and ends with the reply it gives alone, log-probabilities included. |
-| `pull_store_test.py` | A pulling request's image rows in the store. |
+| `pull_store_test.py` | A pulling request's image rows in the store; `followbusy` (`--leases`): a follow-up turn read in pieces beside a decoder, the work areas given back before it, ends with no error and takes none of them. |
 | `pull_serve_test.py` | Pulled images: bit equality beside decoders, a frozen encoder that must not stall the decoders, the 600-image reference, a decoder cancelled mid-read. |
 | `lease_serve_test.py` | Image memory lent per request on an engine with `--leases`; the `areas` arm shows the work areas back before the request's DONE, with its lease open. |
 | `recall_test.py` | An image conversation's next turn reuses its cache, for 1, 10 and 600 images. |

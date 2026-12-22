@@ -342,7 +342,7 @@ class Model {
   // lend::kTenantWork, kLendBegin, vision_area_mib()), and kept: it is never given back while the engine runs.
   static constexpr size_t kVitStageBytes = 6u << 20;  // the largest image's pixels (588 B x 9,216 patches) in one piece
   void set_vision(const vit::DevWeights* w);
-  // --leases: the work areas are taken at the first image request's admission and given back after
+  // --leases: the work areas are taken when a read that reaches an image is admitted and given back after
   // the last one may no longer encode: tenant 3 on demand instead of required (after set_vision, every rank)
   void vision_areas_on_demand();
   // The work area (tenant 3's one block): two areas of the largest image (vit::kMaxPatches, at most 1,024 rows) each, for two images

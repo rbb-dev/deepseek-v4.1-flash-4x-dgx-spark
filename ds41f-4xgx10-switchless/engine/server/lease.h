@@ -273,16 +273,27 @@ inline Areas areas_goal(bool any_may_encode, bool any_waits, bool held) {
   if (any_may_encode || any_waits) return held ? Areas::Keep : Areas::Take;
   return held ? Areas::GiveBack : Areas::Keep;
 }
+// Whether the work-area tenant is idle (the first to give way to a taker): while a request may encode, or waits for the areas (areas_goal keeps or takes
+// them), it is not.
+inline bool areas_idle(bool any_may_encode, bool any_waits) { return !(any_may_encode || any_waits); }
+// At a pulling read's begin: whether it asks the table for the encoder's work areas now: its restart reaches an image (`img_go`), its images are not set up yet
+// (`img_set`) and its admission did not let it encode (`may_encode`): a read told "no image" whose restart proved lower, or a read again after its encoding ended.
+inline bool begin_asks_areas(bool pulling, bool img_go, bool img_set, bool may_encode) { return pulling && img_go && !img_set && !may_encode; }
+// Whether a pixel request asks for the encoder's work areas at its admission: unless it is told its read reaches no image (`told_none`), and always once its begin found
+// that it reaches one (`must_encode`): a read told "no image" that proved to reach one must not be told so again each time it is admitted, or its ask would come and go.
+inline bool needs_areas(bool must_encode, bool told_none) { return must_encode || !told_none; }
 // What image staging holds: what the leases want, never more
 inline uint64_t media_hold(uint64_t want, uint64_t have) { (void)have; return want; }
 
 // Whether a pixel request's read has encoded every image it reaches, so that its work areas are owed no more: each span from the first the
 // read holds (img_first) is written (enc 1) or lies wholly behind the read position `pos`. An image queued beside decode (enc 2) or a stored
-// one being read back is still owed. False when the request has no pixels or no encode state (enc is not one entry per span: its rows were
-// freed at the read's end). `Span` has `start` and `rows`.
+// one being read back is still owed. True when the read reaches no image (img_first past the spans). False when the request has no pixels
+// or no encode state (enc is not one entry per span: its rows were freed at the read's end). `Span` has `start` and `rows`.
 template <class Span>
 inline bool encode_finished(bool pixel, const std::vector<Span>& spans, const std::vector<char>& enc, int img_first, int pos) {
-  if (!pixel || spans.empty() || enc.size() != spans.size()) return false;
+  if (!pixel || spans.empty()) return false;
+  if ((size_t)img_first >= spans.size()) return true;  // reaches no image: no encode state, nothing owed
+  if (enc.size() != spans.size()) return false;
   for (size_t i = (size_t)img_first; i < spans.size(); ++i)
     if (enc[i] != 1 && (int)(spans[i].start + spans[i].rows) > pos) return false;
   return true;

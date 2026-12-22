@@ -329,6 +329,40 @@ inline bool reaches_images(const std::vector<fe::ImageSpan>& spans, int q) {
   return false;
 }
 
+// Whether a pulling request's read reaches no image, told before its begin: `p` is how far the history the server holds covers its prompt (-1: not told). Its work
+// areas are owed nothing then. PICO_OLD_RULES: never told, every request asks for them at its admission.
+inline bool reads_no_image(bool pulling, const std::vector<fe::ImageSpan>& spans, int p) {
+#ifdef PICO_OLD_RULES
+  (void)pulling, (void)spans, (void)p;
+  return false;
+#else
+  return pulling && !spans.empty() && p >= 0 && !reaches_images(spans, p);
+#endif
+}
+
+// How far a prompt that equals a session's history up to `p` positions is covered by it: the first image of the prompt that starts before `p` and is not one the
+// history holds (`held`: its images, as start, rows and hash) ends the cover at its start. Every image position holds one id, so equal ids say nothing of equal images.
+inline int covered_to(int p, const std::vector<fe::ImageSpan>& spans, const std::vector<fe::ImageSpan>& held) {
+  for (const fe::ImageSpan& r : spans) {
+    if ((int)r.start >= p) break;
+    bool in = false;
+    for (const fe::ImageSpan& t : held) in = in || (t.start == r.start && t.rows == r.rows && t.hash == r.hash);
+    if (!in) return (int)r.start;
+  }
+  return p;
+}
+
+// What admission tells of a pulling read from what the server holds of its conversation: its restart is at or past every image, so its work areas are owed nothing.
+// `in_flight`: a request of the session runs (its history is about to change); `have_history`: the session, or its base's, is in memory; `hist_len` its history's length
+// (0 while its ids are out); for a built prompt `lcp` is how many of its positions equal the history, for one not built (`built` false) the history's first `n_prefix` are its
+// prefix; `n` the prompt's length; `held` the images the history holds. Anything not known says false: the request asks for the areas, as it always did.
+inline bool told_no_image(bool pulling, const std::vector<fe::ImageSpan>& spans, bool in_flight, bool have_history, bool built, int n_prefix, int hist_len, int lcp, int n,
+                          const std::vector<fe::ImageSpan>& held) {
+  if (!pulling || spans.empty() || in_flight || !have_history || n < 1) return false;
+  const int p = built ? lcp : std::min(n_prefix, hist_len);
+  return reads_no_image(true, spans, std::min(covered_to(p, spans, held), n - 1));
+}
+
 // The first span whose rows a pulling read from q takes: the first that ends after q (spans.size(): none), and the rows it takes, those of
 // that span and every later one. A follow-up turn whose restart is past all but its newest image takes that image's rows,
 // not the whole conversation's (a 599-image conversation's are about 8 GiB of the store). The spans are in position order and apart.

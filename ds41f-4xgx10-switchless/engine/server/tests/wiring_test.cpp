@@ -187,8 +187,40 @@ int main() {
     check(has(serve, "while (idle() && imager_work() && !splitpace::writer_yields(m_.tenant_active(), now_s() >= engram_poll_at_, lease_due_now())) {"),
           "W6 the writer ends its pass for a due poll or grant (writer_yields)");
     const std::string goals = member(serve, "  void lease_goals(double t) {");
-    check(has(goals, "media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty() || table_.any_wants_areas());"),
+    const std::string ltick = member(serve, "  void lease_tick() {");
+    check(has(ltick, "m_.tenant_mark_idle(model::lend::kTenantWork, lease::areas_idle(table_.any_may_encode(), areas_wanted()));"),
+          "W6 the work-area tenant is idle only when no request may encode and none waits for the areas (lease::areas_idle, behaviour in lease_test): the same inputs as areas_goal's");
+    check(has(goals, "media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, areas_wanted());") &&
+              has(goals, "lease::areas_goal(table_.any_may_encode(), areas_wanted(), m_.vision_state() == 1)") && has(serve, "  bool areas_wanted() const {\n"),
           "W6 an image's or a work area's failures are kept only while an ask waits (image_fails_kept); a work area's also while a reader waits for areas (any_wants_areas)");
+  }
+  {  // W11: a pulling request whose read reaches no image asks for no work areas at its admission (behaviour in lease_table_test and pull_test)
+    auto count_of = [](const std::string& s, const std::string& lit) {
+      size_t n = 0;
+      for (size_t at = s.find(lit); at != std::string::npos; at = s.find(lit, at + 1)) ++n;
+      return n;
+    };
+    check(has(serve, "  bool needs_areas = true;"), "W11 serve.cpp: a request carries whether it asks for the encoder's work areas (needs_areas, true until admission says otherwise)");
+    const std::string tell = member(serve, "  bool read_reaches_no_image(const Request& rq) {");
+    check(has(tell, "const bool in_flight = flying_.count(rq.h.session_id) > 0;") && has(tell, "pull::told_no_image(") && has(tell, "find_at(rq.h.base_session_id, fac)") &&
+              has(tell, "lcp(src->hist, rq.prompt)") && has(serve, "return pull::covered_to(p, spans, s.img);"),
+          "W11 serve.cpp: whether a read reaches no image is told by pull::told_no_image (behaviour in pull_test) from the session's (else its base's) history, never while a request of the session is in flight; the begin's cover is the same covered_to");
+    const std::string adm = region(serve, "    if (o_.leases && (rq.h.flags & fe::kFlagPixels)) {\n      const uint64_t ck = conn_key(rq.conn);", "case lease::Admit::SmallE:");
+    check(has(adm, "rq.needs_areas = lease::needs_areas(rq.must_encode, read_reaches_no_image(rq));") && has(serve, "  bool must_encode = false;") && has(adm, "table_.admit(ck, rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1, rq.needs_areas)") &&
+              has(adm, "rq.needs_areas && m_.vision_state() != 1 ?"),
+          "W11 serve.cpp: admission tells the table whether the request needs the areas (admit's last argument) and names the areas as its wait only when it does");
+    check(count_of(serve, "table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1, rq.needs_areas)") == 2 && has(serve, "if (a == lease::Admit::Go && rq.needs_areas) table_.promoted("),
+          "W11 serve.cpp: the loop's looks at a waiting request (lease_due_now, lease_tick) pass the same, and only a request that needs the areas has them kept for it (promoted)");
+    check(has(serve, "std::any_of(lease_wait_.begin(), lease_wait_.end(), [](const Request& rq) { return rq.needs_areas; }) || table_.any_wants_areas();"),
+          "W11 serve.cpp: a request waiting for its lease memory counts as waiting for the areas only when it needs them (areas_wanted)");
+    check(has(serve, "if (!it->needs_areas || table_.peek("), "W11 serve.cpp: a request that needs no areas is never refused for want of them (image_refusal)");
+    check(has(serve, "table_.admit(ck, h.req_id, true, pull::kWindowBytes, m_.vision_state() == 1)") && has(serve, "table_.encode_done(ck, h.req_id);  // a read that reaches no image never encodes") &&
+              has(serve, "lease::begin_asks_areas(f.rq.pulling, img_go, f.img.key != 0, table_.may_encode(ck, h.req_id))") && has(serve, "f.rq.must_encode = true;"),
+          "W11 serve.cpp: the begin asks for the areas for a read that reaches an image whose admission did not (lease::begin_asks_areas, the re-admit), and gives them back for one that reaches none");
+    const std::string refusal = member(serve, "  bool image_refusal(bool media) {");
+    check(has(refusal, "!table_.wants_areas(conn_key(it->conn), it->h.req_id)") && has(refusal, "L->begun || L->resume || !o_.leases || !table_.wants_areas(conn_key(L->f.rq.conn), L->f.rq.h.req_id)") &&
+              has(refusal, "end_queued(*x, fe::kUnavailable);"),
+          "W11 serve.cpp: a request that waits at its begin for the areas (a read told no image that reached one) is refused for want of them like one in lease_wait_ (wait_, an unbegun reader; not a resume)");
   }
   {
     const size_t a = main_cpp.find("m.vision_beside_start("), b = main_cpp.find("startvote::decide(", a == std::string::npos ? 0 : a);

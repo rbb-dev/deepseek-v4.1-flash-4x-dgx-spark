@@ -123,7 +123,7 @@ and about 0.4 GiB of host memory on rank 0's Spark.
 | front-end (`dsfront`) | rank 0's Spark, CPU | the API, the chat encoding and the image limits; the session table, with each image's place, rows and hash; a request's records and downloads while it is in flight, within its lease's F under `--leases` |
 | media worker (`pico-media`) | every Spark, a container (on 127.0.0.1 on rank 0's Spark, on the fabric on the others), CPU only | fetches, decodes and pads images, samples clips into frames; its lanes shared fairly between requests; its memory from its idle line (128 MiB) up, lent per image request under `--leases` ([media.md](media.md#the-memory-lend)) |
 | engine, rank 0 | rank 0's Spark | holds a request's pixels in its frame until the request ends; decides which image is encoded when; copies the pixels to the GPU through a 6 MiB pinned buffer |
-| engine, every rank | all four Sparks, GPU | its quarter of the tower (232.80 MiB of device memory); the encoder's work area (472 MiB of the store, with `--leases` taken at the first image request and given back as soon as the last image of every request is encoded); its share of every encode; the request's image rows in its own store chunks; the prefill that reads them |
+| engine, every rank | all four Sparks, GPU | its quarter of the tower (232.80 MiB of device memory); the encoder's work area (472 MiB of the store, with `--leases` taken when a read reaches an image and given back as soon as the last image of every request is encoded); its share of every encode; the request's image rows in its own store chunks; the prefill that reads them |
 
 ## The path of one image
 
@@ -218,9 +218,9 @@ the engine directory's `docs/vision.md`; the calls are in [media.md](media.md#th
   encoder".
 - **The work area** is a tenant of the store ([store.md](store.md)): device memory, 472 MiB on every rank: two image areas (each
   the largest image's buffers, the four-block pixel slot and the scratch of the sums) and the 16 output slots the encoder beside the
-  decoders writes into. It is taken at the first image request and given back right after the last, never while an admitted
+  decoders writes into. It is taken when a read reaches an image (a follow-up turn whose restart is past every image asks for none) and given back right after the last, never while an admitted
   request may encode; an image request waits for it as it waits for its lease. It is taken whole or not at all, on all four ranks
-  together. Each rank's start line gives its size: "vision work area: ... taken at the first image request (--leases)".
+  together. Each rank's start line gives its size: "vision work area: ... taken when a read reaches an image (--leases)".
 - **The tower on the ring.** One encode command runs a range of blocks of one image on every rank (`engine/model/vit_cmd.cu`):
   rank 0's pixels through its 6 MiB pinned buffer into the pixel slot, the pixel gather, then each rank's part of every phase and
   one in-place all-gather after it (the ring's `allgather_multi`, [ring.md](ring.md)): 1 for the pixels, 4 per block and 2 for the
@@ -260,7 +260,7 @@ What the encoder holds on each Spark, by the path in use:
 |---|---|---|
 | every rank, a line outside the store | the media worker: its idle line, `--media-idle-mib` 128 MiB (its share of each image request lent with the lease) | the encoder container, `--encoder-mib` 1,260 MiB |
 | every rank, outside the store | its quarter of the tower, 232.80 MiB of device memory; 6 MiB of pinned memory (used on rank 0) | nothing |
-| every rank, inside the store | the encoder's work area (472 MiB) from the first image request to right after the last; a running request's image rows (each rank's quarters of 819 rows per chunk number; a flight's rows may change numbers while it runs, the ledger follows) | a running request's image rows (each rank's quarters of 819 rows per chunk number, as the engine's) |
+| every rank, inside the store | the encoder's work area (472 MiB) from the first read that reaches an image to right after the last; a running request's image rows (each rank's quarters of 819 rows per chunk number; a flight's rows may change numbers while it runs, the ledger follows) | a running request's image rows (each rank's quarters of 819 rows per chunk number, as the engine's) |
 | what a request carries | its pixels, 588 bytes per patch, in the front-end and in rank 0's frame | its rows, 10 KiB each, from the encoder to the front-end to rank 0, then broadcast to ranks 1 to 3 |
 
 So rank 0 no longer holds the whole tower, PyTorch or the rows' copies, and nothing on this path can grow past its line while the

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../lease_table.h"
+#include "../pull.h"
 
 namespace {
 int fails = 0;
@@ -47,6 +48,7 @@ int main() {
     std::set<uint64_t> ended_seen;               // ids the table ended
     std::map<std::pair<uint64_t, uint64_t>, bool> waiting;  // (conn, req) -> a SUBMIT waits (true)
     std::set<std::pair<uint64_t, uint64_t>> going;          // admitted
+    std::set<std::pair<uint64_t, uint64_t>> going_enc;      // admitted with leave to encode
     uint64_t lent = 0;
     auto take = [&](const char* ev) {
       for (const lease::Effect& e : t.take_effects()) {
@@ -84,7 +86,12 @@ int main() {
           take("close");
           break;
         case 4: case 5: {  // its SUBMIT, or a look at it while it waits
-          const lease::Admit a = t.admit(conn, req, true, kWindow, rnd(4) != 0);
+          const bool areas = rnd(4) != 0, enc = rnd(3) != 0;
+          const lease::Admit pk = t.peek(conn, req, true, kWindow, areas, enc);
+          const lease::Admit a = t.admit(conn, req, true, kWindow, areas, enc);
+          if (pk != lease::Admit::ChargeBug && a != lease::Admit::ChargeBug) check(pk == a, "a look says what the admission then answers (areas and encodes alike)");
+          if (a == lease::Admit::Go && !enc) check(!t.wants_areas(conn, req), "a request admitted without the areas does not want them");
+          if (a == lease::Admit::Wait && !enc) check(!t.wants_areas(conn, req), "a request that needs no areas waits for its lease memory only");
           if (a == lease::Admit::Go) going.insert(k), waiting.erase(k);
           else if (a == lease::Admit::Wait) {
             check(t.has(conn, req), "a SUBMIT that waits has a live lease");
@@ -93,12 +100,14 @@ int main() {
             waiting.erase(k), going.erase(k);
             t.request_end(conn, req);
           }
+          if (a == lease::Admit::Go && enc) going_enc.insert(k);
+          else going_enc.erase(k);
           take("admit");
           break;
         }
         case 6:  // a read's end changes nothing: an admitted request's lease holds its E to its DONE
           if (going.count(k) && !t.has(conn, req)) going.erase(k);  // its lease ended otherwise (the front-end's reconcile)
-          else if (going.count(k)) check(t.any_may_encode() && t.e_of(conn, req) > 0, "an admitted request's lease, its E and its encoding hold to its end");
+          else if (going.count(k)) check((!going_enc.count(k) || t.any_may_encode()) && t.e_of(conn, req) > 0, "an admitted request's lease and its E hold to its end, and its encoding when it was let encode");
           take("read end");
           break;
         case 7:  // the request's DONE
@@ -407,6 +416,92 @@ int main() {
       u.promoted(1, 7);  // late: nothing
       check(!u.any_wants_areas() && !u.has(1, 7), "(e) promoted of a request with no lease is nothing");
     }
+  }
+  {  // (f) a pulling request whose read reaches no image asks for no work areas: its admission leaves them alone (admit's `encodes` false)
+    using A = lease::Areas;
+    {  // the areas not held: it goes on, and nothing is taken for it
+      lease::Table t(kMax);
+      t.stage(1, 7, {4 * MiB, kWindow, 0}, true, 0);
+      t.grant(200 * MiB);
+      check(t.peek(1, 7, true, kWindow, false, false) == lease::Admit::Go, "(f) its look: the lease held, the areas not held, and it reads no image: Go");
+      check(t.admit(1, 7, true, kWindow, false, false) == lease::Admit::Go, "(f) its admission: Go with the areas not held");
+      check(!t.may_encode(1, 7) && !t.any_may_encode() && !t.any_wants_areas(), "(f) it may not encode and waits for no areas");
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), false) == A::Keep, "(f) so nothing takes the areas for it (not held, nobody wants them: nothing to do)");
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::GiveBack, "(f) and held ones go back");
+      t.encode_done(1, 7);
+      std::string why;
+      check(!t.any_may_encode() && !t.any_wants_areas() && t.has(1, 7) && t.consistent(&why), "(f) its begin's encode_done after that changes nothing: " + why);
+      // a read that proves to reach an image after all asks as any request does
+      check(t.admit(1, 7, true, kWindow, false, true) == lease::Admit::Wait && t.any_wants_areas() && !t.any_may_encode(), "(f) a read that reaches an image at its begin waits for the areas as before");
+      check(t.admit(1, 7, true, kWindow, true, true) == lease::Admit::Go && t.may_encode(1, 7), "(f) and goes with them");
+    }
+    {  // what it still needs: its lease memory, and an E that holds its window
+      lease::Table t(kMax);
+      t.stage(1, 7, {4 * MiB, kWindow, 0}, true, 0);
+      check(t.admit(1, 7, true, kWindow, false, false) == lease::Admit::Wait && !t.any_wants_areas(), "(f) its lease memory not held: it waits for that, and for no areas");
+      check(t.peek(1, 7, true, kWindow, true, false) == lease::Admit::Wait, "(f) its look says the same");
+      lease::Table u(kMax);
+      u.stage(1, 7, {4 * MiB, 1, 0}, true, 0);
+      u.grant(200 * MiB);
+      check(u.admit(1, 7, true, kWindow, false, false) == lease::Admit::SmallE, "(f) an E too small for its window is a charge bug whatever the areas");
+      lease::Table w(kMax);
+      check(w.admit(1, 7, true, kWindow, false, false) == lease::Admit::NoLease, "(f) no lease: ended at once");
+    }
+    {  // a request that waited for the areas (or was promoted with them held) and is then told it reads no image stops wanting them
+      lease::Table t(kMax);
+      t.stage(1, 7, {4 * MiB, kWindow, 0}, true, 0);
+      t.grant(200 * MiB);
+      check(t.peek(1, 7, true, kWindow, true, false) == lease::Admit::Go, "(f) its look with the areas held: Go");
+      check(!t.wants_areas(1, 7) && !t.wants_areas(2, 9), "(f) wants_areas: not before it asked, nor for a request with no lease");
+      check(t.admit(1, 7, true, kWindow, false, true) == lease::Admit::Wait && t.wants_areas(1, 7), "(f) asked for the areas and found them not held: it wants them");
+      check(t.admit(1, 7, true, kWindow, false, false) == lease::Admit::Go && !t.wants_areas(1, 7) && !t.any_wants_areas() && !t.may_encode(1, 7),
+            "(f) told it reads no image at its next admission: it wants them no more (a stale ask would keep them taken and make it refusable for them)");
+      t.promoted(1, 7);
+      check(t.wants_areas(1, 7), "(f) promoted with the areas held: the table wants them for it");
+      check(t.admit(1, 7, true, kWindow, true, false) == lease::Admit::Go && !t.wants_areas(1, 7) && !t.may_encode(1, 7), "(f) its admission without them: Go, nothing wanted, nothing may encode");
+      t.request_end(1, 7);
+      check(!t.wants_areas(1, 7), "(f) its end takes the flag with it");
+    }
+  }
+  {  // (g) a read told "no image" whose restart proves lower at its begin (the session cut, gone, replaced; parked it stays right): the begin asks for the areas and waits for them
+    using Sp = std::vector<fe::ImageSpan>;
+    const Sp sp{{1000, 191, 7}};  // ends at 1191; the history holds it and covers 5000 positions of a 5200-position prompt
+    const bool told = pull::told_no_image(true, sp, false, true, false, 5000, 5000, 0, 5200, sp);
+    check(told, "(g) premise: the follow-up turn is told it reads no image");
+    struct Case {
+      const char* what;
+      int q;  // the restart the begin chose
+    };
+    for (const bool held : {true, false})
+      for (const Case c : {Case{"right (the history as it was)", 5000}, Case{"parked and restored (the history is the same)", 5000}, Case{"cut: a bookmark dropped, restart at an older snapshot", 1000},
+                           Case{"the session gone: restart cold", 0}, Case{"history replaced: the prompt shares only its start", 500}}) {
+        lease::Table t(kMax);
+        t.stage(1, 7, {4 * MiB, kWindow, 0}, true, 0);
+        t.grant(200 * MiB);
+        const std::string tag = std::string("(g) ") + c.what + (held ? ", areas held: " : ", areas not held: ");
+        check(t.admit(1, 7, true, kWindow, held, !told) == lease::Admit::Go && !t.may_encode(1, 7) && !t.wants_areas(1, 7), tag + "admitted without them");
+        const bool go = pull::reaches_images(sp, c.q);
+        const bool asks = lease::begin_asks_areas(true, go, false, t.may_encode(1, 7));
+        check(asks == (c.q < 1191), tag + "the begin asks for the areas exactly when its restart reaches the image");
+        if (!asks) {
+          t.encode_done(1, 7);
+          check(!t.any_may_encode() && !t.any_wants_areas(), tag + "it never needed them: nothing taken, nothing wanted");
+          continue;
+        }
+        if (held) {
+          check(t.admit(1, 7, true, kWindow, true, true) == lease::Admit::Go && t.may_encode(1, 7) && !t.wants_areas(1, 7), tag + "its begin gets them at once");
+        } else {
+          check(t.admit(1, 7, true, kWindow, false, true) == lease::Admit::Wait && t.wants_areas(1, 7) && !t.may_encode(1, 7) && t.any_wants_areas(),
+                tag + "its begin waits for them, and the table says it does (what a refusal for want of them finds, and the server takes the areas for)");
+          check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), false) == lease::Areas::Take, tag + "the server takes the areas for it");
+          // the server re-admits the waiting request each pass: the begin pinned it, so the tell does not undo its ask
+          check(t.admit(1, 7, true, kWindow, false, lease::needs_areas(true, told)) == lease::Admit::Wait && t.wants_areas(1, 7), tag + "admitted again while it waits (told none again): still asking, the flag does not come and go");
+          check(t.admit(1, 7, true, kWindow, true, true) == lease::Admit::Go && t.may_encode(1, 7) && !t.wants_areas(1, 7), tag + "they come: it goes on and may encode");
+        }
+        t.request_end(1, 7);
+        std::string why;
+        check(!t.any_may_encode() && !t.any_wants_areas() && t.consistent(&why), tag + "its end leaves nothing behind: " + why);
+      }
   }
   std::printf("lease_table_test: %d checks, %d failed\n", checks, fails);
   std::printf("lease_table_test: %s\n", fails ? "FAIL" : "PASS");

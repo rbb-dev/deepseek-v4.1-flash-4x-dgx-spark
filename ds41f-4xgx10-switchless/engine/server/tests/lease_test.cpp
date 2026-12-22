@@ -117,6 +117,23 @@ int main() {
   check(lease::areas_goal(true, false, true) == A::Keep, "held while one may encode: keep");
   check(lease::areas_goal(false, false, false) == A::Keep, "not held and nobody wants them: nothing to do");
   check(lease::areas_goal(false, false, true) == A::GiveBack, "S6, the areas go back at once: GiveBack [Keep]");
+  {  // a read the begin found to reach an image asks for the areas at every later admission, whatever the tell says
+    check(lease::needs_areas(false, false) && !lease::needs_areas(false, true) && lease::needs_areas(true, true) && lease::needs_areas(true, false),
+          "needs_areas: asks unless told it reads no image, and always once its begin found it does");
+  }
+  {  // the begin asks for the areas only for a pulling read that reaches an image with its images not set up and no leave to encode
+    check(lease::begin_asks_areas(true, true, false, false), "a read told no image whose restart reaches one: asks");
+    check(!lease::begin_asks_areas(true, false, false, false) && !lease::begin_asks_areas(false, true, false, false) && !lease::begin_asks_areas(true, true, true, false) &&
+              !lease::begin_asks_areas(true, true, false, true),
+          "no image reached, a whole read, images set up already, already let encode: does not ask");
+  }
+  {  // the tenant is idle exactly when the areas are given back, never while they are kept or taken for a request
+    bool agree = true;
+    for (const bool may : {false, true})
+      for (const bool waits : {false, true}) agree = agree && lease::areas_idle(may, waits) == (lease::areas_goal(may, waits, true) == A::GiveBack);
+    check(agree, "the work tenant is idle exactly when areas_goal gives the areas back (no request may encode and none waits)");
+    check(!lease::areas_idle(false, true) && !lease::areas_idle(true, false) && lease::areas_idle(false, false), "a request waiting for the areas (promoted to admission): the tenant is not idle");
+  }
   check(lease::media_hold(0, 9 * 64 * 2916352ull) == 0, "S6, image staging holds only the asks: media_hold(0, 9 groups) == 0 [9 groups]");
 
   // ---- the end of a read's encoding: the work areas are owed no more
@@ -140,6 +157,12 @@ int main() {
     check(lease::encode_finished(true, sp, V{0, 1, 1}, 1, 0) && !lease::encode_finished(true, sp, V{0, 1, 1}, 0, 0),
           "encode_finished: the images before img_first are not this read's");
     check(lease::encode_finished(true, sp, V{0, 0, 0}, 3, 0), "encode_finished: a read that holds no span (img_first past them): true");
+    // a follow-up read that reaches no image: no encode state, img_first past the spans; it owes the encoder nothing
+    check(lease::encode_finished(true, sp, V{}, 3, 0), "encode_finished: a read that reaches no image has no encode state (enc empty, img_first past the spans): true");
+    check(lease::encode_finished(true, sp, V{}, 3, 500), "encode_finished: the same, the read at any position: true");
+    check(!lease::encode_finished(true, sp, V{}, 0, 0), "encode_finished: enc freed at a read's end, img_first not past the spans: still false (not finished)");
+    check(!lease::encode_finished(true, sp, V{}, 2, 0), "encode_finished: enc empty, the last span still reached: false");
+    check(!lease::encode_finished(false, sp, V{}, 3, 0), "encode_finished: no pixels: false, whatever img_first");
   }
 
   // ---- the request-frames line

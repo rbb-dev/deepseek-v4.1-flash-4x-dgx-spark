@@ -99,8 +99,9 @@ class Table {
         break;
     }
   }
-  // A SUBMIT of a pixel request (and each look at one waiting): what becomes of it. `areas`: the encoder's work areas are held
-  Admit admit(uint64_t conn, uint64_t req, bool pulling, uint64_t window_bytes, bool areas) {
+  // A SUBMIT of a pixel request (and each look at one waiting): what becomes of it. `areas`: the encoder's work areas are held; `encodes`: the request
+  // needs them (false: its read reaches no image, so it asks for none and may not encode; a read that proves to reach one at its begin asks again with `encodes`)
+  Admit admit(uint64_t conn, uint64_t req, bool pulling, uint64_t window_bytes, bool areas, bool encodes = true) {
     const auto it = ids_.find(std::make_pair(conn, req));
     if (it == ids_.end()) return Admit::NoLease;
     const uint64_t id = it->second;
@@ -108,22 +109,22 @@ class Table {
     live_[id].submitted = true;
     if (book_.charge_bug(id)) return Admit::ChargeBug;
     if (!book_.holds(id)) return Admit::Wait;
-    if (!areas) {  // its memory is held and only the encoder's work areas are not: the server takes them for it (any_wants_areas)
+    if (encodes && !areas) {  // its memory is held and only the encoder's work areas are not: the server takes them for it (any_wants_areas)
       live_[id].areas_wait = true;
       return Admit::Wait;
     }
     if (pulling && !pull_covered(book_.find(id)->granted.e, window_bytes)) return Admit::SmallE;
-    live_[id].may_encode = true;
-    live_[id].areas_wait = false;
+    live_[id].areas_wait = false;  // it asks for none, or has them now
+    if (encodes) live_[id].may_encode = true;
     return Admit::Go;
   }
   // What admit() would answer now, changing nothing: a decoding run's look at the waiting requests (lend_pause_due)
-  Admit peek(uint64_t conn, uint64_t req, bool pulling, uint64_t window_bytes, bool areas) const {
+  Admit peek(uint64_t conn, uint64_t req, bool pulling, uint64_t window_bytes, bool areas, bool encodes = true) const {
     const auto it = ids_.find(std::make_pair(conn, req));
     if (it == ids_.end()) return Admit::NoLease;
     const uint64_t id = it->second;
     if (book_.charge_bug(id)) return Admit::ChargeBug;
-    if (!book_.holds(id) || !areas) return Admit::Wait;
+    if (!book_.holds(id) || (encodes && !areas)) return Admit::Wait;
     if (pulling && !pull_covered(book_.find(id)->granted.e, window_bytes)) return Admit::SmallE;
     return Admit::Go;
   }
@@ -244,6 +245,13 @@ class Table {
     return more > 0;  // no growth (a shrink, the same size): nothing to grant
   }
   bool has(uint64_t conn, uint64_t req) const { return ids_.count(std::make_pair(conn, req)) > 0; }
+  // Whether the request waits for the work areas alone (its lease memory is held): a read that must encode and found them not held
+  bool wants_areas(uint64_t conn, uint64_t req) const {
+    const auto it = ids_.find(std::make_pair(conn, req));
+    if (it == ids_.end()) return false;
+    const auto lv = live_.find(it->second);
+    return lv != live_.end() && lv->second.areas_wait;
+  }
   bool any_may_encode() const {
     for (const auto& kv : live_)
       if (kv.second.may_encode) return true;

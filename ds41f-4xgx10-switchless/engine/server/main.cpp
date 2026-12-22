@@ -1440,7 +1440,7 @@ int main(int argc, char** argv) {
     const uint64_t whole = ((uint64_t)a.max_ctx * 5 + 16383) / 16384 + 2;  // one conversation of --max-ctx (5 numbers per 16,384 positions) and the guard
     // the image encoder's work areas: without --leases they leave
     // the pool at the start, so the floor counts them;
-    // with --leases they are taken at the first image request and nothing is counted for them here
+    // with --leases they are taken when a read reaches an image and nothing is counted for them here
     const uint64_t work_mib = vision ? model::Model::vision_area_mib() : 0;
     const uint64_t work_g = rules::work_groups(work_mib << 20, img);
     const uint64_t start_work_g = vision && !a.leases ? work_g : 0;
@@ -1485,7 +1485,7 @@ int main(int argc, char** argv) {
     // rank fails on all: the engine serves text and answers a pixel request with an error until the next start
     if (vision && a.leases) {
       m.vision_areas_on_demand();
-      std::printf("rank %d: vision work area: %llu MiB, taken at the first image request (--leases)\n", a.rank, (unsigned long long)work_mib);
+      std::printf("rank %d: vision work area: %llu MiB, taken when a read reaches an image (--leases)\n", a.rank, (unsigned long long)work_mib);
     } else if (vision) {
       int st = m.tenant_lend(model::lend::kTenantWork, model::Model::kLendBegin, (int64_t)work_mib);
       while (st == model::Model::kLendPending) {

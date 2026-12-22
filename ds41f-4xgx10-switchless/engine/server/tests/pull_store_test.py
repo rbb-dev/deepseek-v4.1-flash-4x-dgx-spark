@@ -41,6 +41,10 @@ store is full before they go on (NOT REACHED with the numbers when it is not).
             breaks it; with one decoder or no disk tier nothing does). Premise, the same on every build: a decoder heard that its reservation
             cannot grow (kWait pool) while the giant was still reading (NOT REACHED when the store never ran out). STATS park_total is
             printed, not judged.
+  followbusy A kept conversation's second turn whose restart is past every image (as followup), read in pieces beside a text decoder, with the encoder's
+            work areas given back before it (--leases: the served engine's way; the connection is protocol 9, each request stages its lease): it ends with no
+            error (the incident of a follow-up read ended for "the image encoder's work areas are not held" when a lease tick fell between its begin and its first
+            piece), sends no kPull, and takes none of the encoder's work areas (the engine's log has no "work area 0 -> N groups" line from its SUBMIT on).
   overcap   A request whose images take more rows than the engine's --max-image-rows (kCaps says it) ends DONE refused, and the
             connection serves the next request.
 
@@ -79,9 +83,12 @@ the KV store. KV stores just above the floor (one --max-ctx line of 131,072 posi
   python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_544.u8:39x39 followup
   python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_544.u8:39x39 newest
   python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_544.u8:39x39 overcap
+  followbusy (the served settings, --leases, vision weights; a text decoder beside it): MAXCTX=... engine-test.sh BIN "SETTINGS" pull_store_test.py --socket S --tokens T.npy \\
+             --image noise_544.u8:39x39 --leases --engine-log LOG followbusy
 """
 import argparse
 import os
+import re
 import struct
 import sys
 import time
@@ -90,7 +97,7 @@ from collections import deque
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import serve_test  # noqa: E402
 from serve_test import DONE, TOKENS, load_npy_i32  # noqa: E402
-from pixel_client import PIXELS, PullEngine, pixel_submit, rows_of  # noqa: E402
+from pixel_client import PIXELS, PullEngine, enable_leases, pixel_submit, rows_of  # noqa: E402
 from stats_test import NAMES, STATS, STATS_REQ  # noqa: E402
 import notreached  # noqa: E402
 
@@ -353,6 +360,45 @@ def t_followup(a, e, T, img):
     e.release(S0 + 30)
 
 
+def t_followbusy(a, e, T, img):
+    imgs = [img] * a.images
+    text, tail = T[7000:7100], T[9000:9020]
+    one = run_many(e, [pixel_submit(e, S0 + 90, text, imgs, max_new=32, top=1, tail=tail, pull=True)])
+    one = list(one.values())[0]
+    need(one['reason'] in ('stop', 'length') and one['ids'], 'turn 1 ran (%d tokens)' % len(one['ids']))
+    # the encoder's work areas go back once turn 1's last image is encoded: turn 2 finds them out (the incident's premise)
+    t_gone = time.time() + a.areas_wait_s
+    while e.stats()['tenant_groups_3'] != 0 and time.time() < t_gone:
+        pass
+    need(e.stats()['tenant_groups_3'] == 0, 'the encoder\'s work areas were given back before turn 2 (STATS tenant_groups_3 0)')
+    # a text decoder beside it, so that turn 2 is read in pieces and a lease tick falls between its begin and its first piece
+    dec = e.submit(S0 + 91, T[60000:66000], max_new=a.dec_new, keep=False, stop=())
+    run_many(e, [dec], until_first=True)
+    try:
+        with open(a.engine_log, errors='replace') as f:
+            f.seek(0, 2)
+            log0 = f.tell()
+    except OSError as x:
+        need(False, 'rank 0\'s engine log is readable (%s)' % x)
+    # turn 2: the same prompt, the reply, and a long question; the same spans (the images where they were)
+    rid = e.next_id
+    req = pixel_submit(e, S0 + 90, text, imgs, max_new=16, top=1, tail=list(tail) + list(one['ids']) + list(T[11000:11000 + a.new_text]), pull=True)
+    assert req[0] == rid
+    watch.append(rid)
+    out = run_many(e, [req, dec], until=lambda o: o[rid]['reason'] is not None)
+    two = out[rid]
+    e.send(serve_test.CANCEL, struct.pack('<Q', dec[0]))
+    run_many(e, [dec])
+    check(two['reason'] in ('stop', 'length') and not two['error'], 'turn 2 ran, no error (%s %s)' % (two['reason'], two['error']))
+    check(e.pulls_of(rid) == [], 'turn 2 sent no kPull (its restart is past every image): %s' % e.pulls_of(rid))
+    with open(a.engine_log, errors='replace') as f:
+        f.seek(log0)
+        lines = f.read().splitlines()
+    takes = [ln for ln in lines if re.search(r'work area 0 -> [1-9]\d* groups', ln)]
+    check(not takes, 'turn 2 took none of the encoder\'s work areas (a read that reaches no image owes the encoder nothing): %d take line(s) %s' % (len(takes), takes[:2]))
+    e.release(S0 + 90)
+
+
 def t_newest(a, e, T, img):
     imgs = [img] * a.images
     text, tail = T[7000:7100], T[9000:9020]
@@ -508,20 +554,25 @@ def main():
     ap.add_argument('--pixel-delay-s', type=float, default=2.0, help='standstill: each image this late (the giant stays mid-read: with the byte window 12 '
                     'small images come at once, so 600 of them take 50 delays; the decoders need some 1,024 tokens to reach their reservation\'s end)')
     ap.add_argument('--deadline-s', type=float, default=1500)
+    ap.add_argument('--leases', action='store_true', help='followbusy: protocol 9 (the engine runs --leases): each request stages its lease first')
+    ap.add_argument('--new-text', type=int, default=5000, help='followbusy: the new text tokens of turn 2 (it is read in pieces beside the decoder)')
+    ap.add_argument('--areas-wait-s', type=float, default=90, help='followbusy: how long the work areas may take to go back after turn 1')
     ap.add_argument('--decoders-first', action='store_true', help='standstill: the decoders before the giant, leaving it --giant-room numbers')
     ap.add_argument('--giant-room', type=int, default=0, help='standstill --decoders-first: the numbers left for the giant (0: its line and allowance, estimated)')
     ap.add_argument('--engine-log', default=notreached.default_log('pull_store_test'), help='rank 0\'s engine log, kept when NOT REACHED')
-    ap.add_argument('case', choices=['wait', 'readagain', 'followup', 'newest', 'standstill', 'overcap'])
+    ap.add_argument('case', choices=['wait', 'readagain', 'followup', 'followbusy', 'newest', 'standstill', 'overcap'])
     a = ap.parse_args()
     T = load_npy_i32(a.tokens)
     f, hw = a.image.rsplit(':', 1)
     h, w = (int(x) for x in hw.split('x'))
     img = (h, w, open(f, 'rb').read())
-    e = Conn(a.socket)
+    e = Conn(a.socket, 9 if a.leases else 8)
+    if a.leases:
+        enable_leases(e)
     try:
-        if a.case != 'overcap':
+        if a.case not in ('overcap', 'followbusy'):  # followbusy runs with leases: the work areas are taken at first use and given back, not held from the start
             encoder_ready(e)
-        {'wait': t_wait, 'readagain': t_readagain, 'followup': t_followup, 'newest': t_newest, 'standstill': t_standstill,
+        {'wait': t_wait, 'readagain': t_readagain, 'followup': t_followup, 'followbusy': t_followbusy, 'newest': t_newest, 'standstill': t_standstill,
          'overcap': t_overcap}[a.case](a, e, T, img)
     except NotReached as x:
         notreached.keep('pull_store_test', a.engine_log, watch)
