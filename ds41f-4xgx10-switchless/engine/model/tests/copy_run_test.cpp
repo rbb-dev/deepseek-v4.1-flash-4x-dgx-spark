@@ -8,11 +8,14 @@
 //  H4  the settings: the parsers, the range refusals, the bits in StepIn::copy
 //  H5  a long step's learner record is void (m = 0): outcome() takes nothing from it
 //  L8  the 7-draft block runs only when no cursor is live at the bonus
+//  P1  the rows a long step verifies past its first rejected row (LongRows, long_line): the cases, a count against an oracle
+//      that scans the tokens, planted streams with and without edits, and the request line's text
 //  R1  past the mirror's cap (a ring of its latest cap positions): a repeat whose sources lie within the ring still reaches long
 //      steps of 63 drafts and the 7-draft proposals; the cursor never walks a position the ring gave away (on 186142b, whose
 //      mirror stops at cap, none of this is found)
 // Every row that guards a rule has its control: the wrong rule, compiled in, must FAIL the same check (printed "control rejected"):
-// no walk; no `fails`; a ladder that climbs on a partly accepted step; a 16-row body allowed; the block without its rule.
+// no walk; no `fails`; a ladder that climbs on a partly accepted step; a 16-row body allowed; the block without its rule; the first
+// rejected row counted; a step of 8 rows counted; the bonus row counted.
 // Build flags that show RED for the rule as it was before this change: -DCOPY_RUN_TEST_PRESENT_RULE (steps never leave 7 drafts),
 // -DCOPY_RUN_TEST_NO_BLOCK_RULE (the block without the rule). Command: copy_run_test (exit 0 = all pass)
 #include <algorithm>
@@ -80,6 +83,8 @@ struct Rules {  // the wrong rules of the controls
 struct Result {
   int steps = 0, long_steps = 0, whole_long = 0, partial_long = 0, max_drafts = 0, bad_rows = 0, bad_tokens = 0, early_entry = 0;
   int out_tokens = 0;
+  int long_rows = 0, long_past = 0;  // the long steps' drafts and those after the first rejected one, by a scan of the tokens
+  LongRows lr;                       // the same, as the host counts them from each step's rows and emitted tokens
 };
 
 // The reply: positions P0 .. P0 + L - 1 hold text[0 .. L) with `edits` (position -> other token). The model's sample of row r
@@ -149,7 +154,14 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
         for (int j = 0; j < n; ++j)
           if (drafts[j] != tok_at(s.u, run.cur + j) || !held(s.u, run.cur + j)) ++R.bad_tokens;
       if (acc == n) ++R.whole_long; else ++R.partial_long;
+      bool rejected = false;
+      for (int j = 0; j < n; ++j) {  // every draft after the first one that is not the sample of the row before it
+        if (rejected) ++R.long_past;
+        if (rowtok[1 + j] != truth(P + 1 + j)) rejected = true;
+      }
+      R.long_rows += n;
     }
+    R.lr.add(rws, 1 + acc);
     pos0 = P, count = 1 + acc, step_rows = rws, bonus = truth(P + count), verify = true;
   }
   return R;
@@ -464,6 +476,135 @@ void l8_ms() {
   say(c[6] == 4.f && c[7] == 4.f, "L8: a difference below 0 extends flat");
 }
 
+
+// ---- P1. the rows a long step verifies past its first rejected row ----------------------------------------------------
+struct Wrong1 {  // the first rejected row counted too
+  int rows = 0, past = 0;
+  void add(int sr, int n) {
+    if (sr <= kStepRows || n < 1 || n > sr) return;
+    rows += sr - 1, past += n < sr ? sr - n : 0;
+  }
+};
+struct Wrong2 {  // a step of kStepRows rows counted
+  int rows = 0, past = 0;
+  void add(int sr, int n) {
+    if (sr < kStepRows || n < 1 || n > sr) return;
+    rows += sr - 1, past += n < sr ? sr - n - 1 : 0;
+  }
+};
+struct Wrong3 {  // the bonus row counted among the rows
+  int rows = 0, past = 0;
+  void add(int sr, int n) {
+    if (sr <= kStepRows || n < 1 || n > sr) return;
+    rows += sr, past += n < sr ? sr - n - 1 : 0;
+  }
+};
+
+// (step_rows, tokens emitted) -> the long rows verified and those past the first reject; one step each, then all of them in one object
+template <class Acc>
+bool p1_cases() {
+  struct C {
+    int sr, n, rows, past;
+  };
+  const C cs[] = {
+      {1, 1, 0, 0},    {6, 3, 0, 0},   {8, 1, 0, 0},    {8, 8, 0, 0},    // short steps count nothing, the 8-row step included
+      {32, 32, 31, 0},                                                    // every draft accepted
+      {32, 1, 31, 30},                                                    // the first draft rejected: the other 30 were for nothing
+      {32, 31, 31, 0},                                                    // the last draft rejected: nothing after it
+      {32, 30, 31, 1},
+      {29, 12, 28, 16},
+      {64, 64, 63, 0},  {64, 1, 63, 62}, {64, 63, 63, 0}, {64, 10, 63, 53}, {57, 2, 56, 54},
+      {64, 0, 0, 0},   {64, 65, 0, 0},                                    // a count the step cannot have is not counted
+  };
+  bool ok = true;
+  Acc all;
+  int rows = 0, past = 0;
+  for (const C& c : cs) {
+    Acc a;
+    a.add(c.sr, c.n);
+    if (a.rows != c.rows || a.past != c.past) {
+      if (!quiet) std::printf("  P1: step of %d rows, %d emitted: rows %d past %d, want %d %d\n", c.sr, c.n, a.rows, a.past, c.rows, c.past);
+      ok = false;
+    }
+    all.add(c.sr, c.n);
+    rows += c.rows, past += c.past;
+  }
+  return ok && all.rows == rows && all.past == past;
+}
+
+void p1_count() {
+  say(p1_cases<LongRows>(), "P1: the cases: short steps nothing; rows past the first reject by step");
+  control("the first rejected row counted too", [] { say(p1_cases<Wrong1>(), "P1: the first rejected row counted too"); });
+  control("a step of 8 rows counted", [] { say(p1_cases<Wrong2>(), "P1: a step of 8 rows counted"); });
+  control("the bonus row counted among the rows", [] { say(p1_cases<Wrong3>(), "P1: the bonus row counted"); });
+  {  // two requests' slices added, as the request's end adds its decode slices
+    LongRows a, b, c;
+    a.add(32, 5), a.add(64, 64), a.add(5, 2);
+    b.add(64, 1), b.add(32, 31);
+    c.add(32, 5), c.add(64, 64), c.add(5, 2), c.add(64, 1), c.add(32, 31);
+    a.merge(b);
+    say(a.rows == c.rows && a.past == c.past && c.rows == 31 + 63 + 63 + 31 && c.past == 26 + 0 + 62 + 0, "P1: merged slices equal one run's count");
+  }
+  {  // against an oracle that scans the tokens: random steps, drafts right with a chance p per row
+    LongRows lr;
+    int rows = 0, past = 0;
+    for (int it = 0; it < 20000; ++it) {
+      const int kind = (int)(rnd() % 4);
+      const int sr = kind == 0 ? 1 + (int)(rnd() % 8) : kind == 1 ? 29 + (int)(rnd() % 4) : kind == 2 ? 57 + (int)(rnd() % 8) : 1 + (int)(rnd() % 64);
+      const int n = sr - 1;
+      const double pr = (rnd() % 10) / 9.0;
+      std::vector<int32_t> draft(n), sample(n);
+      for (int j = 0; j < n; ++j) sample[j] = (int32_t)(rnd() % 1000), draft[j] = ((rnd() & 0xFFFF) / 65536.0 < pr) ? sample[j] : sample[j] + 1;
+      int acc = 0;  // the engine's accept: the longest matching prefix
+      while (acc < n && draft[acc] == sample[acc]) ++acc;
+      lr.add(sr, 1 + acc);
+      if (sr > kStepRows) {
+        bool rejected = false;
+        rows += n;
+        for (int j = 0; j < n; ++j) {
+          if (rejected) ++past;
+          if (draft[j] != sample[j]) rejected = true;
+        }
+      }
+    }
+    say(lr.rows == rows && lr.past == past && past > 0, "P1: 20,000 random steps: the count equals the oracle's scan of the tokens");
+  }
+  {  // the planted streams
+    const std::vector<int32_t> text = random_text(4096);
+    const Rules ok;
+    const Result rep = drive(text, 4000, {}, 64, 32, ok, false);
+    say(rep.lr.rows == rep.long_rows && rep.lr.rows > 0 && rep.lr.past == 0, "P1: a verbatim repeat: long rows verified, none past a reject");
+    std::vector<int> edits;
+    for (int j = 300; j < 3900; j += 331) edits.push_back(j);
+    const Result ed = drive(text, 4000, edits, 64, 32, ok, false);
+    say(ed.long_steps > 0 && ed.partial_long > 0 && ed.long_past > 0, "P1: premise: a repeat with edits has long steps rejected before their last draft");
+    say(ed.lr.past == ed.long_past && ed.lr.rows == ed.long_rows, "P1: a repeat with edits: the count equals the scan of the tokens");
+    const Result r32 = drive(text, 4000, edits, 32, 32, ok, false);
+    say(r32.long_rows > 0 && r32.lr.past == r32.long_past && r32.lr.rows == r32.long_rows, "P1: ROWS=32: the same");
+    std::vector<int> all;
+    for (int j = 0; j < 700; ++j) all.push_back(j);
+    const Result none = drive(text, 600, all, 64, 32, ok, false);
+    say(none.lr.rows == 0 && none.lr.past == 0, "P1: a reply that repeats nothing: no long steps, nothing counted");
+    const Result off = drive(text, 4000, edits, 8, 32, ok, false);
+    say(off.lr.rows == 0 && off.lr.past == 0, "P1: ROWS=8: no long steps, nothing counted");
+  }
+}
+
+void p1_line() {
+  char b[256];
+  LongRows l;
+  l.rows = 345, l.past = 12;
+  const int n = long_line(b, sizeof b, l, 6789);
+  const char* want = ", long copy steps: rows past the first reject 12 of 345, of 6789 verify rows";
+  say(std::strcmp(b, want) == 0 && n == (int)std::strlen(want), "P1: the request line's text and length");
+  LongRows z;
+  long_line(b, sizeof b, z, 0);
+  say(std::strcmp(b, ", long copy steps: rows past the first reject 0 of 0, of 0 verify rows") == 0, "P1: a request with no long steps prints zeros");
+  char s[16];
+  const int m = long_line(s, sizeof s, l, 6789);
+  say(m == (int)std::strlen(want) && std::strlen(s) == sizeof s - 1, "P1: a short buffer is cut at its end and the length asked for is returned");
+}
+
 }  // namespace
 
 int main() {
@@ -478,6 +619,8 @@ int main() {
   l8_step();
   l8_ms();
   r1_past_cap();
+  p1_count();
+  p1_line();
   std::printf("copy_run_test: %d checks, %d failed, %d controls rejected\n", checks, fails, controls);
   return fails ? 1 : 0;
 }

@@ -38,6 +38,12 @@ for j in JUDGES:
 
 # (name, file, old, new): `old` must occur exactly once; new '' deletes it
 MUTS = [
+    # W11: the long copy steps' counter
+    ("a verify step does not feed the long-step counter", 'server/cmd.cpp', '      e.copy_long.add(o.step_rows, o.rows);\n', ''),
+    ("a request's slices do not merge their long-step counts", 'server/serve.cpp', '  a.copy_long.merge(b.copy_long);\n', ''),
+    ("the drafts line does not print the long steps", 'server/serve.cpp',
+     '        model::copy::long_line(pr + pn, sizeof pr - pn, de->copy_long, de->vsteps + de->verified);\n', ''),
+    ("the long steps' denominator leaves out the verify steps", 'server/serve.cpp', 'de->copy_long, de->vsteps + de->verified);', 'de->copy_long, de->verified);'),
     # S1: the streams and the copy at a request's end
     ("the store's image stream back at flags only", 'model/state.cu',
      'CUDA_CHECK(cudaStreamCreateWithPriority(&sg, cudaStreamNonBlocking, streamprio::stream_prios(lo, hi).imager));',

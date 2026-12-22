@@ -16,6 +16,7 @@
 #include "comm/ring.h"
 #include "common/log_detail.h"
 #include "model/copy.h"
+#include "model/copy_run.h"
 #include "model/model.h"
 #include "server/mem_watch.h"
 #include "server/state_ops.h"
@@ -262,6 +263,8 @@ struct DecodeEnd {
   // row, and all copy rows verified (copy_rows_verified). Not split by sampling here: the request's line counts
   // them only for a sampled request without a client seed.
   int copy_rows_past_reject = 0;
+  // long copy steps (copy_run.h): their drafts verified and those after a step's first rejected one, from the step's rows alone (no learner)
+  model::copy::LongRows copy_long;
   uint32_t copy_chance[4] = {};
   void copy_obs(uint32_t word, const uint32_t* chance) {
     const model::copy::Obs b = model::copy::unpack_obs(word);

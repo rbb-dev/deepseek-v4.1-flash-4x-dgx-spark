@@ -209,6 +209,15 @@ int main() {
           "W7 vit_cmd.cu holds four host all-gathers: the image vote, the unit's vote and a stored image's load vote (kCallVit) and vision_beside_off's (kCallMain0 + 7), so no helper of the start holds a fifth (" +
               std::to_string(calls) + " found)");
   }
+  {  // W11: the long copy steps' counter (model/copy_run.h LongRows) is fed, merged and printed
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp");
+    check(has(cmd, "e.accepted += o.rows - 1;\n      e.copy_long.add(o.step_rows, o.rows);"), "W11 cmd.cpp: every verify step feeds the long-step counter");
+    check(has(region(serve, "void add(DecodeEnd& a, const DecodeEnd& b) {", "\n}\n"), "a.copy_long.merge(b.copy_long);"),
+          "W11 serve.cpp: a request's decode slices merge their long-step counts");
+    check(has(region(serve, "if (h.temperature > 0 && !(h.flags & fe::kFlagSeed)) {", "std::printf(\"serve: req %llu drafts:"),
+              "model::copy::long_line(pr + pn, sizeof pr - pn, de->copy_long, de->vsteps + de->verified);"),
+          "W11 serve.cpp: a sampled unseeded request's drafts line prints the long steps against all its verify rows");
+  }
   {  // W8
     const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp"), adm = read("server/admission_ops.h");
     check(has(adm, "if (in.new_session) v.push_back({kStConv, in.s_h,") && has(serve, "ad.new_session = true;") && has(serve, "ad.s_h = S->h, ad.conv = h.session_id;"),

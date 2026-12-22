@@ -691,7 +691,11 @@ the design, steps B1 and B2).
   sampled requests without a client seed; X is those verified after the first rejected row of their run, the rows a noise-aware cut
   of the run (design U1b) could save. Observation only: the count is taken on the host from the gate's per-step word
   (`SampleOut::copy_obs`, `copy::rows_past_first_reject`), so it exists only while copy drafting's learner is on, and the batch line
-  prints only with `DSGB10_LOG_DETAIL`.
+  prints only with `DSGB10_LOG_DETAIL`. The per-request line then adds `, long copy steps: rows past the first reject X of Y, of Z verify
+  rows` for the same requests: Y is the drafts that long copy steps (a lone request, steps of more than 8 rows) verified, X those after a
+  step's first rejected row, Z all the request's verify rows (each verify step's first row and its drafts). Long steps leave no learner
+  record, so this count comes from each step's rows and emitted tokens (`copy::LongRows`) and does not need the learner. Over a window's
+  lines, the sum of X over the sum of Z is the share of verify rows a cut of the long steps could save.
 - **Turns.** While more requests decode than a run holds, the turn rule runs (`server/turns.h`; `--wait-bound-ms`, 2,000): the request
   longest without a token decodes first, and a turn ends on the clock so that no request goes longer than the bound without a token
   (this repository's [batching.md](../../docs/batching.md#turns)). `--slice N` is a test control that runs the older rule: a run is a turn of

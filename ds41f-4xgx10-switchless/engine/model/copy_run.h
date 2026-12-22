@@ -137,6 +137,22 @@ CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int ste
   return run_plan(r, u, P, room, xb, out);
 }
 
+// A request's long steps, counted on the host from each verify step's rows and emitted tokens: the drafts they verified (rows) and
+// those after the first rejected one (past), which a cut of the run could save. Observation only.
+struct LongRows {
+  int rows = 0, past = 0;
+  void add(int step_rows, int count) {
+    if (step_rows <= kStepRows || count < 1 || count > step_rows) return;
+    rows += step_rows - 1;
+    if (count < step_rows) past += step_rows - count - 1;
+  }
+  void merge(const LongRows& b) { rows += b.rows, past += b.past; }
+};
+// The request line's text for them; verify_rows: all the request's verify rows (each verify step's first row and its drafts).
+inline int long_line(char* b, size_t n, const LongRows& l, int verify_rows) {
+  return std::snprintf(b, n, ", long copy steps: rows past the first reject %d of %d, of %d verify rows", l.past, l.rows, verify_rows);
+}
+
 // The 7-draft block (DSGB10_DRAFT_MAX=7, DSGB10_DRAFT_DYN=L) runs after a step that accepted at least L drafts, but never
 // while a cursor is live at the bonus: a copy row costs a lookup and its chance is learned from our traffic; rows 6 and 7 of the block
 // cost two more rows of the draft pass and lie past the depths the confidence network covers.

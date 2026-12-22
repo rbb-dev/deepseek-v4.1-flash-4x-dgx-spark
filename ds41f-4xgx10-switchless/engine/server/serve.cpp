@@ -906,6 +906,7 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
   a.copy_proposals += b.copy_proposals, a.copy_scored += b.copy_scored, a.copy_first_right += b.copy_first_right;
   a.copy_rows_verified += b.copy_rows_verified, a.copy_rows_accepted += b.copy_rows_accepted;
   a.copy_rows_past_reject += b.copy_rows_past_reject;
+  a.copy_long.merge(b.copy_long);
   if (b.copy_rho256) a.copy_rho256 = b.copy_rho256;
   if (b.copy_chance[0] | b.copy_chance[1] | b.copy_chance[2] | b.copy_chance[3]) std::copy(b.copy_chance, b.copy_chance + 4, a.copy_chance);
   for (int r = 0; r <= model::ops::kDrafts; ++r) a.rows_hist[r] += b.rows_hist[r];
@@ -5893,9 +5894,11 @@ class Server {
       char h67[48] = "";  // only with a longer block, so the default log line is as before
       if (dspark::draft_rows() > dspark::kDraftModel)
         std::snprintf(h67, sizeof h67, " 6..7: %d %d;", de->rows_hist[6], de->rows_hist[7]);
-      char pr[112] = "";  // a sampled request without a client seed: the copied rows verified past a run's first reject (the noise-aware cut's rows)
-      if (h.temperature > 0 && !(h.flags & fe::kFlagSeed))
-        std::snprintf(pr, sizeof pr, ", copied rows past the first reject %d of %d (sampled)", de->copy_rows_past_reject, de->copy_rows_verified);
+      char pr[224] = "";  // a sampled request without a client seed: the copied rows verified past a run's first reject, then the long steps'
+      if (h.temperature > 0 && !(h.flags & fe::kFlagSeed)) {
+        const int pn = std::snprintf(pr, sizeof pr, ", copied rows past the first reject %d of %d (sampled)", de->copy_rows_past_reject, de->copy_rows_verified);
+        model::copy::long_line(pr + pn, sizeof pr - pn, de->copy_long, de->vsteps + de->verified);
+      }
       std::printf("serve: req %llu drafts: %d verify steps, %.2f drafts verified and %.2f accepted per step, "
                   "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f)%s; GPU ms by rows:",
                   (unsigned long long)h.req_id, de->vsteps, (double)de->verified / de->vsteps,

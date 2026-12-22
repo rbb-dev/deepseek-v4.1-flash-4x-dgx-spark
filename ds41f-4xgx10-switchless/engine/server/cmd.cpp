@@ -619,6 +619,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + kR));
     if (i > 0) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
+      e.copy_long.add(o.step_rows, o.rows);
       ++e.rows_hist[std::min(o.step_rows - 1, kD)];
     }
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
