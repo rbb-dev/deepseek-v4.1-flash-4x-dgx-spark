@@ -400,6 +400,31 @@ int main() {
           "W10 serve.cpp: the size that waited is the size in force by now by the same rule as the CONFIG's (lendpace::ssd_in_force: the figure the dashboard shows), not by the exact block-rounded size");
     check(has(gather, "case 18:") && has(gather, "case 19:"), "W10 host_gather.h: the start's two votes (kCallMain0 + 8 and + 9) have their names among the start-up calls");
   }
+  {
+    const std::string serve = read("server/serve.cpp");
+    check(!has(serve, "img.rows > 0, x") && !has(serve, "img.rows > 0, q") && !has(serve, "img.rows > 0, m_.") && !has(serve, "img.rows > 0, whole_ms") && !has(serve, "img.rows == 0 && !"),
+          "W12 serve.cpp: no rule that orders reads asks whether the conversation holds an image");
+    check(has(serve, "return pull::image_read(f.rq.spans, f.img_found ? 0 : (int)(f.rq.prompt.size() + (resume ? f.out.size() : 0)) - rows);") &&
+              has(serve, "return x.begun ? pull::image_read(x.f.rq.spans, x.r.pos) : image_read(x.f, x.rows, x.resume);"),
+          "W12 serve.cpp: a prompt is an image request while image rows are left from where it reads (pull::image_read, behaviour in pull_test)");
+    const std::string begin = region(serve, "  Begin pf_begin(Flight& f, bool resume,", "if (!img_go) {");
+    check(has(begin, "if (pull::holds_for_images(pull::reaches_images(f.rq.spans, q), !r.whole, !images_beside() && image_readers(&f) > 0, enc_mark_.active() && enc_mark_.req != h.req_id)) {\n      f.img_found = true;"),
+          "W12 serve.cpp: a begin whose restart reaches an image waits for another request's images (pull::holds_for_images) and counts as an image request from then on");
+    check(has(serve, "return il::may_begin_beside(reads_images(reader), reads_images(q), q.joining, images_beside());") && has(serve, "return o_.leases && il_.on && m_.vision_beside_sms() > 0;") &&
+              has(serve, "beside = beside && may_read_beside(*y, x);") && has(serve, "const bool beside = may_read_beside(W, q);") && has(serve, "may_read_beside(L, q) &&") &&
+              has(serve, "(!third || may_read_beside(*push_, q)) &&"),
+          "W12 serve.cpp: image requests are read beside each other when images are encoded beside decode with leases (il::may_begin_beside, behaviour in interleave_test), at every place that begins a second reader");
+    const std::string vb = region(serve, "  int vit_beside(Reader& r, int R) {", "if (f.img_grow && img_grow(r, u)) break;");
+    check(has(vb, "if (!model::vitslots::may_queue(m_.vision_out_free(), jobs_held(f), image_readers())) {\n        no_slot = i;"),
+          "W12 serve.cpp: an image request queues within its share of the encoder's output slots (model/vit_slots.h may_queue, behaviour in vit_slots_test)");
+    check(has(serve, "const int pixel_waits = pixel_waiters();\n    s.pending = L.begun") && has(serve, "pull_run_ = s.pending && owed_ms_ <= 0 ? pixel_waits : 0;") &&
+              has(serve, "for (const auto& L : pfq_) n += (!L->r.room || L->r.enc_wait) && pull_waits(*L);") &&
+              has(serve, "if (pull_run_ && pull::pixel_run_over(pull_run_, pixel_waiters())) return true;"),
+          "W12 serve.cpp: the decoders' run given while the reads wait for pixels ends when any of them can read (pull::pixel_run_over, behaviour in pull_test)");
+    const std::string tier = region(serve, "  int64_t img_lend_tier_need(Flight& b,", "return reclaim::lend_tier_need(");
+    check(has(tier, "for (const auto& L : pfq_)\n      for (const Reader::Loan& l : L->r.loans) {"),
+          "W12 serve.cpp: a lend's room on the tier counts the borrowers of every read that lent, not of this one alone");
+  }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }

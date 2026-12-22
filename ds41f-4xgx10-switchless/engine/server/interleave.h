@@ -679,14 +679,16 @@ inline bool begin_fits(bool picked, const JoinWait& jw, double now) {
 #endif
 }
 
-// An image request is never started while another is between its pieces (two clips would take the decoders' windows
-// twice over): may a queued prompt begin beside the one being read?
+// May a queued prompt begin beside the one being read? Two image requests may when images are encoded beside decode (`encoder_beside`):
+// their pieces then read only rows, as a text prompt's do, and every image is queued whole, so none is left between its blocks. With the
+// encoder in place each one's encode units take the decoders' windows, so the second waits for the first.
 // A prompt whose return (the join of its split conversation) is not whole is never begun beside a reader: its own units come first.
-inline bool may_begin_beside(bool reader_is_image, bool candidate_is_image, bool candidate_joining = false) {
+// PICO_OLD_RULES: never two image requests.
+inline bool may_begin_beside(bool reader_is_image, bool candidate_is_image, bool candidate_joining = false, bool encoder_beside = false) {
 #ifdef PICO_OLD_RULES
-  candidate_joining = false;
+  candidate_joining = false, encoder_beside = false;
 #endif
-  return !(reader_is_image && candidate_is_image) && !candidate_joining;
+  return !(reader_is_image && candidate_is_image && !encoder_beside) && !candidate_joining;
 }
 
 // Whether a queued long prompt hears that it waits for the pool (a kWait, as a request in wait_ does): one that is not begun or joining
@@ -702,7 +704,7 @@ inline bool reads(bool begun, bool join_reads, bool pending) { return (begun && 
 
 // Whether a queued prompt is begun as the front reader in place of a begun front that waits (its next unit's pixels or room): the front
 // waits, no second reader is taken (`push_taken`: the waiting front becomes it), and the candidate is not begun, not joining, may begin
-// beside the waiting one (never two image requests) and fits now (`fits`: a line and memory, its retry time). The waiting front then
+// beside the waiting one (may_begin_beside) and fits now (`fits`: a line and memory, its retry time). The waiting front then
 // reads first again as soon as its pixels or room come (a prompt of any length is never held behind a read that waits for pixels,
 // neither for that whole read nor as a second reader of at most push_rows).
 inline bool front_yields(bool front_begun, bool front_pending, bool push_taken, bool cand_begun, bool cand_joining, bool beside_ok, bool fits) {

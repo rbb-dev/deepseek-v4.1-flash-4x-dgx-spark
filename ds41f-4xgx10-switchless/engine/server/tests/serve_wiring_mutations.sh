@@ -7,30 +7,34 @@
 set -u
 E=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
 exec python3 - "$E" "${JUDGES:-wiring_test}" <<'PY'
-import os, shutil, subprocess, sys, tempfile
+import os, queue, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 E, JUDGES = sys.argv[1], sys.argv[2].split()
 T = tempfile.mkdtemp(prefix='wiring-mut-')
-M = os.path.join(T, 'm')
-shutil.copytree(E, M, ignore=shutil.ignore_patterns('build', '.git', '*.o'))
+WORKERS = min(6, os.cpu_count() or 1)
 failed = 0
 
 
-def build_run(tree, test):
-    exe = os.path.join(T, test)
-    src = os.path.join(tree, 'server', 'tests', test + '.cpp')
+def build(tree, out, test):
+    """The test's program, reading `tree`'s sources when it runs. Returns (the program, the error)"""
+    exe, src = os.path.join(out, test), os.path.join(tree, 'server', 'tests', test + '.cpp')
     if not os.path.exists(src):
         return None, 'no ' + test + '.cpp'
-    c = subprocess.run(['g++', '-std=c++20', '-I' + tree, '-DENGINE_SRC="%s"' % tree, src, '-o', exe, '-lpthread'], capture_output=True, text=True)
-    if c.returncode:
-        return None, 'build: ' + (c.stderr.strip().splitlines() or ['?'])[0][:120]
+    c = subprocess.run(['g++', '-std=c++20', '-O1', '-I' + tree, '-DENGINE_SRC="%s"' % tree, src, '-o', exe, '-lpthread'], capture_output=True, text=True)
+    return (None, 'build: ' + (c.stderr.strip().splitlines() or ['?'])[0][:120]) if c.returncode else (exe, '')
+
+
+def run(exe):
     r = subprocess.run([exe], capture_output=True, text=True)
-    first = next((l for l in r.stdout.splitlines() if l.startswith('FAIL')), '')
-    return r.returncode, first[5:95]
+    return r.returncode, next((l for l in r.stdout.splitlines() if l.startswith('FAIL')), '')[5:95]
 
 
+# a test that includes a header of the engine is built again for a defect in a header; one that only reads the sources is built once a copy
+includes = {j: bool(re.search(r'^#include "', open(os.path.join(E, 'server', 'tests', j + '.cpp')).read(), re.M)) for j in JUDGES}
 for j in JUDGES:
-    rc, why = build_run(E, j)
+    exe, why = build(E, T, j)
+    rc, why = run(exe) if exe else (None, why)
     if rc == 0:
         print('ok   the tree as it is passes %s' % j)
     else:
@@ -141,6 +145,19 @@ MUTS = [
     ("the core's refusal is switched off", 'model/store_core.cpp', '#ifndef STORE_CORE_TEST_RULES\n  if (bytes && !g.imager) die(', '#if 0\n  if (bytes && !g.imager) die('),
     ("an engine target defines the host tests' rule switch", 'model/CMakeLists.txt', 'target_compile_definitions(spill_test PRIVATE STORE_CORE_TEST_RULES)',
      'target_compile_definitions(spill_test PRIVATE STORE_CORE_TEST_RULES)\ntarget_compile_definitions(dsmodel PRIVATE STORE_CORE_TEST_RULES)'),
+    ("two later turns of image conversations are kept apart again", 'server/serve.cpp', 'beside = beside && may_read_beside(*y, x);', 'beside = beside && il::may_begin_beside(y->f.img.rows > 0, x.f.img.rows > 0);'),
+    ("a begun read counts its images from its count, not from where it stands", 'server/serve.cpp', 'return x.begun ? pull::image_read(x.f.rq.spans, x.r.pos) : image_read(x.f, x.rows, x.resume);', 'return image_read(x.f, x.rows, x.resume);'),
+    ("a begin that reaches an image beside another image read goes on", 'server/serve.cpp', 'if (pull::holds_for_images(pull::reaches_images(f.rq.spans, q), !r.whole,', 'if (false && pull::holds_for_images(pull::reaches_images(f.rq.spans, q), !r.whole,'),
+    ("a begin that was held is not counted as an image request", 'server/serve.cpp', '      f.img_found = true;\n', ''),
+    ("two image requests are read one after the other", 'server/serve.cpp', 'q.joining, images_beside());', 'q.joining);'),
+    ("... at the front reader's yield", 'server/serve.cpp', 'const bool beside = may_read_beside(W, q);', 'const bool beside = il::may_begin_beside(reads_images(W), reads_images(q), q.joining);'),
+    ("image requests are read together with no leases", 'server/serve.cpp', 'return o_.leases && il_.on && m_.vision_beside_sms() > 0;', 'return il_.on && m_.vision_beside_sms() > 0;'),
+    ("an image request takes every output slot of the encoder", 'server/serve.cpp', 'if (!model::vitslots::may_queue(m_.vision_out_free(), jobs_held(f), image_readers())) {', 'if (m_.vision_out_free() == 0) {'),
+    ("a reader that can read waits for the other reader's images", 'server/serve.cpp', 'pull::pixel_run_over(pull_run_, pixel_waiters())', 'pixel_waiters() == 0'),
+    ("the run counts one waiting reader however many wait", 'server/serve.cpp', '? pixel_waits : 0;', '? pixel_waits > 0 : 0;'),
+    ("the waiting readers are counted after they are asked", 'server/serve.cpp', '? pixel_waits : 0;', '? pixel_waiters() : 0;'),
+    ("a reader that waits for an image and for room is not counted", 'server/serve.cpp', '(!L->r.room || L->r.enc_wait) && pull_waits(*L)', '!L->r.room && pull_waits(*L)'),
+    ("a lend counts this read's borrowers alone", 'server/serve.cpp', "    for (const auto& L : pfq_)\n      for (const Reader::Loan& l : L->r.loans) {\n        if (std::find(seen", "    for (const auto& L : pfq_)\n      for (const Reader::Loan& l : pfq_.front()->r.loans) {\n        if (std::find(seen"),
     ("a disk tier of 1 GiB or less has no imager", 'server/main.cpp', 'mo.imager = a.mode == "serve" && a.disk_gib > 0;', 'mo.imager = a.mode == "serve" && a.disk_gib > 1;'),
     ("the store's imager flag is off whatever the option says", 'model/state.cu', 'g.imager = opt.imager, g.mark', 'g.imager = false, g.mark'),
     ("the store's imager flag is narrowed in place", 'server/main.cpp', 'mo.imager = a.mode == "serve" && a.disk_gib > 0;', 'mo.imager = a.mode == "serve" && a.disk_gib > 0; mo.imager &= a.disk_gib > 1;'),
@@ -157,29 +174,52 @@ MUTS = [
      "    if (disk) { const uint64_t kGrain = 4'096; }  // it's closed here\n    {\n      const uint64_t fr = spill_free(disk_dir, disk_base),"),
 ]
 
-for name, f, old, new in MUTS:
-    path = os.path.join(M, f)
-    shutil.copyfile(os.path.join(E, f), path)
-    s = open(path).read()
-    if s.count(old) != 1:
-        print('FAIL %s: the text to change occurs %d times in %s (the mutation is out of date)' % (name, s.count(old), f)); failed = 1
-        continue
-    open(path, 'w').write(s.replace(old, new, 1))
-    caught = ''
-    for j in JUDGES:
-        rc, why = build_run(M, j)
-        if rc is None:
-            caught = ''; print('FAIL %s: %s' % (name, why)); failed = 1; break
-        if rc != 0:
-            caught = "%s: '%s'" % (j, why); break
-    else:
-        print('FAIL %s: %s still pass with the defect' % (name, ' and '.join(JUDGES))); failed = 1
+copies = queue.Queue()
+
+
+def copy_tree(i):
+    out = os.path.join(T, str(i))
+    tree = os.path.join(out, 'm')
+    shutil.copytree(E, tree, ignore=shutil.ignore_patterns('build', '.git', '*.o'))
+    copies.put((tree, out, {j: build(tree, out, j)[0] for j in JUDGES}))
+
+
+def judge(mut):
+    name, f, old, new = mut
+    tree, out, exes = copies.get()
+    path = os.path.join(tree, f)
+    try:
+        s = open(path).read()
+        if s.count(old) != 1:
+            return False, 'FAIL %s: the text to change occurs %d times in %s (the mutation is out of date)' % (name, s.count(old), f)
+        open(path, 'w').write(s.replace(old, new, 1))
+        for j in JUDGES:
+            rebuilt = f.endswith('.h') and includes[j]
+            exe, why = build(tree, out, j) if rebuilt else (exes[j], '')
+            if exe is None:
+                return False, 'FAIL %s: %s' % (name, why)
+            rc, why = run(exe)
+            if rebuilt:
+                stale.add((tree, j))
+            if rc != 0:
+                return True, "ok   %s: caught by %s: '%s'" % (name, j, why)
+        return False, 'FAIL %s: %s still pass with the defect' % (name, ' and '.join(JUDGES))
+    finally:
         shutil.copyfile(os.path.join(E, f), path)
-        continue
-    if caught:
-        print("ok   %s: caught by %s" % (name, caught))
-    shutil.copyfile(os.path.join(E, f), path)
+        for j in JUDGES:
+            if (tree, j) in stale:
+                stale.discard((tree, j))
+                exes[j] = build(tree, out, j)[0]
+        copies.put((tree, out, exes))
+
+
+stale = set()
+with ThreadPoolExecutor(WORKERS) as pool:
+    list(pool.map(copy_tree, range(WORKERS)))
+    for ok, line in pool.map(judge, MUTS):
+        print(line)
+        failed |= not ok
 
 shutil.rmtree(T, ignore_errors=True)
-sys.exit(failed)
+sys.exit(int(failed))
 PY

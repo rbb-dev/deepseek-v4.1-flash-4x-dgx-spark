@@ -529,7 +529,7 @@ int main() {
     const std::string sh = read("model/vit_slots.h");
     check(sh.find("return -1;") != std::string::npos, "vit_slots.h take() refuses when no slot is free");
     // the slot wait must end during the decoders' run it was given: the copies that free a slot are issued only by the next pass
-    // (beside_sweep), and that pass comes only when the run ends, which pull_waits decides (pause_wanted: pixels_wait). So the wait ends
+    // (beside_sweep), and that pass comes only when the run ends, which pull_waits decides (pause_wanted: pixel_waiters). So the wait ends
     // when a job in a slot is done (Model::vision_out_due), not only when a slot is free (pull::slot_waits); and a read that has queued
     // images of its own waits for the last of them, not for the slot (pull::beside_wait's no_slot)
     const std::string pw = member_of(sv, "  bool pull_waits(const Long& X) const {");
@@ -750,10 +750,10 @@ int main() {
               count(sv, "orphan_sweep();") == 1,
           "rank 0's loop issues the release of each dropped load whose worker ended (orphan_sweep, once a pass)");
     const std::string lt = member_of(sv, "  void lease_tick() {");
-    const size_t pr = lt.find("if (a == lease::Admit::Go) table_.promoted(conn_key(rq.conn), rq.h.req_id);");
+    const size_t pr = lt.find("if (a == lease::Admit::Go && rq.needs_areas) table_.promoted(conn_key(rq.conn), rq.h.req_id);");
     const size_t rq_at = lt.find("ready_.push_back(");
     check(pr != std::string::npos && rq_at != std::string::npos && pr < rq_at,
-          "lease_tick tells the table of a request it queues for admission with the work areas held, before the queue");
+          "lease_tick tells the table of a request it queues for admission with the work areas held that needs them, before the queue");
     check(sv.find("return lease::encode_finished(f.rq.pixel, f.rq.spans, f.enc, f.img_first, pos);") != std::string::npos,
           "the server's encode_finished is lease::encode_finished (the predicate the host table tests)");
     const std::string wa = body_of(sp, "exact::WideAgree wide_agree_settings() {");

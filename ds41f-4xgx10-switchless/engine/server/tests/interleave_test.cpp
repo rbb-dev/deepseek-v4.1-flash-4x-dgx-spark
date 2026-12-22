@@ -351,7 +351,7 @@ int main() {
         "the front waits for pixels or room, no second reader: a queued prompt that fits begins as the front");
   check(!il::front_yields(true, false, false, false, false, true, true), "the front reads: the queued prompt waits its turn");
   check(!il::front_yields(true, true, true, false, false, true, true), "a second reader is taken: the waiting front cannot become it");
-  check(!il::front_yields(true, true, false, false, false, false, true), "never two image requests beside each other");
+  check(!il::front_yields(true, true, false, false, false, false, true), "a candidate that may not begin beside the waiting front (il::may_begin_beside) does not");
   check(!il::front_yields(true, true, false, false, false, true, false) && !il::front_yields(true, true, false, false, true, true, true),
         "a candidate that does not fit now, or joins its conversation back, does not begin");
   // the yield swaps only a prompt whose begin answered Began; one that waits stays queued behind the waiting front
@@ -393,7 +393,11 @@ int main() {
     check(il::read_whole(k, 12224, il::img_read_ms(cost, 12224), step), "interleave off: whole");
     check(il::may_begin_beside(false, true) && il::may_begin_beside(true, false) && il::may_begin_beside(false, false),
           "a prompt may begin beside a reader unless both are images");
-    check(!il::may_begin_beside(true, true), "an image never begins while another image is between its pieces");
+    check(!il::may_begin_beside(true, true), "images encoded in place: an image never begins while another image is between its pieces");
+    check(il::may_begin_beside(true, true, false, true), "red: images encoded beside decode: two image requests are read beside each other");
+    check(!il::may_begin_beside(true, true, true, true), "... but not one whose return is not whole");
+    check(il::front_yields(true, true, false, false, false, il::may_begin_beside(true, true, false, true), true),
+          "red: a front that waits for its images' encode lets the next image request begin, as it lets a text one");
     check(!il::may_begin_beside(false, false, true) && il::may_begin_beside(false, false, false), "a prompt whose return is not whole is not begun beside a reader");
     // a queued prompt whose start waited is not begun again before its retry, and the decoders decode meanwhile
     il::JoinWait w;

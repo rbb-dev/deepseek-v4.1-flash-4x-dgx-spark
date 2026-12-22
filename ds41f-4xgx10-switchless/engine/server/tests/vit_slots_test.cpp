@@ -125,6 +125,34 @@ int main() {
     check(kOutSlots >= jobs_for(14), "the slots hold a piece of a 40-image request whole (14 images, 7 jobs): " + std::to_string(kOutSlots) + " slots");
     check(kOutSlots >= jobs_for(28), "... and a 5,000-row piece of the smallest images (28 images, 14 jobs)");
   }
+  // the output slots shared by the image requests read beside each other: a request of hundreds of images must not hold them all
+  {
+    using model::vitslots::kOutSlots;
+    using model::vitslots::may_queue;
+    check(may_queue(1, kOutSlots - 1, 1) && !may_queue(0, 0, 1), "one image reader: every free slot is its own, and none free is none");
+    check(may_queue(8, 7, 2) && !may_queue(8, 8, 2), "red: two image readers: half the slots each");
+    check(may_queue(1, 4, 3) && !may_queue(6, 5, 3), "red: three: a third each");
+    check(may_queue(1, 0, 99), "a reader with no job of its own may always take a free slot: it never waits for its own share");
+    // one reader with images without end, a second one with 20 images begun after it: the second is never without a job for longer than
+    // the jobs that were queued when it began
+    std::deque<int> q;
+    int held[2] = {0, 0}, left = 10, waited = 0, longest = 0;
+    auto queue = [&](int who, int readers, int& want) {
+      while (want > 0 && may_queue(kOutSlots - (int)q.size(), held[who], readers)) q.push_back(who), ++held[who], --want;
+    };
+    int endless = 1 << 20;
+    queue(0, 1, endless);
+    check(held[0] == kOutSlots, "alone it queues into every slot");
+    for (int pass = 0; pass < 400 && (left > 0 || held[1] > 0); ++pass) {
+      queue(0, 2, endless);  // the large one asks first at every pass
+      queue(1, 2, left);
+      waited = held[1] == 0 ? waited + 1 : 0, longest = std::max(longest, waited);
+      if (q.empty()) break;
+      --held[q.front()], q.pop_front();
+    }
+    check(longest <= 1 && left == 0, "red: the second request's first job is queued as soon as one slot is free, however many images the first has (" +
+                                         std::to_string(longest) + " passes without one)");
+  }
   int bad = 0;
   std::string first;
   for (uint32_t seed = 1; seed <= 400; ++seed) {

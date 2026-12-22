@@ -37,8 +37,9 @@
 namespace pull {
 
 constexpr int kWindow = 2;          // the largest images a read's window holds (kWindowBytes)
-// The reads that can hold slots at once: one image request read in pieces (two never read beside each other: il::may_begin_beside) and
-// one read whole (go()) between two of its units; a read's slots go at its end.
+// The reads that can hold slots at once with no leases: one image request read in pieces (il::may_begin_beside lets a second begin beside
+// it only with leases, where each request's window is its own lease's) and one read whole (go()) between two of its units; a read's slots
+// go at its end.
 constexpr int kReadsHolding = 2;
 // The bytes the pulling reads hold at most in their slots: kWindow of the largest image (9,216 patches x 588 B) each. The frames line's
 // addition for pulled pixels (server/main.cpp).
@@ -329,6 +330,24 @@ inline bool reaches_images(const std::vector<fe::ImageSpan>& spans, int q) {
   return false;
 }
 
+// Whether a prompt counts as an image request for the rules that order reads: image rows are left to read from `pos` on. A later turn whose
+// restart is past its images is read as the text it is. PICO_OLD_RULES: any prompt that holds an image counts.
+inline bool image_read(const std::vector<fe::ImageSpan>& spans, int pos) {
+#ifdef PICO_OLD_RULES
+  (void)pos;
+  return !spans.empty();
+#else
+  return reaches_images(spans, pos);
+#endif
+}
+
+// Whether a begin waits for another request's images. The rows a prompt is scheduled by are counted before its begin; its restart can be
+// lower (a bookmark evicted in between) and reach an image after all. In pieces it waits while a reader it may not be read beside has
+// images left (il::may_begin_beside), and any read waits while another's image is between its blocks (vitsched::Mark).
+inline bool holds_for_images(bool reaches, bool in_pieces, bool other_reads_images, bool other_between_blocks) {
+  return reaches && ((in_pieces && other_reads_images) || other_between_blocks);
+}
+
 // Whether a pulling request's read reaches no image, told before its begin: `p` is how far the history the server holds covers its prompt (-1: not told). Its work
 // areas are owed nothing then. PICO_OLD_RULES: never told, every request asks for them at its admission.
 inline bool reads_no_image(bool pulling, const std::vector<fe::ImageSpan>& spans, int p) {
@@ -449,8 +468,19 @@ inline BesideWait beside_wait(const std::vector<char>& enc, const std::vector<in
 // Whether a reader that found no free output slot for its next job (serve.cpp vit_beside: slot_wait) still waits: until a slot is free,
 // or a job in a slot is done (`copy_due`). A done job is copied out, and its slot freed, by the scheduler's next pass (beside_sweep),
 // and that pass comes only when the decoders' run given to the waiting reader ends, which this answer decides (pause_wanted asks
-// pixels_wait). Waiting for a free slot alone, the run would last as long as the decoders do and the copy that frees the slot would
+// pixel_waiters). Waiting for a free slot alone, the run would last as long as the decoders do and the copy that frees the slot would
 // never be issued.
 inline bool slot_waits(int free_slots, bool copy_due) { return free_slots == 0 && !copy_due; }
+
+// Whether the decoders' run given while every reader waited ends: `given` readers waited for pixels when it was given, `waiting` do now.
+// It ends when any of them can read, so that a reader whose images are written never stands behind the images of another one.
+// PICO_OLD_RULES: only once none waits.
+inline bool pixel_run_over(int given, int waiting) {
+#ifdef PICO_OLD_RULES
+  return given > 0 && waiting == 0;
+#else
+  return waiting < given;
+#endif
+}
 
 }  // namespace pull

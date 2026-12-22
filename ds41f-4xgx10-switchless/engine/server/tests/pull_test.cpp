@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "../interleave.h"
 #include "../pull.h"
 
 namespace {
@@ -353,6 +354,20 @@ int main() {
           "a read from q reaches an image while a span ends after q (a resume past them takes no rows)");
   }
 
+  // ---- which prompts count as image requests for the rules that order reads
+  {
+    const std::vector<fe::ImageSpan> sp{{10, 184, 1}, {300, 184, 2}}, none;
+    check(pull::image_read(sp, 0) && pull::image_read(sp, 200) && !pull::image_read(none, 0), "a prompt with images left to read is an image request; one with none is not");
+    check(!pull::image_read(sp, 484) && !pull::image_read(sp, 9000), "red: a later turn whose restart is past its images is read as text");
+    check(il::may_begin_beside(pull::image_read(sp, 484), pull::image_read(sp, 9000)) && il::may_begin_beside(pull::image_read(sp, 0), pull::image_read(sp, 9000)),
+          "red: later turns of two image conversations are read beside each other, and one beside a prompt whose images are being read");
+    check(!il::may_begin_beside(pull::image_read(sp, 0), pull::image_read(sp, 200)), "two prompts with images left to read are not");
+    check(pull::holds_for_images(true, true, true, false), "red: a begin that finds images to read after all waits while another reader has some");
+    check(pull::holds_for_images(true, true, false, true) && pull::holds_for_images(true, false, false, true), "... and while another's image is between its blocks, a whole read too");
+    check(!pull::holds_for_images(true, true, false, false) && !pull::holds_for_images(true, false, true, false), "it begins when no other has, and a whole read beside a reader as before");
+    check(!pull::holds_for_images(false, true, true, true), "a begin past its images never waits for another's");
+  }
+
   // ---- whether a read reaches no image, told at admission from how far the history covers the prompt
   {
     const std::vector<fe::ImageSpan> sp{{10, 184, 1}, {300, 184, 2}};
@@ -514,6 +529,11 @@ int main() {
     check(!pull::slot_waits(1, false), "a slot free: it reads");
     check(!pull::slot_waits(0, true), "no slot free but a job in a slot is done: the wait ends, so the decoders' run ends and the next pass "
                                       "copies the job out (else the run lasts as long as the decoders do and the slot is never freed)");
+    // the run given while two readers wait: a small prompt's images are written while the large one still waits for its own
+    check(!pull::pixel_run_over(2, 2), "both readers still wait: the decoders' run goes on");
+    check(pull::pixel_run_over(2, 1), "red: one of two waiting readers can read: the run ends for it, whatever the other waits for");
+    check(pull::pixel_run_over(1, 0) && pull::pixel_run_over(2, 0), "none waits any more: the run ends");
+    check(!pull::pixel_run_over(0, 0), "a run not given for pixels is not ended by them");
   }
   // ---- the encoder beside decode: the images queued as one command (pull::beside_unit), two in flight from two images on
   {

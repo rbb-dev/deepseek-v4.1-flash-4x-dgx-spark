@@ -21,6 +21,17 @@ namespace model::vitslots {
 constexpr int kOutSlots = 16;
 constexpr int jobs_for(int images) { return (images + 1) / 2; }
 
+// Whether an image request that has `held` encode jobs in the slots may queue one more, `free` slots being free and `readers` image
+// requests being read (itself one of them): alone it may fill them all, else each keeps to an equal share, so a request of hundreds of
+// images leaves room for the one that begins beside it. The worker runs the jobs in the order they were queued, the same on every rank,
+// so the second waits at most for the jobs that were queued when it began. One with no job of its own may always take a free slot.
+constexpr bool may_queue(int free, int held, int readers) {
+#ifdef PICO_OLD_RULES
+  readers = 1;
+#endif
+  return free > 0 && (readers <= 1 || held == 0 || held < kOutSlots / readers);
+}
+
 template <int N>
 struct Slots {
   uint64_t uses[N] = {}, freed[N] = {};  // each slot's uses given out and released

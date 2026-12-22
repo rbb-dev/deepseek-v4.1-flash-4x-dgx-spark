@@ -315,6 +315,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `lease_serve_test.py` | Image memory lent per request on an engine with `--leases`; the `areas` arm shows the work areas back before the request's DONE, with its lease open. |
 | `recall_test.py` | An image conversation's next turn reuses its cache, for 1, 10 and 600 images. |
 | `image_ab_test.py` | An image request costs the other users what a text request of the same length costs, on whole decode steps; the image user's own speed. |
+| `image_pair_test.py` | Two image conversations are read side by side, as text of the same length is; their later turns encode nothing and cost the others what text turns do; first tokens as when read alone. |
 | `quarter_gate.sh` | Every rank writes only its quarter of each image row. |
 
 ### Scripts run by hand on the Sparks
