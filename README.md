@@ -200,7 +200,7 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
   --setenv DSGB10_WIDE_EXACT_RS=1 --setenv DSK_MOE_DOWN=1 --setenv DSK_DOWN16=1 --setenv DSK_DOWN128=7 \
   --setenv DSGB10_MOVE_CHECK=1 --setenv DSGB10_PF_DP=1 --setenv DSGB10_DRAFT_HEAD4_BATCH=160 --setenv DSGB10_DRAFT_SPLITS=1 \
   --setenv DSGB10_PF_OVL_FFN=1 --setenv DSGB10_PF_DEEPSELECT=1 --setenv DSGB10_PF_DOWN_CS=1 \
-  --setenv DSGB10_SPIN_NAP=1
+  --setenv DSGB10_SPIN_NAP=1 --setenv DSK_DOWN_F2=1 --setenv DSK_DOWN_F3=1
 ```
 
 `--weights`, `--ablit`, `--vision-weights` and `DSGB10_CF_MLP` name files, so they have no default. Without `DSGB10_CF_MLP`
@@ -253,7 +253,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | Exactness | `DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2`, `DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1`, `DSK_MOE_DOWN=1` | Every row of a shared step is computed with the arithmetic of a 1-8-row step ([Exact replies](#exact-replies)). Every Spark. |
 | | `DSGB10_REUSE_EXACT=1` | A reused prompt's short remainder takes the prefill path, so a regenerate equals the first reply bit for bit. |
 | | `DSGB10_CERT=1` | The certified LM head: a coarse read of the whole head, the exact head only where the winner can lie; sampled rows too. |
-| Kernels | `DSK_DOWN16=1`, `DSK_DOWN128=7`, `DSGB10_DOWN_NCH=4` | Faster forms of the experts' down kernel for 9-16 rows, for 97-128 rows, and its weight-copy form. Same bits. |
+| Kernels | `DSK_DOWN16=1`, `DSK_DOWN128=7`, `DSGB10_DOWN_NCH=4`, `DSK_DOWN_F2=1`, `DSK_DOWN_F3=1` | Faster forms of the experts' down kernel for 9-16 rows, for 97-128 rows, its weight-copy form, and its order of work from 17 rows on. Same bits. |
 | | `DSGB10_PF_DP=1` | In PP passes of 1,024 tokens or more, each Spark computes attention for its quarter of the tokens with every head, so less crosses the network. Same bits. Holds 1,081 MiB more weights per Spark, taken from the store. |
 | | `DSGB10_PF_TUNE=hc,small,down,sf` | Prefill kernel shapes per row count; the dense 8-bit multiplications get their scales ahead of each stage where that is faster, and the Engram's runs in slabs that fit the cache. |
 | | `DSGB10_PF_OVL_FFN=1`, `DSGB10_PF_DEEPSELECT=1`, `DSGB10_PF_DOWN_CS=1` | In prompt passes of 1,024 rows or more the FFN's all-gather overlaps the shared expert; a long prompt's indexer picks its top 512 without writing the scores; the down kernel reads the coded scales. Same bits. |
