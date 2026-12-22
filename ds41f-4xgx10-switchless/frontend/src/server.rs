@@ -8,7 +8,7 @@ use crate::encoding::{Delta, StreamParser, ThinkingMode};
 use crate::dashboard::ReqMeta;
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
-use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
+use crate::guard::{LoopGuard, StopMatcher, StopSet, LINE_WINDOW_TOKENS};
 use crate::protocol::{ablit_flags, ablit_slot, DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use deepseek_recipe::stream::InferenceTokenLogprob;
 use crate::pyjson::truthy;
@@ -79,11 +79,15 @@ pub struct ServerConfig {
     pub max_image_rows: usize,
     /// The largest request body taken, in bytes (--max-body-mb, DeepSeek's 48 MiB by default); a larger one is answered 413.
     pub max_body_bytes: usize,
-    /// With image leases (protocol 9), how long any request body may send nothing (--body-idle-s): past it the request ends 408
-    /// and its lease, if any, closes.
+    /// How long any request body may send nothing (--body-idle-s): past it the request ends (408 on the generation routes) and its
+    /// image lease, if any, closes.
     pub body_idle: Duration,
-    /// With image leases, the least any body must send a second, measured over each `body_idle` from its start and again after
-    /// every wait for a lease's grant (bytes; 0: no minimum).
+    /// How long a streaming client may leave its stream unread (--slow-client-s) while the front end has events for it: past it the
+    /// stream ends and the request is cancelled on the engine, so a client that stopped reading does not hold the request and the
+    /// chunks generated for it.
+    pub slow_client: Duration,
+    /// The least any body must send a second, measured over each `body_idle` from its start and again after every wait for an image
+    /// lease's grant (bytes; 0: no minimum).
     pub body_min_rate: u64,
     /// vision: the most rows the image requests in flight on the whole-frame paths may hold together (--max-image-rows-in-flight;
     /// an engine of version 7, the encoder container); a request that does not fit waits for room, first come first served. A pulled
@@ -109,6 +113,16 @@ impl ServerConfig {
         } else {
             Vec::new()
         }
+    }
+
+    /// The served names of the configured variants, in slot order (slot 1, 2, ...).
+    pub fn variant_names(&self) -> Vec<String> {
+        self.effective_ablit_aliases().into_iter().map(|s| variant_name(&self.model_name, s)).collect()
+    }
+
+    /// The slot (1, 2, ...) a served variant name selects; None for any other name.
+    pub fn slot_for_name(&self, name: &str) -> Option<u8> {
+        self.effective_ablit_aliases().iter().position(|s| variant_name(&self.model_name, s) == name).map(|i| (i + 1) as u8)
     }
 
     /// The address image and video requests go to: the container's, or with `VisionKind::Engine` the media worker's.
@@ -144,6 +158,8 @@ pub const FRONT_WATCH_EVERY: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_BODY_BYTES: usize = 48 << 20;
 /// How long a body read under a lease may send nothing (--body-idle-s): DeepSeek answers a too slow upload 408.
 pub const BODY_IDLE_S: u64 = 30;
+/// How long a stream's client may leave it unread (--slow-client-s) before the request is let go: twice the idle bound of a body.
+pub const SLOW_CLIENT_S: u64 = 60;
 /// `--body-min-kib-s`'s default: 16 KiB/s (128 kbit/s; a 48 MiB body takes at most 51 minutes at it).
 pub const BODY_MIN_KIB_S: u64 = 16;
 
@@ -309,17 +325,16 @@ impl App {
         }
     }
 
-    /// The number of abliteration variants the engine loaded, from its CAPS; None while no engine is connected. An engine that does
-    /// not say its count (no CAPS_ABLIT_SLOTS) may have at most one variant.
+    /// The number of abliteration variants the engine loaded (`engine::variants_of`); None while no engine is connected or its CAPS are
+    /// still to come.
     pub fn ablit_loaded(&self) -> Option<u32> {
-        self.engine.caps().map(|c| if c.flags & crate::protocol::CAPS_ABLIT_SLOTS != 0 { c.ablit_slots } else { 1 })
+        self.engine.ablit_count()
     }
 
     /// The served variant names in slot order (slot 1, 2, ...): every configured one while no engine is connected, else only those the
     /// engine loaded (a name it did not load answers 404, so it is not offered).
     pub fn ablit_names(&self) -> Vec<String> {
-        let n = self.ablit_loaded().map_or(usize::MAX, |n| n as usize);
-        self.cfg.effective_ablit_aliases().into_iter().take(n).map(|s| format!("{}-{s}", self.cfg.model_name)).collect()
+        offered_variants(&self.cfg, self.ablit_loaded())
     }
 
     /// The table forgets every session the engine does not hold (`held`: the sessions it said it holds at its connect).
@@ -509,7 +524,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .merge(generation)
-        .merge(crate::dashboard::routes());
+        .merge(crate::dashboard::routes(app.clone()))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), crate::bodytime::bounded));
     body_limit(routes, max_body).with_state(app)
 }
 
@@ -524,6 +540,47 @@ fn now_secs() -> u64 {
 
 fn error(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
     ApiError(status, kind.to_string(), msg.into()).response()
+}
+
+/// The served name of the variant with `suffix` under `model`.
+pub fn variant_name(model: &str, suffix: &str) -> String {
+    format!("{model}-{suffix}")
+}
+
+/// Whether variant `slot` (1, 2, ...) is loaded when the engine loaded `loaded` variants; None while the count is not known.
+pub fn slot_loaded(slot: u32, loaded: Option<u32>) -> Option<bool> {
+    loaded.map(|n| slot <= n)
+}
+
+/// The variant names to offer when the engine loaded `loaded` variants: every configured one while the count is not known, else only
+/// those it loaded (a name it did not load answers 404, so it is not offered).
+pub fn offered_variants(cfg: &ServerConfig, loaded: Option<u32>) -> Vec<String> {
+    cfg.variant_names().into_iter().enumerate().filter(|(i, _)| slot_loaded(*i as u32 + 1, loaded).unwrap_or(true)).map(|(_, n)| n).collect()
+}
+
+/// What start() makes of a request for abliteration variant `slot` when the engine's count is `loaded` at that moment (None: not known,
+/// because its CAPS are to come or it dropped since the gate): slot 0 is never refused; a count not known is a 503 the client may retry,
+/// never a 404; a known count refuses only a slot above it.
+fn slot_decision(model: &str, slot: u8, loaded: Option<u32>) -> Option<ApiError> {
+    if slot == 0 {
+        return None;
+    }
+    match loaded {
+        Some(n) => slot_refusal(model, slot, n),
+        None => Some(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), "the engine's variant count is not known yet; send the request again".into())),
+    }
+}
+
+/// The refusal of a request for abliteration variant `slot` when the engine loaded `loaded`: the model is not one this server has
+/// (404: a client must not retry it).
+fn slot_refusal(model: &str, slot: u8, loaded: u32) -> Option<ApiError> {
+    (slot_loaded(u32::from(slot), Some(loaded)) == Some(false)).then(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error".into(),
+            format!("the model {model} is not loaded on this server: the engine has {loaded} abliteration variant(s), this name needs number {slot}"),
+        )
+    })
 }
 
 /// A request's failure: its status, error type and message. The answer, or once a stream has started
@@ -617,18 +674,29 @@ pub(crate) fn hold_images(mem: &Arc<crate::vision::ImageMemory>, p: &mut Prepare
 /// timeout sees bytes (and so does a long prefill's wait for its first token).
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-pub(crate) fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Box<Response>> {
-    let Some(key) = &app.cfg.api_key else { return Ok(()) };
-    // `Authorization: Bearer KEY`, or Anthropic's `x-api-key: KEY` (its SDKs and Claude Code with ANTHROPIC_API_KEY)
-    let got = headers
+/// The key a request presents: `Authorization: Bearer KEY`, or Anthropic's `x-api-key: KEY` (its SDKs and Claude Code with
+/// ANTHROPIC_API_KEY); empty when it presents none.
+fn presented_key(headers: &HeaderMap) -> &str {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
         .map(str::trim)
-        .unwrap_or("");
-    // constant-time comparison
-    let ok = got.len() == key.len() && got.bytes().zip(key.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+        .unwrap_or("")
+}
+
+/// Whether `got` is the configured `key`. Both are hashed first and the fixed-size digests compared in constant time, so the time taken
+/// depends neither on where the keys differ nor on the key's length.
+fn key_matches(got: &str, key: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let (a, b) = (Sha256::digest(got.as_bytes()), Sha256::digest(key.as_bytes()));
+    a[..].iter().zip(b[..].iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub(crate) fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Box<Response>> {
+    let Some(key) = &app.cfg.api_key else { return Ok(()) };
+    let ok = key_matches(presented_key(headers), key);
     if ok {
         Ok(())
     } else {
@@ -768,7 +836,7 @@ pub struct Prepared {
     /// The reply's log-probabilities, with this many alternatives a token (0 to 20); None: not asked for.
     pub logprobs: Option<u32>,
     pub seed: Option<u64>,
-    pub stops: Vec<String>,
+    pub stops: Arc<StopSet>,
     /// besides EOS, unless ignore_eos
     pub stop_ids: Vec<u32>,
     pub ignore_eos: bool,
@@ -801,10 +869,8 @@ pub fn resolve_model(cfg: &ServerConfig, model: Option<&Value>) -> (String, Opti
     let aliases = cfg.effective_ablit_aliases();
     match model.and_then(Value::as_str) {
         Some(m) => {
-            for (idx, suffix) in aliases.iter().enumerate() {
-                if m == format!("{}-{suffix}", cfg.model_name) {
-                    return (m.to_string(), Some((idx + 1) as u8));
-                }
+            if let Some(slot) = cfg.slot_for_name(m) {
+                return (m.to_string(), Some(slot));
             }
             let has_ablit = aliases.iter().any(|&s| s == "ablit");
             match crate::served::legacy_names(&cfg.model_name, has_ablit).into_iter().find(|(n, _)| n == m) {
@@ -1016,7 +1082,7 @@ struct Gen {
     /// follow-up continues after the prompt (every id generated up to the guard's cut, then `</think>`), and, for a request with images
     /// whose reply starts in its reasoning, the images as they went (a whole prompt goes with its images), until the reasoning ends
     repair: Option<Retry>,
-    stops: Vec<String>,
+    stops: Arc<StopSet>,
     repairing: bool,
     repaired: bool,
     completion_before: usize,
@@ -1229,6 +1295,12 @@ impl GenError {
     }
 }
 
+/// A SUBMIT the engine client did not write: an error that says to send the request again (the connection changed under it) is a 503
+/// the client may retry, as in start(); any other is a failure.
+fn submit_error(msg: String) -> GenError {
+    if msg.ends_with("send the request again") { GenError::unavailable(msg) } else { GenError::server(msg) }
+}
+
 /// The answer to a request the engine ended without running it, or failed (`reason.ran()` false; not `PrefixGone`, which goes whole):
 /// what the client may do decides the status. A frame over the engine's limit is 413 with the limit in the text; a request it will never
 /// run as sent is 400, a prompt past what it can hold with the wording clients that compact a conversation match (`TOO_LONG`); one it
@@ -1330,6 +1402,11 @@ impl Gen {
                                 } else {
                                     if self.repaired {
                                         self.app.repair.still_looped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    // the reply ends here, so the text the decoder and the stop matcher still hold is part of it (the
+                                    // end of the run flushes only a reply that was not stopped)
+                                    if self.flush(out) && self.raw.is_some() {
+                                        self.stop_seq = self.stopper.matched().map(str::to_string);
                                     }
                                     self.stopped = Some(Finish::Stop);
                                     self.ender.get_or_insert((
@@ -1555,8 +1632,9 @@ impl Gen {
         self.record_end(who, why, Some(reason));
     }
 
-    /// Pass on the text still held by the decoder and the stop matcher.
-    fn flush(&mut self, out: &mut Vec<Delta>) {
+    /// Pass on the text still held by the decoder and the stop matcher; whether a stop string matched in it. Calling it again passes
+    /// nothing more.
+    fn flush(&mut self, out: &mut Vec<Delta>) -> bool {
         let mut rest = String::new();
         self.dec.finish(&mut rest);
         let (pass, hit) = self.stopper.push(&rest);
@@ -1572,6 +1650,7 @@ impl Gen {
             }
             self.feed(&tail, out);
         }
+        hit
     }
 
     /// Whether the reply's ids leave a tool-call block open: a block was opened (`in_calls`) and the model's last `｜DSML｜` token
@@ -1627,7 +1706,7 @@ impl Gen {
         submit.prefix = None;
         submit.max_new_tokens = max_new;
         let meta = ReqMeta { prompt_tokens: ids.len() as u32, ..r.meta };
-        let (req_id, rx) = self.app.engine.submit(submit, meta).map_err(GenError::server)?;
+        let (req_id, rx) = self.app.engine.submit(submit, meta).map_err(submit_error)?;
         eprintln!("req {} session {}: the engine does not hold the prefix ({why}); sent whole as req {req_id}", self.req_id, self.session_id);
         self.req_id = req_id;
         self.rx = rx;
@@ -1675,7 +1754,7 @@ impl Gen {
         };
         let meta = ReqMeta { prompt_tokens: n_prompt as u32, ..r.meta };
         let submit = Submit { prompt: ids.clone(), prefix: prefix.then_some((plan.epoch, from.ids)), ..template.clone() };
-        let (req_id, rx) = self.app.engine.submit(submit, meta.clone()).map_err(GenError::server)?;
+        let (req_id, rx) = self.app.engine.submit(submit, meta.clone()).map_err(submit_error)?;
         planned.sent();
         eprintln!("req {} session {old}: the engine does not hold session {named}; planned again: {describe}; sent as req {req_id}", self.req_id);
         if let Some(rp) = self.repair.as_mut() {
@@ -1738,7 +1817,7 @@ impl Gen {
         self.gen_bytes.clear();
         self.gen_ends.clear();
         self.dec = StreamDecoder::default();
-        self.stopper = StopMatcher::new(self.stops.clone());
+        self.stopper = StopMatcher::shared(self.stops.clone());
         self.repaired = true;
         self.app.repair.repaired.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1941,6 +2020,10 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         return start_images(app, p, pass, info).await;
     }
     let ablit_slot_id = p.ablit.unwrap_or(0);
+    // the variant's slot against what the connected engine loaded
+    if let Some(e) = slot_decision(&p.model, ablit_slot_id, app.ablit_loaded()) {
+        return Err(e);
+    }
     {
         let mut t = app.sessions.lock().unwrap();
         t.keep_for(info.keep_positions, info.max_context);
@@ -2019,7 +2102,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         rx,
         first: None,
         stop_ids,
-        stopper: StopMatcher::new(p.stops.clone()),
+        stopper: StopMatcher::shared(p.stops.clone()),
         parser: StreamParser::with_tools(parser_start(p.reasoning_first), p.tools),
         repair,
         stops: p.stops.clone(),
@@ -2143,6 +2226,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let (text, ats) = crate::vision::expand_text(&p.prompt, &enc.rows).map_err(bad)?;
     let keys: Vec<ImageKey> = (0..ats.len()).map(|i| ImageKey { at: ats[i], rows: enc.rows[i], hash: enc.hashes[i] }).collect();
     let ablit_slot_id = p.ablit.unwrap_or(0);
+    // the variant's slot against what the connected engine loaded
+    if let Some(e) = slot_decision(&p.model, ablit_slot_id, app.ablit_loaded()) {
+        return Err(e);
+    }
     {
         let mut t = app.sessions.lock().unwrap();
         t.keep_for(info.keep_positions, info.max_context);
@@ -2260,7 +2347,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         first: None,
         stop_ids,
-        stopper: StopMatcher::new(p.stops.clone()),
+        stopper: StopMatcher::shared(p.stops.clone()),
         parser: StreamParser::with_tools(start, p.tools),
         repair,
         stops: p.stops.clone(),
@@ -2316,6 +2403,78 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
 pub(crate) mod tests {
     use super::*;
 
+    /// What start() does with a request for a variant, by what the engine's count is at that moment: slot 0 is never refused; a count
+    /// not known (the engine's CAPS to come, or it dropped since the gate) is a 503 the client may retry, never a 404; a known count
+    /// refuses only a slot above it, with the 404 that says the model is not here.
+    #[test]
+    fn a_variant_is_refused_by_the_count_and_never_by_not_knowing_it() {
+        assert!(slot_decision("m-x", 0, None).is_none());
+        assert!(slot_decision("m-x", 0, Some(0)).is_none());
+        for slot in [1u8, 2] {
+            let e = slot_decision("m-x", slot, None).expect("an unknown count is not an answer");
+            assert_eq!(e.0, StatusCode::SERVICE_UNAVAILABLE, "slot {slot} with the count not known");
+        }
+        assert!(slot_decision("m-x", 2, Some(2)).is_none());
+        assert_eq!(slot_decision("m-x", 2, Some(1)).map(|e| e.0), Some(StatusCode::NOT_FOUND));
+        assert_eq!(slot_decision("m-x", 1, Some(0)).map(|e| e.0), Some(StatusCode::NOT_FOUND));
+    }
+
+    /// The model listing, the routing of a request and the dashboard's tile answer alike for every number of loaded variants (none, one,
+    /// two, and not known while no engine is connected): a name is listed exactly when its slot is loaded, a request for an unloaded
+    /// slot is refused, and the tile marks the same names as loaded.
+    #[test]
+    fn the_variant_names_and_slots_agree_across_listing_routing_and_dashboard() {
+        let cfg = ServerConfig { ablit_aliases: vec!["ablit".into(), "derisked".into()], ..cfg() };
+        let all = cfg.variant_names();
+        assert_eq!(all, vec![format!("{}-ablit", cfg.model_name), format!("{}-derisked", cfg.model_name)]);
+        for loaded in [Some(0), Some(1), Some(2), None] {
+            let listed = offered_variants(&cfg, loaded);
+            let tile = crate::dashboard::variants_json(&cfg.model_name, &cfg.effective_ablit_aliases(), loaded);
+            for (i, name) in all.iter().enumerate() {
+                let slot = i as u8 + 1;
+                assert_eq!(cfg.slot_for_name(name), Some(slot), "{name}");
+                assert_eq!(resolve_model(&cfg, Some(&json!(name))), (name.clone(), Some(slot)), "{name}");
+                let on_tile = &tile[i]["loaded"];
+                match loaded {
+                    Some(n) => {
+                        let is_loaded = u32::from(slot) <= n;
+                        assert_eq!(listed.contains(name), is_loaded, "{name} listed with {loaded:?} loaded");
+                        assert_eq!(slot_refusal(name, slot, n).is_none(), is_loaded, "{name} routed with {loaded:?} loaded");
+                        assert_eq!(on_tile, &json!(is_loaded), "{name} on the tile with {loaded:?} loaded");
+                    }
+                    None => {
+                        assert!(listed.contains(name), "{name}: with no engine every configured name is listed");
+                        assert!(on_tile.is_null(), "{name}: with no engine the tile does not say");
+                    }
+                }
+            }
+            assert_eq!(cfg.slot_for_name(&cfg.model_name), None);
+        }
+    }
+
+    /// The key as the client presented it (`Authorization: Bearer`, either case, or `x-api-key`, trimmed) and the comparison of it with
+    /// the configured one, which refuses keys of every other length as it refuses a wrong one of the same length.
+    #[test]
+    fn the_api_key_is_read_and_compared_whole() {
+        let key = "sk-0123456789abcdef";
+        assert!(key_matches(key, key));
+        assert!(key_matches("", ""));
+        for wrong in ["", "s", "sk-0123456789abcde", "sk-0123456789abcdeX", "sk-0123456789abcdef0", "sk-0123456789abcdeg", "SK-0123456789ABCDEF", &key.repeat(50)] {
+            assert!(!key_matches(wrong, key), "{wrong:?} is not the key");
+        }
+        let mut h = HeaderMap::new();
+        assert_eq!(presented_key(&h), "");
+        h.insert("authorization", "Bearer  sk-1 ".parse().unwrap());
+        assert_eq!(presented_key(&h), "sk-1");
+        h.insert("authorization", "bearer sk-2".parse().unwrap());
+        assert_eq!(presented_key(&h), "sk-2");
+        h.remove("authorization");
+        h.insert("x-api-key", " sk-3 ".parse().unwrap());
+        assert_eq!(presented_key(&h), "sk-3");
+        h.insert("authorization", "Basic abc".parse().unwrap());
+        assert_eq!(presented_key(&h), "sk-3", "an Authorization that is not a Bearer falls through to x-api-key");
+    }
+
     /// Loop Repair's follow-up sent whole after the engine lost the conversation (`PrefixGone`) that has no room in the window
     /// or no max_tokens left ends the reply at its length, as the first follow-up's refusal does; any other failure of the
     /// re-send is the protocol's error, never a stop with reasoning and an empty answer. This test pins the shared decision (`repair_not_sent`) only, not its use at the PrefixGone branch: no
@@ -2368,6 +2527,7 @@ pub(crate) mod tests {
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             body_idle: Duration::from_secs(BODY_IDLE_S),
+            slow_client: Duration::from_secs(SLOW_CLIENT_S),
             body_min_rate: BODY_MIN_KIB_S << 10,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
             fan_tool: None,
@@ -2468,7 +2628,7 @@ pub(crate) mod tests {
             top_k: 0,
             logprobs: None,
             seed: None,
-            stops: Vec::new(),
+            stops: Arc::default(),
             stop_ids: Vec::new(),
             ignore_eos: false,
             images: Arc::new(vec![json!({"type": "image", "url": "data:image/png;base64,AAAA"}); images]),

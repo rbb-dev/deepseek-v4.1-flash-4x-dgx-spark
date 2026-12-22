@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::body::Bytes;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -1083,7 +1083,7 @@ pub fn variants_json(model: &str, aliases: &[&str], loaded: Option<u32>) -> Valu
             .enumerate()
             .map(|(i, s)| {
                 let slot = i as u32 + 1;
-                json!({"slot": slot, "suffix": s, "name": format!("{model}-{s}"), "loaded": loaded.map(|n| slot <= n)})
+                json!({"slot": slot, "suffix": s, "name": crate::server::variant_name(model, s), "loaded": crate::server::slot_loaded(slot, loaded)})
             })
             .collect(),
     )
@@ -1296,8 +1296,15 @@ async fn fans_post(State(app): State<Arc<App>>, parts: Parts, body: Bytes) -> Re
 
 // ------------------------------------------------------------------ routes
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
+    // the POSTs take their body whole before the handler runs, so the Host and key checks run first, as a layer of their own: a request
+    // without the key is answered at its headers and its body is never read
+    let writes = Router::new()
+        .route("/dashboard/api/v1/settings", post(settings_post))
+        .route("/dashboard/api/v1/fans", post(fans_post))
+        .route_layer(axum::middleware::from_fn_with_state(app, authed_first));
     Router::new()
+        .merge(writes)
         .route("/dashboard", get(page))
         .route("/dashboard/", get(page))
         .route("/dashboard/fonts/{name}", get(font))
@@ -1305,8 +1312,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/dashboard/api/v1/requests", get(requests))
         .route("/dashboard/api/v1/series", get(series))
         .route("/dashboard/api/v1/ledger", get(ledger))
-        .route("/dashboard/api/v1/settings", get(settings_get).post(settings_post))
-        .route("/dashboard/api/v1/fans", get(fans_get).post(fans_post))
+        .route("/dashboard/api/v1/settings", get(settings_get))
+        .route("/dashboard/api/v1/fans", get(fans_get))
         .layer(axum::middleware::map_response(framing_headers))
 }
 
@@ -1334,6 +1341,14 @@ fn guard(app: &App, headers: &HeaderMap) -> Result<(), Box<Response>> {
         return Err(Box::new(failure(StatusCode::FORBIDDEN, "this host name is not one the dashboard answers (--dashboard-host)")));
     }
     Ok(())
+}
+
+/// `authed` before a body is read (a middleware of the dashboard's POST routes).
+async fn authed_first(State(app): State<Arc<App>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if let Err(r) = authed(&app, req.headers()) {
+        return *r;
+    }
+    next.run(req).await
 }
 
 /// The Host check, then the API key (the same check as the API's)
@@ -1996,11 +2011,38 @@ mod tests {
         page[start..start + end].to_string()
     }
 
-    /// Runs a script in node and returns what it printed; None when this host has no node (the page's own checks run where it has).
+    /// Runs a script in node and returns what it printed. A host without node fails the test (a check that cannot run is not a check
+    /// that passed); with `DSFRONT_SKIP_NODE_TESTS` set the check prints that it is skipped and this returns None.
     fn node(src: &str) -> Option<String> {
-        let out = std::process::Command::new("node").arg("-e").arg(src).output().ok()?;
+        node_with("node", std::env::var_os("DSFRONT_SKIP_NODE_TESTS").is_some_and(|v| !v.is_empty() && v != "0"), src)
+    }
+
+    fn node_with(program: &str, skip: bool, src: &str) -> Option<String> {
+        let out = match std::process::Command::new(program).arg("-e").arg(src).output() {
+            Ok(o) => o,
+            Err(e) if skip => {
+                eprintln!("skipped: `{program}` is not available ({e}); DSFRONT_SKIP_NODE_TESTS is set");
+                return None;
+            }
+            Err(e) => panic!(
+                "the dashboard's JavaScript checks need `{program}` (Node.js) on PATH: {e}. Install it, or set DSFRONT_SKIP_NODE_TESTS=1 \
+                 to skip these checks on a host that has none"
+            ),
+        };
         assert!(out.status.success(), "node: {}", String::from_utf8_lossy(&out.stderr));
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A host without node fails the JavaScript checks, naming what is missing; only the opt-out variable turns that into a printed skip.
+    #[test]
+    #[should_panic(expected = "DSFRONT_SKIP_NODE_TESTS")]
+    fn a_host_without_node_fails_the_javascript_checks() {
+        node_with("pico-no-such-node-program", false, "1");
+    }
+
+    #[test]
+    fn a_host_without_node_may_skip_the_javascript_checks_by_asking() {
+        assert_eq!(node_with("pico-no-such-node-program", true, "1"), None);
     }
 
     #[test]

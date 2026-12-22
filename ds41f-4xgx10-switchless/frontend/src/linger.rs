@@ -4,6 +4,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -15,6 +16,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub const LINGER_BYTES: u64 = 64 << 20;
 /// How long a closing connection waits for them.
 pub const LINGER_FOR: Duration = Duration::from_secs(5);
+/// The default for how long a write may make no progress (`LingerListener::with_write_stall`).
+pub const WRITE_STALL: Duration = Duration::from_secs(60);
 /// The most connections that linger at once: past it a connection is closed at once.
 const MAX_LINGERING: usize = 256;
 
@@ -23,15 +26,57 @@ fn places() -> &'static Arc<tokio::sync::Semaphore> {
     PLACES.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_LINGERING)))
 }
 
+/// What the process keeps open besides its client connections: the engine and admin sockets, the listeners, the media workers'
+/// connections, files and logs.
+const RESERVED_FDS: usize = 256;
+/// The fewest connections served at once, whatever the open-file limit says.
+const MIN_CONNECTIONS: usize = 64;
+
+/// The most client connections served at once for an open-file limit of `soft` (None: no limit named): the limit less what the process
+/// needs for itself and for the connections it is closing (`MAX_LINGERING`), so that running out of files is a connection that waits to
+/// be accepted and never an accept that fails.
+pub fn cap_from_limit(soft: Option<usize>) -> usize {
+    match soft {
+        Some(n) => n.saturating_sub(MAX_LINGERING + RESERVED_FDS).max(MIN_CONNECTIONS),
+        None => 1 << 16,
+    }
+}
+
+/// The soft open-file limit of this process (`Max open files` of /proc/self/limits); None when it is unlimited or cannot be read.
+fn open_file_limit() -> Option<usize> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    limits.lines().find(|l| l.starts_with("Max open files"))?.split_whitespace().nth(3)?.parse().ok()
+}
+
 pub struct LingerListener {
     inner: TcpListener,
     bytes: u64,
     wait: Duration,
+    /// how long a write may make no progress before the connection fails (`with_write_stall`)
+    stall: Duration,
+    /// one permit for each client connection served: none left, and the next is not accepted (it waits in the kernel's queue)
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl LingerListener {
+    /// A listener that shares the process's one connection cap with every other made this way (one open-file limit serves all the
+    /// addresses listened on).
     pub fn new(inner: TcpListener) -> LingerListener {
-        LingerListener { inner, bytes: LINGER_BYTES, wait: LINGER_FOR }
+        static CAP: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+        let permits = CAP.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(cap_from_limit(open_file_limit())))).clone();
+        LingerListener { inner, bytes: LINGER_BYTES, wait: LINGER_FOR, stall: WRITE_STALL, permits }
+    }
+
+    /// A listener that serves at most `max` connections at once, of its own.
+    pub fn with_limit(inner: TcpListener, max: usize) -> LingerListener {
+        LingerListener { inner, bytes: LINGER_BYTES, wait: LINGER_FOR, stall: WRITE_STALL, permits: Arc::new(tokio::sync::Semaphore::new(max)) }
+    }
+
+    /// How long a write to a client may make no progress (its socket buffers full, the client reading nothing) before the connection
+    /// fails and its answer is dropped.
+    pub fn with_write_stall(mut self, stall: Duration) -> LingerListener {
+        self.stall = stall;
+        self
     }
 
     pub fn with_bounds(mut self, bytes: u64, wait: Duration) -> LingerListener {
@@ -46,8 +91,11 @@ impl axum::serve::Listener for LingerListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Lingering, SocketAddr) {
+        // the place is taken before the connection is: an accept that would pass the open-file limit never happens
+        let permit = self.permits.clone().acquire_owned().await.expect("the semaphore is never closed");
+        // an error of the socket (running out of files among them) is waited out inside, a second at a time
         let (io, addr) = <TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
-        (Lingering { io: Some(io), bytes: self.bytes, wait: self.wait }, addr)
+        (Lingering { io: Some(io), bytes: self.bytes, wait: self.wait, stall: self.stall, blocked: None, _permit: permit }, addr)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -68,6 +116,11 @@ pub struct Lingering {
     io: Option<TcpStream>,
     bytes: u64,
     wait: Duration,
+    /// a write that makes no progress for this long fails the connection
+    stall: Duration,
+    /// running while a write is blocked: when it fires the client has read nothing for `stall`
+    blocked: Option<Pin<Box<tokio::time::Sleep>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Lingering {
@@ -82,13 +135,35 @@ impl AsyncRead for Lingering {
     }
 }
 
+impl Lingering {
+    /// A write's answer, with the stall bound: a write that stays pending for `stall` is a client that reads nothing, and fails.
+    fn bounded<T>(self: Pin<&mut Self>, cx: &mut Context<'_>, r: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        let this = self.get_mut();
+        match r(Pin::new(this.io.as_mut().expect("a connection is used until it is dropped")), cx) {
+            Poll::Pending => {
+                let stall = this.stall;
+                let timer = this.blocked.get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
+                if timer.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "the client has read nothing for too long")))
+                } else {
+                    Poll::Pending
+                }
+            }
+            done => {
+                this.blocked = None;
+                done
+            }
+        }
+    }
+}
+
 impl AsyncWrite for Lingering {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        self.io().poll_write(cx, buf)
+        self.bounded(cx, |io, cx| io.poll_write(cx, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io().poll_flush(cx)
+        self.bounded(cx, |io, cx| io.poll_flush(cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -96,7 +171,7 @@ impl AsyncWrite for Lingering {
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        self.io().poll_write_vectored(cx, bufs)
+        self.bounded(cx, |io, cx| io.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -280,5 +355,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the stream of an abandoned answer was not dropped within 5 s");
+    }
+
+    /// A client that stops reading an answer does not hold its connection: a write that makes no progress for the stall bound fails, the
+    /// answer is dropped (its work stops) and the connection closes, though the client is still connected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_whose_client_reads_nothing_is_closed_at_the_write_stall() {
+        use axum::serve::Listener;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let l = LingerListener::new(TcpListener::bind("127.0.0.1:0").await.unwrap()).with_write_stall(Duration::from_millis(500));
+        let addr = l.local_addr().unwrap();
+        let flag = cancelled.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let flag = flag.clone();
+                async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(1);
+                    tokio::spawn(async move {
+                        while tx.send(Ok(axum::body::Bytes::from(vec![0u8; 64 << 10]))).await.is_ok() {}
+                        flag.store(true, SeqCst);
+                    });
+                    axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.unwrap();
+        // nothing is read; the socket buffers fill, then the stall bound passes
+        for _ in 0..100 {
+            if cancelled.load(SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(s);
+        panic!("the answer of a client that reads nothing was not dropped within 10 s");
     }
 }

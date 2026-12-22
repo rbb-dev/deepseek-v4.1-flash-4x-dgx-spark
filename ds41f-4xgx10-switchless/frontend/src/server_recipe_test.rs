@@ -282,6 +282,112 @@ async fn a_variant_the_engine_did_not_load_is_refused() {
             "no request for slot 2 reached the engine");
 }
 
+/// A server with the mock engine not yet running: the second variant's name is not refused while the engine's count is unknown. The
+/// request waits at the gate like any other and is checked against the engine's CAPS once it is connected: runs as slot 2 when the
+/// engine loaded two variants, refused as a model this server does not have when it loaded one.
+async fn late_engine(tag: &str, slots: u32) -> (u16, String, Vec<crate::mock::Seen>) {
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let path = crate::testsock::sock(&format!("recipe-late-{tag}"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let engine = EngineClient::start_with(path.clone(), true);
+    let mut c = super::tests::cfg();
+    c.default_thinking = true;
+    c.ablit_aliases = vec!["ablit".into(), "derisked".into()];
+    let app = App::new(c, tok.clone(), engine);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    assert_eq!(app.ablit_loaded(), None, "no engine is connected yet");
+    let model = format!("{}-derisked", app.cfg.model_name);
+    let ask = tokio::spawn(async move {
+        post(addr, "/v1/chat/completions", &json!({"model": model, "max_tokens": 400, "messages": [{"role": "user", "content": "Hello"}]}), &[]).await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!ask.is_finished(), "the request waits for the engine: it is not answered while the engine's count is unknown");
+    let cfg = MockConfig {
+        socket: path.clone(),
+        tok,
+        delay: Duration::ZERO,
+        prefill_tok_per_s: 0.0,
+        max_context: 1 << 20,
+        version: crate::protocol::VERSION_KEYS,
+        seen: Some(seen.clone()),
+        ablit_slots: slots, lease_max: crate::mock::MOCK_LEASES,
+    };
+    let mock = tokio::spawn(crate::mock::run(cfg));
+    let (status, text) = tokio::time::timeout(Duration::from_secs(30), ask).await.expect("no answer once the engine connected").unwrap();
+    server.abort();
+    mock.abort();
+    let _ = std::fs::remove_file(&path);
+    let seen = seen.lock().unwrap().clone();
+    (status, text, seen)
+}
+
+#[tokio::test]
+async fn a_variant_asked_before_the_engine_connects_waits_and_is_checked_after() {
+    let (status, text, seen) = late_engine("two", 2).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(seen.iter().any(|s| matches!(s, crate::mock::Seen::Submit { flags, .. } if crate::protocol::ablit_slot(*flags) == 2)),
+            "the request ran as slot 2: {seen:?}");
+    let (status, text, seen) = late_engine("one", 1).await;
+    assert_eq!(status, 404, "{text}");
+    assert!(text.contains("is not loaded on this server"), "the reason: {text}");
+    assert!(seen.iter().all(|s| !matches!(s, crate::mock::Seen::Submit { .. })), "nothing reached the engine: {seen:?}");
+}
+
+/// A streaming client that stops reading: its events fill the channel to its connection and the kernel's buffers, and past the slow-client
+/// deadline the stream ends and the request is let go (the engine is told to stop; the gate counts it done), instead of the front end
+/// holding the request, and every chunk generated meanwhile, for as long as the connection stays open.
+#[tokio::test]
+async fn a_client_that_stops_reading_its_stream_is_let_go() {
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let r = rig_mock("slowclient", None, false, |c| { c.max_tokens_cap = 1 << 20; c.slow_client = Duration::from_secs(1); }, 1 << 21, tok, Duration::ZERO,
+                     crate::protocol::VERSION_KEYS, 0.0, 4).await;
+    let text = "the quick brown fox jumps over the lazy dog. ".repeat(10_000);
+    let body = json!({"model": "m", "max_tokens": 1 << 20, "stream": true, "thinking": {"type": "disabled"},
+                      "messages": [{"role": "user", "content": format!("MOCK_RAW {text}")}]}).to_string();
+    let mut s = TcpStream::connect(r.addr).await.unwrap();
+    let head = format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    // nothing is read: the request is in flight while the stream's channel fills, then past the deadline it is let go
+    let mut seen_in_flight = false;
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let idle = r.app.gate.status(true).contains("in_flight 0");
+        seen_in_flight |= !idle;
+        if seen_in_flight && idle {
+            break;
+        }
+    }
+    let status = r.app.gate.status(true);
+    assert!(seen_in_flight && status.contains("in_flight 0"), "the request is still held for a client that reads nothing: {status}");
+    drop(s);
+    // a client that reads gets every event, in order, and the end
+    let (code, out) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "stream": true, "thinking": {"type": "disabled"},
+                                                                  "messages": [{"role": "user", "content": "MOCK_RAW 1 2 3 4 5"}]}), &[]).await;
+    assert_eq!(code, 200, "{out}");
+    let said: String = out.lines().filter_map(|l| l.strip_prefix("data: ")).filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_string)).collect();
+    assert_eq!(said, "1 2 3 4 5", "{out}");
+    assert!(out.contains("data: [DONE]"), "{out}");
+}
+
+/// An engine too old to send CAPS has at most one variant, and says so by its version: the name of a second one is a model this server
+/// does not have (404), not an answer to retry (503) for as long as that engine runs.
+#[tokio::test]
+async fn a_second_variant_on_an_engine_without_caps_is_refused_404() {
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let r = rig_mock("ablit-nocaps", None, false, |c| c.ablit_aliases = vec!["ablit".into(), "derisked".into()], 1 << 20, tok, Duration::ZERO,
+                     crate::protocol::VERSION_REFUSE, 0.0, 4).await;
+    let body = |m: &str| json!({"model": m, "max_tokens": 400, "messages": [{"role": "user", "content": "Hello"}]});
+    let (status, text) = post(r.addr, "/v1/chat/completions", &body(&format!("{}-derisked", r.app.cfg.model_name)), &[]).await;
+    assert_eq!(status, 404, "{text}");
+    let m = whole(r.addr, "/v1/chat/completions", &body(&format!("{}-ablit", r.app.cfg.model_name))).await;
+    assert!(m.to_string().contains("[ablit] "), "{m}");
+}
+
 #[tokio::test]
 async fn the_names_of_the_1017_engine_answer_as_they_did() {
     let r = rig_with("legacy", None, false, |c| c.model_name = crate::served::MODEL_NAME.into()).await;
@@ -1464,10 +1570,9 @@ async fn chat_thinking_switches_are_kept() {
     assert!(thinks(&m), "{m}");
 }
 
-/// `json_object` with messages that never say "json" is DeepSeek's (and OpenAI's) 400 for every client but claude-mem (named in
-/// `user`), whose response_format is taken out.
+/// `json_object` with messages that never say "json" is DeepSeek's (and OpenAI's) 400 for every client, claude-mem's observer included.
 #[tokio::test]
-async fn chat_json_object_without_json_is_refused_but_for_the_observer() {
+async fn chat_json_object_without_json_is_refused_for_every_client() {
     let r = rig("chatjson", None, false).await;
     let ask = |user: Option<&str>| {
         let mut b = json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}],
@@ -1477,15 +1582,13 @@ async fn chat_json_object_without_json_is_refused_but_for_the_observer() {
         }
         b
     };
-    let (status, text) = post(r.addr, "/v1/chat/completions", &ask(Some("claude-mem")), &[]).await;
-    assert_eq!(status, 200, "{text}");
-    for user in [None, Some("Kilo Code")] {
+    for user in [None, Some("Kilo Code"), Some("claude-mem")] {
         let (status, text) = post(r.addr, "/v1/chat/completions", &ask(user), &[]).await;
         assert_eq!(status, 400, "{user:?}: {text}");
         assert!(text.contains("json"), "{text}");
     }
     // messages that say JSON: DeepSeek's JSON handling for any client
-    let mut b = ask(Some("Kilo Code"));
+    let mut b = ask(Some("claude-mem"));
     b["messages"] = json!([{"role": "user", "content": "Answer in JSON: hello"}]);
     let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
     assert_eq!(status, 200, "{text}");
@@ -1891,6 +1994,27 @@ async fn a_reply_the_guard_ends_keeps_its_held_text() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A loop the guard ends exactly where a stop string could be starting: the text the stop matcher still holds at that cut is part of the
+/// reply and of its usage. The mock sends one id per byte, so the loop's fourth copy ends in "EN" (the start of the stop "END") at the
+/// very id the guard acts on.
+#[tokio::test]
+async fn a_reply_the_guard_ends_inside_a_possible_stop_keeps_the_held_tail() {
+    let r = rig_with("guardtail", None, false, |c| c.loop_guard = Some(Default::default())).await;
+    let unit = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEN";
+    let text = unit.repeat(40);
+    let mut b = json!({"model": "m", "max_tokens": 12000, "thinking": {"type": "disabled"}, "stop": ["END"],
+        "messages": [{"role": "user", "content": format!("MOCK_RAW {text}")}]});
+    let w = whole(r.addr, "/v1/chat/completions", &b).await;
+    let content = w["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    assert_eq!(content, unit.repeat(4), "the guard's cut keeps the text the stop matcher held: {w}");
+    assert_eq!(w["usage"]["completion_tokens"].as_u64(), Some(4 * unit.len() as u64), "usage counts the ids delivered: {w}");
+    assert_eq!(w["choices"][0]["finish_reason"], "stop", "{w}");
+    // without a stop string nothing is held, as before
+    b.as_object_mut().unwrap().remove("stop");
+    let w = whole(r.addr, "/v1/chat/completions", &b).await;
+    assert_eq!(w["choices"][0]["message"]["content"].as_str(), Some(unit.repeat(4).as_str()), "{w}");
 }
 
 /// A tool call whose arguments cannot be read (here a non-string value the model wrote as broken JSON) is an error on /v1/messages

@@ -21,9 +21,9 @@ fn usage() -> ! {
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
-      --model-name NAME         deepseek-v4.1-flash-1214; also served as NAME-ablit, which runs a
-                                request on the ablated weights path (NAME and any other `model` run on
-                                the plain path). On the default name the 1017 engine's two names,
+      --model-name NAME         deepseek-v4.1-flash-1214; the abliteration variants are served beside it
+                                as NAME-SUFFIX (--ablit-alias; NAME and any other `model` run on the
+                                plain path). On the default name the 1017 engine's two names,
                                 deepseek-v4.1-flash-1017 and deepseek-v4.1-flash-1017-ablit, are still
                                 answered as they were (the same two paths, the reply under the name sent)
       --ablit-alias SUFFIX      serve NAME-SUFFIX on the next --ablit slot (repeatable, up to 4;
@@ -87,11 +87,15 @@ fn usage() -> ! {
                                 answered 413. Raise it for requests that carry many large images or video
                                 inline; a body costs several times its size in memory while its
                                 request is prepared (docs/vision.md)
-      --body-idle-s N           with image leases (protocol 9), how long any request body may send nothing: 30;
-                                past it the request is answered 408 (its lease, if any, closes)
-      --body-min-kib-s N        with image leases, the least any request body must send a second, measured over
-                                each --body-idle-s (a wait for a lease's grant not counted): 16 (0: no minimum);
-                                under it, 408 (its lease, if any, closes)
+      --body-idle-s N           how long a request's head must be whole, and how long any request body may send
+                                nothing: 30; past it the connection closes (a head), or the request ends (408 on
+                                the generation routes; its image lease, if any, closes)
+      --slow-client-s N         a streaming client that leaves its stream unread this long while events wait
+                                for it: 60; past it the stream ends and the request is cancelled on the engine; the connection
+                                of a client that reads nothing closes at the same bound
+      --body-min-kib-s N        the least any request body must send a second, measured over each --body-idle-s
+                                (an image lease's wait for its grant not counted): 16 (0: no minimum); under it
+                                the request ends as for --body-idle-s
       --max-image-rows N        the whole-frame paths only (an engine of protocol version 7, or --vision
                                 container): the most image tokens (embedding rows) the images of one request
                                 sent whole may take together: 40000; more is answered 400 (docs/vision.md); at
@@ -238,6 +242,7 @@ fn serve(args: &[String]) {
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
         body_idle: std::time::Duration::from_secs(parse_opt(args, "--body-idle-s", dsfront::server::BODY_IDLE_S).max(1)),
+        slow_client: std::time::Duration::from_secs(parse_opt(args, "--slow-client-s", dsfront::server::SLOW_CLIENT_S).max(1)),
         body_min_rate: parse_opt(args, "--body-min-kib-s", dsfront::server::BODY_MIN_KIB_S) << 10,
         max_image_rows_in_flight: max_image_rows_in_flight(args),
         fan_tool: opt(args, "--fan-tool").map(Into::into),
@@ -307,6 +312,8 @@ fn serve(args: &[String]) {
             gate.close(); // requests waiting at the gate are answered now, not at the hold limit
             let _ = stop_tx.send(true);
         });
+        let write_stall = app.cfg.slow_client; // a client that reads nothing of an answer is let go at the same bound
+        let header_read = app.cfg.body_idle; // a request's head is held to the same idle bound as its body
         let routes = router(app);
         let mut servers = tokio::task::JoinSet::new();
         for (a, l) in listen.iter().zip(listeners) {
@@ -315,7 +322,7 @@ fn serve(args: &[String]) {
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            servers.spawn(std::future::IntoFuture::into_future(axum::serve(dsfront::linger::LingerListener::new(l), routes.clone().into_make_service_with_connect_info::<dsfront::linger::Peer>()).with_graceful_shutdown(shutdown)));
+            servers.spawn(dsfront::listen::serve(dsfront::linger::LingerListener::new(l).with_write_stall(write_stall), routes.clone(), header_read, shutdown));
         }
         while let Some(r) = servers.join_next().await {
             r.expect("server task").expect("server");

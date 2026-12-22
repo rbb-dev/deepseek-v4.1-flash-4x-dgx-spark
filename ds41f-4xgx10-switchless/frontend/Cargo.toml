@@ -18,6 +18,9 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs", "process"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 http-body = "1"
+# the accept loop (src/listen.rs) builds hyper's connection itself, to give it a timer; the features are the ones axum already enables
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "service", "http1"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = { version = "0.3", default-features = false }
 sha2 = "0.11.1"

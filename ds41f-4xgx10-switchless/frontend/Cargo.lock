@@ -516,6 +516,8 @@ dependencies = [
  "deepseek-recipe-encoding",
  "futures-util",
  "http-body",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "sha2",

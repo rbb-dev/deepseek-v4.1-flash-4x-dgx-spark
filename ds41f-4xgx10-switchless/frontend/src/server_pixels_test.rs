@@ -1854,6 +1854,22 @@ async fn lend_a_fast_body_whose_grant_waits_is_not_ended_for_its_rate() {
     assert!(!v.to_string().contains("too slowly"), "{v}");
 }
 
+/// The idle bound counts the client's silence, not the front-end's own wait for a grant: a body whose growth ask waits (2.5 s, past a 1 s
+/// --body-idle-s) while the client's bytes sit in the socket is not ended 408 for having stopped arriving, whatever the minimum rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_a_body_whose_grant_waits_past_the_idle_bound_is_not_ended_as_stalled() {
+    let r = rig_cfg("lend-idlegrant", VisionKind::Engine, VERSION_LEASE, |c| {
+        c.body_idle = Duration::from_secs(1);
+        c.body_min_rate = 0;
+    })
+    .await;
+    crate::mock::control(&r.path, crate::mock::MockCtl { grant_delay: Duration::from_millis(2500), ..Default::default() });
+    let body = json!({"messages": [{"role": "user", "content": "a".repeat(17 << 20)}], "max_tokens": 4});
+    let (status, v) = post(r.addr, "/v1/chat/completions", &body, Duration::from_secs(60)).await;
+    assert_ne!(status, 408, "a body that kept coming ended for the front-end's own wait: {v}");
+    assert!(!v.to_string().contains("stopped arriving"), "{v}");
+}
+
 /// The minimum rate holds for every body, leased or not (one rule): a body under T_read that comes one byte at a time, under the
 /// idle bound, ends 408 within about two windows (--body-idle-s 1 s here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

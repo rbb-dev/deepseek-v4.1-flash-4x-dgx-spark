@@ -64,6 +64,10 @@ impl Drop for Pending {
 #[derive(Default)]
 struct Conn {
     tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// the protocol version of the connection `tx` belongs to (its published HELLO's), and whether it names images by key: set with `tx`
+    /// and cleared with it, so a SUBMIT checks the frame against the connection it is written to
+    version: Option<u32>,
+    keys: bool,
     pending: HashMap<u64, Pending>,
     /// version 9: each lease's sizes granted, and the asks waiting for their STAGED
     granted: HashMap<u64, Stage>,
@@ -118,6 +122,9 @@ struct Inner {
     keys: AtomicBool,
     /// The open connection speaks `VERSION_LEASE`.
     lease: AtomicBool,
+    /// The wait for the open connection's CAPS was given up (it was published without them): it counts as an engine that does not say its
+    /// variants.
+    caps_waived: AtomicBool,
     /// The engine's CAPS on a connection of `VERSION_PULL` (None: another version, or none open).
     caps: Mutex<Option<Caps>>,
     /// Version 9: the sessions the engine said it holds at this connection's start (HELD; None: not said, or no connection).
@@ -134,6 +141,30 @@ struct Inner {
     published_hook: Mutex<Option<PublishedHook>>,
     /// False: every connection says `VERSION` and every request carries its whole prompt (`--no-prefix`).
     allow_prefix: bool,
+}
+
+/// The abliteration variants a connection of protocol `version` with `caps` has loaded: the CAPS count when it sends one; at most one
+/// when it cannot say (an engine below version 8 sends no CAPS, and CAPS without a count are older than the count); None while the
+/// CAPS of a connection that will send them have not come. `waived`: the wait for them was given up, and the connection is served as one
+/// whose engine does not say (at most one variant).
+pub(crate) fn variants_of(version: u32, caps: Option<&Caps>, waived: bool) -> Option<u32> {
+    match caps {
+        Some(c) => Some(if c.flags & crate::protocol::CAPS_ABLIT_SLOTS != 0 { c.ablit_slots } else { 1 }),
+        None if version < VERSION_PULL || waived => Some(1),
+        None => None,
+    }
+}
+
+/// What a SUBMIT carries that a connection of protocol `version` (with `keys`: it said `VERSION_KEYS`) does not take, if anything:
+/// `continues` is a request that names an entry the engine holds (`FLAG_PREFIX`, version 5 and up), and `FLAG_IMAGE_KEYS` needs version 10.
+fn unsent_flags(flags: u32, continues: bool, version: u32, keys: bool) -> Option<&'static str> {
+    if continues && version < VERSION_PREFIX {
+        Some("a request that continues a held conversation")
+    } else if flags & crate::protocol::FLAG_IMAGE_KEYS != 0 && !keys {
+        Some("images named by their keys")
+    } else {
+        None
+    }
 }
 
 /// How long a connection whose CAPS says HELD follows waits for it (the engine sends it once its kept sessions are loaded, which a
@@ -197,6 +228,7 @@ impl EngineClient {
             try_lease: AtomicBool::new(prefix),
             keys: AtomicBool::new(false),
             lease: AtomicBool::new(false),
+            caps_waived: AtomicBool::new(false),
             caps: Mutex::new(None),
             held: Mutex::new(None),
             held_hook: Mutex::new(None),
@@ -217,6 +249,12 @@ impl EngineClient {
     /// The engine's CAPS while connected in `VERSION_PULL`: it pulls images, and what it takes. None: whole frames only.
     pub fn caps(&self) -> Option<Caps> {
         *self.inner.caps.lock().unwrap()
+    }
+
+    /// The abliteration variants the engine loaded (`variants_of`); None while no engine is connected or its CAPS are still to come.
+    pub fn ablit_count(&self) -> Option<u32> {
+        let version = self.info()?.version;
+        variants_of(version, self.caps().as_ref(), self.inner.caps_waived.load(Ordering::Relaxed))
     }
 
     /// Version 9: the sessions the engine said it holds when this connection began (None: it did not say, or none is open).
@@ -285,6 +323,7 @@ impl EngineClient {
         // rows (10 KiB each), and a clone here was one more copy of them. Encoded before the connection's lock is taken: the
         // reader takes that lock for every frame of every request, and an image request's copy is up to hundreds of MiB.
         let pulls = s.flags & crate::protocol::FLAG_PIXELS_PULL != 0;
+        let (flags, continues) = (s.flags, s.prefix.is_some());
         let frame = Frame::Submit(s).encode();
         let mut c = self.inner.conn.lock().unwrap();
         let wtx = c.tx.clone().ok_or("engine not connected")?;
@@ -293,6 +332,24 @@ impl EngineClient {
         // CAPS is set before a version-8 connection is published and cleared when it ends, so under this lock it names this connection.
         if pulls && self.inner.caps.lock().unwrap().is_none() {
             return Err("the engine does not pull images now (it speaks protocol version 7 or older); send the request again".into());
+        }
+        // The same for the flags of the newer versions: the request was planned on a connection that may have ended since, and the one
+        // reconnected may speak an older version (the engine rolled back or was replaced). The frame is not written, as the engine would
+        // close the connection at it and end every request on it; this request alone fails. The version and the keys flag are kept with
+        // `tx`, set and cleared with it under this lock, so they are the ones of the connection this frame goes to.
+        let Some(version) = c.version else { return Err("engine not connected".into()) };
+        // a variant the engine did not load is never sent (it would refuse it): this holds for every SUBMIT, a resend, a re-plan or a Loop
+        // Repair follow-up included, which carry the request's variant onto whatever connection is up
+        let slot = crate::protocol::ablit_slot(flags);
+        if slot != 0 {
+            match variants_of(version, self.caps().as_ref(), self.inner.caps_waived.load(Ordering::Relaxed)) {
+                None => return Err("the engine's variant count is not known yet; send the request again".into()),
+                Some(n) if u32::from(slot) > n => return Err(format!("the engine has {n} abliteration variant(s), this request needs number {slot}")),
+                Some(_) => {}
+            }
+        }
+        if let Some(why) = unsent_flags(flags, continues, version, c.keys) {
+            return Err(format!("the engine's connection does not take {why} now (protocol version {version}); send the request again"));
         }
         let live = self.inner.telemetry.register(req_id, meta);
         c.pending.insert(req_id, Pending { tx, session_id, n_top, live, source, pull_err: None, pulls: Vec::new() });
@@ -457,6 +514,7 @@ async fn run(inner: Arc<Inner>) {
                 }
                 inner.info.send_replace(None);
                 *inner.caps.lock().unwrap() = None;
+                inner.caps_waived.store(false, Ordering::Relaxed);
                 *inner.held.lock().unwrap() = None;
                 inner.lease.store(false, Ordering::Relaxed);
                 inner.keys.store(false, Ordering::Relaxed);
@@ -464,6 +522,8 @@ async fn run(inner: Arc<Inner>) {
                 let pending = {
                     let mut c = inner.conn.lock().unwrap();
                     c.tx = None;
+                    c.version = None;
+                    c.keys = false;
                     // the engine closed every lease of the connection; the asks waiting are answered Err (their senders dropped)
                     c.granted.clear();
                     c.waits.clear();
@@ -556,7 +616,12 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         if let Some(f) = hook {
             f();
         }
-        inner.conn.lock().unwrap().tx = Some(tx.clone());
+        {
+            let mut c = inner.conn.lock().unwrap();
+            c.tx = Some(tx.clone());
+            c.version = Some(h.version);
+            c.keys = inner.keys.load(Ordering::Relaxed);
+        }
         inner.info.send_replace(Some(h));
         inner.telemetry.connected(true);
     };
@@ -613,6 +678,9 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                     published = true;
                     if let Some(h) = before_caps.take() {
                         eprintln!("engine: version {say} without its CAPS; image requests go whole");
+                        // a connection of version 8 or more whose first HELLO already published it without CAPS is not waived here: an
+                        // engine that does that breaks the protocol (CAPS follow the second HELLO), and its count stays unknown
+                        inner.caps_waived.store(true, Ordering::Relaxed);
                         publish(h);
                     } else {
                         eprintln!("engine: no answer to version {say}; sending whole prompts (version {VERSION} frames)");
@@ -655,6 +723,7 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                 if say >= VERSION_KEYS {
                     eprintln!("engine: version {say}: each image is named by the SHA-256 of its bytes: the engine keeps its rows in the SSD cache and reads them back for the same image");
                     inner.keys.store(true, Ordering::Relaxed);
+                    inner.conn.lock().unwrap().keys = true; // a connection published before its CAPS learns it here
                 }
                 *inner.caps.lock().unwrap() = Some(c);
                 if published {
@@ -1192,5 +1261,90 @@ mod claim_test {
         drop(first);
         assert!(super::claim_socket(&sock).is_ok(), "free again once the first ends");
         let _ = std::fs::remove_file(sock.with_extension("sock.front.lock"));
+    }
+
+    fn plain_submit(flags: u32, prefix: Option<(u64, u32)>) -> crate::protocol::Submit {
+        crate::protocol::Submit {
+            req_id: 0, session_id: 1, base_session_id: 0, seed: 0, temperature: 0.0, top_p: 1.0, top_k: 0, max_new_tokens: 4, flags,
+            n_top_logprobs: 0, prefix_hint: 0, stop_ids: vec![], prompt: vec![5, 6], images: None, prefix,
+        }
+    }
+
+    fn some_meta() -> crate::dashboard::ReqMeta {
+        crate::dashboard::ReqMeta { key_label: "api".into(), ablit: false, prompt_tokens: 2, endpoint: "/v1/chat/completions", priority: "normal" }
+    }
+
+    /// A SUBMIT planned on a newer connection that reaches an older one (the engine was replaced between the plan and the send) is not
+    /// written: a frame the older engine does not know would make it close the shared connection and fail every other request on it.
+    /// The request alone fails, with an error that says to send it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_submit_with_a_flag_the_connection_does_not_take_is_not_written() {
+        use crate::protocol::{FLAG_IMAGE_KEYS, FLAG_PIXELS, FLAG_PIXELS_PULL};
+        // a connection of version 9: it pulls, but names no image by key
+        let (e, _dir) = lease_engine("flags-keys").await;
+        let r = e.submit(plain_submit(FLAG_PIXELS | FLAG_PIXELS_PULL | FLAG_IMAGE_KEYS, None), some_meta());
+        let msg = r.expect_err("image keys on a connection of version 9");
+        assert!(msg.contains("send the request again"), "{msg}");
+        // a connection of version 4 (no prefix): a request that continues a conversation entry
+        let dir = SockDir::new("flags-prefix");
+        let path = dir.sock();
+        let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
+                                            version: crate::protocol::VERSION_LEASE, seen: None, ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
+        tokio::spawn(crate::mock::run(cfg));
+        let e = EngineClient::start_with(path, false);
+        assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
+        let msg = e.submit(plain_submit(crate::protocol::FLAG_KEEP, Some((1, 2))), some_meta()).expect_err("a prefix on a connection of version 4");
+        assert!(msg.contains("send the request again"), "{msg}");
+        // the same connection takes a request that carries its whole prompt
+        assert!(e.submit(plain_submit(crate::protocol::FLAG_KEEP, None), some_meta()).is_ok());
+    }
+
+    /// What an engine says of its variants: its CAPS count when it sends one; at most one from a connection too old to send CAPS (below
+    /// version 8); not known from a connection that will send CAPS and has not yet.
+    #[test]
+    fn the_variant_count_comes_from_the_caps_or_the_version() {
+        use crate::protocol::{Caps, CAPS_ABLIT_SLOTS, VERSION_KEYS, VERSION_PULL, VERSION_REFUSE};
+        let caps = |slots: u32, flags: u32| Caps { ablit_slots: slots, flags, ..Default::default() };
+        assert_eq!(super::variants_of(VERSION_KEYS, Some(&caps(3, CAPS_ABLIT_SLOTS)), false), Some(3));
+        assert_eq!(super::variants_of(VERSION_KEYS, Some(&caps(3, 0)), false), Some(1), "CAPS that do not say the count: at most one");
+        assert_eq!(super::variants_of(VERSION_REFUSE, None, false), Some(1), "no CAPS from this version: at most one");
+        assert_eq!(super::variants_of(VERSION_PULL, None, false), None, "CAPS follow on this version: not known yet");
+        assert_eq!(super::variants_of(VERSION_PULL, None, true), Some(1), "CAPS given up on: at most one, as an engine that does not say");
+    }
+
+    /// An engine of version 8 or more that never sends its CAPS is served once the wait for them is given up, with at most one variant:
+    /// the first variant runs, the second is refused as a model the engine does not have, and no request waits for a count for ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engine_that_never_sends_its_caps_counts_one_variant() {
+        let dir = SockDir::new("no-caps");
+        let path = dir.sock();
+        crate::mock::control(&path, crate::mock::MockCtl { no_caps: true, ..Default::default() });
+        let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
+                                            version: crate::protocol::VERSION_LEASE, seen: None, ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
+        tokio::spawn(crate::mock::run(cfg));
+        let e = EngineClient::start(path);
+        assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
+        assert!(e.caps().is_none(), "the mock sent no CAPS");
+        assert_eq!(e.ablit_count(), Some(1));
+        assert!(e.submit(plain_submit(crate::protocol::ablit_flags(1), None), some_meta()).is_ok());
+        let msg = e.submit(plain_submit(crate::protocol::ablit_flags(2), None), some_meta()).expect_err("variant 2");
+        assert!(msg.contains("abliteration variant"), "{msg}");
+    }
+
+    /// A SUBMIT for a variant the connection's engine cannot have is not written (the engine would refuse it, and a resend, a re-plan
+    /// or a Loop Repair follow-up sends the request's original variant on whatever connection is up).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_submit_for_a_variant_the_engine_cannot_have_is_not_written() {
+        let dir = SockDir::new("variant-submit");
+        let path = dir.sock();
+        let cfg = crate::mock::MockConfig { socket: path.clone(), tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
+                                            version: crate::protocol::VERSION_REFUSE, seen: None, ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
+        tokio::spawn(crate::mock::run(cfg));
+        let e = EngineClient::start(path);
+        assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
+        // version 7 sends no CAPS: one variant at most
+        assert!(e.submit(plain_submit(crate::protocol::ablit_flags(1), None), some_meta()).is_ok());
+        let msg = e.submit(plain_submit(crate::protocol::ablit_flags(2), None), some_meta()).expect_err("variant 2 on an engine that has one at most");
+        assert!(msg.contains("abliteration variant"), "{msg}");
     }
 }

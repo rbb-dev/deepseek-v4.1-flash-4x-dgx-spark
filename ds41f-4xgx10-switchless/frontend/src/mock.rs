@@ -134,6 +134,8 @@ pub struct MockCtl {
     pub grant_delay: Duration,
     /// After each DONE that kept its session, the mock drops it and says so (DROPPED, same connection).
     pub drop_after_done: bool,
+    /// Version 8 and up: no CAPS frame after the second HELLO (an engine that never sends it).
+    pub no_caps: bool,
 }
 static CTL: std::sync::LazyLock<Mutex<HashMap<PathBuf, MockCtl>>> = std::sync::LazyLock::new(Default::default);
 /// Each connection's frame sender, by its socket (`inject`): weak, so a connection that ends still closes its socket.
@@ -275,7 +277,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
                 }
                 let ctl = CTL.lock().unwrap().get(&cfg.socket).copied().unwrap_or_default();
                 let held_follows = version >= VERSION_LEASE && !ctl.no_held;
-                if version >= VERSION_PULL {
+                if version >= VERSION_PULL && !ctl.no_caps {
                     let mut c = Caps { max_images: crate::vision::MAX_IMAGES as u32, max_image_rows: MOCK_MAX_IMAGE_ROWS, ..Caps::default() };
                     if version >= VERSION_LEASE {
                         (c.lease_max_bytes, c.lease_unit_bytes, c.pull_window_bytes, c.text_frame_max_bytes, c.linger_ms) =

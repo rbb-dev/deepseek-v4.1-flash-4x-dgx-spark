@@ -56,10 +56,7 @@ pub(super) async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: 
     read_then_serve::<ChatCompletionRequest>(app, headers, body, Api::Chat).await
 }
 
-/// A body that stopped arriving (--body-idle-s with no byte): the request ends 408.
-const BODY_STALLED: &str = "the request body stopped arriving";
-/// A body that came under --body-min-kib-s over a --body-idle-s: the request ends 408.
-const BODY_SLOW: &str = "the request body came too slowly";
+use crate::bodytime::{BODY_SLOW, BODY_STALLED};
 
 /// Whether image requests run under a memory lease here: the engine speaks protocol 9 and the engine encodes (the pulled path).
 fn lend_on(app: &App) -> bool {
@@ -242,9 +239,7 @@ struct Asked {
 fn options(cfg: &ServerConfig) -> ConversionOptions {
     let aliases = cfg.effective_ablit_aliases();
     let mut names = vec![(cfg.model_name.clone(), ModelVersion::DeepseekV41Flash)];
-    for suffix in &aliases {
-        names.push((format!("{}-{suffix}", cfg.model_name), ModelVersion::DeepseekV41Flash));
-    }
+    names.extend(cfg.variant_names().into_iter().map(|n| (n, ModelVersion::DeepseekV41Flash)));
     // the older engine's names, which `resolve_model` lets through under the name sent
     let has_ablit = aliases.iter().any(|&s| s == "ablit");
     names.extend(crate::served::legacy_names(&cfg.model_name, has_ablit).into_iter().map(|(n, _)| (n, ModelVersion::DeepseekV41Flash)));
@@ -485,12 +480,6 @@ fn chat_prepass(req: &mut Value, cap: u32, default_thinking: bool) -> Result<Cha
         }
         r.insert("tool_choice".into(), json!(at["mode"].as_str().unwrap_or("auto")));
     }
-    // a json_object without "json" in its messages from the claude-mem client (`user`) is taken out, not refused
-    let observer = r.get("user").and_then(Value::as_str) == Some("claude-mem"); // the client names itself in `user`
-    if observer && r.get("response_format").and_then(|f| f.get("type")).and_then(Value::as_str) == Some("json_object") && !mentions_json(r.get("messages")) {
-        eprintln!("chat: the claude-mem observer's json_object without \"json\" in its messages: response_format taken out");
-        r.remove("response_format");
-    }
     let Some(Value::Array(msgs)) = r.get_mut("messages") else { return Ok(x) };
     let last = msgs.len().saturating_sub(1);
     for (i, m) in msgs.iter_mut().enumerate() {
@@ -577,18 +566,6 @@ fn image_part(p: &mut Value) {
         }
         _ => {}
     }
-}
-
-/// Whether any message's text names JSON (OpenAI's rule for `json_object`).
-fn mentions_json(msgs: Option<&Value>) -> bool {
-    let text = |c: &Value| -> String {
-        match c {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" "),
-            _ => String::new(),
-        }
-    };
-    msgs.and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| text(&m["content"]).to_ascii_lowercase().contains("json")))
 }
 
 /// The image payloads still held in the request's conversation (its sources' data URLs and bytes).
@@ -766,18 +743,11 @@ where
             let (mut cr, asked) = convert::<T>(&app.cfg, &body, &app.repair, api)?;
             drop(body);
             // a variant the engine did not load is refused here: the engine would refuse it too, and it is never run as the stock model.
-            // With the engine's count known the name is a model this server does not have (404: a client must not retry it); with no
-            // engine connected yet the count is not known (at most one variant, as an engine that does not say it), so 503: try again
-            if let Some(slot) = asked.ablit {
-                let known = app.ablit_loaded();
-                let loaded = known.unwrap_or(1);
-                if u32::from(slot) > loaded {
-                    let msg = format!("the model {} is not loaded on this server: the engine has {loaded} abliteration variant(s), this name \
-                                       needs number {slot}", asked.model);
-                    return Err(match known {
-                        Some(_) => ApiError(StatusCode::NOT_FOUND, "invalid_request_error".into(), msg),
-                        None => ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg),
-                    });
+            // The count is known only while an engine is connected; with none the request goes on to the gate and waits like any other,
+            // and `start` checks the slot against the engine's CAPS once it is connected.
+            if let (Some(slot), Some(loaded)) = (asked.ablit, app.ablit_loaded()) {
+                if let Some(e) = slot_refusal(&asked.model, slot, loaded) {
+                    return Err(e);
                 }
             }
             let (prompt, images) = render(&cr, &app.tok)?;
@@ -831,7 +801,7 @@ where
         top_k: extras.top_k,
         logprobs: asked.logprobs,
         seed: extras.seed.or(io.seed),
-        stops: cr.parsing_options.stop_sequences.clone(),
+        stops: Arc::new(crate::guard::StopSet::new(cr.parsing_options.stop_sequences.clone())),
         stop_ids: extras.stop_ids,
         ignore_eos: extras.ignore_eos,
         images: Arc::new(images),
@@ -1246,6 +1216,7 @@ where
     ChunkOf<T>: Serialize + Send,
 {
     let (tx, rx) = mpsc::channel::<Event>(256);
+    let slow = app.cfg.slow_client;
     tokio::spawn(async move {
         let pass = match begin {
             Begin::Started(gen) => Err(gen),
@@ -1253,7 +1224,7 @@ where
             Begin::Wait => {
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                 let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
-                if tx.send(Event::default().comment(note)).await.is_err() {
+                if send_event(&tx, Event::default().comment(note), slow).await != Sent::Yes {
                     return;
                 }
                 tokio::select! {
@@ -1261,7 +1232,7 @@ where
                         Ok(pass) => Ok(pass),
                         Err(r) => {
                             let e = refused(r);
-                            return error_event(&tx, api, 0, e.0, &e.1, e.2).await;
+                            return error_event(&tx, slow, api, 0, e.0, &e.1, e.2).await;
                         }
                     },
                     _ = tx.closed() => return,
@@ -1278,7 +1249,7 @@ where
                         records_to_source(&mut p);
                         g
                     }
-                    Err(e) => return error_event(&tx, api, 0, e.0, &e.1, e.2).await,
+                    Err(e) => return error_event(&tx, slow, api, 0, e.0, &e.1, e.2).await,
                 },
                 _ = tx.closed() => return,
             },
@@ -1288,14 +1259,15 @@ where
         let calls = Arc::new(std::sync::Mutex::new(Calls { single: single_call, ..Calls::default() }));
         let generator = Watch::new(T::chunk_generator(&cr, id, p.model.clone()), &calls);
         let processor = StreamProcessor::new(generator, without_stops(&cr)).with_tokenizer(RecipeTokens(app.tok.clone()));
-        let (itx, irx) = mpsc::unbounded_channel::<InferenceChunk>();
+        let (itx, irx) = mpsc::channel::<InferenceChunk>(FEED_QUEUE);
+        let stalled = AtomicBool::new(false); // the client stopped reading: `forward` ended the stream
         let engine = std::sync::Mutex::new(None); // the engine's usage and the reply's stop string, set before its last chunks go to recipe
         let failed = AtomicBool::new(false); // the generation failed: its error event ends the stream, not recipe's finish
         let seq = AtomicU64::new(0); // the Responses stream's next sequence_number, for its error event
         gen.hold_done_end(); // the engine's end is recorded once recipe's verdict is in (finish_end below)
         let (fed, forwarded) = {
             let feed = feed(&mut gen, itx, &tx, &engine, &failed);
-            let forward = forward::<T>(api, processor.into_protocol_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(irx)), &tx, &engine, &failed, &calls, &seq);
+            let forward = forward::<T>(api, processor.into_protocol_stream(tokio_stream::wrappers::ReceiverStream::new(irx)), &tx, slow, &stalled, &engine, &failed, &calls, &seq);
             tokio::pin!(feed, forward);
             tokio::select! {
                 // recipe's side ended first: an error there (an unreadable call, a reply recipe could not read) ends the reply now,
@@ -1303,6 +1275,8 @@ where
                 // client that left ends `feed` too
                 r = &mut forward => match r {
                     Err(e) => (Ok(()), Err(e)),
+                    // a client that stopped reading: the generation is dropped below, which cancels it, as when the client leaves
+                    Ok(()) if stalled.load(Ordering::SeqCst) => (Ok(()), Ok(())),
                     Ok(()) => ((&mut feed).await, Ok(())),
                 },
                 f = &mut feed => (f, (&mut forward).await),
@@ -1311,13 +1285,17 @@ where
         if forwarded.is_err() {
             gen.front_ends("recipe could not read the reply (or a tool call in it); the front ended it with the protocol's error");
         }
+        if stalled.load(Ordering::SeqCst) {
+            eprintln!("req {}: its client left the stream unread for {} s; the request is cancelled", gen.req_id, slow.as_secs());
+            gen.front_ends("the client stopped reading its stream; the front ended the reply");
+        }
         gen.finish_end();
         drop(gen); // a generation still running is cancelled on the engine (`Gen`'s drop)
         let seq = seq.load(Ordering::SeqCst);
         // a failure ends the stream with the protocol's error event, once: the engine's first, else recipe's
         match (fed, forwarded) {
-            (Err(e), _) => error_event(&tx, api, seq, e.status, e.kind, e.msg).await,
-            (Ok(()), Err(e)) => error_event(&tx, api, seq, StatusCode::INTERNAL_SERVER_ERROR, "server_error", e).await,
+            (Err(e), _) => error_event(&tx, slow, api, seq, e.status, e.kind, e.msg).await,
+            (Ok(()), Err(e)) => error_event(&tx, slow, api, seq, StatusCode::INTERNAL_SERVER_ERROR, "server_error", e).await,
             _ => {}
         }
     });
@@ -1326,11 +1304,25 @@ where
     Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)).into_response()
 }
 
+/// How many chunks wait between the engine's reply and recipe's processor: a reader that falls behind holds `feed` here (the reply then
+/// waits in the engine's own queue for the request, which the slow-client deadline bounds), and not an unbounded queue of its own.
+const FEED_QUEUE: usize = 1024;
+
+/// A chunk to recipe's processor, waiting for room; false when the reader is gone or the client left (the stream is ending).
+async fn pass_on(itx: &mpsc::Sender<InferenceChunk>, tx: &mpsc::Sender<Event>, c: InferenceChunk) -> bool {
+    tokio::select! {
+        r = itx.send(c) => r.is_ok(),
+        _ = tx.closed() => false,
+    }
+}
+
 /// The reply's chunks into recipe's processor as the engine sends them; ends with the engine's usage and the finish, or
 /// with the generation's error (`failed` set before recipe's input ends). The client leaving ends it early (dropping `gen`
 /// cancels the request).
-async fn feed(gen: &mut Gen, itx: mpsc::UnboundedSender<InferenceChunk>, tx: &mpsc::Sender<Event>, engine: &std::sync::Mutex<Option<(Usage, Option<String>, bool)>>, failed: &AtomicBool) -> Result<(), GenError> {
-    let _ = itx.send(ready(gen));
+async fn feed(gen: &mut Gen, itx: mpsc::Sender<InferenceChunk>, tx: &mpsc::Sender<Event>, engine: &std::sync::Mutex<Option<(Usage, Option<String>, bool)>>, failed: &AtomicBool) -> Result<(), GenError> {
+    if !pass_on(&itx, tx, ready(gen)).await {
+        return Ok(());
+    }
     let (mut out, mut chunks) = (Vec::new(), Vec::new());
     loop {
         let end = tokio::select! {
@@ -1340,13 +1332,15 @@ async fn feed(gen: &mut Gen, itx: mpsc::UnboundedSender<InferenceChunk>, tx: &mp
         out.clear();
         text_chunk(gen, &mut chunks);
         for c in chunks.drain(..) {
-            let _ = itx.send(c);
+            if !pass_on(&itx, tx, c).await {
+                return Ok(());
+            }
         }
         match end {
             None => continue,
             Some(Ok((finish, usage))) => {
                 *engine.lock().unwrap() = Some((usage, gen.stop_seq.clone(), gen.cut_by_limit));
-                let _ = itx.send(last_chunk(finish));
+                let _ = pass_on(&itx, tx, last_chunk(finish)).await;
                 return Ok(());
             }
             Some(Err(e)) => {
@@ -1370,6 +1364,8 @@ async fn forward<T>(
     api: Api,
     events: impl futures_util::Stream<Item = Result<ChunkOf<T>, deepseek_recipe::stream::StreamError>>,
     tx: &mpsc::Sender<Event>,
+    slow: Duration,
+    stalled: &AtomicBool,
     engine: &std::sync::Mutex<Option<(Usage, Option<String>, bool)>>,
     failed: &AtomicBool,
     calls: &std::sync::Mutex<Calls>,
@@ -1405,17 +1401,43 @@ where
             Some(name) => Event::default().event(name).data(data),
             None => Event::default().data(data),
         };
-        if tx.send(ev).await.is_err() {
-            return Ok(()); // the client went away
+        match send_event(tx, ev, slow).await {
+            Sent::Yes => {}
+            Sent::Gone => return Ok(()), // the client went away
+            Sent::Slow => {
+                stalled.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
         }
         if checked && calls.lock().unwrap().ended_unreadable() {
             return Err(UNREADABLE.into());
         }
     }
     if let Some(done) = <T::Response as ProtocolResponse>::sse_done_data() {
-        let _ = tx.send(Event::default().data(done)).await;
+        if send_event(tx, Event::default().data(done), slow).await == Sent::Slow {
+            stalled.store(true, Ordering::SeqCst);
+        }
     }
     Ok(())
+}
+
+/// What became of an event sent to the client's channel.
+#[derive(Debug, PartialEq)]
+enum Sent {
+    Yes,
+    /// the client's connection is gone
+    Gone,
+    /// the channel stayed full for the whole slow-client deadline: the client is not reading
+    Slow,
+}
+
+/// Send an event to the client's channel, waiting for room at most `slow`.
+async fn send_event(tx: &mpsc::Sender<Event>, ev: Event, slow: Duration) -> Sent {
+    match tokio::time::timeout(slow, tx.send(ev)).await {
+        Ok(Ok(())) => Sent::Yes,
+        Ok(Err(_)) => Sent::Gone,
+        Err(_) => Sent::Slow,
+    }
 }
 
 /// Anthropic's error type for a status (its API's names); the OpenAI routes keep this server's own.
@@ -1469,7 +1491,7 @@ fn gen_error(api: Api, e: GenError) -> Response {
 /// A failure after the stream has begun: Anthropic's `error` event, the Responses API's `error` event (OpenAI's Responses streaming
 /// reference, https://developers.openai.com/api/reference/resources/responses/streaming-events: type, code, message, param and the
 /// stream's next `sequence_number`, `seq`), or chat's error chunk.
-async fn error_event(tx: &mpsc::Sender<Event>, api: Api, seq: u64, status: StatusCode, kind: &str, msg: impl Into<String>) {
+async fn error_event(tx: &mpsc::Sender<Event>, slow: Duration, api: Api, seq: u64, status: StatusCode, kind: &str, msg: impl Into<String>) {
     let msg = msg.into();
     let event = match api {
         Api::Messages => Event::default().event("error").data(error_body(api, status, kind, &msg).to_string()),
@@ -1479,9 +1501,8 @@ async fn error_event(tx: &mpsc::Sender<Event>, api: Api, seq: u64, status: Statu
         // OpenAI's chat stream has no event names: the error object as a data chunk, as the chat route sends it
         Api::Chat => Event::default().data(error_body(api, status, kind, &msg).to_string()),
     };
-    let _ = tx.send(event).await;
-    if api == Api::Chat {
-        let _ = tx.send(Event::default().data("[DONE]")).await; // the chat route's stream always ends so
+    if send_event(tx, event, slow).await == Sent::Yes && api == Api::Chat {
+        send_event(tx, Event::default().data("[DONE]"), slow).await; // the chat route's stream always ends so
     }
 }
 

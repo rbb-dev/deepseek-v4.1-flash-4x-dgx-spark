@@ -303,3 +303,111 @@ async fn a_settings_request_refused_for_one_field_changes_nothing() {
     server.abort();
 }
 
+
+/// A dashboard POST with the wrong or no key is answered at its headers: the body, declared large and never sent, is not waited for
+/// (axum reads a `Bytes` body whole before the handler runs, so the key must be checked before it). A right key and a small body still
+/// work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dashboard_post_with_a_wrong_key_is_answered_before_its_body() {
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let path = crate::testsock::sock("dash-key-first");
+    let _ = std::fs::remove_file(&path);
+    let mut cfg = super::tests::cfg();
+    cfg.api_key = Some("right-key".into());
+    cfg.dashboard_hosts = vec!["localhost".into()];
+    let app = App::new(cfg, tok, EngineClient::start(path));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    for route in ["/dashboard/api/v1/settings", "/dashboard/api/v1/fans"] {
+        for auth in ["", "authorization: Bearer wrong-key\r\n"] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let head = format!("POST {route} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\n{auth}content-length: 40000000\r\n\r\n");
+            s.write_all(head.as_bytes()).await.unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut got)).await.unwrap_or_else(|_| panic!("{route}: no answer without the body")).ok();
+            let text = String::from_utf8_lossy(&got);
+            assert!(text.starts_with("HTTP/1.1 401"), "{route} {auth:?}: {text}");
+        }
+    }
+    // the right key and a small body still reach the handler (no engine: the settings are refused 503, not 401)
+    let body = json!({"share": 40}).to_string();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST /dashboard/api/v1/settings HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\nauthorization: Bearer right-key\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await.expect("an answer").unwrap();
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.starts_with("HTTP/1.1 503"), "{text}");
+    server.abort();
+}
+
+/// A body that stops arriving ends the request, whichever route reads it: the count_tokens route takes its body whole before its handler
+/// runs, and a client that sends part of a declared body and then nothing must not hold the connection and the request for ever. The
+/// answer comes at the body idle bound; the connection of a client that sends its body in time is served as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_stops_arriving_ends_the_request() {
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let path = crate::testsock::sock("body-stall");
+    let _ = std::fs::remove_file(&path);
+    let mut cfg = super::tests::cfg();
+    cfg.body_idle = Duration::from_secs(1);
+    let app = App::new(cfg, tok, EngineClient::start(path));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    for route in ["/v1/messages/count_tokens", "/v1/chat/completions"] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST {route} HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{{\"model\"");
+        s.write_all(head.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await.unwrap_or_else(|_| panic!("{route}: still waiting for the body")).ok();
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 4"), "{route}: {text}");
+    }
+    server.abort();
+}
+
+/// A connection that sends part of a request head and then nothing is closed at the header read timeout, and a client that sends its head
+/// whole is served as before. The server is the serve loop the binary runs (`listen::serve`), with a short timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_does_not_finish_its_head_is_closed() {
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let path = crate::testsock::sock("head-stall");
+    let _ = std::fs::remove_file(&path);
+    let app = App::new(super::tests::cfg(), tok, EngineClient::start(path));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(crate::listen::serve(crate::linger::LingerListener::new(l), routes, Duration::from_secs(1), std::future::pending::<()>()));
+    // half a head, nothing at all, and one byte (which could start the HTTP/2 preface): each is closed at the timeout
+    for sent in [&b"GET /health HTTP/1.1\r\nhost: x\r\n"[..], &b""[..], &b"P"[..]] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(sent).await.unwrap();
+        let mut got = Vec::new();
+        let t0 = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(8), s.read_to_end(&mut got)).await.unwrap_or_else(|_| panic!("the connection that sent {sent:?} is still open")).ok();
+        assert!(t0.elapsed() < Duration::from_secs(6), "{sent:?}: closed after {:?}", t0.elapsed());
+    }
+    // a whole request on a new connection is answered
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await.expect("an answer").unwrap();
+    assert!(String::from_utf8_lossy(&got).starts_with("HTTP/1.1 "), "{}", String::from_utf8_lossy(&got));
+    server.abort();
+}
+
+/// The most connections served at once come from the process's open-file limit, less what the process needs for itself and for the
+/// connections it is closing.
+#[test]
+fn the_connection_cap_comes_from_the_open_file_limit() {
+    use crate::linger::cap_from_limit;
+    assert_eq!(cap_from_limit(Some(1024)), 1024 - 256 - 256);
+    assert_eq!(cap_from_limit(Some(1 << 20)), (1 << 20) - 512);
+    assert_eq!(cap_from_limit(Some(100)), 64, "never fewer than a floor of 64");
+    assert_eq!(cap_from_limit(None), 1 << 16, "no limit named (unlimited): a large bound");
+}

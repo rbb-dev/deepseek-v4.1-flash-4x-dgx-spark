@@ -1083,8 +1083,9 @@ impl SessionTable {
     /// deepest index level the prompt shares with some session: the sessions of that bucket are compared by their cuts, never by reading
     /// text. What a session shares is at least the length of the deepest level its prefix hash agrees at, and at least its latest cut
     /// shared with the prompt; a session that shares a long text with no special token in it is still worth naming as a base (the engine
-    /// finds the ids it has in common itself), though no cut of it can be named. Of sessions that share as much, one that was itself forked
-    /// there (it has a restart point there, `Session::born`; another may have none so far back), then the most recently used.
+    /// finds the ids it has in common itself), though no cut of it can be named. Of sessions that share as much, one that can be continued
+    /// in place (nothing to read again), then one that was itself forked there (it has a restart point there, `Session::born`; another may
+    /// have none so far back), then the most recently used.
     fn pick(&self, p: &Prompt, only: Option<u32>) -> Found {
         // (session, its latest shared cut or `Cut::START`, the bytes it shares at least)
         let mut top: Option<(u64, Cut, usize)> = None;
@@ -1100,7 +1101,9 @@ impl SessionTable {
                 let cut_bytes = cut.map_or(0, |c| c.bytes);
                 let better = top.is_none_or(|(t, c, sh)| {
                     let t = &self.sessions[&t];
-                    (shared, cut_bytes, s.born == shared, s.last_used) > (sh, c.bytes, t.born == sh, t.last_used)
+                    let in_place = |x: &Session, cut: usize| !x.busy && cut + PROMPT_SLACK >= x.prompt_len;
+                    (shared, cut_bytes, in_place(s, cut_bytes), s.born == shared, s.last_used)
+                        > (sh, c.bytes, in_place(t, c.bytes), t.born == sh, t.last_used)
                 });
                 if shared > 0 && better {
                     top = Some((id, cut.unwrap_or(Cut::START), shared));
@@ -2568,6 +2571,31 @@ mod tests {
         assert_eq!((p.base_session_id, p.shared), (first.session_id, first.shared), "not the later one, of the second class");
         let (q, _) = t.plan_text(&turn(SYS, &format!("{long}three")), &tok, 1, false);
         assert_eq!((q.base_session_id, q.shared), (second.session_id, second.shared), "the second class's own");
+    }
+
+    /// A conversation whose request was given up while a side request forked off it goes on in place on its next turn: of two sessions
+    /// that share as much, one that can be continued in place beats one forked there (forking the fork would read its tail again).
+    /// The side request leaves the conversation's history where its cuts end (after the reply's text, before the end token the
+    /// conversation does not count), so the fork shares exactly as much with the next turn as the conversation does: a tie, which
+    /// only the order of the keys settles. (A side request that carries the end token too shares more, and the fork wins by that.)
+    #[test]
+    fn a_session_that_goes_on_in_place_beats_a_fork_made_at_its_end() {
+        let tok = syn();
+        let mut t = SessionTable::new(16, 1 << 20);
+        let p1 = turn(SYS, "a first question");
+        let m = serve(&mut t, &tok, &p1, &reply(&tok, "One."), false);
+        let head = format!("{p1}One.<｜end▁of▁sentence｜>");
+        let next = turn(&head, "more");
+        let (busy, _) = t.plan_text(&next, &tok, 1, false);
+        assert_eq!((busy.session_id, busy.base_session_id), (m.session_id, 0), "the conversation's turn goes on in place");
+        let side_text = turn(&format!("{p1}One."), "a side question");
+        let (side, _) = t.plan_text(&side_text, &tok, 1, false);
+        assert_eq!(side.base_session_id, m.session_id, "the side request forks the busy conversation where its history ends");
+        finish_plan(&mut t, &tok, &side, &side_text, &reply(&tok, "Side."), &[]);
+        assert!(!t.give_up(m.session_id), "the conversation's request is given up; its session stays");
+        let (again, _) = t.plan_text(&next, &tok, 1, false);
+        assert_eq!(again.shared, busy.shared, "the fork shares no more with the next turn than the conversation does: a tie");
+        assert_eq!((again.session_id, again.base_session_id), (m.session_id, 0), "it goes on in place, not as a fork of the side session");
     }
 
     /// The base is chosen among the sessions of the request's own weights path and factor only.
