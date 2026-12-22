@@ -69,6 +69,18 @@ add_executable(limiter_test tests/limiter_test.cpp)
 add_executable(admission_ops_test tests/admission_ops_test.cpp)
 target_include_directories(admission_ops_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# server/lcp_memo.h: a request's common prefix with its session, kept across the passes of a wait (host only)
+add_executable(lcp_memo_test tests/lcp_memo_test.cpp)
+target_include_directories(lcp_memo_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# server/hist_vec.h: a session's token ids and images, changed only through calls that move a version (host only)
+add_executable(hist_vec_test tests/hist_vec_test.cpp)
+target_include_directories(hist_vec_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# server/restart_plan.h: the restart a request takes from a conversation it continues (host only)
+add_executable(restart_plan_test tests/restart_plan_test.cpp)
+target_include_directories(restart_plan_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # server/zone_part.h: the server's part of a marker's record, as the conversation is at the marker (host only)
 add_executable(zone_part_test tests/zone_part_test.cpp)
 target_include_directories(zone_part_test PRIVATE ${CMAKE_SOURCE_DIR})

@@ -41,6 +41,9 @@
 
 namespace model::store_trace {
 
+// Optional arguments (slot_attach's upto, snap_get's and end_get's bound, unspill's upto and J) are written only when they were given; they are the only signal
+// of the engine that made the file, so a record without one is replayed as the older engine did (unbounded) and an older replayer reports a digest difference
+// for a newer file, not a format error.
 // Entry kinds: name, every argument, and the arguments `--perturb` may change (each one is mixed into the wide digest by the
 // entry's effect, so a replay that applies the changed record has to disagree with the recorded digests).
 // KINDS-BEGIN (tools/store_trace_check.py reads these lines)
@@ -50,14 +53,14 @@ namespace model::store_trace {
   X(slot_reserve, "slot numbers img", "numbers img")                                                                     \
   X(slot_unreserve, "slot", "slot")                                                                                      \
   X(slot_release, "slot", "slot")                                                                                        \
-  X(slot_attach, "slot h", "h")                                                                                          \
+  X(slot_attach, "slot h upto", "h")                                                                                     \
   X(save, "h from to unit", "to")                                                                                        \
   X(load, "h to unit slot", "to")                                                                                        \
   X(snap_buf, "h pos", "pos")                                                                                            \
-  X(snap_get, "h pos", "pos")                                                                                            \
+  X(snap_get, "h pos bound", "pos")                                                                                      \
   X(snap_peek, "h pos", "pos")                                                                                           \
   X(end_take, "h pos", "pos")                                                                                            \
-  X(end_get, "h", "h")                                                                                                   \
+  X(end_get, "h bound", "h")                                                                                             \
   X(drop, "h from", "from")                                                                                              \
   X(drop_snap, "h pos", "pos")                                                                                           \
   X(free, "h", "h")                                                                                                      \

@@ -24,7 +24,10 @@ enum : int32_t {
                    // numbers reserved to its image rows (0 means none); h names no session here
   kStRelease,      // slot_release(a): slot a's session has left (its state is saved first), and its memory goes back to the pool
   kStPin,          // does nothing itself; names session h, which the command's operations (and the store, when it gives chunks back) leave alone
-  kStAttach,       // slot_attach(a, h, b): slot a's unit holds session h from now on (its rows are h's chunk lists, no copy); if b > 0, only what is split below position b comes back (the restart point); 0 means all
+  kStAttach,       // slot_attach(a, h, b): slot a's unit holds session h from now on (its rows are h's chunk lists, no copy); if b > 0, only what lies below position b comes back
+                   // (joined from its slots, read back from the disk tier): b is admission::restart_upto, the restart point or the bookmark the restart restores, whichever is
+                   // higher; b < 0 is a bound of 0 (a restart at 0: nothing comes back); 0 means all (attach_bound). A request's command that attaches with b ends with kStDrop(h, q) for its restart point q <= b, which discards the tail above b that this
+                   // did not bring back: nothing else may run on h in between (StoreCore::slot_attach)
   kStFlush,        // state_flush(h): an idle session's pieces in the pool that have no image get one
   kStDiskSize,     // state_disk_resize(a * 64 KiB): the disk tier's file is resized to that length (the dashboard's SSD size)
   kStFactor,       // set_slot_factor(a, b): slot a rotates with YaRN factor b (16, 32, 64) from its next step; the store's
@@ -63,6 +66,10 @@ enum : int32_t {
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;
 };
+
+// The bound a command's kStAttach carries, as the store reads it: b > 0 is the position itself, b == 0 no bound (a request with no base: everything), b < 0 a bound
+// of 0 (a restart at 0 restores nothing, so nothing of its source comes back; the op cannot say 0, which means no base).
+inline int attach_bound(int32_t b) { return b > 0 ? b : b < 0 ? 0 : INT32_MAX; }
 
 // the operations one command holds
 constexpr int kMaxOps = 12;

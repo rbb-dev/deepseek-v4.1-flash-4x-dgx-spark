@@ -779,7 +779,7 @@ struct Model::Impl {
   uint8_t* bk_at(const std::vector<uint32_t>& n, size_t off) const;
   void bk_copy(const std::vector<uint32_t>& n, size_t off, uint8_t* dev, size_t bytes, bool to_bk, cudaStream_t on = nullptr);  // on: the stream (default: the model's)
   void bk_zero(const std::vector<uint32_t>& n, size_t bytes);  // the bookmark's first `bytes` bytes zero
-  void slot_attach(int s, int h, int upto = INT32_MAX);  // slot s's unit holds session h (its rows are h's lists)
+  void slot_attach(int s, int h, int upto = INT32_MAX);  // slot s's unit holds session h (its rows are h's lists); only what lies below `upto` comes back, the tail waits for the command's drop (StoreCore::slot_attach)
   void pool_grow(size_t more);     // model.cu: more numbers in the pool, made and mapped
   // a new bookmark's numbers (the caller fills them: bk_copy), nullptr: no room
   const std::vector<uint32_t>* state_snap_buf(int h, int pos);

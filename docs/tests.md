@@ -31,6 +31,9 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | Test | Proves |
 |---|---|
 | `admission_ops_test` | A request's admission state operations for every combination the server decides, against the inline code they replaced, line for line. |
+| `lcp_memo_test` | A request's common prefix with its session is computed once across the passes of a wait, and again when the session's history or the prompt changes; with `DSGB10_LCP_CHECK=1` a kept value is compared with the computed one, and a difference ends the process. |
+| `hist_vec_test` | A session's token ids and images are changed only through calls that move their version (no write, `clear` or `swap` compiles; capacity grows as a plain vector's), and the ids leave memory and come back in one call each. |
+| `restart_plan_test` | The restart a request takes from a conversation it continues: the line's state, the end bookmark or a window snapshot, never past the common prefix, the read reaching what is restored; a join that stopped short reads no stored bookmark. |
 | `arg_refusal_test` | A bad argument refuses the start (the message, then exit 78, which the unit does not restart), never a crash. |
 | `start_vote_test` | The start-up vote of the encoder beside decode: a rank that cannot start ends the start in a refusal on every rank, never a hang (with controls that show a hang is seen). |
 | `stream_prio_test` | The engine's stream priorities: the main stream one level above the encoder, the side streams highest, the store's image stream at the main stream's level; a tie is refused. |
@@ -92,7 +95,10 @@ of each loop's turn, no ride between two steps; an image read that lent room res
 `s2t_selftest.py` (the engram hand-over test's and the image store test's checks against simulated engines, the number of rows a store number
 holds read from `model/img_rows.h`), `split_return_selftest.py` (the split test's judgement of a return from the SSD, and the source rows of the
 writer's rules: quiet passes, no ride between a prompt's chunks, the stall, the parked requests), `split_wait_selftest.py`,
-`pmirror_ab_log_test.py`. Each reads engine sources or the GPU test beside it, so a change there can leave one stale while every build and
+`disk_test_log_selftest.py` (disk_test's judge of rank 0's log: what a read-back before the request and one inside its admission command mean),
+`image_link_flow_selftest.py` (image_link_test's five steps against a model of the store's rules), `restart_sites_selftest.py` (serve.cpp's restart bookkeeping read as source:
+no room asked for a read that does not happen, the ids read before the return is asked for), `pmirror_ab_log_test.py`. Each reads engine
+sources or the GPU test beside it, so a change there can leave one stale while every build and
 host test stays green: `engine/server/tests/selftests.sh` runs all of them (a `*_selftest.py` added there is run without being listed) and
 exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`, `split_pace.h`, `model/img_rows.h`, `split_test.py` or
 `image_store_test.py`.

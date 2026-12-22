@@ -857,10 +857,13 @@ void StoreCore::slot_unreserve(int s) {
 
 // The slot's unit holds session h from now on (its rows are h's lists): the session it held leaves it (keeping its
 // numbers; a unit's own session is freed). h comes back from the disk tier first, and what is split of it below `upto` (what the
-// line will hold) comes back whole: the tail above stays split until the restart's drop.
+// line will hold) comes back whole: the tail above stays split, and what is only on the disk tier stays there, until the restart's
+// drop (a restart's command drops everything above its point, so nothing above it is read for it). The contract (store_core.h):
+// `upto` reaches everything the command's loads and restores read, and the command's drop follows.
 void StoreCore::slot_attach(int s, int h, int upto) {
   store_trace::Scope sc(store_trace::Kind::slot_attach, this);
   sc.arg("slot", s).arg("h", h);
+  if (upto != INT32_MAX) sc.arg("upto", upto);  // the record names upto only when it is given
   sc.result_fn([this, s] { return trace_held(*this, unit_of[s]); });
   if (s < 0 || s >= nslots || h <= 0) die("model: session %d attaches to slot %d", h, s);
   const int u = unit_of[s];
@@ -868,7 +871,7 @@ void StoreCore::slot_attach(int s, int h, int upto) {
   const int r = resv[s], ri = resv_img[s];  // the request's reservation (kStReserve comes first) stays with the slot
   slot_release(s);
   resv[s] = r, resv_img[s] = ri;
-  Store::Sess& x = use_blocks(h, upto);
+  Store::Sess& x = use_blocks(h, upto, !rule(TestRule::kRestartReadsTail));
   if (x.line >= 0) die("model: session %d attaches to slot %d while unit %d holds it", h, s, x.line);
   x.line = u;
   line_h[u] = h;
@@ -2263,6 +2266,10 @@ void StoreCore::unspill(int h, size_t cap, int upto, int J) {
 #endif
   if (bad_pos != INT32_MAX) cut_at(h, std::max(0, bad_pos));
   split_counts.unspill_taken += taken;
+  // a session a line holds (a restart's restore reads after its attach): its rows are its lists as they are now. A read-back that took a number, or cut the session at a
+  // piece it could not read, changed them. (A bad checksum is a cut after a read, and a read took a number: `taken` covers it, on every rank, as they read the same pieces.)
+  if (const auto lit = s.sess.find(h); lit != s.sess.end() && lit->second.line >= 0 && (taken || cut != INT32_MAX))
+    write_rows(lit->second.line, &lit->second);
   if (g.imager && has_clean(x)) s.to_mark.insert(h);  // pieces read back or revived keep their images: marked again when the conversation is idle off its line
   if (unspill_left(h, INT32_MAX) == 0) x.kept = false;  // a piece of a kept session still unread is checked as an earlier run's: fatal if it differs
   if (rank == 0)
@@ -3278,7 +3285,7 @@ void StoreCore::load(int h, int to, int unit, int slot) {
   sc.arg("h", h).arg("to", to).arg("unit", unit).arg("slot", slot);
   sc.result_fn([this, unit] { return trace_held(*this, unit); });
   if (!store_of().sess.count(h)) die("state: session %d loads with nothing stored", h);
-  Store::Sess& src = use_blocks(h, to, true);  // a fork leaves its base's tail alone: only the pieces below its fork point are joined and read back
+  Store::Sess& src = use_blocks(h, to, !rule(TestRule::kForkReadsTail));  // a fork leaves its base's tail alone: only the pieces below its fork point are joined and read back
   if (to > src.saved) die("state: session %d loads %d positions of %d", h, to, src.saved);
   const int hd = line_h[unit];
   if (hd == h) {
@@ -3342,11 +3349,13 @@ const Nums* StoreCore::snap_peek(int h, int pos) {
   return b != it->second.snaps.end() && !b->second.empty() ? &b->second : nullptr;
 }
 
-const Nums& StoreCore::snap_get(int h, int pos) {
+const Nums& StoreCore::snap_get(int h, int pos, bool bounded) {
   store_trace::Scope sc(store_trace::Kind::snap_get, this);
+  bounded = bounded && !rule(TestRule::kRestartReadsTail);
   sc.arg("h", h).arg("pos", pos);
+  if (bounded) sc.arg("bound", 1);  // the record names it only when the read-back was bounded: a trace of the engine before it replays unbounded
   if (!store_of().sess.count(h)) die("state: session %d restores with nothing stored", h);
-  Store::Sess& ss = use_blocks(h, pos);  // the bookmark it reads and what is below it, nothing above
+  Store::Sess& ss = use_blocks(h, pos, bounded);  // the bookmark it reads and what is below it, nothing above (joined or read back)
   if (!ss.snaps.count(pos)) die("state: session %d has no snapshot at %d", h, pos);
   return ss.snaps.at(pos);
 }
@@ -3378,11 +3387,15 @@ const Nums* StoreCore::end_take_in(Store::Sess& ss, int h, int pos) {
   return &ss.end;
 }
 
-const Nums& StoreCore::end_get(int h) {
+// The end bookmark's numbers, for the restore of a restart from it. `bounded`: only what lies below the bookmark's position is read back (the bookmark's and its
+// pieces: the restart's own attach must have read them, see slot_attach: the load before this dropped the images of what lies above the restart point).
+const Nums& StoreCore::end_get(int h, bool bounded) {
   store_trace::Scope sc(store_trace::Kind::end_get, this);
+  bounded = bounded && !rule(TestRule::kRestartReadsTail);
   sc.arg("h", h);
+  if (bounded) sc.arg("bound", 1);  // the record names it only when the read-back was bounded
   if (!store_of().sess.count(h)) die("state: session %d restores its end with nothing stored", h);
-  Store::Sess& ss = use_blocks(h);
+  Store::Sess& ss = use_blocks(h, bounded ? store_of().sess.at(h).end_pos : INT32_MAX, bounded);
   if (ss.end.empty()) die("state: session %d has no end snapshot", h);
   return ss.end;
 }
@@ -3411,7 +3424,27 @@ void StoreCore::drop(int h, int from) {
     ss.end_pos = -1;
   }
   ss.saved = std::min(ss.saved, from);
-  if (ss.line >= 0 && !own_tail(h, from)) die("state: no room to copy session %d's shared numbers from %d on", h, from);
+  if (ss.line >= 0) {
+    // A line that holds the session writes past `from` into its lists' numbers, and an entry that is none (only on the disk tier, or a quarter slot) is the guard in
+    // the line's rows, which grow() never replaces. A restart's attach leaves the tail it did not read like that (slot_attach), so the lists end at the first such
+    // entry from `from` on: what lies behind it, in the pool or not, goes (its link and image as own_tail's cut would take them, before its COW, which it spares), and
+    // the line grows them again. The rows name the guard past a list's end, so they need no rewrite unless a number or a slot went.
+    bool in_pool = false;
+    for (int k = 0; k < kKvSlots; ++k) {
+      Refs& l = ss.lists[k];
+      ss.dl[k].resize(l.size(), Pool::kNone);
+      size_t keep = 0;
+      while (keep < l.size() && (l[keep].is_number() || ent_pos(k, (int)keep) < from)) ++keep;
+      for (size_t j = keep; j < l.size(); ++j) {
+        in_pool = in_pool || (bool)l[j];
+        entry_dirty(h, l[j], &ss.dl[k][j]);
+        release(l[j]);
+      }
+      l.resize(keep), ss.dl[k].resize(keep);
+    }
+    if (in_pool) write_rows(ss.line, &ss);
+    if (!own_tail(h, from)) die("state: no room to copy session %d's shared numbers from %d on", h, from);
+  }
   if (ss.line < 0)
     for (int k = 0; k < kKvSlots; ++k) {
       ss.dl[k].resize(ss.lists[k].size(), Pool::kNone);
@@ -3523,7 +3556,7 @@ Store::Sess& StoreCore::use_blocks(int h, int upto, bool bound_readback) {
   Store& s = store_of();
   if (const auto it = s.sess.find(h); it != s.sess.end()) {
     if (it->second.split()) join_whole(h, upto);
-    const int bound = bound_readback && !rule(TestRule::kForkReadsTail) ? upto : INT32_MAX;
+    const int bound = bound_readback ? upto : INT32_MAX;
     if (it->second.out() && (!g.imager || rule(TestRule::kUnspillNoOpReturn) || unspill_left(h, bound) > 0)) unspill(h, 0, bound);  // nothing to take at or below `bound`: no return
   }
   return s.use(h);

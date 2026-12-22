@@ -203,7 +203,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStReserve: m.slot_reserve(o.a, o.b, o.h); break;
     case kStRelease: m.slot_release(o.a); break;
     case kStPin: break;  // apply_ops pinned its session
-    case kStAttach: m.slot_attach(o.a, o.h, o.b > 0 ? o.b : INT32_MAX); break;
+    case kStAttach: m.slot_attach(o.a, o.h, attach_bound(o.b)); break;
     case kStFlush: m.state_flush(o.h); break;
     case kStDiskSize:  // a size chosen while serving (the dashboard's): there is no longer a size to grow back to, on any rank, whether or not it differs from the size in force
       m.state_disk_resize((size_t)(uint32_t)o.a << 16);

@@ -30,7 +30,7 @@ std::vector<StateOp> reference(const admission::In& in, int32_t* fork_base) {
   }
   v.push_back({kStReserve, in.img_extra, s, in.need});
   v.insert(v.end(), pv.begin(), pv.end());
-  v.push_back({kStAttach, in.s_h, s, src ? std::max(in.q, 1) : 0});
+  v.push_back({kStAttach, in.s_h, s, src ? (in.upto > 0 ? in.upto : -1) : 0});  // a bound of 0 is -1 in the op: the attach's 0 means no base
   v.push_back({kStFactor, in.s_h, s, in.fac});
   if (src) {
     if (in.q > 0 && (!in.src_live || !in.src_is_s)) v.push_back({kStLoad, in.src_h, in.q, 0});
@@ -62,7 +62,7 @@ int main() {
                   admission::In in;
                   in.slot_other = slot_other, in.src_live = src_live, in.has_src = has_src, in.src_is_s = src_is_s;
                   in.slot = 2, in.need = 70000, in.img_extra = 3, in.s_h = 41, in.new_session = new_session, in.conv = conv;
-                  in.src_h = src_is_s ? 41 : 17, in.q = q, in.how = how, in.snap = 8192, in.fac = 32;
+                  in.src_h = src_is_s ? 41 : 17, in.q = q, in.how = how, in.snap = 8192, in.fac = 32, in.upto = q + (how == 2 ? 100 : how == 3 ? 1 : 0);
                   for (int i = 0; i < np; ++i) in.persist.push_back({i == 0 ? kStSave : kStSnapEnd, 9, 100 + i, 200 + i});
                   int32_t fb = -2, rb = -2;
                   const std::vector<StateOp> v = admission::build(in, &fb);
@@ -94,6 +94,64 @@ int main() {
   check(conv_once > 0 && conv_once == conv_none && conv_once + conv_none == combos, "the id is one operation for a session made for the request and none for another");
   check(conv_after_factor == conv_once && conv_value == conv_once, "it follows the factor, names the session, and carries the whole 64-bit id");
   check(fork_same == combos, "the fork's base is named as before");
+  // the attach's bound is one value for the whole request: the position its restart reads its source up to (admission::restart_upto), the one the server's read-back
+  // before the command stops at too. It reaches the end bookmark's position for an end restart (the restore reads the bookmark, and `load` drops the images of what
+  // lies above the restart point: nothing below the bookmark may be left on the disk tier) and the snapshot's for a snapshot restart (q is one less when it is odd)
+  {
+    const struct {
+      int how, q, snap, end_pos, want;
+      const char* what;
+    } cases[] = {
+        {admission::kHowSnap, 8192, 8192, 20412, 8192, "a snapshot restart at an even snapshot: its position"},
+        // (a bound of q here instead is invisible to the store's rows: the restore then reads the piece that starts at q after load dropped its image, the read cuts the
+        // session at q, which the drop does anyway; only this check sees it)
+        {admission::kHowSnap, 8192, 8193, 20412, 8193, "a snapshot restart at an odd snapshot (q one less): the snapshot's position, the piece that starts at q is read"},
+        {admission::kHowEnd, 98300, 0, 98400, 98400, "an end restart some positions below the end bookmark: the bookmark's position"},
+        {admission::kHowEnd, 98400, 0, 98400, 98400, "an end restart at the bookmark: its position"},
+        {admission::kHowLive, 5000, 0, 5000, 5000, "a live restart: q"},
+        {admission::kHowCold, 0, 0, -1, 0, "a cold restart (q = 0) reads nothing: 0"},
+        {admission::kHowCold, 0, 0, 20412, 0, "a cold restart does not read the end bookmark: 0"},
+        {admission::kHowLive, 0, 0, 20412, 0, "a live restart at 0 reads nothing: 0"},
+        {admission::kHowSnap, 49152, 49152, 200000, 49152, "a diverging prompt as long as a 200,000-position history: the snapshot, not the history's end"},
+    };
+    size_t good = 0;
+    for (const auto& c : cases) {
+      const int got = admission::restart_upto(c.how, c.q, c.snap, c.end_pos);
+      good += got == c.want;
+      if (got != c.want) std::printf("  FAIL %s: %d, wanted %d\n", c.what, got, c.want);
+    }
+    check(good == sizeof cases / sizeof *cases, "restart_upto: the bound of a snapshot, an end, a live and a cold restart");
+    admission::In in;
+    in.has_src = true, in.src_is_s = true, in.q = 98300, in.how = admission::kHowEnd, in.upto = 98400, in.new_session = false, in.s_h = 41, in.src_h = 41, in.slot = 1;
+    int32_t fb = -2;
+    const std::vector<StateOp> v = admission::build(in, &fb);
+    int at = -1;
+    for (size_t i = 0; i < v.size(); ++i)
+      if (v[i].op == kStAttach) at = (int)i;
+    check(at >= 0 && v[at].b == 98400, "an end restart's attach carries the end bookmark's position, not q (" + std::to_string(at >= 0 ? v[at].b : -1) + ")");
+    // a restart at 0 attaches with the bound -1 (0 is a request with no base), which the command reads as a bound of 0: nothing comes back
+    in.q = 0, in.how = admission::kHowCold, in.upto = admission::restart_upto(in.how, in.q, 0, 20412);
+    const std::vector<StateOp> z = admission::build(in, &fb);
+    int atz = -1;
+    for (size_t i = 0; i < z.size(); ++i)
+      if (z[i].op == kStAttach) atz = (int)i;
+    check(atz >= 0 && z[atz].b == -1 && srv::attach_bound(z[atz].b) == 0, "a restart at 0 attaches with the bound 0 (the op's -1), not with the first piece");
+    check(srv::attach_bound(0) == INT32_MAX && srv::attach_bound(8192) == 8192 && srv::attach_bound(-1) == 0, "the command reads the op's bound: > 0 itself, 0 everything (no base), < 0 nothing");
+    // a caller that does not set it gets the whole conversation back (the fail-safe: an end restore after a bound that stopped short could abort)
+    admission::In dflt;
+    dflt.has_src = true, dflt.src_is_s = true, dflt.q = 98300, dflt.how = admission::kHowEnd, dflt.s_h = 41, dflt.src_h = 41, dflt.slot = 1;
+    const std::vector<StateOp> d = admission::build(dflt, &fb);
+    int atd = -1;
+    for (size_t i = 0; i < d.size(); ++i)
+      if (d[i].op == kStAttach) atd = (int)i;
+    check(atd >= 0 && d[atd].b == INT32_MAX && srv::attach_bound(d[atd].b) == INT32_MAX, "an In whose upto is not set attaches with no bound: the whole conversation comes back");
+    in.has_src = false;
+    const std::vector<StateOp> w = admission::build(in, &fb);
+    int at2 = -1;
+    for (size_t i = 0; i < w.size(); ++i)
+      if (w[i].op == kStAttach) at2 = (int)i;
+    check(at2 >= 0 && w[at2].b == 0, "a request with no base attaches with no bound (0: everything)");
+  }
   std::printf("%s\n", fails ? "FAILED" : "admission_ops_test: all checks passed");
   return fails ? 1 : 0;
 }

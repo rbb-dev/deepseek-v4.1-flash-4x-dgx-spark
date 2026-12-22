@@ -3,6 +3,7 @@
 // the request's session, sets the factor, tells the store the conversation's id (a new session only), and then loads, restores and copies from the base. A command
 // holds kMaxOps operations; the most a request needs is kMostOps, and the test builds every combination.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -24,7 +25,23 @@ struct In {
   int32_t src_h = 0;
   bool src_is_s = false;                 // the base is the request's own session
   int q = 0, how = kHowCold, snap = 0, fac = 0;  // the restart position, how the restart is taken, its snapshot, the factor
+  int upto = INT32_MAX;                  // how far the attach brings the base back: restart_upto of this restart (the server computes it once, in choose()). Not set: everything (fail safe)
 };
+
+// How far a request's restart reads its source conversation back, one value for the whole request: the server's read-back before the command stops here (restore_ask)
+// and the command's attach brings the base back to here (kStAttach). It is the position the restart's state is rebuilt from, never less than the restart point q:
+//   - a window snapshot: the snapshot's position (q is one less when it is odd, and the restore reads the snapshot at its own position);
+//   - the end bookmark: its position (q can lie a few positions below it, and the restore reads the bookmark whole; the load before it has dropped the images of the
+//     pieces above q, so a piece below the bookmark that was left on the disk tier could not be read afterwards: the restore would cut the session and die);
+//   - live (the state is on its line: nothing is read) or cold: q. A restart at 0 reads nothing, so 0 (the attach's op carries it as -1: 0 there means no base).
+// Everything above it is discarded by the command's drop(q).
+inline int restart_upto(int how, int q, int snap, int end_pos) {
+  switch (how) {
+    case kHowSnap: return std::max({q, snap, 0});
+    case kHowEnd: return std::max({q, end_pos, 0});
+    default: return std::max(q, 0);
+  }
+}
 
 // The operations in order. `*fork_base` is the base's handle when the request is a fork (its split is noted once the command is issued), otherwise -1.
 inline std::vector<srv::StateOp> build(const In& in, int32_t* fork_base) {
@@ -37,7 +54,7 @@ inline std::vector<srv::StateOp> build(const In& in, int32_t* fork_base) {
   }
   v.push_back({kStReserve, in.img_extra, in.slot, in.need});
   v.insert(v.end(), pv.begin(), pv.end());
-  v.push_back({kStAttach, in.s_h, in.slot, in.has_src ? (in.q > 1 ? in.q : 1) : 0});
+  v.push_back({kStAttach, in.s_h, in.slot, in.has_src ? (in.upto > 0 ? in.upto : -1) : 0});  // bounded by the restart (the contract is StoreCore::slot_attach's): the kStDrop below ends it
   v.push_back({kStFactor, in.s_h, in.slot, in.fac});
   if (in.new_session) v.push_back({kStConv, in.s_h, (int32_t)(uint32_t)in.conv, (int32_t)(uint32_t)(in.conv >> 32)});
   if (in.has_src) {

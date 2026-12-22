@@ -245,8 +245,12 @@ std::string invariants(const StoreCore& c, const FakeDev& f) {
     if (r == f.rows.end()) continue;
     const int h = c.line_h[u];
     for (int k = 0; k < kKvSlots; ++k) {
-      const Nums want = h != StoreCore::kNoLine && s.sess.count(h) ? numbers_of(s.sess.at(h).lists[k]) : Nums();
-      const Nums& have = r->second.empty() ? Nums() : r->second[k];
+      Nums want = h != StoreCore::kNoLine && s.sess.count(h) ? numbers_of(s.sess.at(h).lists[k]) : Nums();
+      Nums have = r->second.empty() ? Nums() : r->second[k];
+      // a row past its list's end is the guard (the device's rows are list_len long and zero where no entry names a number: rows_set), so what follows the last
+      // number does not count, on either side
+      while (!want.empty() && !want.back()) want.pop_back();
+      while (!have.empty() && !have.back()) have.pop_back();
       if (want != have) {
         std::snprintf(b, sizeof b, "the device's rows of unit %d (kv source %d) differ from the session's lists", u, k);
         return b;
@@ -942,7 +946,7 @@ void add_end_rows(std::vector<Row>& v) {
                  x.core->split(1, 1 << 20);
                  x.inv("split");
                  NEED(x.sess(1).qsnaps.count(16384) == 1 && x.sess(1).qsnaps.count(32768) == 1 && !x.sess(1).qend.empty(), "two window bookmarks and the end bookmark are split");
-                 const Nums& b = x.core->snap_get(1, 16384);
+                 const Nums& b = x.core->snap_get(1, 16384, true);
                  NEED(!b.empty(), "the bookmark it reads is whole");
                  x.inv("snap_get");
                  NEED(x.sess(1).qsnaps.count(16384) == 0, "the bookmark it reads came back");
@@ -1308,6 +1312,299 @@ void add_g4j_rows(std::vector<Row>& v) {
                  NEED(w.sess(1).snaps.empty(), "the bookmarks above the cut are gone");
                },
                300, false});
+}
+
+// ---- a restart below the conversation's tail: the admission's read-back stops at the restart point ----------------------------------------------
+//
+// A request that restarts a stored conversation at q (a diverging prompt, a fork) is admitted by one command (server/admission_ops.h): attach
+// with the restart point, load, restore of the bookmark at q, drop. What lies above q is dropped by that same command, so nothing above q may
+// be read back for it (it cost 8.6 MiB and 6 ms on the Spark, disk_test's diverging turn), and the line that goes on from q needs numbers for the
+// lists past q: an entry left only on the disk tier would be the guard in the device's rows.
+
+struct Restart {
+  size_t reads = 0;     // image and bookmark reads the command made before its drop
+  int below_left = -1;  // pieces at or below q still only on the disk tier after the restore
+  int tail_left = -1;   // pieces above q still only on the disk tier after the restore
+  int saved = -1;
+  std::vector<int> snaps;
+  std::vector<uint64_t> kept;  // the tags of the lists' entries below q (the lists the line keeps)
+  size_t out_entries = 0;      // the line's list entries that are not numbers, below the reach of its next step
+  bool out = true;
+};
+
+size_t reads_since(const World& w, size_t from) {
+  size_t n = 0;
+  for (size_t i = from; i < w.dev.calls.size(); ++i) n += w.dev.calls[i].rfind("image_in", 0) == 0 || w.dev.calls[i].rfind("bk_in", 0) == 0;
+  return n;
+}
+
+// the request restarts conversation 1 (spilled whole, bookmarks at 80,000 and 90,000) at q on line 0, or forks it at q into conversation 2 on line 1.
+// `read_to` > 0: the server's read-back before the command (Server::unspill: units of 64 pieces below read_to), counted in `reads` too
+Restart restart_at(World& x, int q, bool fork, int read_to = 0) {
+  Restart r;
+  const int line = fork ? 1 : 0, s = fork ? 2 : 1;
+  const size_t c0 = x.dev.calls.size();
+  if (read_to > 0)
+    for (int guard = 0; guard < 100 && x.core->unspill_left(1, read_to) > 0; ++guard) x.core->unspill(1, 0, read_to, 64);
+  x.core->slot_reserve(line, 40, 0);
+  x.core->slot_attach(line, s, q);
+  x.core->load(1, q, line, line);
+  x.core->snap_get(1, q, true);
+  if (fork) x.core->copy_snaps(1, 2, q);
+  r.reads = reads_since(x, c0);
+  r.below_left = x.core->unspill_left(1, q);
+  r.tail_left = x.core->unspill_left(1, INT32_MAX) - r.below_left;
+  x.inv("the restore");
+  if (!fork) x.core->drop(1, q);
+  x.inv("the drop");
+  x.core->ensure(line, q + 100);  // the line goes on from q: its next step's lists
+  x.inv("the next step");
+  const Store::Sess& d = x.sess(s);
+  r.saved = d.saved, r.out = d.out();
+  for (const auto& sn : d.snaps) r.snaps.push_back(sn.first);
+  for (int k = 0; k < kKvSlots; ++k) {
+    const int reach = nums_for_pos(k, q + 100 + sgeom::kMapLookahead);
+    for (int i = 0; i < reach && i < (int)d.lists[k].size(); ++i) r.out_entries += !d.lists[k][i].is_number();
+    for (int i = 0; i < nums_for_pos(k, q) && i < (int)d.lists[k].size(); ++i)
+      if (ent_pos(k, i) < q) r.kept.push_back(d.lists[k][i].is_number() ? x.dev.tag_of(d.lists[k][i].num()) : 0);
+  }
+  return r;
+}
+
+void add_restart_rows(std::vector<Row>& v) {
+  for (const bool fork : {false, true})
+    v.push_back({fork ? "a fork below its base's tail: the attach, load, restore and copy of its command bring the base's pieces at or below the fork point and leave the tail on the disk tier"
+                      : "a restart below the conversation's tail: the attach, load and restore of its command bring the pieces at or below the restart point, the tail stays on the disk tier until the drop, and the line's lists are numbers where it goes on",
+                 Rule::kRestartReadsTail,
+                 [fork](World& w, const std::string& dir) {
+                   w.open_disk(300, dir);
+                   stored_with_bookmarks(w, 1);
+                   World old(300, false, Rule::kRestartReadsTail);  // the read-back as it was: the whole conversation, then the drop
+                   old.open_disk(300, dir, "rank0b");
+                   stored_with_bookmarks(old, 1);
+                   int in_pool = -1, on_disk = -1;
+                   w.core->list_numbers(1, 1 << 30, &in_pool, &on_disk);
+                   NEED(in_pool == 0 && on_disk == 34 && w.core->unspill_left(1, INT32_MAX) == 36, "premise: 34 lists and 2 bookmarks, all only on the disk tier");
+                   const int q = 80000;
+                   const Restart a = restart_at(w, q, fork), b = restart_at(old, q, fork);
+                   std::printf("  %s at %d: %zu pieces read before the drop, %d at or below left, %d above left (the old read-back: %zu read, %d above left)\n",
+                               fork ? "fork" : "restart", q, a.reads, a.below_left, a.tail_left, b.reads, b.tail_left);
+                   NEED(b.tail_left == 0 && b.reads == 36, "the old read-back took every piece of the conversation (" + std::to_string(b.reads) + " reads), the tail's too");
+                   NEED(a.below_left == 0, "every piece at or below the restart point is back");
+                   NEED(a.tail_left > 0, "the tail above it is still only on the disk tier (" + std::to_string(a.tail_left) + " pieces)");
+                   NEED(a.reads + (size_t)a.tail_left == b.reads, "the command read " + std::to_string(a.reads) + " pieces, and the tail's " + std::to_string(a.tail_left) +
+                        " are the ones it did not read of the old " + std::to_string(b.reads));
+                   NEED(a.kept == b.kept && !a.kept.empty(), "the lists below the restart point hold the bytes the old read-back gave");
+                   NEED(a.saved == b.saved && a.snaps == b.snaps, "the same positions and bookmarks are left (" + std::to_string(a.saved) + ")");
+                   NEED(a.out_entries == 0, "no list entry the line's next step reaches is left only on the disk tier (" + std::to_string(a.out_entries) + ")");
+                   if (!fork) NEED(!a.out && !b.out, "after the drop nothing of the restarted conversation is on the disk tier");
+                   else NEED(w.sess(1).out() && w.sess(1).saved == 100000, "the base keeps its whole history, its tail on the disk tier");
+                 },
+                 300, false});
+  // restart points at and around every piece edge (a piece of sources 0-2 holds 16,384 positions, of source 3 8,192): the read-back reads the pieces that start below the
+  // restart point and the drop's cut keeps those same pieces, so the two comparisons must be the same one (`<` both): at an edge a `<=` in one leaves an entry that is none
+  v.push_back({"a restart at, before and after every piece edge: the pieces the attach reads are the pieces the drop keeps, whatever the restart point", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 for (const int q : {0, 1, 8191, 8192, 8193, 16383, 16384, 16385, 32768, 65536, 80000, 81919, 81920, 98304, 99999, 100000}) {
+                   const std::string nm = "rank0q" + std::to_string(q), at = "q = " + std::to_string(q) + ": ";
+                   World x(300, false, w.core->test_rule);
+                   x.open_disk(300, dir, nm.c_str());
+                   stored_with_bookmarks(x, 1);
+                   x.core->slot_reserve(0, 40, 0);
+                   const size_t c0 = x.dev.calls.size();
+                   x.core->slot_attach(0, 1, q);  // admission::build: the op's -1 is a bound of 0 (srv::attach_bound)
+                   if (q == 0) NEED(reads_since(x, c0) == 0, at + "a restart at 0 reads nothing");
+                   if (q > 0) x.core->load(1, q, 0, 0);
+                   if (q == 80000) x.core->snap_get(1, q, true);
+                   x.inv(at + "the restore");
+                   NEED(x.core->unspill_left(1, q) == 0, at + "every piece below the restart point is back");
+                   x.core->drop(1, q);
+                   x.inv(at + "the drop");
+                   for (const Refs& l : x.sess(1).lists)
+                     for (const Ref c : l) NEED(c.is_number(), at + "every entry of the line's lists is a number (no guard in its rows)");
+                   x.core->ensure(0, 100000);
+                   for (const Refs& l : x.sess(1).lists)
+                     for (const Ref c : l) x.dev.wrote(c.num());
+                   x.core->save(1, q, 100000, 0);
+                   x.inv(at + "the line went on");
+                   x.core->slot_release(0);
+                   x.core->flush(1);
+                   x.core->spill(1);
+                   x.core->unspill(1, 0, INT32_MAX);
+                   x.inv(at + "back from the disk");
+                   NEED(!x.sess(1).out() && x.sess(1).saved == 100000, at + "the restarted conversation reads back whole");
+                 }
+               },
+               300, false});
+  // an end bookmark's restore (kStRestoreEnd, a restart within the ring's window of the history's end): the restore reads the bookmark and `load` drops the images of the
+  // pieces above the restart point, so the command's attach must have brought everything below the end bookmark's position back (admission::restart_upto)
+  for (const int mode : {0, 1, 2, 3})
+    v.push_back({mode == 0 ? "an end bookmark's restore: the attach reaches its position, so attach, load, restore and drop leave no entry only on the disk tier and the bookmark is back"
+                 : mode == 1 ? "an end bookmark's restore after an attach that stops below its position cannot be served (the contract: the attach reaches it): the store says so"
+                 : mode == 2 ? "an end bookmark's restore in a history that grew past it: the pieces above the bookmark stay on the disk tier, the drop cuts them off, the bookmark is back"
+                             : "an end bookmark's restore after an attach with no bound (a caller that does not set one: admission::In::upto defaults to everything): the whole conversation comes back, no abort",
+                 Rule::kNone,
+                 [mode](World& w, const std::string& dir) {
+                   w.open_disk(300, dir);
+                   const int saved = mode == 2 ? 100000 : 98400, E = mode == 2 ? 65600 : 98400, q = E - 100;
+                   w.line(0, 1, saved);
+                   w.core->snap_buf(1, mode == 2 ? 60000 : 90000);
+                   if (const Nums* e = w.core->end_take(1, E))
+                     for (const uint32_t c : *e) w.dev.wrote(c);
+                   w.core->slot_release(0);
+                   w.core->flush(1);
+                   w.core->spill(1);
+                   w.core->unspill(1, 0, mode == 2 ? 65400 : 98204);  // the server's read-back to its need, below the first piece that starts above it
+                   w.core->slot_reserve(0, 40, 0);
+                   if (mode == 3) w.core->slot_attach(0, 1);
+                   else w.core->slot_attach(0, 1, mode == 1 ? q : E);
+                   if (mode == 3) NEED(w.core->unspill_left(1, INT32_MAX) == 0, "nothing is left on the disk tier: the attach read it all");
+                   w.core->load(1, q, 0, 0);
+                   if (mode == 1) {
+                     bool died = false;
+                     try {
+                       w.core->end_get(1, true);
+                     } catch (const Died& d) {
+                       died = d.msg.find("has no end snapshot") != std::string::npos;
+                     }
+                     NEED(died, "the restore of an end bookmark that the attach did not bring dies: the pieces below it had their images dropped by the load");
+                     return;
+                   }
+                   NEED(!w.core->end_get(1, true).empty(), "the end bookmark is back");
+                   if (mode == 2) NEED(w.core->unspill_left(1, E) == 0 && w.core->unspill_left(1, INT32_MAX) > 0, "everything at or below it is back, the tail above it is still on the disk tier");
+                   w.core->drop(1, q);
+                   w.inv("the drop");
+                   w.core->ensure(0, E + 100);
+                   w.inv("the line goes on");
+                   for (const Refs& l : w.sess(1).lists)
+                     for (const Ref c : l) NEED(c.is_number(), "no entry of the line's lists is only on the disk tier");
+                 },
+                 300, false});
+  // a restart whose read-back stops at its restart point (the server's Server::unspill with the plan's bound, restore_ask): the pieces between the restart point and
+  // the request's need are not read, the command after it reads nothing, and the restarted conversation is the same
+  v.push_back({"a request that diverges early reads back to its restart point, not to its need: nothing between the two is read, the bytes below are the same",
+               Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(300, dir);
+                 stored_with_bookmarks(w, 1);
+                 World old(300, false, Rule::kNone);
+                 old.open_disk(300, dir, "rank0b");
+                 stored_with_bookmarks(old, 1);
+                 const int q = 80000, need = 95024;  // a prompt of 95,000 positions that leaves the 100,000-position history at 80,000
+                 const Restart a = restart_at(w, q, false, q), b = restart_at(old, q, false, need);
+                 std::printf("  restart at %d, need %d: %zu pieces read back to the restart point, %zu back to the need\n", q, need, a.reads, b.reads);
+                 NEED(a.reads < b.reads, "reading to the restart point reads fewer pieces than reading to the need (" + std::to_string(a.reads) + " < " + std::to_string(b.reads) + ")");
+                 NEED(b.reads - a.reads == 6, "the 6 pieces between them are not read: the lists of the pieces that start from 81,920 to 90,112 and the bookmark at 90,000");
+                 NEED(a.kept == b.kept && !a.kept.empty() && a.saved == b.saved && a.snaps == b.snaps && a.out_entries == 0 && b.out_entries == 0,
+                      "the lists below the restart point, the positions and the bookmarks left are the same, and no entry is only on the disk tier");
+                 NEED(a.below_left == 0 && b.below_left == 0 && !a.out && !b.out, "nothing is left on the disk tier after the drop");
+               },
+               300, false});
+  // the rows follow the lists. (1) A number that lies behind an entry only on the disk tier (a list whose middle piece left the pool: a ghost another request took) is cut
+  // off the line's lists by the drop, and the line's rows, which named it, are written again: the number is the pool's and may be another conversation's by now.
+  v.push_back({"a restart's drop cuts a number that lies behind an entry only on the disk tier off the line's lists, and the line's rows follow", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(300, dir);
+                 stored_with_bookmarks(w, 1);
+                 w.core->unspill(1, 0, 40000);  // the lists' pieces that start below 40,000 are back: 3 of each list of sources 0-2, 5 of source 3
+                 Store::Sess& d = w.sess(1);
+                 const Ref held = d.lists[0][1];
+                 NEED(held.is_number() && d.lists[0][2].is_number() && !d.lists[0][3], "premise: pieces 0 to 2 of the first list are in the pool, the next is not");
+                 d.lists[0][1] = kOnSsd;  // its number leaves (its image stays): a hole with a number behind it
+                 w.core->release(held);
+                 w.inv("the hole");
+                 w.core->slot_reserve(0, 40, 0);
+                 w.core->slot_attach(0, 1, 16384);
+                 w.inv("the attach");
+                 w.core->load(1, 16384, 0, 0);
+                 w.core->drop(1, 16384);
+                 w.inv("the drop: the line's rows hold no number the lists lost");
+                 NEED(w.sess(1).lists[0].size() == 1, "the first list ends where its hole began (" + std::to_string(w.sess(1).lists[0].size()) + ")");
+               },
+               300, false});
+  // (2) A read-back that runs after the attach on a session a line holds (a restore at the odd position above the restart point reads the pieces that start at the
+  // restart point: the attach should have reached them, admission::restart_upto) gives its lists numbers the line's rows do not name yet: the read-back's end writes them
+  v.push_back({"a read-back on a session a line holds writes the line's rows again: they follow the numbers it took", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(300, dir);
+                 w.line(0, 1, 100000);
+                 w.core->snap_buf(1, 81921);
+                 w.core->slot_release(0);
+                 w.core->flush(1);
+                 w.core->spill(1);
+                 w.core->slot_reserve(0, 40, 0);
+                 w.core->slot_attach(0, 1, 81920);
+                 NEED(w.core->unspill_left(1, 81920) == 0 && w.core->unspill_left(1, 81921) == 5, "premise: the attach left the 5 pieces that start at 81,920 (3 lists of sources 0-2, 1 of source 3, the bookmark)");
+                 w.core->snap_get(1, 81921, true);
+                 w.inv("the rows after a read-back that took numbers");
+                 NEED(w.core->unspill_left(1, 81921) == 0, "the pieces are back");
+                 w.core->drop(1, 81920);
+                 w.inv("the drop");
+               },
+               300, false});
+  // a restart at 0 (a cold restart of a stored conversation, a fork at 0) restores nothing and keeps nothing of its source: its command reads nothing back. The attach's op
+  // carries -1 for it (0 means no base) and the command reads that as a bound of 0
+  for (const bool fork : {false, true})
+    v.push_back({fork ? "a fork at 0 reads nothing of its base" : "a cold restart of a stored conversation reads nothing", fork ? Rule::kNone : Rule::kRestartReadsTail,
+                 [fork](World& w, const std::string& dir) {
+                   w.open_disk(300, dir);
+                   stored_with_bookmarks(w, 1);
+                   const int line = fork ? 1 : 0, sess = fork ? 2 : 1;
+                   const size_t c0 = w.dev.calls.size();
+                   w.core->slot_reserve(line, 40, 0);
+                   w.core->slot_attach(line, sess, 0);
+                   if (fork) w.core->copy_snaps(1, 2, 0);
+                   else w.core->drop(1, 0);
+                   w.inv("the command");
+                   NEED(reads_since(w, c0) == 0, "no piece was read back (" + std::to_string(reads_since(w, c0)) + ")");
+                   if (fork) NEED(w.sess(1).out() && w.sess(1).saved == 100000, "the base keeps its whole history on the disk tier");
+                   else NEED(w.sess(1).saved == 0 && w.sess(1).snaps.empty() && w.sess(1).lists[0].empty(), "nothing of the conversation is left: the restart is at 0");
+                 },
+                 300, false});
+  // the rows rewrite at the end of a read-back that cut a session a line holds, even when it took nothing: the cut pops the numbers the rows still name (a hole in a list:
+  // the piece lost its image; the engine's op order does not reach it after restart_upto, so the hole is made by hand)
+  v.push_back({"a read-back that cuts a session a line holds, taking nothing, writes the line's rows again", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(300, dir);
+                 stored_with_bookmarks(w, 1);
+                 w.core->unspill(1, 0, 40000);
+                 Store::Sess& d = w.sess(1);
+                 const Ref held = d.lists[0][1];
+                 NEED(held.is_number() && d.lists[0][2].is_number(), "premise: pieces 1 and 2 of the first list are in the pool");
+                 d.lists[0][1] = kOnSsd;  // a piece whose number is gone and whose image is lost
+                 w.core->release(held);
+                 w.core->img_drop(d.dl[0][1]);
+                 d.dl[0][1] = Pool::kNone;
+                 w.inv("the hole");
+                 w.core->slot_reserve(0, 40, 0);
+                 w.core->slot_attach(0, 1, 16384);
+                 w.inv("the attach");
+                 const uint64_t taken0 = w.core->split_counts.unspill_taken;
+                 w.core->unspill(1, 0, 40000);  // a read-back reaches the hole: it cuts the session there, and has taken nothing
+                 NEED(w.core->split_counts.unspill_taken == taken0, "it took no number");
+                 NEED(w.sess(1).saved == 16384, "the session is cut at the hole (" + std::to_string(w.sess(1).saved) + ")");
+                 w.inv("the rows after the cut");
+               },
+               300, false});
+  // the split tail on a line, no disk tier: a restart below it
+  v.push_back({"a restart's drop on a line cuts a split tail off the line's lists too: the lists end where the numbers do", Rule::kNone,
+               [](World& w, const std::string&) {
+                 World x(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 bookmarked_conversation(x, 1, 40960, 16384);
+                 x.core->split(1, 1 << 20);
+                 x.inv("split");
+                 NEED(x.sess(1).slot_entries() > 0, "split");
+                 x.core->slot_reserve(0, 40, 0);
+                 x.core->slot_attach(0, 1, 16384);
+                 x.core->drop(1, 16384);  // the line still holds it
+                 x.inv("drop");
+                 NEED(x.sess(1).slot_entries() == 0, "no quarter slot is left in the line's lists (" + std::to_string(x.sess(1).slot_entries()) + ")");
+                 for (const Refs& l : x.sess(1).lists)
+                   for (const Ref c : l) NEED(c.is_number(), "every entry of the line's lists is a number");
+                 x.core->ensure(0, 16484);
+                 x.inv("the line goes on");
+               },
+               400, false});
 }
 
 // ---- a split bookmark's image: the split writes the whole image before it quarters a bookmark -------------------------------------
@@ -2408,7 +2705,7 @@ void add_imager_rows(std::vector<Row>& v) {
                },
                400, false});
   // the bytes a rank writes, in each of off, tiered and max; no whole-image call
-  for (const int mode : {0, 1, 2})
+  for (const int mode : {0, 1, 2, 3})
     v.push_back({mode == 0 ? "imager: the bytes a rank writes for a conversation are units x 786,432 + the end's 2,359,296, no whole image"
                            : mode == 1 ? "imager: the bytes a rank writes are units x 786,432 + the end's 2,359,296, no whole image"
                                        : "imager: the bytes a rank writes are units x 786,432 + the end's 2,359,296, no whole image",
@@ -4188,6 +4485,7 @@ std::vector<Row> rows() {
   add_running_rows(v);
   add_c_rows(v);
   add_g4j_rows(v);
+  add_restart_rows(v);
   add_s4s_rows(v);
   add_scan_rows(v);
   add_zone_rows(v);
@@ -4263,7 +4561,8 @@ const std::pair<const char*, Rule> kRuleNames[] = {
     {"disk-victim-any", Rule::kDiskVictimAny},   {"give-ignores-refs", Rule::kGiveIgnoresRefs}, {"img-free-leaks", Rule::kImgFreeLeaks},
     {"unspill-ignores-cap", Rule::kUnspillIgnoresCap},
     {"no-ghost-cut", Rule::kNoGhostCut},        {"mark-ignores-line", Rule::kMarkIgnoresLine}, {"evict-plain", Rule::kEvictPlain},
-    {"settle-unchecked", Rule::kSettleUnchecked}, {"release-keeps-unwritten", Rule::kReleaseKeepsUnwritten}, {"end-no-copy", Rule::kEndNoCopy}, {"end-keeps-own", Rule::kEndKeepsOwn}};
+    {"settle-unchecked", Rule::kSettleUnchecked}, {"release-keeps-unwritten", Rule::kReleaseKeepsUnwritten}, {"end-no-copy", Rule::kEndNoCopy}, {"end-keeps-own", Rule::kEndKeepsOwn},
+    {"restart-reads-tail", Rule::kRestartReadsTail}};
 
 bool g_tell_kept = true;  // off, the replay does not tell the fake which list and piece each kept offset is (a control's seam)
 int g_rank_as = -1;       // the rank the replay's core and device take instead of the recorded one (the recording is rank 0's; every rank is given the same entries)
@@ -4501,7 +4800,7 @@ Replay replay(const st::Trace& t, std::map<std::string, int>* kinds, std::map<st
       } else if (k == "slot_release") {
         core.slot_release(I("slot"));
       } else if (k == "slot_attach") {
-        core.slot_attach(I("slot"), I("h"));
+        core.slot_attach(I("slot"), I("h"), a.count("upto") ? I("upto") : INT32_MAX);  // a record without upto is a whole return
         int64_t n = 0;
         const int h = core.line_h[core.unit_of[I("slot")]];
         if (h != StoreCore::kNoLine && core.store_s && core.store_s->sess.count(h))
@@ -4520,7 +4819,7 @@ Replay replay(const st::Trace& t, std::map<std::string, int>* kinds, std::map<st
         const Nums* b = core.snap_buf(I("h"), I("pos"));
         result = b ? (int64_t)b->size() : -1;
       } else if (k == "snap_get") {
-        core.snap_get(I("h"), I("pos"));
+        core.snap_get(I("h"), I("pos"), a.count("bound") != 0);  // a record without bound was made before the read-back was bounded
       } else if (k == "snap_peek") {
         core.snap_peek(I("h"), I("pos"));
       } else if (k == "end_take") {
@@ -4529,7 +4828,7 @@ Replay replay(const st::Trace& t, std::map<std::string, int>* kinds, std::map<st
         bool at_end = false;
         core.park(I("h"), I("slot"), I("E"), [](const Nums&) {}, &at_end);
       } else if (k == "end_get") {
-        core.end_get(I("h"));
+        core.end_get(I("h"), a.count("bound") != 0);  // a record without bound was made before the read-back was bounded
       } else if (k == "drop") {
         core.drop(I("h"), I("from"));
       } else if (k == "drop_snap") {
@@ -4691,7 +4990,7 @@ std::string record_scenario(const std::string& dir, bool with_disk_answers, int 
       for (const uint32_t n : *b) w.dev.wrote(n);
     if (const Nums* e = c.end_take(1, 100000))
       for (const uint32_t n : *e) w.dev.wrote(n);
-    c.snap_peek(1, 90000), c.snap_get(1, 90000), c.end_get(1);
+    c.snap_peek(1, 90000), c.snap_get(1, 90000, true), c.end_get(1, true);
     c.slot_reserve(1, 40, 0), c.slot_attach(1, 2), c.load(1, 40000, 1, 1);
     c.copy_snaps(1, 2, 90000);
     c.flush(1);
@@ -4849,6 +5148,98 @@ void arm_scenarios() {
     // then finds no room for it and drops it, with the rule or without: the two end alike. Only a cut with bookmarks in the pool
     // (a piece that came back different) separates them: row "the bookmarks a cut leaves unusable are given back".
     check(!kb, "fork_cut shape: cut-keeps-bookmarks is NOT caught by a cap cut (its bookmarks above the cut are dropped anyway)");
+  }
+
+  // restart_below (server/tests/disk_test.py's diverge turn): a conversation of 100,000 positions with window bookmarks at 80,000 and 90,000,
+  // spilled whole; a request restarts it at 80,000. The attach's record names the restart point, and the replay reads back what the command did:
+  // the pieces at or below the point, never the tail the drop discards. A core that reads the tail (the old attach) does not replay it.
+  {
+    const std::string d = dir + "/restart_below";
+    mkdir(d.c_str(), 0700);
+    int below = -1, tail = -1;
+    const std::string path = record_body(d, 300, [&](World& w, StoreCore& c) {
+      c.disk(d + "/rank0", 80 * grain, 512 << 20, false, 7);
+      c.trace_open();
+      stored_with_bookmarks(w, 1);
+      c.slot_reserve(0, 40, 0);
+      c.slot_attach(0, 1, 80000);
+      c.load(1, 80000, 0, 0);
+      c.snap_get(1, 80000, true);
+      below = c.unspill_left(1, 80000), tail = c.unspill_left(1, INT32_MAX);
+      c.drop(1, 80000);
+      w.inv("the drop");
+    });
+    check(below == 0 && tail == 10, "restart_below shape: the command left no piece at or below 80,000 on the disk and 10 above it (" + std::to_string(below) + ", " + std::to_string(tail) + ")");
+    std::ifstream f(path);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    check(text.find(" slot_attach slot=0 h=1 upto=80000\n") != std::string::npos, "restart_below shape: the attach's record names its restart point (upto=80000)");
+    check(text.find(" snap_get h=1 pos=80000 bound=1\n") != std::string::npos, "restart_below shape: the restore's record says its read-back was bounded (bound=1)");
+    std::string why;
+    check(!fails_with(path, Rule::kNone, &why), "restart_below shape: the trace replays equal as recorded: " + why);
+    check(fails_with(path, Rule::kRestartReadsTail, &why), "restart_below shape: the wrong rule restart-reads-tail fails the trace: " + why);
+  }
+
+  // restart_end: a conversation of 100,000 positions whose end bookmark lies at 65,600 (the history grew past it), a restart at 65,500 that restores it (kStRestoreEnd): the
+  // attach reaches the bookmark's position and leaves the tail above it, the restore's record says its read-back was bounded, the trace replays equal, and the wrong rule
+  // (the old read-back: everything, attach and restore) fails it
+  {
+    const std::string d = dir + "/restart_end";
+    mkdir(d.c_str(), 0700);
+    int below = -1, above = -1;
+    const std::string path = record_body(d, 300, [&](World& w, StoreCore& c) {
+      c.disk(d + "/rank0", 80 * grain, 512 << 20, false, 7);
+      c.trace_open();
+      w.line(0, 1, 100000);
+      c.snap_buf(1, 90000);
+      if (const Nums* e = c.end_take(1, 65600))
+        for (const uint32_t n : *e) w.dev.wrote(n);
+      c.slot_release(0);
+      c.flush(1);
+      c.spill(1);
+      c.unspill(1, 0, 65400);
+      c.slot_reserve(0, 40, 0);
+      c.slot_attach(0, 1, 65600);
+      c.load(1, 65500, 0, 0);
+      c.end_get(1, true);
+      below = c.unspill_left(1, 65600), above = c.unspill_left(1, INT32_MAX) - below;
+      c.drop(1, 65500);
+      w.inv("the drop");
+    });
+    check(below == 0 && above > 0, "restart_end shape: everything at or below the end bookmark is back and the tail above it is left on the disk tier (" + std::to_string(below) + ", " + std::to_string(above) + ")");
+    std::ifstream f(path);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    check(text.find(" slot_attach slot=0 h=1 upto=65600\n") != std::string::npos, "restart_end shape: the attach's record names the end bookmark's position");
+    check(text.find(" end_get h=1 bound=1\n") != std::string::npos, "restart_end shape: the end restore's record says its read-back was bounded (bound=1)");
+    std::string why;
+    check(!fails_with(path, Rule::kNone, &why), "restart_end shape: the trace replays equal as recorded: " + why);
+    check(fails_with(path, Rule::kRestartReadsTail, &why), "restart_end shape: the wrong rule restart-reads-tail fails the trace: " + why);
+  }
+
+  // restart_cold: the same kind of conversation, a restart at 0 (a cold restart of a stored conversation): the attach's bound is 0, so its record names upto=0 (0 is a bound,
+  // the record's absence is no bound), nothing is read, the trace replays equal, and the wrong rule (the old read-back: everything) fails it. A replayer that tested
+  // `if (upto)` would read the bound 0 as none: it fails the shape
+  {
+    const std::string d = dir + "/restart_cold";
+    mkdir(d.c_str(), 0700);
+    size_t reads = 99;
+    const std::string path = record_body(d, 300, [&](World& w, StoreCore& c) {
+      c.disk(d + "/rank0", 80 * grain, 512 << 20, false, 7);
+      c.trace_open();
+      stored_with_bookmarks(w, 1);
+      const size_t c0 = w.dev.calls.size();
+      c.slot_reserve(0, 40, 0);
+      c.slot_attach(0, 1, 0);
+      c.drop(1, 0);
+      reads = reads_since(w, c0);
+      w.inv("the drop");
+    });
+    check(reads == 0, "restart_cold shape: the command read no piece (" + std::to_string(reads) + ")");
+    std::ifstream f(path);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    check(text.find(" slot_attach slot=0 h=1 upto=0\n") != std::string::npos, "restart_cold shape: the attach's record names the bound 0 (upto=0)");
+    std::string why;
+    check(!fails_with(path, Rule::kNone, &why), "restart_cold shape: the trace replays equal as recorded: " + why);
+    check(fails_with(path, Rule::kRestartReadsTail, &why), "restart_cold shape: the wrong rule restart-reads-tail fails the trace: " + why);
   }
 
   // the eviction outcomes no real trace reaches today (a pool with no disk tier; a disk tier smaller than the conversation), run on
@@ -5750,12 +6141,25 @@ int main(int argc, char** argv) {
       check(zero.empty(), "each eviction outcome a healthy run reaches ran at least once over the committed set" + (zero.empty() ? "" : " (none: " + zero + ")"));
     }
     if (!committed.empty()) {  // a core built with a wrong rule must fail the traces that exercise the rule
+      // the bounded records (slot_attach's upto, snap_get's and end_get's bound) come with the engine that bounds the read-back: a committed trace recorded by it carries them
+      size_t carrying = 0;
+      for (const st::Trace& t : committed) {
+        bool has = false;
+        for (const st::Line& l : t.lines)
+          if (l.tag == 'E' && ((l.word == "slot_attach" && t.find(l, "upto")) || ((l.word == "snap_get" || l.word == "end_get") && t.find(l, "bound")))) has = true;
+        carrying += has;
+      }
       for (const auto& rn : kRuleNames) {
         int failing = 0;
         for (size_t q = 0; q < committed.size(); ++q) failing += !replay(committed[q], nullptr, nullptr, rn.second).ok;
         std::printf("  wrong rule %-20s fails %d of %zu traces\n", rn.first, failing, committed.size());
         if (rn.second == Rule::kVictimMru || rn.second == Rule::kGiveIgnoresRefs)
           check(failing > 0, std::string("control: the wrong rule ") + rn.first + " must fail a trace of the set");
+        if (rn.second == Rule::kRestartReadsTail) {
+          std::printf("  %zu of %zu committed traces carry the bounded read-back's records%s\n", carrying, committed.size(),
+                      carrying ? "" : " (none: the set was recorded before the bound; this control waits for the re-recording)");
+          check(!carrying || failing > 0, "control: once a committed trace carries the bounded records, the wrong rule restart-reads-tail must fail one of them");
+        }
       }
     }
     std::printf("%zu committed traces under %s\n", files.size(), STORE_TRACES_DIR);

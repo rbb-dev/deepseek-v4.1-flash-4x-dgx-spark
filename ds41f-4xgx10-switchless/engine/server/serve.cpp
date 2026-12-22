@@ -51,6 +51,8 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/admission_ops.h"
+#include "server/lcp_memo.h"
+#include "server/hist_vec.h"
 #include "server/bounds.h"
 #include "server/cancel.h"
 #include "server/img_hold.h"
@@ -66,6 +68,7 @@
 #include "model/cache_versions.h"
 #include "server/zone_part.h"
 #include "server/resend.h"
+#include "server/restart_plan.h"
 #include "server/pmirror.h"
 #include "server/vit_sched.h"
 
@@ -197,6 +200,7 @@ struct Request {
   // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
   std::vector<fe::ImageSpan> spans;
   std::vector<uint16_t> img;
+  mutable lcpmemo::Memo lcp;  // its common prefix with its session's history, asked on every pass of a wait (restore_ask)
   // vision (fe::kFlagPixels): the frame's payload, held until the request ends (the images' bytes at px.off); `refuse`: why a
   // well-formed pixel frame is answered and not run (empty: nothing wrong with the frame)
   pixels::Parsed px;
@@ -760,11 +764,11 @@ struct Session {
   uint64_t owner = 0;          // 0: the front-end's session id is this entry's key; else the id this one answers to at
                                // `factor` while another entry holds the id (Server::alt_)
   int slot = -1;               // the slot whose working state is this session's (-1: none, the store's only)
-  std::vector<int32_t> hist;   // the tokens whose state the session holds: positions [0, size); empty while ids_out
+  histvec::Tracked<int32_t> hist;  // the tokens whose state the session holds: positions [0, size); empty while ids_out. Every change of hist or img moves its version (hist_vec.h)
   // the images in hist (start, rows, hash), as the request that wrote them sent them. Every image position holds the same id
   // (kImageTokenId), so lcp() alone cannot tell two images of one size apart: lcp_img() stops at the first image not held here.
   // Kept across a planned stop (the marker's record). Empty means no image is known, and reuse then stops at the first image.
-  std::vector<fe::ImageSpan> img;
+  histvec::Tracked<fe::ImageSpan> img;
   bool ids_out = false;        // the ids are in the disk tier's list-3 pieces, not in `hist`; Server::need_ids reads them back
   size_t ids_n = 0;            // their count while ids_out
   size_t len() const { return ids_out ? ids_n : hist.size(); }  // positions the history holds, wherever the ids are
@@ -793,14 +797,16 @@ struct Session {
 };
 
 
-constexpr int kReplay = 128;          // CED's decoder replay
+constexpr int kReplay = resend::kReplay;  // CED's decoder replay
 constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid nowhere
 
-enum { kCold, kLive, kEnd, kSnap };
+// the kinds of restart and the plan of one (restart_plan.h)
+using restartplan::kCold;
+using restartplan::kEnd;
+using restartplan::kLive;
+using restartplan::kSnap;
+using restartplan::Plan;
 const char* const kHow[] = {"cold", "live", "end", "snapshot"};
-struct Plan {
-  int q = 0, how = kCold, snap = -1;
-};
 
 int lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
   const size_t n = std::min(a.size(), b.size());
@@ -820,8 +826,9 @@ int lcp_img(const Session& s, const std::vector<int32_t>& prompt, const std::vec
 struct PromptRef {
   const std::vector<int32_t>* ids = nullptr;  // none: no prompt to compare (a restore counts the request's own need only)
   const std::vector<fe::ImageSpan>* spans = nullptr;
+  lcpmemo::Memo* memo = nullptr;              // the request's: its common prefix with its session, kept across the passes of a wait
 };
-PromptRef ask_of(const Request& r) { return {&r.prompt, &r.spans}; }
+PromptRef ask_of(const Request& r) { return {&r.prompt, &r.spans, &r.lcp}; }
 
 // A run's time split for the log: host ms from its start to the prompt's tokens and state operations
 // issued (and their GPU time), the chunks' GPU time (Model::prefill_split; rows: steps of run_rows), host
@@ -930,6 +937,8 @@ class Server {
       : m_(m), ring_(ring), wd_(wd), o_(o), keep_age_s_(o.keep_age_s), extend_(o.extend), io_(io), budget_(budget), slot_(m.slots(), 0), il_(o.interleave) {
     // A job of the encoder's worker that ends wakes the loop, so a read that waits for a stored image goes on.
     m_.vision_on_done([this] { io_.wake(); });
+    if (lcpmemo::check_on())  // a test switch, said at the start so that a run's log shows it was in force (lcp_memo.h)
+      std::printf("serve: DSGB10_LCP_CHECK=1: every kept common prefix is computed again and compared; a difference stops the engine\n");
     // DSGB10_BURST_GAP and DSGB10_RUN_EDGE are described in docs/options.md; the start prints what runs.
     for (const char* name : {"DSGB10_BURST_GAP", "DSGB10_RUN_EDGE"})
       if (const char* e = std::getenv(name); e && *e && !il::control_taken(name, e))
@@ -1336,7 +1345,7 @@ class Server {
     zonepart::Input<fe::ImageSpan> in;
     in.key = zone_key_, in.owner = x->owner, in.used = x->used, in.epoch = x->ep.value, in.reported = x->ep.reported, in.t_used = x->t_used;
     in.h = x->h, in.factor = x->factor, in.pe_snap = x->pe_snap, in.pe_enc = x->pe_enc, in.end_lo = x->end_lo, in.end_clo = x->end_clo, in.end_w = x->end_w, in.end_dec_lo = x->end_dec_lo;
-    in.len = x->len(), in.enc_snaps = &x->enc_snaps, in.img = &x->img;
+    in.len = x->len(), in.enc_snaps = &x->enc_snaps, in.img = &x->img.vec();
     return zonepart::build(in, kind == model::blockhead::kEnd, pos, saved, cap, out);
   }
   // The server's index is not written: a start takes its conversations from the disk tier's blocks (load_kept). The callers count what the store kept.
@@ -1548,8 +1557,7 @@ class Server {
     for (const int h : idsmem::pick_out(std::move(c), total, o_.ids_host_bytes, budget, max_files, need, need_files)) {
       Session& s = *by_h.at(h);
       moved += idsmem::held_bytes(s.hist);
-      s.ids_n = s.hist.size(), s.ids_out = true;
-      idsmem::free_history(&s.hist);
+      histvec::ids_leave(s);
       ++ids_files_, ++n;
     }
     const double ms = 1e3 * (now_s() - t0);
@@ -1565,8 +1573,7 @@ class Server {
     std::string why;
     if (m_.state_read_ids(x.h, x.ids_n, &v, &why)) {
       std::printf("serve: session %016llx: its ids read back from the disk tier's pieces (%zu positions)\n", (unsigned long long)key, v.size());
-      x.hist = std::move(v);
-      x.ids_out = false, x.ids_n = 0;
+      histvec::ids_return(x, std::move(v));
       --ids_files_;
       return true;
     }
@@ -1689,7 +1696,7 @@ class Server {
     // room_for does for a request's own need, so that the read-back does not find the pool held by idle lines. What
     // running requests hold is left: the read-back takes what fits (and never what a running request was reserved)
     if (o_.imager && upto > 0 && m_.state_unspill_left(x->h, upto) == 0) return;  // nothing at or below the request's point is only on the SSD: the request asks once, not again for a tail it does not read
-    give_back(room, {}, h.session_id, base, -1, 0, "a conversation read back", false);
+    if (!nothing_below) give_back(room, {}, h.session_id, base, -1, 0, "a conversation read back", false);  // a restart at 0 reads nothing: no room is asked for
     int d_in = 0, d_disk = 0;
     m_.state_list_numbers(x->h, INT_MAX, &d_in, &d_disk);
     const uint64_t sum_cuts0 = m_.state_sum_cuts();
@@ -1744,37 +1751,8 @@ class Server {
   }
 
   // The restart point for continuing session s (its state live or stored) after a common prefix of p,
-  // for a prompt of n positions.
-  Plan choose(const Session& s, bool live, int p, int n) const {
-    Plan best;
-    const model::Model::StateInfo info = m_.state_info(s.h);
-    p = live ? p : std::min(p, info.saved);  // a stored session's compressed caches go as far as its pages
-    auto consider = [&](int q, int how, int snap) {
-      if (q > best.q) best = Plan{q, how, snap};
-    };
-    // CED: a restart at q leaving fewer than 128 positions needs the decoder's rings valid at q
-    auto usable = [&](int q, bool dec_ok) { return !o_.ced || n - q >= kReplay || dec_ok; };
-    // with the ring and the carries as they were at position `end` (exact for [max(lo, w - 256), end)
-    // and [max(clo, w - 16), end)), at most at `cap`
-    auto from_ring = [](int end, int cap, int lo, int clo, int w) {
-      int q = std::min(cap, end);
-      if ((q & 1) && q - 1 < std::max(clo, w - 16)) --q;
-      return q >= 0 && std::max(0, q - 128) >= std::max(lo, w - 256) ? q : -1;
-    };
-    // CED: else the latest restart that replays the decoder
-    auto ring = [&](int end, int lo, int clo, int w, int dec_lo) {
-      const int q = from_ring(end, p, lo, clo, w);
-      return q < 0 || usable(q, std::max(0, q - 127) >= dec_lo) ? q
-                                                                 : from_ring(end, std::min(p, n - kReplay), lo, clo, w);
-    };
-    if (live) consider(ring((int)s.hist.size(), s.lo, s.clo, s.w, s.dec_lo), kLive, -1);
-    if (info.end_pos >= 0) consider(ring(info.end_pos, s.end_lo, s.end_clo, s.end_w, s.end_dec_lo), kEnd, -1);
-    for (const int sn : info.snaps) {
-      const int q = resend::from_snap(sn, p, n, std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) != s.enc_snaps.end(), o_.ced);
-      if (q >= 0) consider(q, kSnap, sn);
-    }
-    return best;
-  }
+  // for a prompt of n positions (restart_plan.h).
+  Plan choose(const Session& s, bool live, int p, int n) const { return restartplan::choose(s, m_.state_info(s.h), live, p, n, o_.ced); }
 
   // The one way a sampled token reaches its client and the response (the prompt's first token, decode_one's and the batch's runs,
   // drafts and copy rows included: they all come here). A row with no token (refusal::sample_end) is not sent: the flight is marked
@@ -1864,6 +1842,9 @@ class Server {
     d.decode_us = us(t_end - t_first);
     d.error_len = (uint32_t)err.size();
     io_.send(rq.conn, frames::done_frame(rq.conn->version, d, tail, err));
+    if (g_log_detail && (rq.lcp.computed || rq.lcp.kept))  // a request that asked for its common prefix while it was counted (restore_ask; lcp_memo.h)
+      std::printf("serve: req %llu common prefix: computed %llu times, taken from the kept value %llu times\n", (unsigned long long)rq.h.req_id,
+                  (unsigned long long)rq.lcp.computed, (unsigned long long)rq.lcp.kept);
     if (!err.empty()) std::printf("serve: request %llu: %s\n", (unsigned long long)rq.h.req_id, err.c_str());
     lease_close(rq.conn, rq.h.req_id);  // its lease ends with it, whatever the end (and with it what may encode)
   }
@@ -2191,7 +2172,7 @@ class Server {
     std::vector<int32_t> cont;
     if (resume) cont = f.rq.prompt, cont.insert(cont.end(), f.out.begin(), f.out.end());
     const std::vector<int32_t>& prompt = resume ? cont : f.rq.prompt;
-    const PromptRef pref{&prompt, &f.rq.spans};
+    const PromptRef pref{&prompt, &f.rq.spans, &f.rq.lcp};
     const int n = (int)prompt.size();
     forget_evicted();
     // a split conversation's return: back to back with the request's own work when it fits a decode step's gap (or nobody decodes),
@@ -2199,6 +2180,12 @@ class Server {
     // leaves it units, which wait for the room while the decoders run (il::return_deferred)
     bool join_now = true;
     if (o_.kv_split && ja) {
+      // the session's ids are read first (unspill below reads them in any case): with them out its history is empty and restore_ask cannot plan, so the units of a
+      // kept session's deferred return would be bounded by the need, not by where its restart reads
+      uint64_t idk = h.session_id;
+      Session* xs = find_at(h.session_id, f.fac, &idk);
+      if (!xs && h.base_session_id) idk = h.base_session_id, xs = find_at(h.base_session_id, f.fac, &idk);
+      if (xs) need_ids(idk, *xs);
       const JoinAsk a = join_ask(h.session_id, f.fac, bk(h, f.fac), need_now(f), pref);
       if (a.found && il::return_asks(a.back, a.exch, a.disk) && il::join_in_units(a.est_ms, o_.kv_join_whole_ms, run_edge_ms(f), il_.gap_ms, decoders_now() > 0) &&
           il::return_deferred(a.disk, a.disk == 0 || il::return_fits(a.disk, return_room(h.session_id, bk(h, f.fac)))))
@@ -3130,7 +3117,7 @@ class Server {
   int img_grow(Reader& r, vitsched::Unit& u) {
     Flight& f = *r.f;
     const uint64_t sid = f.rq.h.session_id, base = bk(f.rq.h, f.fac);
-    const PromptRef pref{&r.prompt(), &f.rq.spans};
+    const PromptRef pref{&r.prompt(), &f.rq.spans, &f.rq.lcp};
     static const std::set<uint64_t> none;
     for (int c = u.count; c >= 1; --c) {
       size_t want = 0;  // the flight's rows through the span of image u.first + c - 1, numbered from img_first
@@ -3928,7 +3915,7 @@ class Server {
       if ((int)cont.size() >= ctx_limit()) return ended_at_start(f, fe::kContext);
     }
     const std::vector<int32_t>& prompt = resume ? cont : f.rq.prompt;
-    const PromptRef pref{&prompt, &f.rq.spans};
+    const PromptRef pref{&prompt, &f.rq.spans, &f.rq.lcp};
     const int n = (int)prompt.size();
     r.tu = resume ? &r.resumed : &f.tu;  // the log splits a request's first run
     Turn& tu = *r.tu;
@@ -3986,7 +3973,7 @@ class Server {
       p = model::rules::whole_below(p, [&](int u) { return lists_split(src->h, u); });
     }
     Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
-    if (src && join_incomplete_ && pl.how != kLive && pl.how != kCold && m_.state_info(src->h).slots > 0) pl = Plan{};  // a bookmark that may still be a quarter slot is not read
+    pl = restartplan::whole_only(pl, src && join_incomplete_, [&] { return m_.state_info(src->h).slots; });  // a bookmark that may still be a quarter slot is not read
     const int q = pl.q;
     // A pulling request takes its image rows only for a read that reaches an image (pull::reaches_images), and only the rows of the spans
     // that read reaches, from its restart q on (pull::take_rows: a follow-up turn whose restart is past all but its newest
@@ -4078,7 +4065,7 @@ class Server {
     }
     // the operations of this admission (admission_ops.h builds the list from what is decided here)
     admission::In ad;
-    ad.slot = s, ad.need = need, ad.src_live = src_live, ad.fac = fac, ad.q = q, ad.how = pl.how, ad.snap = pl.snap;
+    ad.slot = s, ad.need = need, ad.src_live = src_live, ad.fac = fac, ad.q = q, ad.how = pl.how, ad.snap = pl.snap, ad.upto = pl.upto;
     static_assert(kCold == admission::kHowCold && kLive == admission::kHowLive && kEnd == admission::kHowEnd && kSnap == admission::kHowSnap, "the admission's restart kinds are the server's");
     if (slot_[s] && slot_[s] != h.session_id) {  // the slot's session (a fork's base too) keeps its state in the store
       ad.slot_other = true;
@@ -4424,7 +4411,7 @@ class Server {
       S->w = std::max(S->w, pos + R);
     }
     wd_.started = 0;
-    S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
+    S->hist.append(prompt.begin() + pos, prompt.begin() + pos + R);
     pos += R;
     r.piece_at.push_back({now_s(), pos});
     if ((int)r.piece_at.size() > reclaim::kRatePieces) r.piece_at.erase(r.piece_at.begin());
@@ -4674,37 +4661,60 @@ class Server {
     return idle_id(slot_[t], keep, sid, base, paused_too);
   }
   // What the request continues from, read at the moment of the count (never kept across passes: the base may be rewritten
-  // meanwhile): its own conversation, else its fork's base. The lists that hold positions below `upto` (the request's need for
-  // its own conversation; the fork point p = min(lcp_img(base, prompt), n - 1), as the plan computes it, for a base), those
+  // meanwhile): its own conversation, else its fork's base. The lists that hold positions below `upto` (where the plan restarts from, Plan::upto, when pieces
+  // are out and the prompt is known: the restart point, or the bookmark it restores, whichever is higher; else the request's need for its own conversation,
+  // the fork point p = min(lcp_img(base, prompt), n - 1), as the plan computes it, for a base), those
   // in the pool and those only on the disk, the bookmarks' numbers on the disk, and the copies a fork makes at p. mem_ok's want
   // takes the lists in the pool off (they become the slot's) and leaves the bookmarks out (they come back into what is spare:
   // unspill's budget).
   struct RestoreAsk {
     bool found = false, fork = false;
     uint64_t src_id = 0;           // the key of the conversation counted
-    int in_pool = 0, on_disk = 0;  // its lists below `upto`
+    int in_pool = 0, on_disk = 0;  // its lists in the pool below the need (a fork: its point), and its lists only on the disk tier below `upto`
     int split = 0;                 // its lists below `upto` that are quarter slots: each needs a whole number to come back into
-    int upto = 0;                  // the position the count and a join go to (the request's need; a fork's point)
+    int upto = 0;                  // the position the count, a join and the read-back go to (the request's restart: Plan::upto; its need, or a fork's point, when there is no prompt to plan from)
     int64_t bookmarks = 0;         // its bookmarks' numbers on the disk
     int64_t cow = 0;               // a fork's copies at p
   };
   RestoreAsk restore_ask(uint64_t sid, uint64_t base, int need, PromptRef pr) const {
     RestoreAsk a;
     auto it = sid ? sess_.find(sid) : sess_.end();
-    int upto = need;
+    int upto = need, p = -1;
+    // the common prefix with its history, asked on every pass of a request that waits for room: kept with the request while its session and its prompt stand (lcp_memo.h)
+    // (a base whose ids are out of memory has an empty history: the bound n - 1 stands for the prefix, a count that is too big and never too small)
+    const auto prefix_of = [&](const Session& x, uint64_t key) {
+      const int n = (int)pr.ids->size();
+      return lcpmemo::get_or_bound(pr.memo, x.ids_out, key, (uint64_t)x.h, histvec::version_of(x), pr.ids->size(), [&] { return std::min(lcp_img(x, *pr.ids, *pr.spans), n - 1); });
+    };
     if (it == sess_.end() && base && base != sid) {
       it = sess_.find(base);
       if (it != sess_.end()) {
         a.fork = true;
-        const int p = pr.ids && !pr.ids->empty() ? std::min(lcp_img(it->second, *pr.ids, *pr.spans), (int)pr.ids->size() - 1) : 0;
+        p = pr.ids && !pr.ids->empty() ? prefix_of(it->second, it->first) : 0;
         upto = std::max(0, p);
         a.cow = (int64_t)m_.state_cow_numbers(it->second.h, -1, p);
       }
     }
     if (it == sess_.end()) return a;
     a.found = true, a.src_id = it->first;
-    a.upto = upto;
+    // How far its pieces are read back: to where the request's restart reads them, not to its need (the pieces between the two are dropped by the command's own drop) or
+    // a fork's point. The plan is made here, from the store's metadata (it is the same whether the pieces are in the pool or not); the plan the request gets after the
+    // read-back is never above it (a cut only removes candidates). The lists in the pool stay counted to the need or the point: they become the line's numbers.
+    int read = upto;
+    if (pr.ids && !pr.ids->empty() && it->second.slot < 0 && !it->second.ids_out) {  // (its ids out: no history to compare yet, the count stays the need's)
+      const model::Model::StateInfo si = m_.state_info(it->second.h);
+      if (si.on_disk || si.split) {
+        const int n = (int)pr.ids->size();
+        if (p < 0) p = prefix_of(it->second, it->first);
+        read = choose(it->second, false, p, n).upto;
+      }
+    }
+    a.upto = read;
     m_.state_list_numbers(it->second.h, upto, &a.in_pool, &a.on_disk, &a.split);
+    if (read != upto) {
+      int counted = 0;
+      m_.state_list_numbers(it->second.h, read, &counted, &a.on_disk, &a.split);
+    }
     int all_in = 0, all_disk = 0;
     m_.state_list_numbers(it->second.h, INT_MAX, &all_in, &all_disk);
     a.bookmarks = (int64_t)m_.state_restore_chunks(it->second.h) - all_disk;
@@ -5625,7 +5635,7 @@ class Server {
     S->w = std::max(S->w, e.written);
     if (e.fed > 0) {  // the history: the token it started from, and the samples fed after it
       S->hist.push_back(c.tokens[0]);
-      S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
+      S->hist.append(samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
     const uint32_t end = f.sample_failed                              ? fe::kError
@@ -5837,7 +5847,7 @@ class Server {
       }
       if (x.fed > 0) {  // the history: the token it started from, and the samples fed after it
         S[k]->hist.push_back(e[k].token);
-        S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
+        S[k]->hist.append(samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
       }
       const int max_new = (int)f.rq.h.max_new_tokens;
       why[k] = f.sample_failed                                 ? fe::kError

@@ -318,10 +318,10 @@ link() {  # NAME: image_link_test.py on its header's settings (the test's header
 t_image_link() { link image_link; }
 t_image_link_pass() { link image_link_pass; }
 t_image_link_r1c() { link image_link_r1c; }
-t_disk() {  # the compare arm (the spill path `disk` stands for) on the test header's spilling server: 1 line, MAXCTX=70000; DISK_POOL=304000 for the
+t_disk() {  # (2,600 s: two fillers of 69,900 positions, about 21 s each, before each of the 12 turns, besides the start and the turns) the compare arm (the spill path `disk` stands for) on the test header's spilling server: 1 line, MAXCTX=70000; DISK_POOL=304000 for the
   # 93-number pool. DISK_SHAPE=w2: the old start (4 lines, 110000 positions) with the tight arm, the same recipe as disk_tight (the compare arm needs one line)
   if [ "${DISK_SHAPE:-header}" = header ]; then
-    run disk 70000 "--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens ${DISK_POOL:-240000} --disk-gib 32" "" 1700 disk_test.py --out "$OUT/disk/spill.json" --log "$(elog disk_test.py)"
+    run disk 70000 "--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens ${DISK_POOL:-240000} --disk-gib 32" "" 2600 disk_test.py --out "$OUT/disk/spill.json" --log "$(elog disk_test.py)"
   else
     run disk 110000 "--slots 4 --big-slots 0 --pool-tokens 110000 --disk-gib 32" "" 1500 disk_test.py --arm tight
   fi
@@ -369,7 +369,7 @@ t_churn_images() { t_churn churn_images ""; }
 t_churn_rest0() { t_churn churn_rest0 "--setenv DSGB10_REST_UNITS=0"; }   # no copy at a request's end, so a short consumer copies: clean_some records
 # the rest: the recipes of the earlier recording runs, their arguments read against the tests as they are
 t_disk_tight() { run disk_tight 110000 "--slots 4 --big-slots 0 --pool-tokens 110000 --disk-gib 32" "" 1500 disk_test.py --arm tight; collect disk_tight; }
-t_disk_r1c() { run disk_r1c 70000 "--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens 304000 --disk-gib 32" "" 1700 disk_test.py --out "$OUT/disk_r1c/spill.json" --log "$(elog disk_test.py)"; collect disk_r1c; }
+t_disk_r1c() { run disk_r1c 70000 "--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens 304000 --disk-gib 32" "" 2600 disk_test.py --out "$OUT/disk_r1c/spill.json" --log "$(elog disk_test.py)"; collect disk_r1c; }
 t_snap() { run snap "" "--disk-gib 48" "" 1700 snap_test.py --ced; collect snap; }
 t_squeeze() { run squeeze 1048576 "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 32" "$POISON" 1700 squeeze_test.py --n 300000 --agents 4; collect squeeze; }
 t_ssd() { run ssd 1048576 "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 32 --ssd-flush-s 2" "$POISON" 1700 ssd_test.py --log "$(elog ssd_test.py)" --flush-s 2; collect ssd; }

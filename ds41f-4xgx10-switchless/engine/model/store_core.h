@@ -433,7 +433,7 @@ class StoreCore {
     kJoinNoStamp,         // a join does not stamp its conversation used
     kUnspillUnbounded,    // a read-back ignores its `upto` and its piece limit J: one command for everything it can take
     kUnspillJoins,        // a read-back begins with the guard's join of the conversation's slots (a request's read-back never joins)
-    kForkReadsTail,       // a fork's load reads its base's tail above the fork point back from the disk as well
+    kForkReadsTail,       // a fork's load reads its base's tail above the fork point back from the disk as well (the load only; the restart's attach and restores: kRestartReadsTail)
     kUnspillCountDrops,   // a unit of a return whose lists used up its count goes on to the bookmarks and drops them (a count stops a command as J does)
     kSplitBookmarkNoImage,  // the split quarters a bookmark with no whole image written first: eviction drops it
     kUnspillReadsSplitBookmarks,  // a read-back reads the whole image of a bookmark that is still slots, beside its slots
@@ -465,6 +465,7 @@ class StoreCore {
     kReleaseKeepsUnwritten, // a line that lets its conversation go keeps the numbers it mapped ahead of what it wrote
     kParkNoRoom,          // a park gives no piece of its own up to make room for the end bookmark
     kFreedFirst,          // a take of file blocks gives the block freed last, not the one freed longest ago
+    kRestartReadsTail,    // a restart's attach, snap_get and end_get read back the conversation's tail above their bound too, though the same command drops it
   };
 #ifdef STORE_CORE_TEST_RULES
   TestRule test_rule = TestRule::kNone;
@@ -638,15 +639,22 @@ class StoreCore {
   void slot_reserve(int s, int numbers, int img);  // `numbers`: what the server counted for the request (Model::slot_chunks_for)
   void slot_unreserve(int s);
   void slot_release(int s);
+  // Slot s's unit holds stored session h from now on (no copy: its rows are h's lists). `upto`: only what lies below position `upto` is brought back (joined from its
+  // quarter slots, read back from the disk tier); what lies above it stays where it is, so the rows hold the guard for it.
+  // THE CONTRACT of a bounded attach (a restart: admission_ops.h): the same command ends with drop(h, from) for a `from` <= `upto`, which discards everything above
+  // `from` (drop cuts the lists where the pieces left on the disk tier or as slots begin), and until then nothing may read or write what lies above `upto`. So `upto`
+  // must reach everything the command's own loads and restores read: the restart point, the window bookmark the restore reads (its position, one more than the
+  // restart point when it is odd), the end bookmark for an end restore (end_get reads below its position: load has dropped the images of the pieces above the
+  // restart point, so a piece below the bookmark that was not read can no longer be). admission::restart_upto is the one value; INT32_MAX: everything.
   void slot_attach(int s, int h, int upto = INT32_MAX);
   void save(int h, int from, int to, int unit);
   void load(int h, int to, int unit, int slot);
   const Nums* snap_buf(int h, int pos);          // a new bookmark's numbers (the caller fills them); null: no room
-  const Nums& snap_get(int h, int pos);
+  const Nums& snap_get(int h, int pos, bool bounded);  // bounded: nothing above `pos` is read back from the disk tier (a record without it was made before)
   const Nums* snap_peek(int h, int pos);         // the bookmark's numbers, null when none or only on the disk tier
   const Nums* end_take(int h, int pos);          // the end bookmark's numbers to fill; null: none taken
   const Nums* end_take_in(Store::Sess& ss, int h, int pos);
-  const Nums& end_get(int h);
+  const Nums& end_get(int h, bool bounded);      // bounded: only what lies below the bookmark's position is read back (a record without it was made before)
   void drop(int h, int from);
   void drop_snap(int h, int pos);
   void free_session(int h);

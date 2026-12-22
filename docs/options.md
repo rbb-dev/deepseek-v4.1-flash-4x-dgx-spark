@@ -275,6 +275,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_RING_REPAIR=1`, `DSGB10_RING_REPAIR_S=S`, `DSGB10_RING_REPAIR_QUIET_MS=N` | off; 90; 1000 | When a queue pair fails, the four ranks rebuild every queue pair and resend instead of stopping. Needs the direct ring and the ring statistics off. Every rank. |
 | `DSGB10_LOG_DETAIL=1` | off in serve | A serving engine also prints per-request detail, the per-step timeline and the spill and split lines. Every other mode prints them. The line with a request's verify steps and drafts is printed for every request that verified drafts, with or without it. |
 | `DSGB10_STORE_CHECK=1` | off | Print the store's digest after each window, state and reservation command; the four ranks' lines must agree. |
+| `DSGB10_LCP_CHECK=1` | off | A test switch. A request that waits for room keeps its common prefix with its conversation instead of comparing the two again; with this, rank 0 also compares them every time and stops the engine if the kept value differs. The start prints a line when it is on. Rank 0's environment is enough. |
 | `DSGB10_NO_GATHER_ALIAS=1`, `DSGB10_ALIAS_CHECK=1` | off | Keep separate copies of gathered weights, or check every slot's checksum in place. |
 | `DSGB10_VMM_POISON=1` | off | Freed chunks are filled, so a stale read shows. |
 | `DSGB10_CERT_SAMPLED=0` | on | With `DSGB10_CERT=1`, sampled rows keep the full head. |

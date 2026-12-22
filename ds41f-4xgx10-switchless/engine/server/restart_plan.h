@@ -1,0 +1,69 @@
+// The restart a request takes from a conversation it continues: the position, how its state is rebuilt there, and how far the conversation is read back for it, decided from
+// what the session and the store hold (host only: no engine state; tested by tests/restart_plan_test.cpp).
+#pragma once
+#include <algorithm>
+#include <cstdint>
+
+#include "server/admission_ops.h"
+#include "server/resend.h"
+
+namespace restartplan {
+
+enum { kCold, kLive, kEnd, kSnap };
+
+struct Plan {
+  int q = 0, how = kCold, snap = -1;
+  int upto = INT32_MAX;  // how far the restart reads its source back (admission::restart_upto; choose() sets it): the read-back before the command, its attach, one value. Not set: everything (fail safe, as admission::In::upto)
+  static Plan cold() {  // a restart at 0 restores nothing, so nothing is read
+    Plan p;
+    p.upto = 0;
+    return p;
+  }
+};
+
+// The restart point for continuing session s (its state live or stored) after a common prefix of p, for a prompt of n positions; `ced`: CED prefill is on.
+// Sess: `hist`, the live state's ranges `lo`, `clo`, `w`, `dec_lo`, the end snapshot's `end_lo`, `end_clo`, `end_w`, `end_dec_lo` and `enc_snaps`, as Session has them;
+// Info: `saved`, `end_pos` and `snaps`, as Model::StateInfo has them.
+template <class Sess, class Info>
+Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced) {
+  Plan best;
+  p = live ? p : std::min(p, info.saved);  // a stored session's compressed caches go as far as its pages
+  auto consider = [&](int q, int how, int snap) {
+    if (q > best.q) best = Plan{q, how, snap};
+  };
+  // CED: a restart at q leaving fewer than 128 positions needs the decoder's rings valid at q
+  auto usable = [&](int q, bool dec_ok) { return !ced || n - q >= resend::kReplay || dec_ok; };
+  // with the ring and the carries as they were at position `end` (exact for [max(lo, w - 256), end)
+  // and [max(clo, w - 16), end)), at most at `cap`
+  auto from_ring = [](int end, int cap, int lo, int clo, int w) {
+    int q = std::min(cap, end);
+    if ((q & 1) && q - 1 < std::max(clo, w - 16)) --q;
+    return q >= 0 && std::max(0, q - 128) >= std::max(lo, w - 256) ? q : -1;
+  };
+  // CED: else the latest restart that replays the decoder
+  auto ring = [&](int end, int lo, int clo, int w, int dec_lo) {
+    const int q = from_ring(end, p, lo, clo, w);
+    return q < 0 || usable(q, std::max(0, q - 127) >= dec_lo) ? q
+                                                               : from_ring(end, std::min(p, n - resend::kReplay), lo, clo, w);
+  };
+  if (live) consider(ring((int)s.hist.size(), s.lo, s.clo, s.w, s.dec_lo), kLive, -1);
+  if (info.end_pos >= 0) consider(ring(info.end_pos, s.end_lo, s.end_clo, s.end_w, s.end_dec_lo), kEnd, -1);
+  for (const int sn : info.snaps) {
+    const int q = resend::from_snap(sn, p, n, std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) != s.enc_snaps.end(), ced);
+    if (q >= 0) consider(q, kSnap, sn);
+  }
+  // how far its state is read back: made here, from metadata the store keeps whether the pieces are in the pool or not, so the read-back before the command
+  // (restore_ask) and the command's attach stop at the same position. A read that cuts the session (a bad checksum, no room) only removes candidates: the plan made
+  // after it is never above this one, and everything below this one has been read.
+  best.upto = admission::restart_upto(best.how, best.q, best.snap, info.end_pos);
+  return best;
+}
+
+// The plan where a join stopped for want of a number (some lists are still quarter slots): a stored bookmark may still be one, so it is not read, and only the line's own
+// state or a cold start is taken. `slots` gives the quarter slots the source names; it is asked only when the answer matters.
+template <class Slots>
+Plan whole_only(const Plan& pl, bool join_stopped, Slots slots) {
+  return join_stopped && pl.how != kLive && pl.how != kCold && slots() > 0 ? Plan::cold() : pl;
+}
+
+}  // namespace restartplan

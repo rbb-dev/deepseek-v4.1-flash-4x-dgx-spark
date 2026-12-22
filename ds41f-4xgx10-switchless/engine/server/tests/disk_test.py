@@ -7,9 +7,21 @@ ARM compare (the default): the same requests on two servers, compared bit for bi
   - a spilling server: a pool that holds the longest conversation's turn, or the filler, but not the filler beside the shortest
     conversation's stored pieces; one line, so the filler takes the conversation's line. With a disk tier the server spills nothing
     at a request's end (the imager writes every piece in the background; serve.cpp evict() returns): the stored conversation's pieces
-    are imaged and stay in the pool as ghosts, which a take hands out only after every plain free number (chunks.h take()). The
-    filler is as long as the context allows, so its take reaches the conversation's ghosts, and the conversation's next turn reads
-    those pieces back from the disk.
+    are imaged and stay in the pool until a take needs their numbers. A take hands out the plain free numbers first (chunks.h
+    take()), then evicts the least recently used conversation's pieces, last piece first: its end bookmark, its window bookmarks
+    from the latest, then its lists from the latest position down (store_core.cpp evict_piece). One filler as long as the context
+    allows took 5 of the 24 numbers of the 20,000-position conversation (its end bookmark and newest window bookmark, 8.6 MiB: a
+    recorded run), all above what the diverging and fork turns need (positions below 12,324 and 10,000), so those two
+    turns read nothing. Two fillers, the first kept (its session holds its numbers while the second runs), are meant to take all of it:
+    the second needs more than the plain free numbers beside the first and the conversation's rest, so it evicts the conversation (the older
+    session) down to its last piece, and each turn after the first reads from the disk what its restart needs (the engine reads a stored
+    conversation back to the position its restart is rebuilt from, admission_ops.h restart_upto, not to the request's need).
+    The premise `need` on the fillers (2 x 54 >= 73) is NECESSARY, not sufficient: it says the second filler can exceed the pool beside
+    the first, not that the engine evicts the conversation first, whole. The runtime evidence is the read-back before each turn: some MiB
+    read, and "N pieces checked" printed with it. A read of the end bookmark alone satisfies the check, so a run that passes proves the tail was
+    out, not that the pieces below the restart point were read from the disk. What the Spark run must show, from its log (read the lines, not
+    only the verdict): for the diverge turn at least the lists below its restart point (4 at 20,000 positions) and its bookmarks (4096 and
+    8192), 6 pieces checked, for the fork turn the same below 10,000; fewer means the fillers left the conversation's lower pieces in the pool.
   --out writes each request's tokens, logprobs, `cached` and prompt; --compare A B checks them equal, ids and logprobs and `cached`:
   a session back from the disk continues exactly as if it had stayed. The turns: a long one (CED replays the decoder), a short one
   (an exact continuation), a regenerate, a divergence far back (a window snapshot), and a fork of the spilled session. The divergence
@@ -17,9 +29,14 @@ ARM compare (the default): the same requests on two servers, compared bit for bi
   bit for bit) in the same run. The +300 turn is compared with cold too, for information only: its history holds decoded positions,
   whose roundings a cold prefill does not reproduce (docs/engine.md, Exact reuse).
   The test proves its premise before it compares (--log, on the spilling server): from STATS, the sizes below; from rank 0's log,
-  each turn after the first is followed by its read-back with something read ("back from disk ... restart point N of N": nothing
-  lost, every checksum equal), and the +300 and +40 turns restart at the history's end (`cached` = the history's size). A premise
-  that did not hold ends the run with exit 2, "did not reach the path", and the numbers; never DIFFER, never 0.
+  each turn after the first is followed by its read-back with something read before the request began ("state: ... back from disk: X
+  MiB" lines before the "serve: session ... back from disk" line, which carries "restart point N of N": nothing lost, every
+  checksum equal), and the +300 and +40 turns restart at the history's end (`cached` = the history's size). A premise that did not
+  hold ends the run with exit 2, "did not reach the path", and the numbers; never DIFFER, never 0.
+  A turn that restarts below its history's end (the regenerate, the divergence, the fork) is also checked for what its admission
+  command does after the read-back line: it reads nothing (no "state: ... back from disk" line after the "serve:" line). That
+  command attaches, loads, restores and drops everything above the restart point, so a piece read for it above the point is read
+  for nothing (recorded: 8.6 MiB and 6 ms a diverging request); a line after it FAILs the run (exit 1), never exit 2.
 
 SPLIT (the store-only server in a split mode): the same requests on a server with no disk tier and --kv-split max (cache is
   max: server/main.cpp), compared 12 of 12 with the store-only record of --kv-split off. With --disk-gib 0 the imager is off
@@ -54,8 +71,11 @@ slack, a window bookmark 2 numbers, an end bookmark 3, a snapshot every --snap-e
   the filler, --max-ctx less 100 = 69,900 positions with 2 new: reservation 25 + 18 prefill bookmarks of 2 + end 3 = 64 at its peak;
     25 + 13 kept bookmarks of 2 + 3 = 54 at the least (keep_snap thins the bookmarks as the history grows)
   --pool-tokens 240000 = 74 numbers, 73 takeable (one is the guard): 59 <= 73 and 64 <= 73 (a turn and the filler each fit alone);
-  beside the 20,000-position conversation's 22 ghosts 51 numbers are plain free, under the filler's least 54, so the filler takes at
-  least 3 of the conversation's numbers and its next turn reads them back (the 64,000-position one's 47 leave 26 plain free).
+  beside the 20,000-position conversation's 22 numbers 51 are plain free, under the filler's least 54, so one filler takes at
+  least 3 of the conversation's numbers (5 in a recorded run: the filler held 55) and its next turn reads them back (the 64,000-position
+  one's 47 leave 26 plain free). Two fillers take it all: the first (kept) holds F1 numbers, the numbers free beside it and the
+  conversation's rest are P - F1 and nothing is plain free if it took any of the conversation, so the second, F2 numbers, takes the
+  conversation's rest first (the older session) when F1 + F2 >= P: 54 + 54 = 108 >= 73.
   (The tight arm's pool of 35 numbers is under the 59: that is why it cannot be compared.)
 
 Engine settings (engine-test.sh takes them as one string; give both servers the same lines and snapshot spacing; each runs on a cold cache of its own, a temporary
@@ -114,6 +134,7 @@ class Proof:
         self.mark = None  # where the log stood when the conversation's last turn ended
         self.hist = {}    # session -> positions its history holds
         self.whole = 0    # compared turns preceded by a whole spill of their conversation (a server without the imager spills)
+        self.admit_mib = 0.0  # MiB read after the read-back line of the last compared turn: inside its admission command
 
     def after_turn(self, session, o, prompt_len):
         self.hist[session] = prompt_len + len(o['ids'])
@@ -121,8 +142,8 @@ class Proof:
 
     def before(self, name, key, expect_continuation):
         """Called after the turn: the conversation's pieces left the pool since its last turn and came back whole: its read-back
-        line, something read (the store's line before it), restart point N of N, every checksum equal. A stored conversation
-        leaves piece by piece as the filler's take reaches its ghosts; a whole spill ("serve: spill session ...") is counted,
+        line, something read (the store's lines before it), restart point N of N, every checksum equal. A stored conversation
+        leaves piece by piece as the fillers' takes reach it; a whole spill ("serve: spill session ...") is counted,
         not required (with a disk tier the server spills nothing at a request's end)."""
         m = re.search(spill_re(key), self.log.text(self.mark), re.M)
         if m and int(m.group(2)) == self.hist[key]:
@@ -130,15 +151,29 @@ class Proof:
             print('  log: %s (whole)' % m.group(0).strip())
         b = self.log.wait_for(back_re(key), 'the read-back before "%s"' % name, since=self.mark)
         text = self.log.text(self.mark)
-        reads = re.findall(r'state: session \d+ back from disk: ([\d.]+) MiB in', text[:text.find(b.group(0))])
-        need(bool(reads) and float(reads[-1]) > 0, '"%s": pieces of the conversation came back from the disk (%s MiB read)' % (
-            name, reads[-1] if reads else 'nothing'))
+        cut = text.find(b.group(0))
+        read_re = r'state: session \d+ back from disk: ([\d.]+) MiB in'
+        reads = [float(x) for x in re.findall(read_re, text[:cut])]
+        checked = sum(int(x) for x in re.findall(r'back from disk: [\d.]+ MiB in [\d.]+ ms \([^)]*; (\d+) pieces checked', text[:cut]))
+        # the read-back of a request is one or more commands (a state: line each), all before the serve: line; what the admission command
+        # reads after it (a piece above the restart point, which its own drop discards) is told apart below
+        self.admit_mib = sum(float(x) for x in re.findall(read_re, text[cut + len(b.group(0)):]))
+        need(sum(reads) > 0, '"%s": pieces of the conversation came back from the disk (%.1f MiB read, %d pieces checked, %d read-back command(s), before the '
+             'request began)' % (name, sum(reads), checked, len(reads)))
         need(int(b.group(4)) == int(b.group(5)), '"%s": every piece came back (restart point %s of %s)' % (name, b.group(4), b.group(5)))
         need(not re.search(r'state: session \d+: ERROR', text), '"%s": every piece read back matched its checksum' % name)
         return int(b.group(5))
 
     def pre(self, name, key):
         """Called after the filler, before the turn: nothing to read here (the log is read after the turn)."""
+
+    def admission(self, name):
+        """A turn that restarts below its history's end: its admission command read nothing back after the read-back line."""
+        ok = self.admit_mib == 0
+        print('  %s: "%s": the admission command read nothing above the restart point (%.1f MiB read after the read-back line)' % (
+            'ok' if ok else 'FAIL', name, self.admit_mib))
+        sys.stdout.flush()
+        return ok
 
     def done(self):
         print('  log: %d compared turns came after a whole spill of their conversation (none is expected with a disk tier)' % self.whole)
@@ -197,15 +232,22 @@ def run(e, T, n, proof):
     k = [0]
     res, rec = [], {}
 
-    def filler():  # another session's request: it takes the conversation's line. It is as long as the context allows: a take
-        # hands out the plain free numbers before any ghost (chunks.h take()), so only a request that needs more numbers than are
-        # plain free overwrites the conversation's ghosts, and the conversation's next turn then reads them back from the disk
-        k[0] += 1
-        f = e.run(F + k[0], T[FILLER_OFF + 100 * k[0]:FILLER_OFF + 100 * k[0] + filler_len(e.max_ctx)], max_new=FILLER_NEW)
-        e.release(F + k[0])
-        return f
+    fillers = 2 if isinstance(proof, Proof) else 1  # the spilling server: two, see the header
 
-    def turn(name, sid, prompt, cold_check, spilled=None, continuation=False, **kw):
+    def filler():  # other sessions' requests: the first takes the conversation's line. Each is as long as the context allows: a take
+        # hands out the plain free numbers first and then evicts the conversation's pieces, the last first, so one filler takes only the
+        # conversation's tail (its end bookmark and newest bookmark) and the next turn, which needs the pieces below, reads nothing. The
+        # first filler is kept, so its numbers stay held while the second needs its own: the second evicts the conversation (the
+        # older session) to its last piece, and the conversation's next turn reads from the disk whatever it needs. Both go after.
+        ks = []
+        for _ in range(fillers):
+            k[0] += 1
+            ks.append(F + k[0])
+            e.run(F + k[0], T[FILLER_OFF + 100 * k[0]:FILLER_OFF + 100 * k[0] + filler_len(e.max_ctx)], max_new=FILLER_NEW)
+        for x in ks:
+            e.release(x)
+
+    def turn(name, sid, prompt, cold_check, spilled=None, continuation=False, below=False, **kw):
         filler()
         before = proof.hist.get(spilled) if proof and spilled else None
         if proof and spilled:
@@ -219,6 +261,9 @@ def run(e, T, n, proof):
                 proof.before(name, spilled, continuation)
                 if continuation:
                     need(o['cached'] == before, '"%s" restarted at the history\'s end: cached %d, history %d' % (name, o['cached'], before))
+                if below and isinstance(proof, Proof):
+                    need(o['cached'] < before, '"%s" restarted below the history\'s end: cached %d, history %d' % (name, o['cached'], before))
+                    res.append(proof.admission(name))
             if sid == A:
                 proof.after_turn(A, o, len(prompt))
         rec[name] = {'ids': o['ids'], 'lp': o['lp'], 'cached': o['cached'], 'prompt': o['prompt']}
@@ -236,11 +281,11 @@ def run(e, T, n, proof):
     t2 = turn('+300 (CED)', A, p2, 'info', spilled=A, continuation=True)
     p3 = p2 + list(t2['ids']) + T[n + 7000:n + 7040]
     turn('+40 (exact)', A, p3, False, spilled=A, continuation=True)
-    turn('regenerate', A, p3, False, spilled=A)
+    turn('regenerate', A, p3, False, spilled=A, below=True)
     q = n - 8000
-    turn('diverge %d back' % (n - q), A, T[:q] + T[n + 9000:n + 9300], True, spilled=A)
+    turn('diverge %d back' % (n - q), A, T[:q] + T[n + 9000:n + 9300], True, spilled=A, below=True)
     q = n - 15000 if n > 20000 else n // 2
-    turn('fork at %d' % q, A + 1, T[:q] + T[n + 11000:n + 11300], True, spilled=A, base=A)
+    turn('fork at %d' % q, A + 1, T[:q] + T[n + 11000:n + 11300], True, spilled=A, base=A, below=True)
     e.release(A)
     e.release(A + 1)
     return res, rec
@@ -285,7 +330,8 @@ def main():
                 ns = [int(x) for x in a.n.split(',')]
                 take = s['pool_numbers'] - 1  # one number is the guard
                 fl = filler_len(e.max_ctx)
-                need(len(T) >= FILLER_OFF + 100 * 6 + fl, 'the token file holds the filler (%d of %d)' % (FILLER_OFF + 100 * 6 + fl, len(T)))
+                turns = 6 * len(ns) * 2  # turns of every conversation, two fillers before each
+                need(len(T) >= FILLER_OFF + 100 * turns + fl, 'the token file holds the fillers (%d of %d)' % (FILLER_OFF + 100 * turns + fl, len(T)))
                 longest = max(ns)
                 snaps = (longest - 1) // SNAP_EVERY + 1  # the prefill's, at every --snap-every, and one at the prompt's end
                 peak = reservation(longest + 436) + SNAP_NUMBERS * snaps + END_NUMBERS
@@ -295,8 +341,12 @@ def main():
                                                                  filler_need(fl, False), take))
                 short = min(ns)
                 need(filler_need(fl, True) > take - stored_need(short),
-                     'the filler reaches the ghosts of the shortest conversation (%d positions, %d numbers stored): it needs %d at the '
+                     'the filler reaches the shortest conversation (%d positions, %d numbers stored): it needs %d at the '
                      'least, %d are plain free beside them' % (short, stored_need(short), filler_need(fl, True), take - stored_need(short)))
+                need(2 * filler_need(fl, True) >= take,
+                     'two fillers take the whole conversation: the second needs its %d numbers beside the first\'s %d (at the least) in a '
+                     'pool of %d, and evicts the older session, the conversation, down to its last piece' % (
+                         filler_need(fl, True), filler_need(fl, True), take))
                 proof = Proof(Log(a.log))
             elif s['kv_split']:
                 print('  (a store-only server in a split mode: the SPLIT section; its premise is proved from STATS)')
@@ -315,7 +365,7 @@ def main():
         return 2
     if a.out:
         json.dump(rec, open(a.out, 'w'))
-    print('disk_test: %d of %d checks against cold pass; %d requests recorded' % (sum(res), len(res), len(rec)))
+    print('disk_test: %d of %d checks (against cold, and of the admission commands) pass; %d requests recorded' % (sum(res), len(res), len(rec)))
     return 0 if all(res) else 1
 
 

@@ -913,7 +913,7 @@ void Model::Impl::state_snap_spec(int h, int pos) {
 }
 
 void Model::Impl::state_restore(int h, int pos) {
-  const Nums& b = core->snap_get(h, pos);
+  const Nums& b = core->snap_get(h, pos, true);
   for (int L = 0; L < kLayers; ++L) {
     ring_rows(*this, ring_kv[L], b, snap_kv_off(L), kHead, pos - kSnapRows, pos, false);
     ring_rows(*this, ring_sc[L], b, snap_sc_off(L), kHead / 32, pos - kSnapRows, pos, false);
@@ -950,7 +950,7 @@ bool Model::Impl::state_park(int h, int slot, int E) {
 }
 
 void Model::Impl::state_restore_end(int h) {
-  const Nums& end = core->end_get(h);
+  const Nums& end = core->end_get(h, true);
   size_t off = 0;
   for (int L = 0; L < kLayers; ++L, off += kRingBytes) {
     bk_copy(end, off, ring_kv[L], (size_t)attn::kRing * kHead, false);

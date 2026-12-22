@@ -442,7 +442,7 @@ class Model {
   void slot_reserve(int s, int need, int img = 0);
   void slot_unreserve(int s);  // slot s's reservation to 0: its request has finished (the line keeps what it holds)
   void slot_release(int s);
-  void slot_attach(int s, int h, int upto = INT32_MAX);  // slot s's unit holds stored session h from now on (no copy: its rows are h's); what is split of it below `upto` comes back, the tail stays split
+  void slot_attach(int s, int h, int upto = INT32_MAX);  // slot s's unit holds stored session h from now on (no copy: its rows are h's); only what lies below `upto` comes back (joined, read back from the disk tier), the tail stays as it is until the same command's state_drop: the contract is at StoreCore::slot_attach
 
   // Queue one step of R rows at positions pos0 .. pos0 + R - 1 on every rank, without waiting for it;
   // returns its number. tokens[r] >= 0 is the token; -1 - j stands for row j of the previous step's
