@@ -231,8 +231,8 @@ static ForkResult fork_scenario(bool marked, StoreCore::TestRule rule, const std
 }
 
 // A planned stop and the start after it, on four ranks: one conversation imaged and kept, then four new cores over the four devices as they were left,
-// every rank's index is checked and its file opened together (the start's scan, one all-gather of the counters). With `lose`, rank 2's file has no head at the
-// block of the conversation's fourth piece of list 0, so that rank finds an image of the index missing, and the four must cut the conversation alike.
+// every rank's file is checked (kept_check) and opened together (the start's scan, one all-gather of the counters). With `lose`, rank 2's file has no head at the
+// block of the conversation's fourth piece of list 0, so that rank finds an image of the conversation missing, and the four must cut the conversation alike.
 struct KeptResult {
   std::vector<std::string> error;
   std::vector<int> saved;
@@ -251,14 +251,14 @@ struct KeptOpts {
   StoreCore::TestRule rule = StoreCore::TestRule::kNone;
   bool lose = false;        // rank 2's file has no head at the conversation's fourth piece of list 0
   bool shorter = false;     // rank 1's file is shorter than the others'
-  bool stale = false;       // a head only rank 2's file holds (save 999, handle 77) that no index names
+  bool stale = false;       // a head only rank 2's file holds (save 999, handle 77) that no kept conversation names
   bool unreadable = false;  // rank 2 cannot read the block of a head with save 9000 and handle 41 (twice), so the scan counts it as failed
   bool huge = false;        // a head on rank 3 with handle 2^30
   uint64_t conv = 0;        // if > 0, the conversation's id, which is told to the store (server kStConv) before its images are made
   bool conv_rank0 = false;  // the id is told to rank 0 only (the defect the digest must show)
   uint64_t run2 = 7;        // the second start's run id (a trace's old argument: nothing decides by it)
   int rewind = 0;           // if > 0, the conversation is rewound to this position (inside a piece) after it was imaged and spilled and before the stop
-  std::function<void(int, FakeDev&)> tweak;  // called before the index is checked; it can change, for instance, what a rank's file header says
+  std::function<void(int, FakeDev&)> tweak;  // called before the file is checked; it can change, for instance, what a rank's file header says
 };
 static KeptResult kept_scenario(const KeptOpts& o, const std::string& dir) {
   KeptResult res;
@@ -306,7 +306,7 @@ static KeptResult kept_scenario(const KeptOpts& o, const std::string& dir) {
   }
   std::vector<uint64_t> gen(4, 0), ident(4, 0);
   std::vector<size_t> kb(4, 0);
-  phase(4, [&](int k) {  // every rank checks its index and its file's header, as main.cpp does before its all-gather
+  phase(4, [&](int k) {  // every rank checks its file (its header, size and numbers), as main.cpp does before its all-gather
     std::string why;
     FakeDev& d = r2[k]->dev;
     if (o.tweak) o.tweak(k, d);
@@ -322,7 +322,7 @@ static KeptResult kept_scenario(const KeptOpts& o, const std::string& dir) {
     FakeDev& d = r2[k]->dev;
     if (res.reused) {
       if (o.lose && k == 2) d.scan_hide.insert(r1[k]->core->store_of().sess.at(1).dl[0].at(3));
-      if (o.stale && k == 2) {  // a write only rank 2's file holds that no index names
+      if (o.stale && k == 2) {  // a write only rank 2's file holds that no kept conversation names
         model::blockhead::BlockHead h;
         h.save = 999, h.handle = 77, h.kind = model::blockhead::kPiece, h.rank = 2, h.list = 1, h.piece = 5, h.block = 300;
         d.latest[300 * BlockPool::kBlock] = h;
@@ -495,10 +495,10 @@ int main() {
     bool clean = true;
     std::string why;
     for (int k = 0; k < 4; ++k) clean = clean && a.error[k].empty(), why += a.error[k];
-    check(clean, "kept start: every rank checked its index and opened its file, together: " + why);
+    check(clean, "kept start: every rank checked and scanned its file, together: " + why);
     check(all_equal(a.digest) && all_equal(a.wide) && a.saved[0] == 100000 && a.saved[1] == 100000 && a.saved[2] == 100000 && a.saved[3] == 100000,
           "kept start: the four ranks are alike and the conversation is whole on each");
-    check(a.missing[0] == 0 && a.missing[1] == 0 && a.missing[2] == 0 && a.missing[3] == 0, "kept start: no image of any rank's index is missing");
+    check(a.missing[0] == 0 && a.missing[1] == 0 && a.missing[2] == 0 && a.missing[3] == 0, "kept start: no image is missing from any rank's scan");
     bool counters = a.next_save[0] > 1 && a.next_handle[0] == 2;
     for (int k = 1; k < 4; ++k) counters = counters && a.next_save[k] == a.next_save[0] && a.next_handle[k] == a.next_handle[0];
     check(counters, "kept start: the four ranks start their counters at the same save number (" + std::to_string(a.next_save[0]) + ") and handle (" + std::to_string(a.next_handle[0]) + ")");

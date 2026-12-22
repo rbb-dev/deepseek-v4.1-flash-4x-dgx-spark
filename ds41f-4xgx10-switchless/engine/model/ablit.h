@@ -4,7 +4,9 @@
 //   shexp: y' = y - s_1 Q_L (G_L^T h)
 // Q_L is an orthonormal [5120][k] basis (k <= 2; shared across layers in v1, shared or per-layer in v2). StepSamp::ablit
 // carries the 1-based slot index (0 = stock, untouched bit for bit; 1..n_slots = loaded variant). Each rank projects its
-// own partial sum; linear operators commute with TP=4 all-reduce.
+// own partial sum; linear operators commute with TP=4 all-reduce. Decode edits each rank's partial before the all-reduce; prefill
+// edits the bf16 sum after it (model/prefill.cu), so an edited row is the same map but not the same rounding in the two paths.
+// Rows at slot 0 are the stock arithmetic in both.
 #pragma once
 #include "model/ablit_print.h"
 #include <cstddef>

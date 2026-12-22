@@ -2135,21 +2135,21 @@ float Model::last_gpu_ms() const {
   CUDA_CHECK(cudaEventElapsedTime(&ms, d_->ev_beg[slot], d_->ev_end[slot]));
   return ms;
 }
-void Model::prefill_split(float ms[4]) const {
+void Model::prefill_split(PrefillSplit* ms) const {
   CUDA_CHECK(cudaEventSynchronize(d_->ev_pf[4]));
-  for (int i = 0; i < 4; ++i) CUDA_CHECK(cudaEventElapsedTime(&ms[i], d_->ev_pf[i], d_->ev_pf[i + 1]));
+  for (int i = 0; i < PrefillSplit::kParts; ++i) CUDA_CHECK(cudaEventElapsedTime(ms->part(i), d_->ev_pf[i], d_->ev_pf[i + 1]));
 }
-bool Model::prefill_joins(float ms[4], int* pairs) const {
+bool Model::prefill_joins(PrefillJoins* ms, int* pairs) const {
   const detail::Prefill* p = d_->pf.get();
   if (!p || !p->stall) return false;
   CUDA_CHECK(cudaEventSynchronize(d_->ev_pf[4]));
-  ms[0] = ms[1] = ms[2] = 0.f;
+  ms->attn = ms->moe = ms->ffn = 0.f;
   for (int i = 0; i < p->jn_n; ++i) {
     float t = 0.f;
     CUDA_CHECK(cudaEventElapsedTime(&t, p->ev_jn[i][0], p->ev_jn[i][1]));
-    ms[p->jn_kind[i]] += t;
+    *ms->kind(p->jn_kind[i]) += t;
   }
-  CUDA_CHECK(cudaEventElapsedTime(&ms[3], p->ev_fl[0], p->ev_fl[1]));
+  CUDA_CHECK(cudaEventElapsedTime(&ms->pair, p->ev_fl[0], p->ev_fl[1]));
   *pairs = p->jn_n;
   return true;
 }

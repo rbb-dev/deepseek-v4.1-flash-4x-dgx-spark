@@ -33,15 +33,15 @@ A switch that does the following should behave the same way (MikroTik's own comm
    correction that 200G over copper needs; auto-negotiation selects it.
 2. One untagged layer-2 VLAN that holds exactly the four ports and is forwarded in hardware, not by the switch's CPU,
    which caps near 10 Gb/s. Jumbo frames: L2 MTU 9216, IP MTU 9000.
-3. Trust each packet's DSCP. Map **DSCP 0** into one traffic class, here **3**; the engine sends all its RoCE traffic
-   unmarked, so it arrives as DSCP 0. Map **DSCP 26**, the RoCE convention for programs that mark their traffic, into the
+3. Trust each packet's DSCP. Map **DSCP 0** into one traffic class, here **3**; the engine sends its RoCE traffic
+   unmarked by default, so it arrives as DSCP 0. Map **DSCP 26**, the RoCE convention for programs that mark their traffic, into the
    same class. Map congestion notifications (DSCP 48) into a strict-priority class, here 6.
 4. **PFC on that class, both directions** (send and obey pause frames), with the class in the switch's no-drop buffer
    pool. Leave the switch's global 802.3x pause off (section 7).
 5. Management on its own port, never in the fabric's VLAN.
 
-The engine has no setting to mark its packets, so mapping DSCP 0 into the PFC class is what keeps its packets from being
-dropped. Keep other traffic off the four ports' VLAN.
+The engine leaves its packets unmarked unless `DSGB10_RDMA_TC` is set (section 5), so mapping DSCP 0 into the PFC class is
+what keeps its packets from being dropped. Keep other traffic off the four ports' VLAN.
 
 ## 3. The MikroTik CRS812 measured here, from its factory state
 
@@ -132,8 +132,13 @@ overload test gave 0 drops and 0 resends at 195.7 and 195.9 Gb/s.
 
 ## 5. The engine
 
-- The ring connects over RoCE v2 (the fleet file's `GID_INDEX`) and sets no traffic class, so every packet carries
-  DSCP 0. With DSCP 0 in the PFC class on the switch and on the cards, its traffic is lossless with no engine setting.
+- The ring connects over RoCE v2 (the fleet file's `GID_INDEX`) and by default sets no traffic class, so every packet
+  carries DSCP 0. With DSCP 0 in the PFC class on the switch and on the cards, its traffic is lossless with no engine setting.
+  `DSGB10_RDMA_TC=106` marks every ring packet DSCP 26 with ECT(0) instead, the RoCE convention (docs/options.md). The engine's
+  exchanges all go over the ring, so it marks all of them; the fabric copy tool and other RoCE programs stay DSCP 0 whatever it is, so
+  the switch's map of DSCP 0 into the PFC class (section 2) stays needed with it on. Measured here, multistream decode at 16 and 32
+  streams, one run per arm, marked against unmarked: the speed was the same within the noise and the cards counted no drops, ECN marks
+  or pauses either way. Cold prefill was not part of that test.
 - Its RDMA MTU is 4096 bytes, which the fabric's MTU 9000 carries whole.
 - With all four Sparks on one switch, `DSGB10_RING_DIRECT=2` in the engine's arguments sends every collective to its
   peer in one hop (README-pico.md); the ring's own test (`engine/comm/run4.sh` with `ring_test`) checks it.

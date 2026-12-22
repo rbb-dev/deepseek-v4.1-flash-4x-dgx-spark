@@ -168,6 +168,17 @@ bool SpillFile::shrink(size_t bytes) {
   if (bytes >= size_) return true;
   if (!pending_.empty()) die("spill: a shrink with writes not yet flushed");
   wait(seq_);  // the writer is idle: no write is between the file and staging
+  // A stored image result's write that is already inside its pwrite on a block past the new end would extend the file again after the cut. The
+  // entries that own those blocks are dropped before the cut (the caller's contract: StoreCore::disk_resize frees them, which cancels their
+  // writes, before it cuts the file), so their writes start no further block; the one on its way is waited for here, on the engine's thread, for
+  // at most one block's write,
+  // as a conversation's write waits for it (write_gate.h).
+  std::shared_ptr<WriteGate> gate;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    gate = gate_;
+  }
+  if (gate) gate->wait_clear(bytes, size_ - bytes);
   if (ftruncate(fd_, (off_t)bytes) != 0) return false;
   const size_t slots = bytes / kPoolGrain;
   uint64_t* fresh = nullptr;

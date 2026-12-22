@@ -49,4 +49,39 @@ old = 'return e && std::strcmp(e, \"today\") == 0;'
 assert old in s
 s = s.replace(old, 'return e != nullptr;', 1)
 "
+mutate "the worker records a dropped job's end" model/vit_cmd.cu "
+old = 'if (vit.drops.end(j.serial)) vit.bdone[{j.key, j.span}] = {lst, lms};'
+assert old in s
+s = s.replace(old, '{ vit.bdone[{j.key, j.span}] = {lst, lms}; }', 1)
+"
+mutate "a dropped load's entry released at the drop" model/vit_cmd.cu "
+old = 'if (o.load) vit.drops.drop_load('
+assert old in s
+s = s.replace(old, 'if (o.load) core->result_release(o.rkey, true), vit.drops.drop_load(', 1)
+"
+mutate "vit_copy forgets the dropped loads" model/vit_cmd.cu "
+old = 'if (!vit.drops.held(key, span)) return;'
+assert old in s
+s = s.replace(old, 'return;', 1)
+"
+mutate "the loop never releases the dropped loads" server/serve.cpp "
+old = '      orphan_sweep();\n'
+assert old in s
+s = s.replace(old, '', 1)
+"
+mutate "lease_tick queues a request for admission without telling the table" server/serve.cpp "
+old = 'if (a == lease::Admit::Go) table_.promoted(conn_key(rq.conn), rq.h.req_id);'
+assert old in s
+s = s.replace(old, '', 1)
+"
+mutate "the server's encode_finished back to its own copy" server/serve.cpp "
+old = 'return lease::encode_finished(f.rq.pixel, f.rq.spans, f.enc, f.img_first, pos);'
+assert old in s
+s = s.replace(old, 'return false;', 1)
+"
+mutate "the ranks compare the raw text of every setting" model/spec.cu "
+old = 'exact::agree_env_hash(exact::kAgreeEnv[i], getenv(exact::kAgreeEnv[i]))'
+assert old in s
+s = s.replace(old, 'exact::env_text_hash(getenv(exact::kAgreeEnv[i]))', 1)
+"
 exit $fail

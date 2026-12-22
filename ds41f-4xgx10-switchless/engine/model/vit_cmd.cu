@@ -578,6 +578,7 @@ void Model::vision_run_beside_unit(int key, const VitUnitImage* im, int n, const
   }
   {
     std::lock_guard<std::mutex> l(V.mu);
+    j.serial = oj.serial = ++V.serials;
     for (int i = 0; i < n; ++i) V.bdone.erase({key, im[i].span});
     V.inflight[key] += n;
     V.out_jobs[{key, im[0].span}] = std::move(oj);
@@ -619,6 +620,7 @@ void Model::vision_run_beside(int key, int span, int row0, int nh, int nw, const
   oj.imgs.push_back({span, row0, g.rows()}), oj.off.push_back(0);
   {
     std::lock_guard<std::mutex> l(V.mu);
+    j.serial = oj.serial = ++V.serials;
     V.bdone.erase({key, span});
     ++V.inflight[key];
     V.out_jobs[{key, span}] = std::move(oj);
@@ -657,7 +659,19 @@ void Model::Impl::vit_copy(int key, int span) {
   {
     std::unique_lock<std::mutex> l(vit.mu);
     const auto it = vit.out_jobs.find({key, span});
-    if (it == vit.out_jobs.end()) return;  // its flight was freed (vit_out_drop), or it was never queued here
+    if (it == vit.out_jobs.end()) {
+      // its flight was freed (vit_out_drop), or it was never queued here. A stored image's load of a freed flight is still held by its entry: the
+      // command comes once rank 0's worker ended the job, so this rank's ended it too or is about to (the votes); the entry is released here, in
+      // the order of the commands, and nothing is copied
+      if (!vit.drops.held(key, span)) return;
+      vit.cv.wait(l, [&] { return vit.drops.ended(key, span); });
+      imgres::Key rk;
+      if (vit.drops.release(key, span, &rk)) {
+        l.unlock();
+        core->result_release(rk, true);
+      }
+      return;
+    }
     oj = std::move(it->second);
     vit.out_jobs.erase(it);
     vit.cv.wait(l, [&] { return vit.bdone.count({key, span}) > 0; });
@@ -816,6 +830,7 @@ void Model::vision_load(int key, int span, int row0, const imgres::Key& rk) {
   oj.imgs.push_back({span, row0, rows}), oj.off.push_back(0);
   {
     std::lock_guard<std::mutex> l(V.mu);
+    j.serial = oj.serial = ++V.serials;
     V.bdone.erase({key, span});
     ++V.inflight[key];
     ++V.loads[key];
@@ -851,9 +866,12 @@ int Model::Impl::vit_load_on(const Vit::Job& j) {
 }
 
 // A flight's rows freed (img_free; key 0: every flight's): its jobs never reach the store, and their slots are free now (one still queued
-// or running writes only its slot, before any later job of that slot: the queue's order); nothing waits for the encoder
+// or running writes only its slot, before any later job of that slot: the queue's order); nothing waits for the encoder. A job the worker has
+// not ended is told to the book (vit_drops.h): its end is not recorded; a stored image's load keeps its entry pinned until the worker has ended
+// it (the worker may be reading the entry's blocks), and rank 0 then issues the command that releases it (vision_orphans, kCmdVitCopy). The pin
+// lasts until the server loop's next pass after the worker ended the job (orphan_sweep runs once a pass, and not inside a decoding run): it only
+// keeps the entry out of the victims, so a longer hold costs nothing but that
 void Model::Impl::vit_out_drop(int key) {
-  std::vector<imgres::Key> held;  // the loads that will never reach their copy: their entries are released (read: unpinned, kept)
   {
     std::lock_guard<std::mutex> l(vit.mu);
     for (auto it = vit.out_jobs.begin(); it != vit.out_jobs.end();) {
@@ -861,17 +879,24 @@ void Model::Impl::vit_out_drop(int key) {
         ++it;
         continue;
       }
-      if (it->second.load) held.push_back(it->second.rkey);
-      vit.out.release(it->second.slot);  // free at once: a job queued into it later runs after this one (vit_slots.h)
+      const Vit::OutJob& o = it->second;
+      const bool ended = vit.bdone.count(it->first) > 0;  // the worker's end of it is recorded (under the lock the worker records it by)
+      if (o.load) vit.drops.drop_load(o.serial, it->first.first, it->first.second, o.rkey, ended);  // its entry stays held until its worker has ended it
+      else if (!ended) vit.drops.drop_encode(o.serial);                                          // its end will not be recorded
+      vit.out.release(o.slot);  // free at once: a job queued into it later runs after this one (vit_slots.h)
       it = vit.out_jobs.erase(it);
     }
   }
-  for (const imgres::Key& k : held) core->result_release(k, true);
   for (auto it = vit.arm.begin(); it != vit.arm.end();) it = key == 0 || it->first.first == key ? vit.arm.erase(it) : std::next(it);  // its images will not be written
   vit.cv.notify_all();
 }
 
 void Model::vision_copy(int key, int span) { d_->vit_copy(key, span); }
+
+std::vector<std::pair<int, int>> Model::vision_orphans() const {
+  std::lock_guard<std::mutex> l(d_->vit.mu);
+  return d_->vit.drops.due();
+}
 
 int Model::vision_out_free() const {
   std::lock_guard<std::mutex> l(d_->vit.mu);
@@ -967,7 +992,7 @@ void Model::Impl::vit_beside_loop() {
       const double lms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       {
         std::lock_guard<std::mutex> l(vit.mu);
-        vit.bdone[{j.key, j.span}] = {lst, lms};
+        if (vit.drops.end(j.serial)) vit.bdone[{j.key, j.span}] = {lst, lms};  // none for a flight that was freed meanwhile
         if (--vit.inflight[j.key] <= 0) vit.inflight.erase(j.key);
         if (--vit.loads[j.key] <= 0) vit.loads.erase(j.key);
       }
@@ -1016,11 +1041,15 @@ void Model::Impl::vit_beside_loop() {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     {
       std::lock_guard<std::mutex> l(vit.mu);
-      if (const auto oj = vit.out_jobs.find({j.key, n >= 2 ? j.unit[0].span : j.span}); oj != vit.out_jobs.end() && oj->second.keep.size() == (size_t)n) oj->second.keep = std::move(kept);
-      if (n >= 2) {
-        for (const Model::VitUnitImage& u : j.unit) vit.bdone[{j.key, u.span}] = {stt, ms / n};  // a failed vote fails every image of it
-      } else {
-        vit.bdone[{j.key, j.span}] = {stt, ms};
+      if (const auto oj = vit.out_jobs.find({j.key, n >= 2 ? j.unit[0].span : j.span});
+          oj != vit.out_jobs.end() && oj->second.serial == j.serial && oj->second.keep.size() == (size_t)n)
+        oj->second.keep = std::move(kept);
+      if (vit.drops.end(j.serial)) {  // none for a flight that was freed meanwhile
+        if (n >= 2) {
+          for (const Model::VitUnitImage& u : j.unit) vit.bdone[{j.key, u.span}] = {stt, ms / n};  // a failed vote fails every image of it
+        } else {
+          vit.bdone[{j.key, j.span}] = {stt, ms};
+        }
       }
       vit.inflight[j.key] -= n;
       if (vit.inflight[j.key] <= 0) vit.inflight.erase(j.key);

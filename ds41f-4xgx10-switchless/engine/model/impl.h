@@ -40,6 +40,7 @@
 #include "model/pool_rules.h"
 #include "model/row_attn_rule.h"
 #include "model/store_core.h"
+#include "model/vit_drops.h"
 #include "model/vit_slots.h"
 #include "model/vmm.h"
 
@@ -390,6 +391,7 @@ struct Model::Impl {
     struct Job {
       int key = 0, span = 0, row0 = 0, nh = 0, nw = 0;
       int slot = -1;     // its output slot (vit_slots.h)
+      uint64_t serial = 0;  // told apart from every other job by it, never by (key, span): a job of the same name may come after a dropped one (vit_drops.h)
       uint64_t use = 0;  // its use of the slot (1, 2, ...): it starts once the slot's use before it was released (Slots::ready)
       std::vector<uint8_t> px;  // rank 0: the image's pixels, copied when queued (the slot's bytes go at once)
       std::vector<RowDst> dst;
@@ -414,6 +416,7 @@ struct Model::Impl {
     bool out_ev_set[Model::kVitOutSlots] = {};
     struct OutJob {
       int slot = 0;
+      uint64_t serial = 0;  // the job's (Job::serial)
       std::vector<std::array<int, 3>> imgs;  // span, row0, rows
       std::vector<size_t> off;
       bool load = false;  // a stored image's load: its end releases the entry (ok, or dropped on every rank)
@@ -422,6 +425,8 @@ struct Model::Impl {
     };
     std::map<std::pair<int, int>, OutJob> out_jobs;
     std::map<std::pair<int, int>, std::pair<int, double>> bdone;  // (key, span) -> (VitStatus, the image's time on the worker, ms)
+    uint64_t serials = 0;                                         // the jobs' serial numbers, under mu
+    vitdrops::Book<imgres::Key> drops;                            // under mu: the jobs whose flight was freed before the worker ended them
     std::thread bth;
     std::atomic<double> job_t0{0};  // the job the worker runs began (steady clock, s); 0: idle (the watchdog's deadline for a job)
     bool bstop = false;

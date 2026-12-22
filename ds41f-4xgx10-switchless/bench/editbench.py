@@ -611,8 +611,8 @@ def add_args(ap):
 # --- the report: the run joined to dsfront's dump and rank 0's log ---
 
 RE_DRAFTS = re.compile(r"serve: req (\d+) drafts: (\d+) verify steps, ([\d.]+) drafts verified and ([\d.]+) accepted per step, "
-                       r"steps verifying 0\.\.5: (\d+) (\d+) (\d+) (\d+) (\d+) (\d+); gate ([\d.]+) \(([\d.]+)-([\d.]+)\); "
-                       r"GPU ms by rows:(.*)")
+                       r"steps verifying 0\.\.5: (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)(?:; 6\.\.7: \d+ \d+)?; gate ([\d.]+) \(([\d.]+)-([\d.]+)\)"
+                       r"[^;]*; GPU ms by rows:(.*)")  # optional 6..7 counts and copy counters
 RE_REQ = re.compile(r"serve: req (\d+) session [0-9a-f]+: prompt (\d+), reused (\d+) \((\w+)\), prefill ([\d.]+) ms \(\d+ tok/s\), "
                     r"(\d+) tokens in ([\d.]+) ms \(([\d.]+) tok/s\), (\w+);")
 

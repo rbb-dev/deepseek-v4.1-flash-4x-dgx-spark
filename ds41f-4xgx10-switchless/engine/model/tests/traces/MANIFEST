@@ -1,24 +1,24 @@
 # The store's recorded traces (model/store_trace.h): recorded on the Sparks, one file per engine start:
 # rank 0's file of each start; base= paths are made neutral (the replay makes its own); sha256 of each file.
 # The entries, their answers and the returns are as the Sparks recorded them. Since the disk tier became blocks, the two digests of every D
-# line and the two kept indexes are the core's own: `store_core_test --rewrite IN OUT` follows a trace with the core, which must return what
+# line are the core's own: `store_core_test --rewrite IN OUT` follows a trace with the core, which must return what
 # was recorded, leave the allocator's free numbers and size as recorded and keep every invariant at every record, and only then writes the
-# D lines with its digests; `store_core_test --convert-index IN OUT` converts a kept index of the layout before block lists (an end bookmark's
-# image on the block after its first, as the old allocator always placed it) to the layout after.
+# D lines with its digests. (The kept indexes these notes name are gone: a start now reads the file's header and scans its blocks, and the
+# tools that converted the indexes between layouts were removed with them.)
 # The `o=` field of a D line is the digest of the store's state that does not know where on the file anything is (model/tests/blind_digest.h:
 # every image named by the order the state first mentions it in). The core as it was before the blocks (6bbdb18) made it on the traces as the
 # Sparks recorded them (model/tests/blind_old.sh); the core as it is must give it at every record before it writes its own digests, and does
 # at every replay: a change of the store's state that alters no return and no free number is a difference there.
-# The save numbers come with the block's head (model/block_head.h): the kept indexes are K7 (`store_core_test --convert-index7 IN OUT` gives each
+# The save numbers come with the block's head (model/block_head.h): the kept indexes were K7 (each
 # image a number and the end bookmark's image its third block), and the end marker costs a command's budget three blocks where it cost two, and takes
 # three blocks of the file where it took two (the layout-free digest leaves out the bytes written and read for that). Two recordings reach a command
 # whose budget or file space is decided by the end marker's size: churn_images stops before its entry 10363, disk_full before its entry 2353 (and then 2347, below)
 # (`store_core_test --cut IN OUT N` keeps the records before N); the engine records them again in full.
-# The file's first block holds the header (two copies, file_header.h) and no image: the kept indexes are K8 (`store_core_test --convert-index8 IN
-# OUT` moves the image that lay on block 0 to the lowest block the index does not name), every digest is the core's again, and the file has one block
+# The file's first block holds the header (two copies, file_header.h) and no image: the kept indexes were K8 (the image that
+# lay on block 0 moved to the lowest block the index did not name), every digest is the core's again, and the file has one block
 # fewer for images: disk_full stops before its entry 2347, where its tier fills one image earlier than it did on the Sparks.
-# The start's scan is recorded as answers in the trace (scan_max_save, scan_max_handle, scan_failed, and scan_named for each image the index names: whether the scan found it as the
-# index says): the core takes them from the file and a replay takes them from the recording, so a recording whose start found an image missing replays equal. `store_core_test
+# The start's scan is recorded as answers in the trace (scan_max_save, scan_max_handle, scan_failed, and scan_named for each image a marker names: whether the scan found it as the
+# marker names it): the core takes them from the file and a replay takes them from the recording, so a recording whose start found an image missing replays equal. `store_core_test
 # --rewrite IN OUT` adds them to older recordings (every recording here starts clean and takes none; a start that reuses a file is not replayed, as its conversations are the file's, read when it opens); the
 # core was followed through every record first and the D lines are the core's.
 b0206da7fdd2c29172cc93c3fb0d981d8aca44542bdfd667c4a1c8e1265e42f1  cancel.1.t1.gz

@@ -90,6 +90,10 @@ add_executable(lease_table_test tests/lease_table_test.cpp)
 # worker (host only)
 add_executable(vit_slots_test tests/vit_slots_test.cpp)
 
+# model/vit_drops.h: what the encoder beside decode keeps of jobs whose flight was freed first: a dropped job's end is not recorded, a dropped
+# stored image's load is released only once its worker has ended it (host only)
+add_executable(vit_drops_test tests/vit_drops_test.cpp)
+
 # common/die.h refuse_start: a refused start exits normally with its message, never abort (host only)
 add_executable(start_refusal_test tests/start_refusal_test.cpp)
 target_include_directories(start_refusal_test PRIVATE ${CMAKE_SOURCE_DIR})

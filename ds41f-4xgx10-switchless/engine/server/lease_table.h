@@ -127,6 +127,13 @@ class Table {
     if (pulling && !pull_covered(book_.find(id)->granted.e, window_bytes)) return Admit::SmallE;
     return Admit::Go;
   }
+  // The server found the request's lease and the work areas held and queued it for admission: it is not admitted yet, so nothing may encode and
+  // nothing waits, and the work areas' goal would fall to giving them back, to take them again at its admission. Until admit() answers Go it
+  // counts as waiting for them (any_wants_areas). Nothing for a request with no lease.
+  void promoted(uint64_t conn, uint64_t req) {
+    const auto it = ids_.find(std::make_pair(conn, req));
+    if (it != ids_.end()) live_[it->second].areas_wait = true;
+  }
   // No read's end: a lease's F, E and W are held to its request's DONE. The work areas are not: they are held through may_encode, which
   // ends when the request's last image is encoded (encode_done) and starts again only when admit() answers Go for a read that encodes again.
   // The last image of the request is encoded: it needs the work areas no more, whatever its reply still does (or its parking on the SSD).
@@ -250,7 +257,8 @@ class Table {
     return lv != live_.end() && lv->second.may_encode;
   }
   // Whether a request whose lease memory is held is waiting only for the encoder's work areas (its admit() found them not held): a request
-  // that must encode again after its encoding ended. The server counts it with the requests that wait, so the areas are taken for it.
+  // that must encode again after its encoding ended, or one queued for admission with the areas held (promoted). The server counts it with the
+  // requests that wait, so the areas are taken for it, or kept until it is admitted.
   bool any_wants_areas() const {
     for (const auto& kv : live_)
       if (kv.second.areas_wait) return true;

@@ -152,7 +152,7 @@ struct Store {
     }
     bool split() const { return slot_entries() != 0 || bookmark_slots() != 0; }  // a piece of it is a quarter slot: joined before the session is used
   };
-  // A session in a kept file's index: its pieces' images and their checksums as they went out.
+  // A session the start's scan found in a kept file: its pieces' images and their checksums as they went out.
   struct Kept {
     int h = 0, saved = 0, end_pos = -1, factor = 16;
     uint64_t used = 0, conv = 0;           // the store's clock when it was last used; the front end's conversation id

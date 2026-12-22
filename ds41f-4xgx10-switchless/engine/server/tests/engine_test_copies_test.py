@@ -23,6 +23,7 @@ journalctl on the PATH; no engine, no GPU, no Spark.
 """
 import hashlib
 import os
+import re
 import shutil
 import socket
 import stat
@@ -117,6 +118,17 @@ class CopiesTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn('noop ran', p.stdout)
         self.assertEqual(read(os.path.join(self.p, 'bin', 'dsgb10_rank.serving')), '#!/bin/true\ninstalled release\n')
+
+    def test_noablit_removes_every_serving_variant_and_keeps_the_tests_own(self):
+        # NOABLIT=1 starts the engine without the serving --ablit files, the first one too (it follows ENGINE_ARGS= with no space
+        # before it), and keeps an --ablit the test adds itself, which then is variant 1
+        self.write('pico.env', 'ENGINE_ARGS=--ablit /s/ablit.bin --weights w --ablit /s/derisked.bin\nKEEP_GIB=64\n')
+        p = subprocess.run(['bash', TOOL, self.binary, '--ablit /t/test.ablit --disk-tag noablit', 'noop_test.py'],
+                           env=dict(self.env, NOABLIT='1'), capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        args = [l for l in read(os.path.join(self.p, 'pico.env')).splitlines() if l.startswith('ENGINE_ARGS=')][0]
+        self.assertEqual(re.findall(r'--ablit (\S+)', args), ['/t/test.ablit'], args)
+        self.assertIn('--weights w', args)
 
     def test_again(self):
         self.assertEqual(self.run_tool().returncode, 0)  # the first test makes the copies and leaves its own state

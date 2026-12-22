@@ -357,6 +357,42 @@ int main() {
     check(wrote, "and goes on when that write has ended");
     gate->finished();
   }
+  // ---- cutting the file short waits for a stored result's write that is on the cut bytes: a write landing after the cut would extend the file again
+  {
+    const std::string d5 = tmpdirs::make("/tmp/spill_test.XXXXXX");
+    SpillFile c(d5 + "/c", 12 * kBlk, 0, false, model::fileheader::fresh(1, 2916352, 2906112, 6074368, 0x5E7, 0));
+    auto gate = std::make_shared<model::WriteGate>();
+    c.set_gate(gate);
+    gate->running(9);
+    check(gate->begin(3 * kBlk), "a result write begins on block 3, below the cut");
+    std::atomic<bool> cut{false};
+    std::thread below([&] {
+      c.shrink(8 * kBlk);
+      cut = true;
+    });
+    below.join();
+    check(cut && c.size() == 8 * kBlk, "a result write below the new end does not hold the cut up");
+    gate->end();
+    gate->finished();
+    SpillFile d(d5 + "/d", 12 * kBlk, 0, false, model::fileheader::fresh(1, 2916352, 2906112, 6074368, 0x5E7, 0));
+    d.set_gate(gate);
+    gate->running(10);
+    check(gate->begin(10 * kBlk), "a result write begins on block 10, past the cut");
+    std::atomic<bool> done{false};
+    std::thread t([&] {
+      d.shrink(8 * kBlk);
+      done = true;
+    });
+    usleep(150 * 1000);
+    check(!done && d.size() == 12 * kBlk, "the cut waits while a result write is on a block past the new end");
+    gate->end();
+    t.join();
+    check(done && d.size() == 8 * kBlk, "and is made when that write has ended");
+    struct stat sb {};
+    // this proves the cut itself; the two waits above are what keep a late result write from extending the file again
+    check(stat((d5 + "/d.spill").c_str(), &sb) == 0 && (size_t)sb.st_size == 8 * kBlk, "the file is the new size");
+    gate->finished();
+  }
   // ---- read_many: eight blocks, four reads in flight; each block's bytes are the file's, in order
   {
     const std::string d3 = tmpdirs::make("/tmp/spill_test.XXXXXX");

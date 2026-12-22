@@ -23,13 +23,13 @@ PIXELS_GONE = 1
 class LeaseEngine(PullEngine):
     def __init__(self, path, version=VERSION_LEASE):
         self.staged, self.lease_waits, self.gone = {}, {}, set()
-        Engine.__init__(self, path, version)  # the HELLOs; Caps read below (56 bytes on protocol 9)
+        Engine.__init__(self, path, version)  # the HELLOs; Caps read below (at least 56 bytes on protocol 9: later fields are appended)
         self.images, self.pulls, self.answer = {}, [], None
         t, p = Engine.frame(self)
         assert t == CAPS, t
         self.caps = struct.unpack('<IIQ', p[:16])
         if version >= VERSION_LEASE:
-            assert len(p) == 56, len(p)
+            assert len(p) >= 56, len(p)  # an engine appends fields (the variant count and fingerprint): read the ones known here
             (self.lease_max, self.lease_unit, self.pull_window, self.text_frame_max, self.linger_ms, _) = struct.unpack('<QQQQII', p[16:56])
 
     def stage(self, rid, f, e, w, final=False):

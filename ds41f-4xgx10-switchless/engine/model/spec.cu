@@ -934,7 +934,7 @@ exact::WideAgree wide_agree_settings() {
   w.smin = detail::wide_smin();
   const detail::BatchTrim& t = detail::batch_trim();
   w.trim16 = t.trim16, w.tc[0] = t.tc0, w.tc[1] = t.tc1;
-  for (int i = 0; i < exact::kAgreeEnvN; ++i) w.env[i] = exact::env_text_hash(getenv(exact::kAgreeEnv[i]));
+  for (int i = 0; i < exact::kAgreeEnvN; ++i) w.env[i] = exact::agree_env_hash(exact::kAgreeEnv[i], getenv(exact::kAgreeEnv[i]));
   if (const char* cf = getenv("DSGB10_CF_MLP"); cf && *cf) {  // the file as bind_spec reads it (a leading ~/ is $HOME)
     std::string path = cf;
     if (path.rfind("~/", 0) == 0 && getenv("HOME")) path = std::string(getenv("HOME")) + path.substr(1);

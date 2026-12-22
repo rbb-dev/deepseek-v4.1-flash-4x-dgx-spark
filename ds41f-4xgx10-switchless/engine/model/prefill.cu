@@ -1,7 +1,10 @@
 // Prefill in chunks of many rows (model.h prefill): every layer, every row, with the prefill GEMMs
 // (engine/kernels prefill.cu) and the attention kernels' multi-row forms. The arithmetic follows the
 // decode step (model.cu): the same weights, sums in rank order, bf16 roundings at the same points, so
-// a position's state does not depend on which path computed it beyond summation order.
+// a position's state does not depend on which path computed it beyond summation order. The exception
+// is a row of a request that asks for the abliteration (model/ablit.h): decode edits each rank's partial
+// sum before the all-reduce, prefill edits the rounded bf16 sum after it, so such a row's bits differ
+// between the two paths. Stock rows are untouched in both.
 //
 // Sequence parallel around the residual stream (prefill.h): rank r owns rows [r q, r q + n) of the
 // chunk. Its stream, the mixes and each sublayer boundary (dsk::hc_boundary_p: hc_post, the next

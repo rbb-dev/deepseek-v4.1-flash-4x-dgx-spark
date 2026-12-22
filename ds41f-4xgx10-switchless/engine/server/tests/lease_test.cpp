@@ -119,6 +119,29 @@ int main() {
   check(lease::areas_goal(false, false, true) == A::GiveBack, "S6, the areas go back at once: GiveBack [Keep]");
   check(lease::media_hold(0, 9 * 64 * 2916352ull) == 0, "S6, image staging holds only the asks: media_hold(0, 9 groups) == 0 [9 groups]");
 
+  // ---- the end of a read's encoding: the work areas are owed no more
+  {
+    struct Sp {
+      uint32_t start, rows;
+    };
+    const std::vector<Sp> sp{{10, 4}, {30, 4}, {50, 4}};
+    using V = std::vector<char>;
+    check(!lease::encode_finished(false, sp, V{1, 1, 1}, 0, 0), "encode_finished: not a pixel request: false");
+    check(!lease::encode_finished(true, std::vector<Sp>{}, V{}, 0, 0), "encode_finished: no spans: false");
+    check(!lease::encode_finished(true, sp, V{1, 1}, 0, 0) && !lease::encode_finished(true, sp, V{1, 1, 1, 1}, 0, 0),
+          "encode_finished: no encode state (not one entry a span): false");
+    check(lease::encode_finished(true, sp, V{1, 1, 1}, 0, 0), "encode_finished: every image written: true");
+    check(!lease::encode_finished(true, sp, V{1, 1, 0}, 0, 0), "encode_finished: the last image not yet written, the read at the start: false");
+    check(!lease::encode_finished(true, sp, V{1, 1, 0}, 0, 53), "encode_finished: an unwritten image ends one row past the read position: false");
+    check(lease::encode_finished(true, sp, V{1, 1, 0}, 0, 54), "encode_finished: an unwritten image wholly behind the read position: true");
+    check(!lease::encode_finished(true, sp, V{1, 1, 2}, 0, 0) && lease::encode_finished(true, sp, V{1, 1, 2}, 0, 54),
+          "encode_finished: an image queued beside decode (2) is owed until the read is past it");
+    check(!lease::encode_finished(true, sp, V{1, 1, 3}, 0, 0), "encode_finished: only 1 means written");
+    check(lease::encode_finished(true, sp, V{0, 1, 1}, 1, 0) && !lease::encode_finished(true, sp, V{0, 1, 1}, 0, 0),
+          "encode_finished: the images before img_first are not this read's");
+    check(lease::encode_finished(true, sp, V{0, 0, 0}, 3, 0), "encode_finished: a read that holds no span (img_first past them): true");
+  }
+
   // ---- the request-frames line
   {
     const uint64_t tmax = lease::text_frame_max(4194304);

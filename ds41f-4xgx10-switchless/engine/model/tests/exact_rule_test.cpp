@@ -24,7 +24,8 @@
 //  H15 DSGB10_MOE_UP_V2 and DSGB10_MOE_DN_V2 (kernels/moe_v2_rule.h): unset, empty, 0 and 1 are values; 2, signs, spaces, text and a
 //      second digit are refused; env_error names each with its text, and each setting is checked on its own
 //  H16 DSGB10_PF_WOB_DIST (model/exact_rule.h): unset and empty are 128 (the default), 0 is off, 1 to 128 are the most rows of a pass that takes the
-//      distributed wo_b; 129, signs, spaces and text are refused; env_error names it; the four ranks must agree on it (kAgreeEnv)
+//      distributed wo_b; 129, signs, spaces and text are refused; env_error names it; the four ranks must agree on its effective value (kAgreeEnv,
+//      agree_env_hash: unset, empty and 128 are one value)
 //  H17 DSGB10_MOE_RSV_SM (kernels/moe_rsv_rule.h): unset, empty and 0 are off, 1 to 8 are the SMs left free; 9, signs, spaces and text are
 //      refused; env_error names it. It is not one of the settings the ranks must share: it moves no byte any rank sends
 //  H18 DSGB10_MOE_DN54, DSGB10_MOE_UP_R16B and DSGB10_MOE_FUSED16 (kernels/moe_v2_rule.h, the same parser): the values of H15; env_error
@@ -419,6 +420,41 @@ int main() {
     check(probes(real), "H16 probes pass on the real parser");
     check(!probes(no_range), "H16 control rejected: a parser with no upper bound passes the probes");
     check(!probes(refuse_top), "H16 control rejected: a parser that refuses 128 passes the probes");
+
+    // the ranks agree on the setting's effective value, not its text: unset, empty and 128 all mean every pass of up to 128 rows
+    const char* kName = "DSGB10_PF_WOB_DIST";
+    int wi = 0;
+    while (wi < kAgreeEnvN && std::strcmp(kAgreeEnv[wi], kName) != 0) ++wi;
+    check(wi < kAgreeEnvN, "H16 the setting is one the ranks must agree on");
+    if (wi < kAgreeEnvN) {
+      auto ranks_say = [&](const char* t0, const char* t1, const char* t2, const char* t3, char* m, size_t n) {
+        WideAgree a[4] = {};
+        const char* t[4] = {t0, t1, t2, t3};
+        for (int r = 0; r < 4; ++r) a[r].build_rows = 128, a[r].env[wi] = agree_env_hash(kName, t[r]);
+        return wide_disagree(a, 4, m, n);
+      };
+      char m[300];
+      check(ranks_say(nullptr, "128", "", "128", m, sizeof m) == 0, "H16 agree: unset, 128, empty and 128 are one value");
+      check(ranks_say("128", nullptr, "", nullptr, m, sizeof m) == 0, "H16 agree: 128 on rank 0, the others unset or empty");
+      check(ranks_say(nullptr, nullptr, nullptr, nullptr, m, sizeof m) == 0, "H16 agree: unset on all four");
+      check(ranks_say("64", "64", "64", "64", m, sizeof m) == 0, "H16 agree: 64 on all four");
+      check(ranks_say(nullptr, "0", nullptr, nullptr, m, sizeof m) == 1 && std::strstr(m, kName) && std::strstr(m, "rank 1"),
+            "H16 refused: off (0) on a rank, the default on the others");
+      check(ranks_say("0", nullptr, nullptr, nullptr, m, sizeof m) == 1 && std::strstr(m, kName) && std::strstr(m, "rank 1"),
+            "H16 refused: off (0) on rank 0, the default on the others");
+      check(ranks_say("64", "128", "64", "64", m, sizeof m) == 1 && std::strstr(m, kName) && std::strstr(m, "rank 1"),
+            "H16 refused: 64 against 128");
+      check(ranks_say("64", "64", nullptr, "64", m, sizeof m) == 1 && std::strstr(m, kName) && std::strstr(m, "rank 2"),
+            "H16 refused: 64 against unset (128)");
+      check(ranks_say("64", "064", "64", "64", m, sizeof m) == 0, "H16 agree: 064 is 64");
+      check(ranks_say(nullptr, "129", nullptr, nullptr, m, sizeof m) == 1 && std::strstr(m, kName) && std::strstr(m, "rank 1"),
+            "H16 refused: a value outside 0 to 128 is never taken for the default");
+    }
+    // the other settings keep comparing their texts: an empty one is not an unset one, and the name decides nothing for them
+    check(agree_env_hash("DSGB10_CF_TAIL", "") != agree_env_hash("DSGB10_CF_TAIL", nullptr), "H16 other names: empty is not unset");
+    check(agree_env_hash("DSGB10_CF_TAIL", "128") != agree_env_hash("DSGB10_CF_TAIL", nullptr), "H16 other names: 128 is not unset");
+    check(agree_env_hash("DSGB10_PF_OVL_FFN", "1") == env_text_hash("1") && agree_env_hash("DSGB10_PF_OVL_FFN", nullptr) == 0u,
+          "H16 other names: the text's hash, 0 for unset");
   }
 
   // H17 DSGB10_MOE_RSV_SM

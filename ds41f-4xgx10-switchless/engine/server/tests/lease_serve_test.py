@@ -12,10 +12,13 @@ prints PASS or FAIL lines; the exit code is the number of failed lines (NOT REAC
   gone     a kPixels with kPixelsGone ends the request at once (DONE error 'let its images go', within 5 s, never --pull-timeout-s)
   noleases an engine WITHOUT --leases (Caps.lease_max_bytes 0, no --vision-weights) answers a stager at once: granted as asked,
            a close closed, a kReconcile with no ids (a v9 front-end never hangs on it)
-  areas    the encoder's work areas are taken at the first image request (STATS tenant_groups_3 0 before, > 0 after) and with the
-           leases' groups go back after the linger (--linger-s, Caps' 30 s + 10): tenant_groups_3 0 and lease_groups 0
-  givedecode  the work areas given back after the linger while four decoders decode, then taken again by a second image request
-           encoded beside them: no hang, both image requests end normally, the decoders run to their length (--decode-tokens)
+  areas    the encoder's work areas are taken for an image request (STATS tenant_groups_3 0 before, > 0 while it encodes), go back when
+           its last image is encoded while its lease is still open and its reply still runs (tenant_groups_3 0, leases_open >= 1, before
+           its DONE), and nothing is held after its DONE (tenant_groups_3 0, lease_groups 0). The reply is --reply-tokens long so that it
+           outlives the encode; a build that holds the areas to the request's DONE (or for a linger after it) never shows them back
+  givedecode  the work areas given back as soon as the image request has encoded (--giveback-s) while four decoders decode, then taken
+           again by a second image request encoded beside them: no hang, both image requests end normally, the decoders run to their
+           length (--decode-tokens)
   charge   a kStage that grows the lease after its SUBMIT ends the request with an error (its images answered late so it still reads)
 
 Settings: the served configuration with --leases (and the vision weights); a tokens file of 40,000 ids or more.
@@ -90,12 +93,12 @@ def lease_for(e, images):
     return 4 << 20, e.pull_window, (16 << 20) * len(images)
 
 
-def staged_request(e, sid, T, images, max_new=8, f_e_w=None):
+def staged_request(e, sid, T, images, max_new=8, f_e_w=None, stops=(1,)):
     rid = e.next_id
     f, ee, w = f_e_w or lease_for(e, images)
     e.stage(rid, f, ee, w, final=True)
     gaps = [T[300 + 40 * i:300 + 40 * i + 20] for i in range(len(images))]
-    got = pixel_submit(e, sid, T[:200], images, max_new=max_new, top=1, gaps=gaps, tail=T[600:620], pull=True)
+    got = pixel_submit(e, sid, T[:200], images, max_new=max_new, top=1, gaps=gaps, tail=T[600:620], pull=True, stops=stops)
     assert got[0] == rid
     return rid
 
@@ -162,19 +165,39 @@ def t_gone(a, e, T, images):
 
 
 def t_areas(a, e, T, images):
-    s0 = stats(e)
+    P = Pump(e)
+    s0 = P.stats()
     need(s0['leases_open'] == 0, 'no lease open at the start')
     print('  before: tenant_groups_3 %d, lease_groups %d' % (s0['tenant_groups_3'], s0['lease_groups']))
     case(s0['tenant_groups_3'] == 0, 'no image request yet: the work areas are not taken (tenant_groups_3 %d)' % s0['tenant_groups_3'])
-    rid = staged_request(e, S + 6, T, images[:1] * 2)
-    o = until_done(e, rid)
-    s1 = stats(e)
-    case(o['reason'] in ('stop', 'length') and s1['tenant_groups_3'] > 0, 'the first image request took them and ran (%s; tenant_groups_3 %d)'
-         % (o['reason'], s1['tenant_groups_3']))
-    time.sleep(a.linger_s)
-    s2 = stats(e)
-    case(s2['tenant_groups_3'] == 0 and s2['lease_groups'] == 0, 'after the linger (%.0f s) both back in the store (tenant_groups_3 %d, lease_groups %d)'
-         % (a.linger_s, s2['tenant_groups_3'], s2['lease_groups']))
+    rid = staged_request(e, S + 6, T, images[:1] * 8, max_new=a.reply_tokens, stops=())  # no stop id: the reply runs to its length
+    held_encoding = back_early = None  # the first sample that shows each; (tokens so far) with it
+    t_end = time.time() + 600
+    while rid not in P.done and time.time() < t_end:
+        st = P.stats()
+        n = P.n.get(rid, 0)
+        if held_encoding is None and st['tenant_groups_3'] > 0 and n == 0 and rid not in P.done:
+            held_encoding = (st['tenant_groups_3'], st['leases_open'])
+        if (back_early is None and held_encoding is not None and n > 0 and rid not in P.done and st['tenant_groups_3'] == 0
+                and st['leases_open'] >= 1):
+            back_early = (n, st['leases_open'], st['lease_groups'])
+        if back_early is not None and held_encoding is not None:
+            break
+        time.sleep(0.1)
+    if back_early is None and rid in P.done and P.done[rid][0] not in ('stop', 'length'):
+        case(False, 'the request ended with %s before the areas could be seen going back (%s)' % P.done[rid])
+        return
+    if back_early is None and rid in P.done and P.n.get(rid, 0) < a.reply_tokens // 2:
+        raise NotReached('the reply ended after %d of %d tokens, too soon to show the areas going back before its DONE' % (P.n.get(rid, 0), a.reply_tokens))
+    need(held_encoding is not None, 'a sample saw the work areas held while the request had no token yet (it encodes before its reply)')
+    case(back_early is not None, 'after its last image was encoded, with its lease open and its reply running, the areas went back before its DONE '
+         '(%s: tokens so far, leases_open, lease_groups)' % (back_early,))
+    o_done = P.until(lambda: rid in P.done, 600)
+    time.sleep(2.0)
+    s2 = P.stats()
+    case(o_done and P.done[rid][0] in ('stop', 'length') and s2['tenant_groups_3'] == 0 and s2['lease_groups'] == 0 and s2['leases_open'] == 0,
+         'after its DONE (%s) nothing is held: tenant_groups_3 %d, lease_groups %d, leases_open %d'
+         % (P.done.get(rid), s2['tenant_groups_3'], s2['lease_groups'], s2['leases_open']))
 
 
 class Pump:
@@ -232,20 +255,24 @@ def t_givedecode(a, e, T, images):
     ok1 = P.until(lambda: r1 in P.done, 300)
     s1 = P.stats()
     live1 = [r for r in dec if r not in P.done]
-    case(ok1 and P.done[r1][0] in ('stop', 'length') and s1['tenant_groups_3'] > 0 and len(live1) == 4,
-         'the first image request took the work areas and ran beside the decoders, all four still decoding at its end (%s; tenant_groups_3 %d; '
-         'decoders running %d of 4)' % (P.done.get(r1), s1['tenant_groups_3'], len(live1)))
-    t_end = time.time() + a.linger_s
-    P.until(lambda: time.time() >= t_end, a.linger_s + 5)
+    case(ok1 and P.done[r1][0] in ('stop', 'length') and s1['encode_beside_us_total'] > s0['encode_beside_us_total'] and len(live1) == 4,
+         'the first image request took the work areas and encoded beside the decoders, all four still decoding at its end (%s; encode_beside_us_total '
+         '%d -> %d; decoders running %d of 4)' % (P.done.get(r1), s0['encode_beside_us_total'], s1['encode_beside_us_total'], len(live1)))
+    t_back = time.time() + a.giveback_s
     s2 = P.stats()
+    while s2['tenant_groups_3'] != 0 and time.time() < t_back:  # given back with its last image, not after a linger
+        time.sleep(0.2)
+        s2 = P.stats()
     live = [r for r in dec if r not in P.done]
     case(s2['tenant_groups_3'] == 0 and len(live) == 4,
-         'given back after the linger while all four decoders still decode (tenant_groups_3 %d, decoders running %d of 4)' % (s2['tenant_groups_3'], len(live)))
+         'given back within %.0f s of the request while all four decoders still decode (tenant_groups_3 %d, decoders running %d of 4)'
+         % (a.giveback_s, s2['tenant_groups_3'], len(live)))
     r2 = staged_request(e, S + 31, T, images[:1] * 4)
     ok2 = P.until(lambda: r2 in P.done, 300)
     s3 = P.stats()
-    case(ok2 and P.done[r2][0] in ('stop', 'length') and s3['tenant_groups_3'] > 0,
-         'a second image request took them again and ran (%s; tenant_groups_3 %d)' % (P.done.get(r2), s3['tenant_groups_3']))
+    case(ok2 and P.done[r2][0] in ('stop', 'length') and s3['encode_beside_us_total'] > s1['encode_beside_us_total'],
+         'a second image request took them again and encoded (%s; encode_beside_us_total %d -> %d)'
+         % (P.done.get(r2), s1['encode_beside_us_total'], s3['encode_beside_us_total']))
     case(s3['encode_beside_us_total'] > s1['encode_beside_us_total'] > 0,
          'both encoded beside the decoders (STATS encode_beside_us_total %d -> %d us)' % (s1['encode_beside_us_total'], s3['encode_beside_us_total']))
     okd = P.until(lambda: all(r in P.done for r in dec), 600)
@@ -297,8 +324,9 @@ def main():
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
     ap.add_argument('--tokens', required=True)
     ap.add_argument('--image', action='append', required=True, help='FILE:HxW')
-    ap.add_argument('--linger-s', type=float, default=40.0, help='areas: how long to wait for the linger (Caps 30 s + 10)')
-    ap.add_argument('--decode-tokens', type=int, default=12000, help='givedecode: each decoder\'s length (past the linger and both image requests)')
+    ap.add_argument('--reply-tokens', type=int, default=3000, help='areas: the image request\'s reply length (it must outlive the encode)')
+    ap.add_argument('--giveback-s', type=float, default=15.0, help='givedecode: how long the work areas may take to go back after the request ended')
+    ap.add_argument('--decode-tokens', type=int, default=12000, help='givedecode: each decoder\'s length (past both image requests)')
     ap.add_argument('case', choices=['grant', 'refused', 'old', 'gone', 'areas', 'givedecode', 'charge', 'noleases'])
     a = ap.parse_args()
     T = load_npy_i32(a.tokens)

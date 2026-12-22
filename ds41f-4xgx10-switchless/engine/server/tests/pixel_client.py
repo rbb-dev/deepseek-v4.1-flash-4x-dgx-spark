@@ -69,10 +69,10 @@ def pad8(n):
     return (n + 7) & ~7
 
 
-def pixel_submit(e, session, text_ids, images, prefix=None, bad=None, max_new=8, top=0, gaps=None, tail=None, pull=False, keep=True):
+def pixel_submit(e, session, text_ids, images, prefix=None, bad=None, max_new=8, top=0, gaps=None, tail=None, pull=False, keep=True, stops=(1,)):
     """images: [(h, w, bytes)]. The prompt is the text ids with each image's span of IMAGE_ID ids after them. pull: the frame carries the
     spans and grids only (kFlagPixelsPull, a PullEngine of version 8); the images are sent as the engine asks for them. keep: the
-    session is kept after the request (F_KEEP)."""
+    session is kept after the request (F_KEEP). stops: the stop ids (none: the reply runs to max_new)."""
     rid = e.next_id
     e.next_id += 1
     flags = (F_KEEP if keep else 0) | F_PIXELS | (F_IMAGES if bad == 'both' else 0) | (F_PREFIX if prefix else 0) | (F_LOGPROBS if top else 0) | (F_PULL if pull else 0)
@@ -86,7 +86,7 @@ def pixel_submit(e, session, text_ids, images, prefix=None, bad=None, max_new=8,
         prompt += [IMAGE_ID] * rows
     if tail:  # text ids after the last image: the engine refuses a span that ends at the prompt's end
         prompt += list(tail)
-    hdr = struct.pack('<QQQQffIIIIIIII', rid, session, 0, 0, 0.0, 1.0, 0, max_new, flags, top, 0, 1, len(prompt), 0)
+    hdr = struct.pack('<QQQQffIIIIIIII', rid, session, 0, 0, 0.0, 1.0, 0, max_new, flags, top, 0, len(stops), len(prompt), 0)
     px = struct.pack('<QII', prefix[0], prefix[1], 0) if prefix else b''
     grids = b''.join(struct.pack('<HH', h, w) for h, w, _ in images)
     grids += b'\0' * (pad8(len(grids)) - len(grids))
@@ -99,7 +99,7 @@ def pixel_submit(e, session, text_ids, images, prefix=None, bad=None, max_new=8,
         e.images[rid] = images
     if bad == 'bytes':
         data = data[:-1]
-    body = hdr + px + struct.pack('<I', 1) + struct.pack('<%dI' % len(prompt), *prompt) + struct.pack('<I', len(images)) + spans + grids + data
+    body = hdr + px + struct.pack('<%dI' % len(stops), *stops) + struct.pack('<%dI' % len(prompt), *prompt) + struct.pack('<I', len(images)) + spans + grids + data
     stage = getattr(e, 'lease_stage', None)
     if stage is not None:  # a protocol-9 front-end stages the request's lease right before its SUBMIT (enable_leases)
         stage(rid, len(body), pull)

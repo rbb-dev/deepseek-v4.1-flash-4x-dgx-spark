@@ -276,6 +276,18 @@ inline Areas areas_goal(bool any_may_encode, bool any_waits, bool held) {
 // What image staging holds: what the leases want, never more
 inline uint64_t media_hold(uint64_t want, uint64_t have) { (void)have; return want; }
 
+// Whether a pixel request's read has encoded every image it reaches, so that its work areas are owed no more: each span from the first the
+// read holds (img_first) is written (enc 1) or lies wholly behind the read position `pos`. An image queued beside decode (enc 2) or a stored
+// one being read back is still owed. False when the request has no pixels or no encode state (enc is not one entry per span: its rows were
+// freed at the read's end). `Span` has `start` and `rows`.
+template <class Span>
+inline bool encode_finished(bool pixel, const std::vector<Span>& spans, const std::vector<char>& enc, int img_first, int pos) {
+  if (!pixel || spans.empty() || enc.size() != spans.size()) return false;
+  for (size_t i = (size_t)img_first; i < spans.size(); ++i)
+    if (enc[i] != 1 && (int)(spans[i].start + spans[i].rows) > pos) return false;
+  return true;
+}
+
 // ---- the request-frames line: the reader never waits, so what it reads for an image is lent first ----
 
 // The most a SUBMIT with no lease may be: the text ids of the largest prompt (4 B a position of --max-ctx), the stop ids and the head. Two

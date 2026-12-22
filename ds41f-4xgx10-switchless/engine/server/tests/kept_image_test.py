@@ -17,7 +17,7 @@ Checks: phase after: T came back (its turn reuses at least its first prompt; els
 exit 2) and I's turn reuses at least its first prompt (past its image). --compare: every turn bit for bit the reference's
 (serve_test.bits), with the same prefix reused.
 
-Engine settings: the served ones, kept sessions on (KEEP_GIB above 0), the image encoder in the engine; each run its own disk tag.
+Engine settings: the served ones with the SSD tier on (a planned stop writes every conversation to the cache file), the image encoder in the engine; each run its own disk tag.
   python3 engine/server/tests/kept_image_test.py --socket S --tokens T.npy --phase before --state ref-st.json     (reference engine)
   python3 engine/server/tests/kept_image_test.py --socket S --tokens T.npy --phase after --state ref-st.json --out ref.json
   python3 engine/server/tests/kept_image_test.py --socket S --tokens T.npy --phase before --state st.json         (test engine)

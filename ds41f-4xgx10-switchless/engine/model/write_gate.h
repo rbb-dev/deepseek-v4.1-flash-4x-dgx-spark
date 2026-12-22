@@ -1,7 +1,8 @@
 // The meeting point of the two writers of the cache file: the thread that writes stored image results and the spill thread that writes conversations. A result is
 // written one block at a time. When its entry is dropped its blocks are free and a conversation may be given one; the result's write must not land after that
-// conversation's: it starts no further block, and the spill thread waits, before it writes, until no result write is on its bytes. The wait is the spill thread's
-// (never the engine's thread) and only as long as one block's write. Host only; no lock is held across a write.
+// conversation's: it starts no further block, and the spill thread waits, before it writes, until no result write is on its bytes. The wait is the spill thread's,
+// and the engine's thread's at a cut of the file (below), and only as long as one block's write. Cutting the file short (SpillFile::shrink) waits the same way for a result write
+// on the bytes it cuts, so that no write lands past the new end. Host only; no lock is held across a write.
 #pragma once
 #include <condition_variable>
 #include <cstddef>

@@ -150,11 +150,13 @@ inline int narrow_moe(const char* e) {
 // The other inputs of a step's rows, its gates and its draft pass that each rank reads from its own environment (a DSGB10_
 // line in rank 0's pico.env reaches no other rank, and a rank that chooses other rows or drafts waits at the first step where the
 // choices part). DSGB10_PF_OVL_FFN is one of them: a rank without it issues the FFN's all-gather as one collective of four segments where
-// the others issue two, and the ring waits for the missing one. DSGB10_PF_WOB_DIST is another: a rank without it exchanges wo_a's outputs
-// where the others exchange wo_b's partials, so the byte counts of the two all-to-alls differ.
+// the others issue two, and the ring waits for the missing one. DSGB10_PF_WOB_DIST is another: a rank whose limit is lower (or 0, off) takes
+// the form that exchanges wo_a's outputs for a pass where the others exchange wo_b's partials, so the byte counts of the two all-to-alls
+// differ. The ranks compare its effective value (unset, empty and 128 are the same), not its text.
 // Not in it: DSGB10_PF_DEEPSELECT (kernels/deepselect_rule.h). It changes how a rank's own rows are selected, but the picks are
 // the same bit for bit and no collective depends on it, so ranks that differ still agree on every byte they exchange.
-// Compared by their texts as each rank sees them, one hash per name; the confidence network's file by its content.
+// Compared by their texts as each rank sees them, one hash per name (agree_env_hash: DSGB10_PF_WOB_DIST by its effective value); the
+// confidence network's file by its content.
 inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S",  "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",  "DSGB10_CF_ALPHA",
                                             "DSGB10_RELAX_THRESH", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN",
                                             "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
@@ -171,6 +173,20 @@ inline uint32_t fnv32(const void* p, size_t n, uint32_t h = 2166136261u) {
   return h;
 }
 inline uint32_t env_text_hash(const char* v) { return v ? fnv32(v, std::strlen(v)) | 1u : 0u; }  // 0: unset (never a set text's hash)
+// What each rank contributes to the agreement for the setting `name` whose text is `v` (nullptr: unset): the text's hash, except for
+// DSGB10_PF_WOB_DIST, whose unset, empty and "128" all mean the same pass limit and so give the same hash (the hash of the effective value's
+// digits). A text outside its values keeps its own hash: the start refuses it (env_error) before the ranks compare anything.
+inline uint32_t agree_env_hash(const char* name, const char* v) {
+  if (name && std::strcmp(name, "DSGB10_PF_WOB_DIST") == 0) {
+    const int eff = pf_wob_dist(v);
+    if (eff >= 0) {
+      char t[16];
+      std::snprintf(t, sizeof t, "%d", eff);
+      return env_text_hash(t);
+    }
+  }
+  return env_text_hash(v);
+}
 struct WideAgree {
   int build_rows = 0, wide_rows = 0;
   float price[4] = {0.f, 0.f, 0.f, 0.f};
@@ -178,7 +194,7 @@ struct WideAgree {
   float smin = 0.f;
   int trim16 = 0;
   float tc[2] = {0.f, 0.f};
-  uint32_t env[kAgreeEnvN] = {};  // env_text_hash of each kAgreeEnv name
+  uint32_t env[kAgreeEnvN] = {};  // agree_env_hash of each kAgreeEnv name
   uint32_t cf_file = 0;           // DSGB10_CF_MLP's file by content (0: none)
   uint32_t ablit_print = 0;       // the --ablit files' set by content (ablit_print.h; 0: none loaded)
 };

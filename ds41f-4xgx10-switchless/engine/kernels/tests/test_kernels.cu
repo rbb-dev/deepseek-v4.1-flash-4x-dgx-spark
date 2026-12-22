@@ -1,6 +1,6 @@
 // Correctness of the decode kernels against reference data from tests/gen_ref.py.
 // usage: test_kernels [data dir, default ~/dsgb10-data/kerneltests ("" for it)]
-//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|moev2|moealt|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe|moe_shrows]
+//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|moev2|moealt|moeenv|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe|moe_shrows]
 // moe_sh4 builds random inputs (with a derived bound) when the folder has no moe_x.npy.
 #include <algorithm>
 #include <chrono>
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kernels/common.cuh"  // mbar_* and cp_bulk (the bulk-copy pilot)
@@ -5092,10 +5093,58 @@ static void test_moe_rsv() {
   cudaFree(dq), cudaFree(dqs), cudaFree(ws), cudaFree(y0), cudaFree(didx), cudaFree(dwts);
 }
 
+// The six DSGB10_MOE_* switches as moe.cu reads them from the environment (no moe_*_set): each is read once, at the first call, so every case
+// runs in a child process that has called nothing yet (the parent has not either: this runs first in main, before any other test). The child
+// puts its case's environment, asks for the state the way the engine does (moe_v2_bits, moe_alt_bits, moe_rsv_sm) and exits 0 when it is the
+// state the case names. A moe.cu that ignores a name, misspells one, reads it under another's bit or takes an empty or 0 text for on fails.
+// The state is host only: nothing here touches the GPU. A mutation test: it passes the engine as built and fails a moe.cu that ignores a switch.
+static void test_moe_env() {
+  struct Case {
+    const char* what;
+    std::vector<std::pair<const char*, const char*>> env;
+    int v2, alt, rsv;  // moe_v2_bits (bit 1 up, bit 2 down), moe_alt_bits (bit 1 DN54, 2 UP_R16B, 4 FUSED16), moe_rsv_sm
+  };
+  const std::vector<Case> cases = {
+      {"nothing set: the served kernels", {}, 0, 0, 0},
+      {"every one empty or 0: off", {{"DSGB10_MOE_UP_V2", ""}, {"DSGB10_MOE_DN_V2", "0"}, {"DSGB10_MOE_DN54", ""}, {"DSGB10_MOE_UP_R16B", "0"},
+                                      {"DSGB10_MOE_FUSED16", ""}, {"DSGB10_MOE_RSV_SM", "0"}}, 0, 0, 0},
+      {"DSGB10_MOE_UP_V2=1 alone", {{"DSGB10_MOE_UP_V2", "1"}}, 1, 0, 0},
+      {"DSGB10_MOE_DN_V2=1 alone", {{"DSGB10_MOE_DN_V2", "1"}}, 2, 0, 0},
+      {"DSGB10_MOE_DN54=1 alone", {{"DSGB10_MOE_DN54", "1"}}, 0, 1, 0},
+      {"DSGB10_MOE_UP_R16B=1 alone", {{"DSGB10_MOE_UP_R16B", "1"}}, 0, 2, 0},
+      {"DSGB10_MOE_FUSED16=1 alone", {{"DSGB10_MOE_FUSED16", "1"}}, 0, 4, 0},
+      {"DSGB10_MOE_RSV_SM=1 alone", {{"DSGB10_MOE_RSV_SM", "1"}}, 0, 0, 1},
+      {"DSGB10_MOE_RSV_SM=8 alone", {{"DSGB10_MOE_RSV_SM", "8"}}, 0, 0, 8},
+      {"all six on", {{"DSGB10_MOE_UP_V2", "1"}, {"DSGB10_MOE_DN_V2", "1"}, {"DSGB10_MOE_DN54", "1"}, {"DSGB10_MOE_UP_R16B", "1"},
+                      {"DSGB10_MOE_FUSED16", "1"}, {"DSGB10_MOE_RSV_SM", "3"}}, 3, 7, 3},
+  };
+  printf("the DSGB10_MOE_* switches read from the environment at the first call, each case in a fresh process\n");
+  const char* all[] = {"DSGB10_MOE_UP_V2", "DSGB10_MOE_DN_V2", "DSGB10_MOE_DN54", "DSGB10_MOE_UP_R16B", "DSGB10_MOE_FUSED16", "DSGB10_MOE_RSV_SM"};
+  for (const Case& c : cases) {
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      for (const char* n : all) unsetenv(n);
+      for (const auto& kv : c.env) setenv(kv.first, kv.second, 1);
+      const int v2 = dsk::moe_v2_bits(), alt = dsk::moe_alt_bits(), rsv = dsk::moe_rsv_sm();
+      const bool same = v2 == c.v2 && alt == c.alt && rsv == c.rsv;
+      if (!same) printf("    state v2 %d alt %d rsv %d, wanted v2 %d alt %d rsv %d\n", v2, alt, rsv, c.v2, c.alt, c.rsv);
+      fflush(stdout);
+      _exit(same ? 0 : 1);
+    }
+    int status = 0;
+    const bool ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    g_fail += !ok;
+    printf("  %-40s %s\n", c.what, ok ? "ok  " : "FAIL");
+  }
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);  // lines reach a log file even if a check aborts
   g_dir = argc > 1 && argv[1][0] ? argv[1] : std::string(getenv("HOME")) + "/dsgb10-data/kerneltests";
   std::string only = argc > 2 ? argv[2] : "";
+  if (only.empty() || only == "moeenv") test_moe_env();  // first: it needs the MoE state unread (each case forks)
   if (only.empty() || only == "act_quant") test_act_quant();
   for (const char* n : {"wq_a", "wkv", "wq_b", "wo_b", "sh_w1", "sh_w2", "ix_wq_b"})
     if (only.empty() || only == "fp8" || only == n) test_gemv_fp8(n);

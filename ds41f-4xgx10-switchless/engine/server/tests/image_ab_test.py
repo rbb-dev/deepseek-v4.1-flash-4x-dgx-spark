@@ -245,7 +245,7 @@ def arm(a, e, T, img, kind, tag, mode):
     # the in-place encodes), so the rule judges the text and the encoder's measured cost on this path too
     equiv = (s_enc1.get('encode_equiv_us_total', 0) - eq0) / 1e6
     r = {'kind': kind, 'tag': tag, 'mode': mode, 'enc_s': enc + equiv, 'enc_inplace_s': enc, 'enc_equiv_s': equiv, 'enc_beside_s': beside, 'window_s': t1 - t0, 'rate_alone': rate_alone, 'rate_start': rate_start, 'rate_after': rate_after, 'dec_tps': tok_clock / max(1e-3, t1 - t0),
-         'gap_p50': pct(gaps_w, 50), 'gap_p99': pct(gaps_w, 99), 'lost': rate_alone * (t1 - t0) - tok,
+         'gap_p50': pct(gaps_w, 50), 'gap_p99': pct(gaps_w, 99), 'gap_max': max(gaps_w, default=0.0), 'lost': rate_alone * (t1 - t0) - tok,
          'clock_lost': clock_lost, 'clock_alone': clock_alone, 'step_after': step_after, 'step_during': step_during, 'res_lost': res_lost,
          'pp_first': sum((e.out[p[0]]['t_first'] or time.time()) - t_pf for p in pf) / max(1, len(pf)),
          'subject': o['reason'], 'error': o['error'], 'alone_p99': pct(gaps_b, 99),
@@ -264,10 +264,10 @@ def arm(a, e, T, img, kind, tag, mode):
           '(information: the clock-cut instrument)' % (
               mode, kind, tag, step_after, step_during, '%.1f to %.1f tok/s' % sw_a if sw_a else 'unknown', res_lost, clock_start, clock_after,
               ' (%.1f to %.1f with where the window falls among the steps: the control)' % swing if swing else '', clock_lost))
-    print('  %-5s %-3s %-4s window %6.1f s  alone %6.1f tok/s  during %6.1f tok/s  gaps p50 %5.0f p99 %5.0f ms (alone p99 %4.0f)  lost %6.0f tok  '
+    print('  %-5s %-3s %-4s window %6.1f s  alone %6.1f tok/s  during %6.1f tok/s  gaps p50 %5.0f p99 %5.0f longest %5.0f ms (alone p99 %4.0f)  lost %6.0f tok  '
           'prefills first %5.1f s  encoder %.2f s in place + %.2f s in-place equivalent (beside decode %.2f s, information)  subject %s %s' % (
                                                      mode, kind, tag, r['window_s'], rate_alone, r['dec_tps'],
-                                                     1e3 * r['gap_p50'], 1e3 * r['gap_p99'], 1e3 * r['alone_p99'], r['lost'], r['pp_first'], enc, equiv, beside,
+                                                     1e3 * r['gap_p50'], 1e3 * r['gap_p99'], 1e3 * r['gap_max'], 1e3 * r['alone_p99'], r['lost'], r['pp_first'], enc, equiv, beside,
                                                      o['reason'], o['error'][:60]))
     sys.stdout.flush()
     return r

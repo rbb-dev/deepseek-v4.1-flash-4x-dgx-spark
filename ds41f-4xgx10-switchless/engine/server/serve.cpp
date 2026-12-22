@@ -832,22 +832,22 @@ PromptRef ask_of(const Request& r) { return {&r.prompt, &r.spans}; }
 // ms from the first token to the decode command, and from it to the first sample.
 struct Turn {
   double ops_ms = 0, ops_gpu_ms = 0, rows_ms = 0, tail_ms = 0, dec1_ms = -1;
-  float pf[4] = {};
+  model::PrefillSplit pf;  // the chunks' GPU time by part, summed
   int chunks = 0;
   bool pending = false;  // the last chunk's split, read once the first token is out
   // the join clock (DSGB10_PF_STALL): the chunks' joins summed; jn_on says the switch is on
   bool jn_on = false;
-  float jn[4] = {};  // attention joins, MoE joins, the FFN all-gather's joins, and the pairs' own cost, summed over the chunks
+  model::PrefillJoins jn;  // attention joins, MoE joins, the FFN all-gather's joins, and the pairs' own cost, summed over the chunks
   int jn_pairs = 0, jn_chunks = 0;
   void add_split(const model::Model& m) {
-    float f[4];
-    m.prefill_split(f);
-    for (int i = 0; i < 4; ++i) pf[i] += f[i];
-    float j[4];
+    model::PrefillSplit f;
+    m.prefill_split(&f);
+    pf.add(f);
+    model::PrefillJoins j;
     int np = 0;
-    if (m.prefill_joins(j, &np)) {
+    if (m.prefill_joins(&j, &np)) {
       jn_on = true;
-      for (int i = 0; i < 4; ++i) jn[i] += j[i];
+      jn.add(j);
       jn_pairs += np, ++jn_chunks;
     }
   }
@@ -1057,6 +1057,7 @@ class Server {
       sweep();
       vit_rotate_wait();
       waits_tick();
+      orphan_sweep();
       if (!pfq_.empty()) {  // interleaved prefill: long prompts and decoders take turns
         il_pass();
         continue;
@@ -3288,7 +3289,8 @@ class Server {
       if (o_.leases) table_.encode_done(conn_key(f.rq.conn), f.rq.h.req_id);
       return 0;
     }
-    // an encode with the work areas not held ends the request, never a die on every rank
+    // an encode with the work areas not held ends the request, never a die on every rank (an admitted request holds them to its end,
+    // so this is the guard, not a path)
     if (m_.vision_state() != 1) {
       f.err = "the image encoder's work areas are not held: its images cannot be read";
       r.fail = true;
@@ -3364,18 +3366,9 @@ class Server {
     return 1;
   }
   // Whether the pixel request's read has encoded every image it reaches: each span from the first its rows hold is written (enc 1) or lies
-  // wholly behind the read position. An image queued beside decode (enc 2) or a stored one being read back is still owed. True when the
-  // read reaches no image. False when the flight has no encode state otherwise (no pixels, or its rows were freed at its read's end).
-  bool encode_finished(const Flight& f, int pos) const {
-    if (!f.rq.pixel || f.rq.spans.empty()) return false;
-    if ((size_t)f.img_first >= f.rq.spans.size()) return true;  // reaches no image: no encode state, nothing owed
-    if (f.enc.size() != f.rq.spans.size()) return false;
-    for (size_t i = (size_t)f.img_first; i < f.rq.spans.size(); ++i) {
-      const fe::ImageSpan& sp = f.rq.spans[i];
-      if (f.enc[i] != 1 && (int)(sp.start + sp.rows) > pos) return false;
-    }
-    return true;
-  }
+  // wholly behind the read position. An image queued beside decode (enc 2) or a stored one being read back is still owed. False when the
+  // flight has no encode state (no pixels, or its rows were freed at its read's end: the next read sets it again, images()).
+  bool encode_finished(const Flight& f, int pos) const { return lease::encode_finished(f.rq.pixel, f.rq.spans, f.enc, f.img_first, pos); }
   // The image rows among a request's prompt positions [pos, pos + rows) (its spans: what a piece there reads as image rows)
   int img_rows_in(const Flight& f, int pos, int rows) const {
     int n = 0;
@@ -3396,6 +3389,17 @@ class Server {
     if (!wait || !any) return 0;
     m_.vision_drain(f.img.key, !with_loads);
     return beside_copy(f, false);
+  }
+  // The stored images' loads whose request's flight was freed before the encoder's worker ended them: each holds its entry until the worker has
+  // ended it, and then the command that releases the entry is issued here, on every rank in order (the same command as a job's copy out).
+  void orphan_sweep() {
+    for (const auto& ks : m_.vision_orphans()) {
+      Cmd c{};
+      c.op = kCmdVitCopy;
+      c.vit_key = ks.first, c.vit_span = (int32_t)ks.second;
+      issue(c);
+      m_.vision_copy(c.vit_key, c.vit_span);
+    }
   }
   // Every reader's done jobs copied out of their slots at every interleaved pass: a slot is free again only
   // once its job was copied, and a reader that waits (for its image, for a slot) runs no vit_step of its own. A failed job's slot is freed
@@ -5917,12 +5921,12 @@ class Server {
       std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
                 "head %.1f ms, draft windows %.1f ms, rows %.1f ms; first token to decode %.1f ms, first decode step "
                 "%.1f ms\n",
-                (unsigned long long)h.req_id, u.ops_ms, u.ops_gpu_ms, u.chunks, u.pf[0], u.pf[1], u.pf[2], u.pf[3],
+                (unsigned long long)h.req_id, u.ops_ms, u.ops_gpu_ms, u.chunks, u.pf.encoder, u.pf.ced, u.pf.head, u.pf.draft,
                 u.rows_ms, u.tail_ms, u.dec1_ms);
     if (g_log_detail && u.jn_on)
       std::printf("serve: req %llu joins: %d chunks: attention %.1f ms, MoE %.1f ms, FFN gather %.1f ms (%d pairs), floor %.3f ms a pair\n",
-                  (unsigned long long)h.req_id, u.jn_chunks, u.jn[0], u.jn[1], u.jn[2], u.jn_pairs,
-                  u.jn[3] / std::max(1, u.jn_chunks));
+                  (unsigned long long)h.req_id, u.jn_chunks, u.jn.attn, u.jn.moe, u.jn.ffn, u.jn_pairs,
+                  u.jn.pair / std::max(1, u.jn_chunks));
     if (g_log_detail) {  // the chunk pool: the conversations no line holds, and what the lines hold and have reserved
       const model::Model::StoreChunks c = m_.state_chunks();
       int lines = 0;
@@ -7288,6 +7292,7 @@ class Server {
     const uint64_t gb = m_.group_bytes();
     const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * gb;
     if (table_.book().waiting() == 0) media_one_ = false;  // no ask waits: the sum is the goal again
+    // (a request promoted to admission counts in any_wants_areas, so it keeps the work-areas failure count alive until it is admitted)
     media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty() || table_.any_wants_areas());
     // what the leases ask, as staged; with no room for the sum the goal falls to the first ask alone
     const uint64_t asks = media_one_ ? table_.book().want_first_bytes() : table_.book().want_bytes() + table_.book().reserve_want();
@@ -7417,6 +7422,7 @@ class Server {
       Request& rq = lease_wait_[i];
       const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1);
       if (Io::cancelled(rq) || a != lease::Admit::Wait) {  // admitted, or ended at admission (no lease, a charge bug, E too small)
+        if (a == lease::Admit::Go) table_.promoted(conn_key(rq.conn), rq.h.req_id);  // the areas are kept for it until its admission
         ready_.push_back(std::move(rq));
         lease_wait_.erase(lease_wait_.begin() + (long)i);
       } else {

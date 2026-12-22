@@ -726,6 +726,40 @@ int main() {
     const size_t c = sv.find("DSGB10_PIECE_ONE_STEP"), f = sv.rfind("#ifdef DSGB10_TEST_FAULTS", c);
     check(c != std::string::npos && f != std::string::npos && sv.find("#endif", f) > c, "DSGB10_PIECE_ONE_STEP is read in fault builds only");
   }
+  {  // the wiring of the fixes whose logic has a host test of its own (vit_drops_test, lease_table_test, lease_test, exact_rule_test): each test
+     // proves the helper, so the places that call it are read here, and deleting a call fails a row below
+    const std::string cmd = read("model/vit_cmd.cu"), sv = read("server/serve.cpp"), sp = read("model/spec.cu");
+    auto count = [](const std::string& s, const std::string& what) {
+      size_t n = 0;
+      for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+      return n;
+    };
+    const std::string wk = body_of(cmd, "void Model::Impl::vit_beside_loop() {");
+    check(count(wk, "drops.end(") == 2 && wk.find("drops.end(") < wk.find("bdone["),
+          "the worker records a job's end only when the book says its flight is still there (the load's and the encode's)");
+    const std::string od = body_of(cmd, "void Model::Impl::vit_out_drop(int key) {");
+    check(od.find("drop_load(") != std::string::npos && od.find("drop_encode(") != std::string::npos && od.find("result_release(") == std::string::npos,
+          "vit_out_drop tells the book of each job it drops and releases no entry itself");
+    const std::string cp = body_of(cmd, "void Model::Impl::vit_copy(int key, int span) {");
+    check(cp.find("drops.held(") != std::string::npos && cp.find("drops.ended(") != std::string::npos && cp.find("drops.release(") != std::string::npos &&
+              cp.find("result_release(") != std::string::npos,
+          "vit_copy of a dropped load waits for its worker's end, then releases its entry");
+    const std::string os = member_of(sv, "  void orphan_sweep() {");
+    check(os.find("vision_orphans(") != std::string::npos && os.find("kCmdVitCopy") != std::string::npos && os.find("issue(c);") != std::string::npos &&
+              os.find("vision_copy(") != std::string::npos &&
+              count(sv, "orphan_sweep();") == 1,
+          "rank 0's loop issues the release of each dropped load whose worker ended (orphan_sweep, once a pass)");
+    const std::string lt = member_of(sv, "  void lease_tick() {");
+    const size_t pr = lt.find("if (a == lease::Admit::Go) table_.promoted(conn_key(rq.conn), rq.h.req_id);");
+    const size_t rq_at = lt.find("ready_.push_back(");
+    check(pr != std::string::npos && rq_at != std::string::npos && pr < rq_at,
+          "lease_tick tells the table of a request it queues for admission with the work areas held, before the queue");
+    check(sv.find("return lease::encode_finished(f.rq.pixel, f.rq.spans, f.enc, f.img_first, pos);") != std::string::npos,
+          "the server's encode_finished is lease::encode_finished (the predicate the host table tests)");
+    const std::string wa = body_of(sp, "exact::WideAgree wide_agree_settings() {");
+    check(wa.find("exact::agree_env_hash(") != std::string::npos && wa.find("exact::env_text_hash(") == std::string::npos,
+          "the ranks' agreement takes each setting through agree_env_hash (DSGB10_PF_WOB_DIST by its effective value)");
+  }
   std::printf("preload_test: %s\n", fails ? "FAIL" : "PASS");
   return fails ? 1 : 0;
 }

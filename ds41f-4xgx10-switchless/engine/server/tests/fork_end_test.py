@@ -8,7 +8,7 @@ base's save in B's own command moved A's end bookmark to E (kStSnapEnd) before B
 a cache cut at end_pos.
 
   1. A1: A's first turn (prompt --a, greedy, --m1 tokens): its history is E0 = the DONE's n_hist. Idle --flush-s seconds: the
-     engine's checkpoint (served config: --keep-gib, --ssd-flush-s) saves A's line with its end bookmark at E0, the line kept.
+     engine's checkpoint (served config: the SSD tier, --ssd-flush-s) saves A's line with its end bookmark at E0, the line kept.
   2. A2: A goes on (its history, a short user turn, --m2 tokens): A's history ends at E > E0 + 128; no multiple of --every lies in
      (E0, E0 + --d].
   3. K: a conversation with A1's prompt and reply (the same greedy ids), checkpointed the same way: its end bookmark at E0 is true.
@@ -20,7 +20,7 @@ If "B restarts at A's end bookmark E0" fails, the precondition was missed (a che
 to E): run again; it is not the defect's RED.
 RED, an engine without the fix: step 4's "B against B2" DIFFERs (B restored E's state). GREEN: BIT-EQUAL.
   python3 engine/server/tests/fork_end_test.py --socket S --tokens T.npy [--flush-s 35]
-The engine must run with its served settings (DSGB10 served.h: --keep-gib, the SSD tier) so that checkpoint() runs while idle;
+The engine must run with its served settings (the SSD tier on) so that checkpoint() runs while idle;
 --flush-s must exceed its --ssd-flush-s (30 by default). exit 0 when every check passes.
 """
 import argparse

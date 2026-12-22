@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "comm/ring.h"
@@ -19,6 +20,7 @@
 #include "model/exact_rule.h"
 #include "model/img_results.h"
 #include "model/ops.h"
+#include "model/prefill_profile.h"
 #include "model/vit_slots.h"
 #include "weights/loader.h"
 
@@ -356,6 +358,9 @@ class Model {
   static uint64_t vision_out_off();                                  // the slots' offset in the work area
   int vision_out_free() const;  // the output slots free now: a job beside decode is queued only when one is (model/vit_slots.h)
   bool vision_out_due() const;  // a job whose rows wait in a slot is done: its copy is due (the server's next pass frees its slot)
+  // The stored images' loads whose flight was freed and whose worker has ended them, as (key, span): rank 0 issues kCmdVitCopy for each, which
+  // releases the entry that was held for the read.
+  std::vector<std::pair<int, int>> vision_orphans() const;
   void vision_copy(int key, int span);                               // kCmdVitCopy: the job whose first image is (key, span) into the store
   // ---- stored image results (vit_cmd.cu; img_results.h): result_arm (kCmdResArm): image `span` of flight `key` is stored under `rk` once written.
   // vision_load (kCmdVitLoad): the stored image `rk` is read back as a worker job into an output slot; kVitLoadBad: a rank's rows were not whole.
@@ -586,15 +591,14 @@ class Model {
   // ablit: the chunk's session's Sampling::ablit (every chunk carries it; sp only the one that samples)
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, float ablit = 0.f, int rows_set = 0);
-  // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
-  // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
-  // draft module's windows.
-  void prefill_split(float ms[4]) const;
-  // The last prefill chunk's join clock (DSGB10_PF_STALL; waits for the chunk): [0] the ms the main stream stood at the
-  // attention's joins of layers 0-19 (every layer without ced), [1] at the MoE's, [2] at the FFN all-gather's (the two per
-  // layer of DSGB10_PF_OVL_FFN; 0 without it), [3] one pair's own cost; *pairs is the number of joins timed. Returns false, and sets nothing, when
-  // the switch is off.
-  bool prefill_joins(float ms[4], int* pairs) const;
+  // The last prefill chunk's GPU time in ms by part (waits for the chunk): the encoder (layers 0-19; every
+  // layer without ced), CED's projection, keep and replay, the head and the sampling, the draft module's windows
+  // (prefill_profile.h).
+  void prefill_split(PrefillSplit* ms) const;
+  // The last prefill chunk's join clock (DSGB10_PF_STALL; waits for the chunk): the ms the main stream stood at the attention's
+  // joins of layers 0-19 (every layer without ced), at the MoE's, at the FFN all-gather's (the two per layer of DSGB10_PF_OVL_FFN; 0
+  // without it), and one pair's own cost; *pairs is the number of joins timed. Returns false, and sets nothing, when the switch is off.
+  bool prefill_joins(PrefillJoins* ms, int* pairs) const;
   // Marks on the model's stream (i < 4), and the GPU time from mark i to mark j (waits for j).
   void mark(int i);
   float mark_ms(int i, int j) const;

@@ -376,6 +376,37 @@ int main() {
       std::string why;
       check(!t.has(1, 7) && !t.any_may_encode() && t.consistent(&why), "(d) its end after that leaves the table consistent: " + why);
     }
+    {  // (e) a request that waited for its lease memory only is promoted to the admission queue with the areas held: they stay until it is admitted
+      lease::Table t(kMax);
+      lease::Table ctl(kMax);
+      for (lease::Table* x : {&t, &ctl}) {
+        x->stage(1, 7, {4 * MiB, kWindow, 0}, true, 0);
+        check(x->admit(1, 7, true, kWindow, true) == lease::Admit::Wait && !x->any_wants_areas(), "(e) its SUBMIT finds no lease memory: it waits for that, not for the areas");
+        x->grant(200 * MiB);
+        check(x->peek(1, 7, true, kWindow, true) == lease::Admit::Go, "(e) the memory comes with the areas held: its look says Go, and the server queues it for admission");
+      }
+      // the control: the server queued it and told the table nothing. Nobody encodes and nobody waits yet, so the areas would go back
+      check(lease::areas_goal(ctl.any_may_encode(), ctl.any_wants_areas(), true) == A::GiveBack, "(e) control: with no note of it the areas are given back between its look and its admission");
+      t.promoted(1, 7);
+      check(t.any_wants_areas() && !t.any_may_encode(), "(e) promoted: the table wants the areas for it, it does not encode yet");
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::Keep, "(e) the areas are kept until it is admitted");
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), false) == A::Take, "(e) and taken for it if they were not held");
+      check(t.admit(1, 7, true, kWindow, true) == lease::Admit::Go, "(e) admitted: Go");
+      check(t.any_may_encode() && !t.any_wants_areas() && lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::Keep,
+            "(e) it encodes: kept for that reason, no longer wanted");
+      t.encode_done(1, 7);
+      check(lease::areas_goal(t.any_may_encode(), t.any_wants_areas(), true) == A::GiveBack, "(e) its encode ended: the areas go back");
+      lease::Table u(kMax);  // promoted, then cancelled or ended before its admission: the areas are not kept for it
+      u.stage(1, 7, {4 * MiB, kWindow, 0}, true, 0);
+      u.grant(200 * MiB);
+      u.promoted(1, 7);
+      u.request_end(1, 7);
+      std::string why;
+      check(!u.any_wants_areas() && lease::areas_goal(u.any_may_encode(), u.any_wants_areas(), true) == A::GiveBack && u.consistent(&why),
+            "(e) a promoted request that ended before its admission is not waited for: " + why);
+      u.promoted(1, 7);  // late: nothing
+      check(!u.any_wants_areas() && !u.has(1, 7), "(e) promoted of a request with no lease is nothing");
+    }
   }
   std::printf("lease_table_test: %d checks, %d failed\n", checks, fails);
   std::printf("lease_table_test: %s\n", fails ? "FAIL" : "PASS");

@@ -92,9 +92,11 @@ trap held EXIT
 # every test starts from the serving settings, then adds its own: the test's pico.env is made beside the installed one first
 TENV=$P/pico.env.test
 cp -p "$P/pico.env.serving" "$TENV"
+# NOABLIT=1: every --ablit of the serving settings goes (the first follows ENGINE_ARGS= directly), before the test adds its own
+[ "${NOABLIT:-0}" != 1 ] || sed -i -E '/^ENGINE_ARGS=/{s#(=| )--ablit [^ ]+#\1#g; s#^ENGINE_ARGS= +#ENGINE_ARGS=#; s#  +# #g; s# +$##}' "$TENV"
+[ "${NOABLIT:-0}" != 1 ] || ! grep -qE '^ENGINE_ARGS=.*--ablit ' "$TENV" || { echo "engine-test: NOABLIT=1 but a serving --ablit is left in ENGINE_ARGS (a quoted value?)"; exit 2; }
 sed -i -E "s#^(ENGINE_ARGS=.*)\$#\1 $ARGS#" "$TENV"
 grep -q -- "$ARGS" "$TENV" || { echo "engine-test: the test's settings were not added"; exit 2; }
-[ "${NOABLIT:-0}" != 1 ] || sed -i -E "s# --ablit [^ ]+##" "$TENV"
 if [ -n "${MAXCTX:-}" ]; then  # replaced where the settings carry one, else appended (a later flag wins)
   if grep -qE -- "--max-ctx [0-9]+" "$TENV"; then sed -i -E "s/--max-ctx [0-9]+/--max-ctx $MAXCTX/" "$TENV"
   else sed -i -E "s#^(ENGINE_ARGS=.*)\$#\1 --max-ctx $MAXCTX#" "$TENV"; fi

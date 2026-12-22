@@ -86,6 +86,10 @@ target_include_directories(chunks_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(quarter_map_test tests/quarter_map_test.cpp)
 target_include_directories(quarter_map_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# prefill_profile.h: the prefill's timing structs keep the order the model fills them in and the log prints them in (host only)
+add_executable(prefill_profile_test tests/prefill_profile_test.cpp)
+target_include_directories(prefill_profile_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # What a block says of itself (block_head.h): the words against an independent oracle, every refusal, a torn page, a marker's blocks;
 # host only, no GPU
 add_executable(block_head_test tests/block_head_test.cpp)
