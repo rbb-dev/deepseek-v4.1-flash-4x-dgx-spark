@@ -20,8 +20,8 @@
 # loads, encodes and cuts a text at a token, and each size fits the served window with its replies.
 # Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL, TESTS, and for longctx PICO_TOKENIZER
 # (~/dsgb10/model/tokenizer.json) and LONGCTX_TOKENS (1000000,2050000,4150000: each needs a served window that holds it).
-# tools/bench/readme-run/ holds the README's own run: exact/ and lossy-moe-reroute/ were made this way; exact/multistream-* came from
-# ds41f-4xgx10-switchless/bench/multistream.py and longctx-1217/ from an earlier build, neither by this script.
+# tools/bench/readme-run/ holds the README's runs: exact/ and lossy-moe-reroute/ were made this way; longctx-1217/ came from an earlier build, not by this
+# script; rerun-1223/ is a later run of c1, prefill, interleave, edit and longctx.
 set -euo pipefail
 
 OUT=${1:?usage: tools/bench/readme-bench.sh OUT_DIR}

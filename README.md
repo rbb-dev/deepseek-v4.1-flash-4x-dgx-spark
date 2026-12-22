@@ -3,7 +3,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header-light.svg" width="100%" alt="Headline measurements: context up to 4M tokens, a KV cache of 33.8M tokens, Prompt Processing up to 11,492 t/s, Token Generation for one to 32 users. The same figures are in the Measured results table.">
+    <img src="assets/header-light.svg" width="100%" alt="Headline measurements: context up to 4M tokens, a KV cache of 33.8M tokens, Prompt Processing up to 12,032 t/s, Token Generation for one to 32 users. The same figures are in the Measured results table.">
   </picture>
 </p>
 
@@ -65,33 +65,38 @@ its steps. It is not recommended. One user is the same either way.
 
 | Test | Exact | Lossy |
 |---|---|---|
-| One user, TG (t/s) | chat 86.5, code 150.8 | the same |
+| One user, TG (t/s) ‡ | chat 85.3, code 148.1 | the same |
 | 12 users, code, TG total | 391.6 | |
 | 16 users, TG total | chat 281.2, code 438.8, copies 477.8 | 322.5, 511.1, 562.5 |
 | 24 users, code, TG total | 508.7 | |
 | 32 users, TG total | chat 367.3, code 539.3, copies 592.8 | 421.7, 623.6, 675.5 |
-| One cold prompt, PP | 28K tokens in 2.6 s (10,953 t/s); 118K in 10.2 s (11,492); 236K in 20.5 s (11,479); 462K in 40.8 s (11,318); 776K in 70.9 s (10,940) | |
-| A cold prompt of about 170K tokens beside 4 decoders | first token 38.2 s; decoders' longest silence 0.52 s; short prompts' first token 0.5 s median | |
-| A cold prompt of about 785K tokens beside 4 decoders | first token 130.8 s | |
-| The 170K prompt beside 16 decoders (median of 3) | first token 45.4 s; decoders' longest silence 0.48 s; short prompts' first token 0.49 s median | |
-| Agent edit sessions | 128.0 t/s thinking high (66 of 72 tasks passed), 136.2 thinking off (66 of 72) | |
+| One cold prompt, PP ‡ | 29K tokens in 2.6 s (11,108 t/s); 119K in 9.9 s (11,977); 251K in 20.9 s (12,032); 470K in 39.5 s (11,898); 831K in 71.7 s (11,589) | |
+| A cold prompt of about 170K tokens beside 4 decoders ‡ | first token 38.2 s; decoders' longest silence 0.62 s; short prompts' first token 0.46 s median | |
+| A cold prompt of about 785K tokens beside 4 decoders ‡ | first token 130.9 s | |
+| The 170K prompt beside 16 decoders (median of 3) ‡ | first token 46.8 s; decoders' longest silence 0.47 s; short prompts' first token 0.43 s median | |
+| Agent edit sessions ‡ | 130.6 t/s thinking high (36 of 36 tasks passed), 145.5 thinking off (36 of 36) | |
 | Exact replies † | 17, 24 and 32 sessions alone, then together: every text equal, 0 differing positions | |
 
 † Measured on the previous checkpoint, DeepSeek-V4.1-Flash-1017, which has the same architecture and size.
+
+‡ From a later run of the same tests on the current build, like the long contexts below; its files are in
+[`tools/bench/readme-run/rerun-1223`](tools/bench/readme-run/rerun-1223). The edit row counts the measured pass alone; earlier runs counted the warm pass too.
 
 Long contexts, through the front-end, one conversation after a clean boot: a cold prompt of Python source, then the one-user chat
 and code prompts above sent as follow-ups (TG: the median of 9 replies of each kind):
 
 | Prompt | Window | PP, cold | TG after it, chat / code |
 |---|---|---|---|
-| 1M tokens | 1M | 93.7 s (10,668 t/s) | 84.3 / 155.0 t/s |
-| 2.05M tokens | 2M | 217.0 s (9,447 t/s) | 84.7 / 152.2 t/s |
-| 4.15M tokens | 4M | 535.2 s (7,754 t/s) | 83.5 / 147.2 t/s |
+| 1M tokens | 1M | 87.6 s (11,415 t/s) | 83.7 / 151.2 t/s |
+| 2.05M tokens | 2M | 193.8 s (10,577 t/s) | 81.3 / 149.6 t/s |
+| 4.15M tokens | 4M | 449.6 s (9,230 t/s) | 80.8 / 142.6 t/s |
 
 Capacity as served (`--pool-free-gib 3`): 32 lines, each able to grow to the whole context; a store of 10,304 chunks of 2.78 MiB
 (27.99 GiB) on each Spark, holding 33.8M positions of KV cache. With the default, `--pool-free-gib 6.3`, it holds 29.8M.
 
 The run's files and its whole table are in [`tools/bench/readme-run`](tools/bench/readme-run/SUMMARY.md).
+The long-context test of [`tools/bench/readme-bench.sh`](tools/bench/readme-bench.sh) needs the Python package `tokenizers` and the model's tokenizer
+file (`PICO_TOKENIZER`).
 `tools/bench/summary.py RUN/exact RUN/lossy-moe-reroute` rebuilds a run's table from its outputs, and
 [`tools/bench/readme-bench.sh`](tools/bench/readme-bench.sh) takes the same measurements on your Sparks. The run-to-run spread of
 these benches is 4-5 % between two boots. Results of individual features are in [How it works](#how-it-works) and the pages

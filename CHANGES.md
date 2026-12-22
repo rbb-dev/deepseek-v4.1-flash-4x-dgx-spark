@@ -167,7 +167,7 @@ heads' outputs need no exchange. It takes 1,081 MiB on every Spark. The design a
 - Measured: 119K tokens, 10,893 to 11,461 t/s; 464K tokens, 10,788 to 11,346. Bit-equal.
 
 **pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on.** `DSGB10_RING_RSBAL=1` and `DSGB10_PF_TUNE=hc,small,down`, both by
-Pico (`f2bafa4`, `a40eeb8`).
+Pico (`f2bafa4`, `a40eeb8`). The served `DSGB10_PF_TUNE` also has `sf`, below.
 - Measured: the tuning makes 16 users 4.0 % faster, and the reduce-scatter of a long prompt 2.3 % shorter.
 
 **Less prompt data sent to the Sparks.** With copy drafting on, rank 0 can send a prompt from where the other Sparks' copy of the
@@ -190,6 +190,22 @@ output and reading all four slices. Same partials, same sum order: the bytes are
 (one block an SM is enough), as tu95/tu95-dgx-ds4.1 does. It changes the register budget, never a sum. Build option only, so two builds can
 be compared.
 - Setting: the CMake option `DSGB10_SPARSE_LB1` (`OFF` by default). Measured on four Sparks: no change in the step's time, so it stays off.
+
+**Scales ahead of each stage.** The dense 8-bit multiplications of a prompt pass loaded every scale from global memory just before they used it, and
+waited. The default tile now copies one side's scales into shared memory beside the stage's data and loads the other side's two stages ahead.
+It is used only at the sizes where it is faster.
+- Setting: `sf` in `DSGB10_PF_TUNE` (in the served settings; `sf=2` uses it at every size).
+- Measured on one GPU: the shared expert's first multiplication and the query and key projections 10 to 13 % shorter at 4,096 rows and more, the
+  output projection 2 to 4 %. Bit-equal.
+
+**The Engram's multiplication in slabs that fit the cache.** Its weights are six times the size of the GPU's L2 cache, and a prompt pass read them from
+memory again for every 128 rows. The same tiles now run in slabs of 1,536 rows, whose activations stay in the cache.
+- Setting: part of `sf` in `DSGB10_PF_TUNE`.
+- Measured on one GPU: 4,096 rows 23.3 to 7.5 ms, twice in every pass; three times faster from 512 rows up. Bit-equal.
+
+**More Engram reads at once.** A new prompt's first pass waits for its Engram rows from the drive, 2 to 6 % of the time to its first token. 192
+reads are kept in flight instead of 128.
+- Measured on one drive: 549,000 to 635,000 reads a second.
 
 **DeepSelect.** A long prompt's indexer keeps each row's top 512 without writing the scores: blocks of positions are scored in waves
 and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dgx-ds4.1.
@@ -218,6 +234,11 @@ ways (0.98 GiB), and the rotary tables exist for the 1M window only (saving 0.5 
 tasks from a queue, so one late block no longer delays the step. Steps of 9 to 16 rows use a down kernel with one warp per tile.
 - Settings: `DSGB10_MOE_QUEUE=0`, `DSK_DOWN16=0` and `DSK_MOE_UPF=0..2` restore the earlier forms.
 - Measured: the queue saves 0.35 to 1.28 ms per step at 9 to 16 rows, the down kernel about 1.1 ms.
+
+**The down kernel's order of work, from 17 rows on.** The shared expert's part is computed first, while the first routed weights arrive, and a
+weight unit's raw scale groups are loaded in one batch.
+- Settings: `DSK_DOWN_F2=1` and `DSK_DOWN_F3=1` (both in the served settings).
+- Measured on four Sparks: steps of 17 to 128 rows 0.1 to 0.5 ms shorter (0.2 %). Bit-equal.
 
 **Second forms of two decode MoE kernels.** The up kernel of steps of 1 to 8 rows and the down kernel of a step of 1 row can run in the
 form tu95-dgx-ds4.1 gives them: the scale code comes to the lanes by shuffles from one load a warp, and the down kernel's units go
@@ -355,11 +376,20 @@ was still sending. Both ends now read the rest first, up to 64 MiB or 5 s.
 **Encoding no longer delays other requests' ends.**
 - Measured: copies at a request's end that took over 20 ms, 12 of 384 before and 0 of 274 after.
 
+**Image prompts are read side by side.** A prompt with images waited until every image prompt before it had been read. It is now scheduled
+as a text prompt of its length is, and a later turn that brings no new image is a text turn. The encoding itself still comes first.
+- Measured beside 4 decoding users: a prompt of 6,000 tokens with 8 images that arrives 1 s after one of 60,000 with 200: first token 25.0 s
+  before and 5.1 s after; 1.1 s for the same prompts in text, which need no encoding. First tokens and their log-probabilities are bit-equal to the prompts read alone.
+- Measured: a later turn of an image conversation has its first token after 1.07 s, as a text turn of its length has, and costs the decoding
+  users 501 tokens, a text turn 488.
+
 **An image by URL is asked of its origin again each turn.** The front-end remembers what the origin said and the plan it made, and the media
 worker asks with If-None-Match and If-Modified-Since: a 304, or the same bytes, reuses the plan with no download, no decode and no new look;
 other bytes are read as new; an origin that cannot give the file (out of reach, or a 500, 502, 503, 504) gives the stored plan unless its
 Cache-Control forbids stale; 404, 410 and the other client errors are the errors they were; no-store, private and Vary: * keep nothing.
-A conversation whose URL has since gone no longer fails while the origin is only out of reach. Nothing is measured yet.
+A conversation whose URL has since gone no longer fails while the origin is only out of reach. The origin has 5 s to answer.
+- Measured with three images by URL, one of them from a slow origin: a later turn takes 0.5 to 1.1 s; one took 20 s before. An origin that
+  does not answer the re-check costs its 5 s once in 30 s (by design, not measured).
 
 ## The dashboard
 
@@ -447,6 +477,12 @@ before a start. The front-end waits for its network addresses at boot. [`docs/se
 
 **A bad setting stops the start with a message.** A bad argument, setting or file, or one that differs between the Sparks, made the engine abort
 and restart in a loop. It now prints the reason and exits 78, which `pico-engine.service` does not restart.
+
+**Less heat from the threads that wait.** Three threads of every engine read a word in a loop until it changes: the ring's proxy, the Engram
+reader and the wait for a step. With `DSGB10_SPIN_NAP=1` each stops its core's clock until the word changes (WFET, at most 50 µs at a time).
+- Setting: `DSGB10_SPIN_NAP` (`1` in the served settings; it needs a CPU with WFET, as the GB10's cores are).
+- Measured over the README's decode tests, 50 minutes without it and 39 with it: the median of each Spark's hottest zone falls from 85 to 93 °C
+  to 67 to 71 °C. The step time and TG are equal, and so are the replies.
 
 **A quiet log.** One line per request, plus errors and rare events, and one line saying who ended each reply.
 - Settings: `DSGB10_LOG_DETAIL=1` for the details; the build option `DSGB10_DEV` for pico-dgx-ds4's measurement tools.
