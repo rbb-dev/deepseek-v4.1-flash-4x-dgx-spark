@@ -864,6 +864,8 @@ struct Flight {
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
   int upto = 0;                              // positions its slot's reservation holds (growth: a horizon at a time)
+  int lent_upto = 0;                         // an image read that lent room: the positions its line reserves now, below upto; 0: not lent
+  int line_upto() const { return lent_upto > 0 ? lent_upto : upto; }
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   bool done_sent = false;            // its DONE went out when it ended inside a batch (finish() sends no other)
@@ -1043,6 +1045,7 @@ class Server {
       fe::Config cf;
       if (io_.take_config(cf)) apply_config(cf);
       lossy_apply(false);  // between two commands: a run paused for the waiting CONFIG (lend_pause_due) has ended
+      img_lend_tick();  // before a tenant's change or an admission can take what a borrower gave up
       lease_tick();
       publish_held();
       lend_tick();
@@ -1055,6 +1058,7 @@ class Server {
       vit_rotate_wait();
       waits_tick();
       orphan_sweep();
+      img_lend_tick();
       if (!pfq_.empty()) {  // interleaved prefill: long prompts and decoders take turns
         il_pass();
         continue;
@@ -2470,7 +2474,7 @@ class Server {
           burst_began(q);
           wait_end(q.f.rq, "it goes on");
           std::printf("serve: req %llu begins as the front reader while req %llu waits for %s\n", (unsigned long long)q.f.rq.h.req_id,
-                      (unsigned long long)W.f.rq.h.req_id, W.r.room ? "the store's room" : "its pixels");
+                      (unsigned long long)W.f.rq.h.req_id, W.r.lend_wait ? "the room its lent line needs" : W.r.room ? "the store's room" : "its pixels");
           std::unique_ptr<Long> x = std::move(pfq_[i]);
           pfq_.erase(pfq_.begin() + (std::ptrdiff_t)i);
           pfq_.push_front(std::move(x));
@@ -2943,8 +2947,18 @@ class Server {
     bool enc_wait = false;  // ... or the image being encoded beside decode that its next piece reads (vit_beside)
     bool slot_wait = false; // ... or an output slot of the encoder beside decode for its next image (vit_beside: none free)
     bool room = false;   // ... or the store's room for that image's rows (img_grow), asked again from room_retry on
+    bool lend_wait = false;  // room is for its lent line's next piece (line_regrow), not for image rows
+    bool lend_noted = false;  // the wait line_regrow said stands (Request::wait): it ends where a piece goes on
+    double room_short_at = 0;  // line_regrow found the store short of room since then (0: not short)
     bool ahead = false;  // its images are encoded ahead, then it is read whole (Long::ahead): its begin reserves every row (pull::read_allowance)
     double room_retry = 0;
+    struct Loan {
+      uint64_t req;     // the borrower
+      int64_t numbers;  // what the line gave up for it
+    };
+    std::vector<Loan> loans;  // the room this read's line lent while it waited for pixels, paid back when the borrower parks, ends or goes
+    std::vector<std::pair<double, int>> piece_at;  // where the read stood after each of its last pieces (time, position): the lend gate's rate (reclaim::piece_rate)
+    unsigned lend_said = 0;  // the reasons (1 << reclaim::LendVerdict) the gate refused a lend for, said once each
     // The set of row-sized prefill buffers the prompt is read on (Cmd::rows_set) and the rows a piece may have at most: chosen at the
     // prompt's begin, one value for every piece (its look-ahead lookups, its CED state and its snapshots belong to one set).
     int rows_set = 0, cap = 0;
@@ -3126,7 +3140,7 @@ class Server {
       const int64_t ask = pull::grow_ask(add, f.img_resv);  // beyond what its slot has reserved for its rows
       if (ask > 0) {
         img_ask_.note(sid, f.rq.h.req_id, ask);
-        if (!room_for(r.s, f.upto, none, sid, base, pref, false)) {
+        if (!room_for(r.s, f.line_upto(), none, sid, base, pref, false)) {
           img_ask_.taken(sid);
           continue;
         }
@@ -3137,9 +3151,9 @@ class Server {
       const int64_t resv = want >= rest ? 0 : pull::resv_after_take(f.img_resv, add);
       std::vector<StateOp> v;
       for (const int h : pins(sid, base)) v.push_back({kStPin, h, 0, 0});
-      if (add > 0) v.push_back({kStReserve, (int32_t)add, r.s, f.upto});  // the slot's reservation as its begin made it, and these numbers
+      if (add > 0) v.push_back({kStReserve, (int32_t)add, r.s, f.line_upto()});  // the slot's reservation as its begin made it, and these numbers
       v.push_back({kStImgTake, f.img.key, (int32_t)want, r.s});            // (the take ends the slot's reservation for rows)
-      if (resv > 0) v.push_back({kStReserve, (int32_t)resv, r.s, f.upto});  // the allowance's rest, reserved again
+      if (resv > 0) v.push_back({kStReserve, (int32_t)resv, r.s, f.line_upto()});  // the allowance's rest, reserved again
       state(v);
       img_ask_.taken(sid);
       f.img_resv = resv;
@@ -3148,6 +3162,7 @@ class Server {
       wait_end(f.rq, "its image rows have their room");
       return 0;
     }
+    if (!r.loans.empty() && park_borrower(r)) return img_grow(r, u);  // a read that lent room asks for it back before it waits for room
     r.pending = u.first, r.room = true, r.room_retry = now_s() + 0.05;
     wait_say(f.rq, fe::kWaitPool, "the store has no room for image " + std::to_string(u.first + 1) + "'s rows yet: its read waits for it");
     if (g_log_detail && room_said_ != f.rq.h.req_id)
@@ -3169,10 +3184,276 @@ class Server {
     for (size_t j = (size_t)f.img_first; j < f.rq.spans.size(); ++j) rest += f.rq.spans[j].rows;
     const int64_t resv = f.img_held >= rest ? 0 : pull::resv_after_trim(f.img_resv, (int64_t)(whole - f.img_freed), f.img_allow);
     std::vector<StateOp> v{{kStImgTrim, f.img.key, (int32_t)below, 0}};
-    if (resv != f.img_resv) v.push_back({kStReserve, (int32_t)resv, slot, f.upto});
+    if (resv != f.img_resv) v.push_back({kStReserve, (int32_t)resv, slot, f.line_upto()});
     state(v);
     f.img_resv = resv;
     f.img_freed = whole;
+  }
+
+  // ---- the lend of an image read that waits for pixels (reclaim.h "The lend"; docs/vision.md "The known limit") ----
+  // The begun read in pieces that waits for its next image's pixels (not for the encoder, an output slot or room): the one that may lend.
+  Long* img_lend_reader() {
+    for (auto& L : pfq_) {
+      const Reader& r = L->r;
+      if (L->begun && L->f.img_grow && !L->ahead && !r.whole && r.pending >= 0 && !r.room && !r.enc_wait && !r.slot_wait && pull_waits(*L)) return L.get();
+    }
+    return nullptr;
+  }
+  // The numbers a reservation of `upto` positions holds on slot s beyond what the slot holds
+  int64_t unheld_at(int s, int upto) const { return std::max(0, m_.slot_chunks_for(s, upto) - m_.slot_mapped(s)); }
+  struct ImgLend {
+    Long* L = nullptr;
+    int was = 0, lowered = 0;  // the read's line reservation before the lend and at its floor (positions)
+  };
+  double img_lend_next_ = 0;  // a lend that found too little is not tried again before this
+  double park_rate_ = 0, last_park_s_ = 0;  // bytes written a second by the parks (0: none timed yet), and the last park's time
+  size_t last_park_bytes_ = 0;              // ... and what it wrote
+  // What a lend needs of the tier (reclaim::lend_tier_need): this borrower's resident bytes, those of the borrowers the read lent to already, and the
+  // bookmarks a park writes beside each (an end bookmark and the window bookmarks: the numbers the pool counts for them). A borrower is looked for in
+  // the turns and in the lists the run's builder holds flights in (`fl`, `later`).
+  int64_t img_lend_tier_need(Reader& r, Flight& b, std::vector<Flight>& fl, std::deque<Flight>& later) {
+    const int64_t nb = (int64_t)std::max<size_t>(1, m_.pool_stats().number_bytes);
+    int64_t mine = 0, others = 0, marks = 0;
+    std::vector<uint64_t> seen{b.rq.h.req_id};
+    auto add = [&](Flight& x, int64_t& into) {
+      const Session* S = find_at(x.rq.h.session_id, x.fac);
+      if (!S) return;
+      const model::Model::StateInfo in = m_.state_info(S->h);
+      into += (int64_t)in.bytes;
+      marks += (int64_t)m_.state_bookmark_numbers((int)in.snaps.size() + 1) * nb;
+    };
+    add(b, mine);
+    for (const Reader::Loan& l : r.loans) {
+      if (std::find(seen.begin(), seen.end(), l.req) != seen.end()) continue;
+      seen.push_back(l.req);
+      const auto borrower = [&](Flight& x) {
+        if (x.rq.h.req_id == l.req && !x.parked) add(x, others);
+      };
+      for (Flight& x : rot_) borrower(x);
+      for (Flight& x : fl) borrower(x);
+      for (Flight& x : later) borrower(x);
+    }
+    return reclaim::lend_tier_need(mine, others, marks);
+  }
+  // A refusal: said once for a read and a reason (the arm that expects one reads it), and not asked again for half a second.
+  bool img_lend_refused(Reader& r, const Flight& b, reclaim::LendVerdict why, double rate, int64_t runway, int64_t left, double park_s, int64_t tier_free, int64_t tier_need) {
+    img_lend_next_ = now_s() + 0.5;
+    if (!(r.lend_said & (1u << why))) {
+      r.lend_said |= 1u << why;
+      if (why == reclaim::kLendNoRate)
+        std::printf("serve: req %llu does not lend to req %llu: no rate yet (fewer than %d pieces read)\n", (unsigned long long)r.f->rq.h.req_id, (unsigned long long)b.rq.h.req_id,
+                    reclaim::kRatePieces);
+      else
+        std::printf("serve: req %llu does not lend to req %llu: %s (rate %.0f positions/s, runway %lld positions, %lld left, a park %.2f s, two parks %.2f s, tier free %lld B, needs %lld B)\n",
+                    (unsigned long long)r.f->rq.h.req_id, (unsigned long long)b.rq.h.req_id, why == reclaim::kLendNoTier ? "the tier cannot hold it" : "the lend does not pay", rate,
+                    (long long)runway, (long long)left, park_s, reclaim::kLendWorth * park_s, (long long)tier_free, (long long)tier_need);
+    }
+    return false;
+  }
+  // Request b (on line bs) waits to grow to `need` positions beside a read that waits for pixels: the read's reservation goes down to its floor and,
+  // when b's growth then fits (the count and the room its own growth asks), the caller grants it and img_lend_settle gives back what b did not take. False:
+  // the read's line is as it was.
+  bool img_lend_open(ImgLend& t, Flight& b, int bs, int need, const std::set<uint64_t>& keep, const PromptRef& bpr, std::vector<Flight>& fl, std::deque<Flight>& later) {
+#ifdef DSGB10_TEST_FAULTS
+    static const bool off = [] {
+      const char* e = std::getenv("DSGB10_NO_LEND");  // tests: the control without the lend
+      return e && e[0] == '1';
+    }();
+    if (off) return false;
+#endif
+    Long* L = img_lend_reader();
+    if (!L || now_s() < img_lend_next_) return false;
+    Reader& r = L->r;
+    Flight& rf = L->f;
+    const int cur = rf.line_upto(), lo = reclaim::lend_floor(r.pos, r.cap, cur);
+    if (lo >= cur) return false;
+    // A refusal is not asked again for half a second (the rate moves slowly; state_info below loops the conversation's disk images), and each reason
+    // is said once for a read, with the gate's own numbers. What the lend buys and what it costs: the read keeps what the borrower does not take,
+    // goes on that far at the rate of its last pieces, and a park ends it (no rate yet: no lend). Counted from the host's numbers before the line
+    // is touched. `take` is the spare only, as room_for has given back what eviction could (and mem_ok says it cannot be counted) before the lend
+    // is asked.
+    const double rate = reclaim::piece_rate(r.piece_at, r.t0, r.q, now_s());
+    if (reclaim::lend_verdict(rate, 0, 0, 0, 0, 0) == reclaim::kLendNoRate)  // the verdict's first rule, before two host reads
+      return img_lend_refused(r, b, reclaim::kLendNoRate, 0, 0, 0, 0, 0, 0);
+    const Session* BS = find_at(b.rq.h.session_id, b.fac);
+    const double bytes = BS ? (double)m_.state_info(BS->h).bytes : 0;  // resident: what a park writes, at most
+    const model::Model::TierStats ts = m_.tier_stats();
+    const int64_t tier_free = ts.disk_cap > ts.disk_used ? (int64_t)(ts.disk_cap - ts.disk_used) : 0;
+    const int64_t tier_need = img_lend_tier_need(r, b, fl, later);
+    const int64_t freed = unheld_at(r.s, cur) - unheld_at(r.s, lo);
+    const int64_t take = std::max<int64_t>(0, unheld_at(bs, need) - m_.slot_unheld_reservation(bs) - std::max<int64_t>(0, m_.slot_spare()));
+    const int kept = reclaim::lend_return(lo, cur, freed - take, [&](int p) { return unheld_at(r.s, p); });
+    const int64_t runway = reclaim::lend_runway(kept, r.pos, r.cap), left = (int64_t)r.n - r.pos;
+    const double park_s = reclaim::park_cost_s(bytes, park_rate_);
+    const reclaim::LendVerdict why = reclaim::lend_verdict(rate, tier_free, tier_need, runway, left, park_s);
+    if (why != reclaim::kLendYes) return img_lend_refused(r, b, why, rate, runway, left, park_s, tier_free, tier_need);
+    const uint64_t sid = b.rq.h.session_id, base = bkf(b);
+    state({{kStReserve, (int32_t)rf.img_resv, r.s, lo}});
+    if (!(mem_ok(bs, need, keep, sid, base, nullptr, bpr) && room_for(bs, need, keep, sid, base, bpr))) {
+      state({{kStReserve, (int32_t)rf.img_resv, r.s, cur}});  // b needs more than the read can lend
+      std::printf("serve: req %llu does not lend to req %llu: the room it can give is not enough (mem_ok or room_for)\n",
+                  (unsigned long long)rf.rq.h.req_id, (unsigned long long)b.rq.h.req_id);
+      img_lend_next_ = now_s() + 0.5;
+      return false;
+    }
+    t.L = L, t.was = cur, t.lowered = lo;
+    return true;
+  }
+  // b's growth is granted: what of the lent room it did not take goes back to the read's line at once, so nothing else is let into it. What b took is
+  // its loan, paid back when it parks, ends or goes.
+  void img_lend_settle(const ImgLend& t, const Flight& b) {
+    Reader& r = t.L->r;
+    Flight& rf = t.L->f;
+    auto unheld = [&](int p) { return unheld_at(r.s, p); };
+    const int back = reclaim::lend_return(t.lowered, t.was, m_.slot_spare(), unheld);
+    // what a step of the line's numbers leaves free after that goes to the read as image numbers: nothing is left for another request to take
+    const int64_t left = back < t.was ? reclaim::lend_leftover(m_.slot_spare() - (unheld(back) - unheld(t.lowered))) : 0;
+    if (back > t.lowered || left > 0) state({{kStReserve, (int32_t)(rf.img_resv + left), r.s, back}});
+    rf.img_resv += left;
+    rf.lent_upto = back < rf.upto ? back : 0;
+    const int64_t lent = unheld(t.was) - unheld(back);
+    if (lent > 0) r.loans.push_back({b.rq.h.req_id, lent});
+    std::printf("serve: req %llu lends %lld numbers of its line's reservation to req %llu while it waits for image %d's pixels: %d positions reserved of %d\n",
+                (unsigned long long)rf.rq.h.req_id, (long long)lent, (unsigned long long)b.rq.h.req_id, r.pending + 1, back, rf.upto);
+  }
+  // Whether a borrower still holds its line: in the turns, not parked, on a slot.
+  bool borrower_live(uint64_t req) {
+    for (const Flight& x : rot_) {
+      if (x.rq.h.req_id != req) continue;
+      const Session* S = find_at(x.rq.h.session_id, x.fac);
+      return !x.parked && S && S->slot >= 0;
+    }
+    return false;
+  }
+  // A borrower's loan goes back to the read's line: its reservation is raised by what the borrower gave up, as far as the store has it free now. What
+  // it cannot raise stays owed.
+  void img_lend_repay(Reader& r, uint64_t req) {
+    Flight& f = *r.f;
+    int64_t owed = 0;
+    for (size_t k = 0; k < r.loans.size();) {
+      if (r.loans[k].req != req) ++k;
+      else owed += r.loans[k].numbers, r.loans.erase(r.loans.begin() + (std::ptrdiff_t)k);
+    }
+    if (owed <= 0 || f.lent_upto <= 0) return;
+    auto unheld = [&](int p) { return unheld_at(r.s, p); };
+    const int to = reclaim::lend_return(f.lent_upto, f.upto, std::min<int64_t>(owed, std::max<int64_t>(0, m_.slot_spare())), unheld);
+    const int64_t paid = unheld(to) - unheld(f.lent_upto);
+    if (to > f.lent_upto) state({{kStReserve, (int32_t)f.img_resv, r.s, to}});
+    f.lent_upto = to < f.upto ? to : 0;
+    if (f.lent_upto == 0) r.loans.clear();
+    else if (owed > paid) r.loans.push_back({req, owed - paid});
+    if (paid > 0)
+      std::printf("serve: req %llu: the loan to req %llu (%lld of %lld numbers) is back: its line reserves %d positions of %d\n", (unsigned long long)f.rq.h.req_id,
+                  (unsigned long long)req, (long long)paid, (long long)owed, f.line_upto(), f.upto);
+  }
+  // Once a pass, before anything is let in: a borrower that parked, ended or went pays its loan back.
+  void img_lend_tick() {
+    for (auto& L : pfq_) {
+      Reader& r = L->r;
+      std::vector<uint64_t> gone;
+      for (const Reader::Loan& l : r.loans)
+        if (!borrower_live(l.req) && std::find(gone.begin(), gone.end(), l.req) == gone.end()) gone.push_back(l.req);
+      for (const uint64_t id : gone) img_lend_repay(r, id);
+    }
+  }
+  // A lending read's regrow found no room: the borrower that holds the most is parked on the SSD (park_flight, the standstill's way) and its loan goes
+  // back at once. False: no borrower could be parked.
+  bool park_borrower(Reader& r, const char* why = "the read that lent it room needs it back") {
+    std::vector<int> held;
+    std::vector<size_t> numbers, at;
+    const size_t nb = std::max<size_t>(1, m_.pool_stats().number_bytes);
+    for (size_t i = 0; i < rot_.size(); ++i) {
+      const uint64_t id = rot_[i].rq.h.req_id;
+      if (std::none_of(r.loans.begin(), r.loans.end(), [&](const Reader::Loan& l) { return l.req == id; }) || !borrower_live(id)) continue;
+      const Session* S = find_at(rot_[i].rq.h.session_id, rot_[i].fac);
+      const size_t bytes = S ? m_.state_info(S->h).bytes : 0;
+      held.push_back((int)std::min<size_t>(bytes / nb, INT32_MAX)), numbers.push_back(bytes / nb), at.push_back(i);
+    }
+    while (!held.empty()) {
+      const int pick = reclaim::park_pick(held, true, true);
+      if (pick < 0) break;
+      Flight& x = rot_[at[(size_t)pick]];
+      const uint64_t id = x.rq.h.req_id;
+      if (park_flight(x, numbers[(size_t)pick], why)) {
+        img_lend_repay(r, id);
+        img_lend_next_ = reclaim::lend_next_after_park(now_s(), img_lend_next_, last_park_s_);  // not a new lend before the park is paid for
+        return true;
+      }
+      held.erase(held.begin() + pick), numbers.erase(numbers.begin() + pick), at.erase(at.begin() + pick);
+    }
+    return false;
+  }
+  // The image a lending read's wait for room is filed under (Reader::pending names one): the first at or past its position.
+  int img_lend_marker(const Reader& r) const {
+    const Flight& f = *r.f;
+    for (size_t j = (size_t)f.img_first; j < f.rq.spans.size(); ++j)
+      if ((int)(f.rq.spans[j].start + f.rq.spans[j].rows) > r.pos) return (int)j;
+    return std::max(0, (int)f.rq.spans.size() - 1);
+  }
+  // The read is over: its line reserves the reply's horizon again (the last piece took only its rows). A borrower is parked for the room when the store
+  // has none; with none to park the request goes on with what its line holds and asks to grow as a decoder does.
+  void img_lend_whole(Reader& r) {
+    Flight& f = *r.f;
+    const uint64_t sid = f.rq.h.session_id, base = bk(f.rq.h, f.fac);
+    static const std::set<uint64_t> none;
+    const PromptRef pref{&r.prompt(), &f.rq.spans};
+    std::printf("serve: req %llu: its read ended with its line lent (%d of %d positions reserved, %zu loans out)\n", (unsigned long long)f.rq.h.req_id, f.lent_upto, f.upto, r.loans.size());
+    while (f.lent_upto > 0) {
+      if (room_for(r.s, f.upto, none, sid, base, pref)) {
+        state({{kStReserve, (int32_t)f.img_resv, r.s, f.upto}});
+        f.lent_upto = 0;
+      } else if (reclaim::lend_waits_for_tiers(lend_tier_groups_now(), 0)) {
+        std::printf("serve: req %llu: no room for its reply's horizon yet and a tier can still give: it goes on with %d positions and asks to grow\n", (unsigned long long)f.rq.h.req_id, f.lent_upto);
+        f.upto = f.lent_upto, f.lent_upto = 0;
+      } else if (!park_borrower(r, "the read that lent it room has ended and needs the reply's horizon")) {
+        std::printf("serve: req %llu: no room for its reply's horizon and no borrower to park: it goes on with %d positions and asks to grow\n", (unsigned long long)f.rq.h.req_id, f.lent_upto);
+        f.upto = f.lent_upto, f.lent_upto = 0;
+      }
+    }
+    r.loans.clear();
+  }
+  // The wait line_regrow said is over: the room came, or the loans were repaid and the line is whole.
+  void lend_wait_end(Reader& r) {
+    r.room_short_at = 0;
+    if (!r.lend_noted) return;
+    r.lend_noted = false;
+    wait_end(r.f->rq, "its next piece has its room");
+  }
+  // Before a piece of R rows of a lending read: its line reserves that piece and one more (reclaim::regrow_upto), never past the prompt's end.
+  // A regrow the store has no room for is paid by parking a borrower. False: no room now (nothing ran; r.room and r.lend_wait, asked again from
+  // r.room_retry on).
+  bool line_regrow(Reader& r, int R) {
+    Flight& f = *r.f;
+    const uint64_t sid = f.rq.h.session_id, base = bk(f.rq.h, f.fac);
+    static const std::set<uint64_t> none;
+    const PromptRef pref{&r.prompt(), &f.rq.spans};
+    for (;;) {
+      if (f.lent_upto <= 0) {
+        lend_wait_end(r);
+        return true;
+      }
+      const int to = reclaim::regrow_upto(r.pos, R, r.cap, r.n, f.upto);
+      if (to <= f.lent_upto) {
+        lend_wait_end(r);
+        return true;
+      }
+      if (room_for(r.s, to, none, sid, base, pref)) {
+        state({{kStReserve, (int32_t)f.img_resv, r.s, to}});
+        if (g_log_detail)
+          std::printf("serve: req %llu takes its line's reservation back to %d positions (of %d) for its piece at %d\n", (unsigned long long)f.rq.h.req_id,
+                      to, f.upto, r.pos);
+        f.lent_upto = to < f.upto ? to : 0;
+        if (f.lent_upto == 0) r.loans.clear();
+        lend_wait_end(r);
+        return true;
+      }
+      // the tiers (the Engram cache, the prefill's second set) are given time first, as a decoder's extension gives them; then a borrower is parked
+      if (r.room_short_at == 0) r.room_short_at = now_s();
+      if (reclaim::lend_waits_for_tiers(lend_tier_groups_now(), now_s() - r.room_short_at) || !park_borrower(r)) break;
+    }
+    r.pending = img_lend_marker(r), r.room = true, r.lend_wait = true, r.lend_noted = true, r.room_retry = now_s() + 0.05;
+    wait_say(f.rq, fe::kWaitPool, "the store has no room for its next piece yet (its line lent room while it waited for pixels): its read waits for it");
+    return false;
   }
 
   // How a request whose scheduler wants it read whole (`whole`) or not is read (pull::read_of): whole, in pieces, or (a
@@ -3303,7 +3584,7 @@ class Server {
   // (pull::pulled_unit). The engine never waits for pixels.
   int vit_step(Reader& r, int R) {
     Flight& f = *r.f;
-    r.pending = -1, r.room = false, r.enc_wait = false, r.slot_wait = false;
+    r.pending = -1, r.room = false, r.lend_wait = false, r.enc_wait = false, r.slot_wait = false;
     // every image this read reaches is written: nothing more is owed to the encoder, so its work areas go back to the store now (the
     // lease tick gives them back) and not at the reply's end. This comes before the guard below, which ends a request whose areas are not held.
     if (encode_finished(f, r.pos)) {
@@ -3813,6 +4094,7 @@ class Server {
     // the request's prompt and a horizon of response are committed (growth), and the numbers its image rows will take
     ad.img_extra = (int32_t)img_extra(sid);
     f.upto = need;
+    f.lent_upto = 0;
     f.img_resv = f.img_allow;
     if (f.img_allow > 0) img_ask_.taken(sid);  // reserved now: its later room counts ask only beyond it (img_grow)
     if (!S) {
@@ -4077,6 +4359,7 @@ class Server {
     }
     if (f.rq.pixel)  // vision: an image the piece reaches is encoded first, as a unit of its own (2: its pixels are pending, r.pending)
       if (const int e = vit_step(r, R)) return e > 0;
+    if ((f.lent_upto > 0 || r.lend_noted) && !line_regrow(r, R)) return true;  // its lent line has no room for this piece yet: nothing ran (r.pending, r.room)
     // vision: a request read whole since this read's last piece set its own view of the images (images()) and cleared it: this flight's
     // spans go to every rank again before its rows are read
     if (f.img.key != 0 && view_key_ != f.img.key) images(f, s, 0, 0);
@@ -4143,6 +4426,8 @@ class Server {
     wd_.started = 0;
     S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
     pos += R;
+    r.piece_at.push_back({now_s(), pos});
+    if ((int)r.piece_at.size() > reclaim::kRatePieces) r.piece_at.erase(r.piece_at.begin());
     if (f.img_grow && f.img.key != 0) img_trim(f, pos, s);  // a pulling read's rows wholly behind it go back
     if (!resume) {  // the dashboard: this request's prompt tokens computed, of those it computes (after the reuse)
       const fe::Progress pr{h.req_id, (uint32_t)(pos - q), (uint32_t)(n - q)};
@@ -4255,6 +4540,7 @@ class Server {
     if (!resume) pe_enc_snap(f, S, s, rp);
     if (stop_id(f, tok0)) return ended(f, fe::kStop);
     if ((int)f.out.size() >= (int)h.max_new_tokens) return ended(f, fe::kLength);
+    if (f.lent_upto > 0) img_lend_whole(r);  // after the first token: the park, if one is due, is not on the read's way
     return true;
   }
 
@@ -4617,16 +4903,33 @@ class Server {
     return v;
   }
 
+  // The groups the tiers can still give: the Engram cache above its floor and the prefill's second set (none that is blocked by a failed ask).
+  // each part: the Engram cache's groups above its floor, the prefill's second set (a blocked ask counts none)
+  void tier_parts(int* engram, int* set) {
+    const bool eg = m_.engram_lend_enabled() && o_.engram_min_mib >= 0;
+    *engram = imgroom::tier_groups(eg ? (int)m_.engram_lend_info().groups : 0, eg ? m_.engram_groups_for_mib(o_.engram_min_mib) : 0,
+                                   eg && imgroom::give_blocked(engram_goal_mib_, (int64_t)m_.engram_lend_info().mib,
+                                                               engram_backoff_.blocked((uint64_t)engram_goal_mib_, now_s(), engram_gen_)),
+                                   0, true);
+    *set = imgroom::tier_groups(0, 0, true, loan_held() ? loan_groups_ : 0, loan_backoff_.blocked(0, now_s(), loan_gen_));
+  }
+  int tier_groups_now() {
+    int e, s;
+    tier_parts(&e, &s);
+    return e + s;
+  }
+  // ... for a lent line short of room: the second set is no tier while a prompt is read on it (reclaim::lend_tier_groups)
+  int lend_tier_groups_now() {
+    int e, s;
+    tier_parts(&e, &s);
+    return reclaim::lend_tier_groups(e, s, loan_in_use());
+  }
   // What img_room.h is told about an image take that is short of `lack`.
   imgroom::State short_state(imgroom::Take take, bool groups, int64_t lack, uint64_t sid) {
     imgroom::State st;
     st.take = take, st.groups = groups, st.lack = lack;
     st.reclaim_s = reclaim_since_ > 0 ? now_s() - reclaim_since_ : 0;
-    const bool eg = m_.engram_lend_enabled() && o_.engram_min_mib >= 0;
-    const int tg = imgroom::tier_groups(eg ? (int)m_.engram_lend_info().groups : 0, eg ? m_.engram_groups_for_mib(o_.engram_min_mib) : 0,
-                                        eg && imgroom::give_blocked(engram_goal_mib_, (int64_t)m_.engram_lend_info().mib,
-                                                                    engram_backoff_.blocked((uint64_t)engram_goal_mib_, now_s(), engram_gen_)),
-                                        loan_held() ? loan_groups_ : 0, loan_backoff_.blocked(0, now_s(), loan_gen_));
+    const int tg = tier_groups_now();
     st.tiers = groups ? tg : (int64_t)tg * model::lend::kGroupNums;
     st.sum = take == imgroom::Take::Lease && !media_one_ && table_.book().want_first_bytes() < table_.book().want_bytes();
     st.change = m_.tenant_active(), st.owed = m_.window_owed(), st.imager = imager_work();
@@ -5046,8 +5349,10 @@ class Server {
         const int s = it->slot;
         // the pool must hold it: first by the count (mem_ok), then in fact (the lines that count was based on let their
         // conversations go); a flight that waits is paused for the next pass, and an extender after it may detach its line
-        const bool room = mem_ok(s, need, keep, f.rq.h.session_id, bkf(f), nullptr, f_pref) && room_for(s, need, keep, f.rq.h.session_id, bkf(f), f_pref);
+        bool room = mem_ok(s, need, keep, f.rq.h.session_id, bkf(f), nullptr, f_pref) && room_for(s, need, keep, f.rq.h.session_id, bkf(f), f_pref);
         const int left = f.upto - (int)(f.rq.prompt.size() + f.out.size());
+        ImgLend lend;  // a read that waits for pixels lends what this growth needs (to this request alone, in this pass)
+        if (!room && reclaim::ext_blocks(left)) room = img_lend_open(lend, f, s, need, keep, f_pref, fl, later);
         if (!room && reclaim::ext_blocks(left)) {  // (b): only when its reservation is used up; else it runs on with what it holds
           ++ext_waits, ++pool_waits;
           ext_ids.insert(f.rq.h.req_id);
@@ -5060,6 +5365,7 @@ class Server {
           std::printf("serve: req %llu grows: its reservation reaches %d positions (was %d)\n", (unsigned long long)f.rq.h.req_id,
                       need, f.upto);
           f.upto = need;
+          if (lend.L) img_lend_settle(lend, f);
         }
       }
       if (!live && vit_gated(f.rq)) {  // a pixel request is not resumed while another's image is between its blocks: paused for this pass
@@ -5200,7 +5506,7 @@ class Server {
   // A standstill parks flight f (in rot_, off its pass): its turn saved, then one command on every rank that images what has no image,
   // takes the end bookmark at the history's end, lets the line go and puts the conversation on the SSD (StoreCore::park). False: the
   // end bookmark could not be taken and nothing changed; the caller tries the next pick. The flight stays in the turns with `parked` set.
-  bool park_flight(Flight& f, size_t numbers) {
+  bool park_flight(Flight& f, size_t numbers, const char* why = nullptr) {
     Session* S = find_at(f.rq.h.session_id, f.fac);
     if (!S || S->slot < 0 || slot_[S->slot] != f.rq.h.session_id) return false;
     const int s = S->slot, E = (int)S->hist.size();
@@ -5210,19 +5516,29 @@ class Server {
     c.slot = s;
     if (info.saved < E) c.ops[c.n_ops++] = {kStSave, S->h, info.saved, E};
     c.ops[c.n_ops++] = {kStPark, S->h, s, E};
+    const double t_park = now_s();
     issue(c);
     digest("park");
     const model::Model::StateInfo now = m_.state_info(S->h);
     if (!(now.on_disk && now.bytes == 0)) return false;  // the line is as it was
+    last_park_s_ = now_s() - t_park;  // what a lend's park is judged by (reclaim::park_cost_s)
+    // what the parked conversation's own images grew by (a conversation mostly imaged writes little; other conversations' evictions do not count)
+    const size_t written = now.disk_bytes > info.disk_bytes ? now.disk_bytes - info.disk_bytes : 0;
+    if (const double rate = reclaim::park_rate_sample((double)written, last_park_s_); rate > 0) park_rate_ = park_rate_ > 0 ? 0.5 * (park_rate_ + rate) : rate;
+    last_park_bytes_ = written;
     if (now.end_pos == E && info.end_pos != E) S->end_lo = S->lo, S->end_clo = S->clo, S->end_w = S->w, S->end_dec_lo = S->dec_lo;
     S->slot = -1;
     slot_[s] = 0;
     f.parked = true, f.t_parked = now_s();
     ++park_total_;
     wait_say(f.rq, fe::kWaitParked, "parked on the SSD so that others can finish");  // its row says it waits, parked; nothing ends it
-    std::printf("serve: req %llu parked at %zu tokens, %zu of them its reply: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD%s\n",
-                (unsigned long long)f.rq.h.req_id, f.rq.prompt.size() + f.out.size(), f.out.size(), numbers,
-                now.end_pos == E ? "" : " (its end bookmark did not fit: it goes on from an earlier restart point)");
+    const char* cut = now.end_pos == E ? "" : " (its end bookmark did not fit: it goes on from an earlier restart point)";
+    if (!why)
+      std::printf("serve: req %llu parked at %zu tokens, %zu of them its reply: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD%s\n",
+                  (unsigned long long)f.rq.h.req_id, f.rq.prompt.size() + f.out.size(), f.out.size(), numbers, cut);
+    else
+      std::printf("serve: req %llu parked at %zu tokens, %zu of them its reply: %s; its conversation (%zu numbers) is on the SSD%s (the park took %.2f s and wrote %zu bytes)\n",
+                  (unsigned long long)f.rq.h.req_id, f.rq.prompt.size() + f.out.size(), f.out.size(), why, numbers, cut, last_park_s_, last_park_bytes_);
     return true;
   }
 

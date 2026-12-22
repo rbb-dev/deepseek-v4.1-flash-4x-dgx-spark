@@ -8,7 +8,21 @@ body (comments and string literals blanked, braces matched) in server/serve.cpp,
   V2  the two step callbacks (decode_one's, decode_batch's) hold no publish(, lend_pause_due(, ride_watch( or
       ride_split( and read the clock only where the turn rule needs it; each of the four loops calls step()
       once, as the last statement of its turn, and holds no ride.
-  python3 hot_path_selftest.py [--rows V3,V4,V2] [SERVE [CMD_CPP [CMD_H]]]     (default: all rows, the files beside this one)
+  L1  an image read that lent room reserves its line by its current reservation (Flight::line_upto()), never by f.upto: no kStReserve and no
+      room_for in img_grow, img_trim, line_regrow, img_lend_open, img_lend_settle or img_lend_repay names f.upto (img_lend_whole alone takes the
+      whole, at the read's end); control: the same bodies with line_upto() put back to upto fail the row
+  L2  the lend's order: pf_end sends the first token (emit) before img_lend_whole (a park for the reply's horizon is not on the read's way), and
+      park_borrower pushes the next lend out (reclaim::lend_next_after_park) after park_flight; control: the call moved above the token, the push-out
+      taken out, and both are seen
+  L3  the wait line_regrow says ends wherever the read's piece goes on: every `return true` of line_regrow ends it first (lend_wait_end), and
+      pf_piece calls line_regrow for a read whose wait still stands though its loans are repaid; control: the ends taken out are seen
+  L4  the tier gate counts every borrower the read lent to, wherever the run's builder holds it: img_lend_tier_need looks in rot_ and in the builder's
+      two lists (fl, later), which run() hands through img_lend_open; control: the lists taken out are seen
+  L5  a lent line short of room does not park a borrower while a tier can still give: line_regrow and img_lend_whole ask reclaim::lend_waits_for_tiers
+      (of lend_tier_groups_now(): the prefill's second set not counted while a prompt is read on it) before park_borrower; control: the ask taken out is seen
+  L6  the lend keeps no counter that nothing reads: each `++x_total_` in the lend's functions (img_lend_open, img_lend_settle, img_lend_repay, park_borrower,
+      line_regrow, img_lend_whole) names a member that STATS or a line reads elsewhere; control: a counter with no reader is seen
+  python3 hot_path_selftest.py [--rows V3,V4,V2,L1,L2,L3,L4,L5,L6] [SERVE [CMD_CPP [CMD_H]]]     (default: all rows, the files beside this one)
 Exit 0 all rows pass, 1 a row fails.
 """
 import os
@@ -17,7 +31,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
-rows = {'V3', 'V4', 'V2'}
+rows = {'V3', 'V4', 'V2', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6'}
 if args and args[0] == '--rows':
     rows = set(args[1].split(','))
     args = args[2:]
@@ -174,6 +188,87 @@ if 'V2' in rows:
     sh = body(serve, r'(?:void|bool) step_hook\b')
     if have('V2', sh, 'step_hook'):
         report('V2', count(r'\bnow_s\(\)', sh) == 1, 'step_hook: %d now_s()' % count(r'\bnow_s\(\)', sh))
+
+if 'L1' in rows:
+    LENT = (('img_grow', r'int img_grow\b', 3), ('img_trim', r'void img_trim\b', 1), ('line_regrow', r'bool line_regrow\b', 0),
+            ('img_lend_open', r'bool img_lend_open\b', 0), ('img_lend_settle', r'void img_lend_settle\b', 0), ('img_lend_repay', r'void img_lend_repay\b', 0))
+    WHOLE = r'(?:kStReserve|room_for)\b[^;]*\b(?:f|rf)\s*\.\s*upto\b'
+    for name, anchor, want in LENT:
+        b = body(serve, anchor)
+        if not have('L1', b, name):
+            continue
+        bad, uses = re.findall(WHOLE, b), count(r'\bline_upto\(\)', b)
+        report('L1', not bad and uses >= want, '%s: %d kStReserve / room_for with f.upto, %d line_upto() (at least %d)' % (name, len(bad), uses, want))
+    g = body(serve, r'int img_grow\b')
+    if g is not None:
+        report('L1', re.search(WHOLE, g.replace('line_upto()', 'upto')) is not None, 'control: img_grow with line_upto() put back to upto is seen')
+
+if 'L2' in rows:
+    def whole_after_token(b):
+        t, w = b.find('emit(f, first, first_row)'), b.find('img_lend_whole(r)')
+        return 0 <= t < w
+    def pushed_after_park(b):  # between park_flight( and the `return true` that follows it: the success path
+        k = b.find('park_flight(')
+        n, r_ = b.find('lend_next_after_park(', k), b.find('return true', k)
+        return 0 <= k < n < r_
+    pe, pb = body(serve, r'bool pf_end\b'), body(serve, r'bool park_borrower\b')
+    if have('L2', pe, 'pf_end'):
+        report('L2', whole_after_token(pe), 'pf_end: img_lend_whole( stands after the first token is emitted')
+        moved = pe.replace('img_lend_whole(r);', '').replace('const int s = r.s', 'img_lend_whole(r); const int s = r.s', 1)
+        report('L2', not whole_after_token(moved), 'control: the call moved above the token is seen')
+    if have('L2', pb, 'park_borrower'):
+        report('L2', pushed_after_park(pb), 'park_borrower: lend_next_after_park( stands after park_flight(')
+        report('L2', not pushed_after_park(pb.replace('lend_next_after_park(', 'lend_next_gone(')), 'control: the push-out taken out is seen')
+        stmt = re.search(r'img_lend_next_\s*=\s*reclaim::lend_next_after_park\([^;]*\);', pb)
+        if have('L2', stmt, 'the push-out statement'):
+            moved = pb.replace(stmt.group(0), '', 1)
+            e_ = moved.index('held.erase(')
+            moved = moved[:moved.index(';', e_) + 1] + ' ' + stmt.group(0) + moved[moved.index(';', e_) + 1:]
+            report('L2', not pushed_after_park(moved), 'control: the push-out on the failure path (after held.erase) is seen')
+
+if 'L3' in rows:
+    lr, pp = body(serve, r'bool line_regrow\b'), body(serve, r'bool pf_piece\b')
+    ENDED = r'\blend_wait_end\(r\);\s*return true;'
+    if have('L3', lr, 'line_regrow'):
+        n_true, n_end = count(r'\breturn true;', lr), count(ENDED, lr)
+        report('L3', n_true >= 3 and n_end == n_true, 'line_regrow: %d return true, %d of them after lend_wait_end(r)' % (n_true, n_end))
+        report('L3', count(ENDED, lr.replace('lend_wait_end(r);', '')) != n_true, 'control: the ends taken out are seen')
+    if have('L3', pp, 'pf_piece'):
+        report('L3', re.search(r'if\s*\([^;]*\blend_noted\b[^;]*\)\s*&&\s*!line_regrow\(r,\s*R\)', pp) is not None,
+               'pf_piece: line_regrow is called while the read\'s wait stands (r.lend_noted), not only while its line is lent')
+
+if 'L4' in rows:
+    tn, op = body(serve, r'int64_t img_lend_tier_need\b'), body(serve, r'bool img_lend_open\b')
+    def sees_lists(b):
+        return all(count(r'\b%s\b' % w, b) > 0 for w in ('rot_', 'fl', 'later'))
+    if have('L4', tn, 'img_lend_tier_need'):
+        report('L4', sees_lists(tn), 'img_lend_tier_need: looks in rot_, fl and later for a borrower')
+        report('L4', not sees_lists(re.sub(r'\blater\b', 'none', tn)), 'control: the builder\'s list taken out is seen')
+    if have('L4', op, 'img_lend_open'):
+        report('L4', re.search(r'img_lend_tier_need\([^;]*\bfl\b[^;]*\blater\b[^;]*\)', op) is not None, 'img_lend_open: hands fl and later to img_lend_tier_need')
+    report('L4', re.search(r'img_lend_open\(lend,[^;]*\bfl\b[^;]*\blater\b[^;]*\)', serve) is not None, 'run(): hands fl and later to img_lend_open')
+
+if 'L5' in rows:
+    def asks_first(b):
+        k, p = b.find('lend_waits_for_tiers(lend_tier_groups_now()'), b.find('park_borrower(')
+        return 0 <= k < p
+    for name, anchor in (('line_regrow', r'bool line_regrow\b'), ('img_lend_whole', r'void img_lend_whole\b')):
+        b = body(serve, anchor)
+        if have('L5', b, name):
+            report('L5', asks_first(b), '%s: lend_waits_for_tiers( stands before park_borrower(' % name)
+            report('L5', not asks_first(b.replace('lend_waits_for_tiers(', 'lend_never(')), 'control: the ask taken out is seen (%s)' % name)
+
+if 'L6' in rows:
+    def unread(counter, text):  # mentions of `counter` that are not its declaration or its own increment
+        uses = [m for m in re.finditer(r'\b%s\b' % counter, text)]
+        incs = count(r'\+\+\s*%s\b' % counter, text)
+        return len(uses) - incs - count(r'\b(?:uint64_t|int64_t|size_t|int)\s+%s\b' % counter, text) - count(r'[,]\s*%s\s*=' % counter, text)
+    lend_fns = (r'bool img_lend_open\b', r'void img_lend_settle\b', r'void img_lend_repay\b', r'bool park_borrower\b', r'bool line_regrow\b', r'void img_lend_whole\b')
+    bodies = ' '.join(b for b in (body(serve, a) for a in lend_fns) if b)
+    counters = sorted(set(re.findall(r'\+\+\s*(\w+_total_)\b', bodies)))
+    for c in counters:
+        report('L6', unread(c, serve) > 0, '%s: %d reading(s) beside its declaration and increment' % (c, unread(c, serve)))
+    report('L6', unread('img_x_total_', 'uint64_t img_x_total_ = 0; ++img_x_total_;') <= 0, 'control: a counter with no reader is seen')
 
 print('hot_path_selftest: %s' % ('%d failed' % fails if fails else 'all rows pass'))
 sys.exit(1 if fails else 0)

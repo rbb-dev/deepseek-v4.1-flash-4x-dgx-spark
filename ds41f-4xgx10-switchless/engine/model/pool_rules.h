@@ -32,6 +32,7 @@ inline bool holder_busy(const Holder& x, const std::vector<int>& pinned, const s
   // its own conversation and its base (kStPin), so those in `last` count as pinned.
   return x.handle <= 0 || x.line >= 0 || listed(pinned, x.handle) || listed(live, x.handle) || listed(last, x.handle);
 #else
+  (void)last;  // used by the old rules only
   return x.handle <= 0 || x.line >= 0 || listed(pinned, x.handle) || listed(live, x.handle);
 #endif
 }
@@ -361,7 +362,7 @@ struct Ledger {
 // store with their leases); 0 otherwise.
 inline uint64_t image_process_cap(bool engine_encodes, uint64_t encoder_mib, uint64_t media_mib, uint64_t lent_idle_mib = 0) {
 #ifdef PICO_OLD_RULES
-  (void)lent_idle_mib;
+  (void)lent_idle_mib, (void)media_mib;
   return engine_encodes ? 0 : encoder_mib << 20;  // without the rule: the media worker is no line
 #else
   if (!engine_encodes) return encoder_mib << 20;
@@ -434,6 +435,8 @@ inline StoreCheck store_check(const Ledger* all, uint64_t store, uint64_t need_m
         return c;
       }
   if (store < need_min) c.refuse = true, c.why = Refuse::TooSmall;
+#else
+  (void)all, (void)n;
 #endif  // without the rule: every combination starts
   return c;
 }

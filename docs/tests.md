@@ -63,7 +63,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `prefix_test` | A request that carries only its suffix: the prompt built from the server's history, the epoch rule, the conversation's record in a marker. |
 | `publish_bench` | What publishing STATS from the decode loops costs on the host (prints ns). |
 | `pull_test` | Pulled images: the slot table, the window, the arrived prefix, the bounded wait. |
-| `reclaim_test` | Which lines give way, the window plan's actions, the window close, the live set. |
+| `reclaim_test` | Which lines give way, the window plan's actions, the window close, the live set; the lend of an image read that waits for pixels (a walk of the read, decoders that wait to grow and arrivals). |
 | `refusal_test` | The reason a request is not run, and what each protocol version reads. |
 | `resend_point_test` | The restart a window snapshot gives, and what a prompt of even length leaves for itself sent again. |
 | `resv_test` | The admission arithmetic with and without a finished request's reservation. |
@@ -88,7 +88,7 @@ The source-reading rows of `preload_test` and `wiring_test` are held by `preload
 
 Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, seconds): `hot_path_selftest.py` (what stands on a request's
 path in `serve.cpp`, `cmd.cpp`, `cmd.h`: nothing but the turn rule's clock reads in a step's callbacks, one `step()` as the last statement
-of each loop's turn, no ride between two steps), `lease_pump_selftest.py`, `lease_stage_selftest.py`, `pull_conn_selftest.py`,
+of each loop's turn, no ride between two steps; an image read that lent room reserves its line by its current reservation, never by `f.upto`), `lease_pump_selftest.py`, `lease_stage_selftest.py`, `pull_conn_selftest.py`,
 `s2t_selftest.py` (the engram hand-over test's and the image store test's checks against simulated engines, the number of rows a store number
 holds read from `model/img_rows.h`), `split_return_selftest.py` (the split test's judgement of a return from the SSD, and the source rows of the
 writer's rules: quiet passes, no ride between a prompt's chunks, the stall, the parked requests), `split_wait_selftest.py`,
@@ -304,7 +304,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `vit_engine_test.py` | The encoder in the engine: rows read back from every rank, the scheduler's units beside decoding sessions, the work area. |
 | `image_store_test.py` | A request's image rows are store chunks: taken once, read by every later piece, given back at every end. |
 | `image_park_test.py` | An image conversation parked on the SSD in the middle of its reply comes back and ends with the reply it gives alone, log-probabilities included. |
-| `pull_store_test.py` | A pulling request's image rows in the store; `followbusy` (`--leases`): a follow-up turn read in pieces beside a decoder, the work areas given back before it, ends with no error and takes none of them. |
+| `pull_store_test.py` | A pulling request's image rows in the store; `followbusy` (`--leases`): a follow-up turn read in pieces beside a decoder, the work areas given back before it, ends with no error and takes none of them; `lend`: a read that waits for pixels lends its line to the one request that waits to grow, against a control arm; `--short`: a short read beside the same decoder is refused, and the engine's refusal line (the lend does not pay, with its numbers) is what the arm reads; the decoders that decode all through are no worse off than in the control; `--giant-new`: the read's end as in service, the log's lines for it required. |
 | `pull_serve_test.py` | Pulled images: bit equality beside decoders, a frozen encoder that must not stall the decoders, the 600-image reference, a decoder cancelled mid-read. |
 | `lease_serve_test.py` | Image memory lent per request on an engine with `--leases`; the `areas` arm shows the work areas back before the request's DONE, with its lease open. |
 | `recall_test.py` | An image conversation's next turn reuses its cache, for 1, 10 and 600 images. |

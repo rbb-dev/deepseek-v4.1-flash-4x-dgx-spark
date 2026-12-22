@@ -10,7 +10,9 @@
 // it.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace reclaim {
@@ -360,6 +362,170 @@ inline int run_reach(int max_new, int turn_steps, int per_step, int every) {
   if (max_new <= 0) return 0;
   const int64_t r = turn_steps > 0 ? (int64_t)turn_steps * std::max(1, per_step) : (int64_t)kRunHorizonSnaps * std::max(1, every);
   return (int)std::min<int64_t>(max_new, r);
+#endif
+}
+
+// The lend (docs/vision.md "The known limit"). A begun image read in pieces that waits for its next image's pixels holds its line's reservation
+// for every position it has not read, and a request that waits to grow beside it waits for the pixels too. With a disk tier that has room for the borrower's bytes
+// the read lends to that request, in the pass it waited in: the reservation goes down to what the request needs (never below the read's position and kLendKeep
+// pieces), the request's growth is granted at once, and what it did not take goes back to the line, so no other request is let into the lent
+// room. A regrow before a piece that finds no room is paid by parking a borrower, whose loan then goes back. PICO_OLD_RULES: no lend.
+constexpr int kLendKeep = 2;
+inline bool lend_may(int64_t disk_free, int64_t borrower_bytes, bool in_pieces, bool pixel_wait, bool borrower_waits) {
+#ifdef PICO_OLD_RULES
+  (void)disk_free, (void)borrower_bytes, (void)in_pieces, (void)pixel_wait, (void)borrower_waits;
+  return false;
+#else
+  return disk_free > 0 && disk_free >= borrower_bytes && in_pieces && pixel_wait && borrower_waits;
+#endif
+}
+// The lowest reservation (positions) a lending line goes to: the read's position and kLendKeep pieces, never above `cur`.
+inline int lend_floor(int pos, int cap, int cur) {
+#ifdef PICO_OLD_RULES
+  (void)pos, (void)cap;
+  return cur;
+#else
+  return std::min(cur, pos + kLendKeep * cap);
+#endif
+}
+// The reservation a lending read has before a piece of `rows`: that piece and one more, never past the prompt's end (`n`) or `upto`. The last piece
+// takes its rows only; the reply's horizon comes at the read's end. PICO_OLD_RULES: all of `upto`.
+inline int regrow_upto(int pos, int rows, int cap, int n, int upto) {
+#ifdef PICO_OLD_RULES
+  (void)pos, (void)rows, (void)cap, (void)n;
+  return upto;
+#else
+  return std::min({pos + rows + cap, n, upto});
+#endif
+}
+// Where a line's reservation goes when `numbers` come back to it: the highest of [lowered, was] whose unheld numbers (`unheld(p)`, which never
+// falls as p rises) exceed those of `lowered` by at most `numbers`. PICO_OLD_RULES: all the way back.
+template <class Unheld>
+inline int lend_return(int lowered, int was, int64_t numbers, Unheld unheld) {
+#ifdef PICO_OLD_RULES
+  (void)lowered, (void)numbers, (void)unheld;
+  return was;
+#else
+  if (numbers <= 0) return lowered;
+  int lo = lowered, hi = was;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo + 1) / 2;
+    if (unheld(mid) - unheld(lowered) <= numbers) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+#endif
+}
+
+// A lend pays when the borrower decodes for at least kLendWorth parks' time: the read goes on `runway` positions before its line needs the room
+// back (at most `left`, its positions to its end) at `rate` positions a second, and the park that then follows holds the read and every decoder for
+// `park_s`. No rate yet: no lend. PICO_OLD_RULES: no lend.
+constexpr double kLendWorth = 2.0;
+inline bool lend_pays(double rate, int64_t runway, int64_t left, double park_s) {
+#ifdef PICO_OLD_RULES
+  (void)rate, (void)runway, (void)left, (void)park_s;
+  return false;
+#else
+  if (!(rate > 0)) return false;
+  return (double)std::min(runway, left) / rate >= kLendWorth * park_s;
+#endif
+}
+// The positions a lent line goes on before it needs room back: what it keeps (`kept`) beyond the read's position and kLendKeep pieces.
+inline int64_t lend_runway(int kept, int pos, int cap) { return std::max<int64_t>(0, (int64_t)kept - ((int64_t)pos + (int64_t)kLendKeep * cap)); }
+// What a park costs: the conversation's `bytes` at the rate parks have had (`bytes_per_s`; 0: none timed yet, and kParkBytesPerS is an ESTIMATE,
+// not a measurement), at least kParkMinS. PICO_OLD_RULES: nothing.
+constexpr double kParkMinS = 1.0, kParkBytesPerS = 1.0e9;
+inline double park_cost_s(double bytes, double bytes_per_s) {
+#ifdef PICO_OLD_RULES
+  (void)bytes, (void)bytes_per_s;
+  return 0;
+#else
+  return std::max(kParkMinS, bytes / (bytes_per_s > 0 ? bytes_per_s : kParkBytesPerS));
+#endif
+}
+// The numbers a settled lend leaves free (less than a step of the line's numbers) go to the read, as image numbers, so that none is free to be
+// taken by another request. PICO_OLD_RULES: none.
+inline int64_t lend_leftover(int64_t spare) {
+#ifdef PICO_OLD_RULES
+  (void)spare;
+  return 0;
+#else
+  return std::max<int64_t>(0, spare);
+#endif
+}
+
+// The rate (positions a second) a read has had over its last kRatePieces - 1 intervals, from where it stood after its last kRatePieces pieces (time, position), oldest first: the
+// gate prices a lend by what the read is doing now, not by its average since it began (a slow start would let a lend through that a park outweighs).
+// None (0) before it has made that many. PICO_OLD_RULES: the average since the read began (`t0`, `q`).
+constexpr int kRatePieces = 5;
+inline double piece_rate(const std::vector<std::pair<double, int>>& at, double t0, int q, double now) {
+#ifdef PICO_OLD_RULES
+  return at.empty() || now <= t0 ? 0 : (double)(at.back().second - q) / (now - t0);
+#else
+  (void)t0, (void)q, (void)now;
+  if ((int)at.size() < kRatePieces) return 0;
+  const auto& a = at[at.size() - (size_t)kRatePieces];
+  const auto& b = at.back();
+  return b.first > a.first ? (double)(b.second - a.second) / (b.first - a.first) : 0;
+#endif
+}
+// When the next lend may be made after a park of `park_s` (`next`: when it could be before): not before two parks on. PICO_OLD_RULES: not held back.
+inline double lend_next_after_park(double now, double next, double park_s) {
+#ifdef PICO_OLD_RULES
+  (void)now, (void)park_s;
+  return next;
+#else
+  return std::max(next, now + kLendWorth * park_s);
+#endif
+}
+
+// The gate's verdict, with its reason: no rate yet, a tier with no room for what a park writes, a lend that does not pay; else yes. PICO_OLD_RULES: no lend.
+enum LendVerdict { kLendYes = 0, kLendNoRate, kLendNoTier, kLendNoPay };
+inline LendVerdict lend_verdict(double rate, int64_t tier_free, int64_t tier_need, int64_t runway, int64_t left, double park_s) {
+  if (!(rate > 0)) return kLendNoRate;
+  if (!lend_may(tier_free, tier_need, true, true, true)) return kLendNoTier;
+  if (!lend_pays(rate, runway, left, park_s)) return kLendNoPay;
+  return kLendYes;
+}
+// What a lend needs of the tier: the borrower's bytes, those of the borrowers the read has lent to already (their parks may all be asked), and the
+// bookmarks a park writes beside a conversation. PICO_OLD_RULES: the borrower alone.
+inline int64_t lend_tier_need(int64_t borrower, int64_t others, int64_t bookmarks) {
+#ifdef PICO_OLD_RULES
+  (void)others, (void)bookmarks;
+  return borrower;
+#else
+  return borrower + others + bookmarks;
+#endif
+}
+// A lent line short of room waits for the tiers before a borrower is parked, as a decoder's extension does: while a tier (the Engram cache's
+// group, the prefill's second set) can still give (`tier_groups`), until the room has been short for kLendTierWaitS (`short_s`). PICO_OLD_RULES: no wait.
+constexpr double kLendTierWaitS = 2.0;
+inline bool lend_waits_for_tiers(int tier_groups, double short_s) {
+#ifdef PICO_OLD_RULES
+  (void)tier_groups, (void)short_s;
+  return false;
+#else
+  return tier_groups > 0 && short_s < kLendTierWaitS;
+#endif
+}
+// The groups the tiers can give a lent line short of room (`engram`, `set`: what each can still give): the prefill's second set counts only while no prompt is being read
+// on it (`set_in_use`): it goes back when its reader ends, and the lender is often that reader. PICO_OLD_RULES: it counts whoever uses it.
+inline int lend_tier_groups(int engram, int set, bool set_in_use) {
+#ifdef PICO_OLD_RULES
+  (void)set_in_use;
+  return engram + set;
+#else
+  return engram + (set_in_use ? 0 : set);
+#endif
+}
+// What a park's sample is worth as a rate (bytes a second): none when it wrote under kParkSampleMinBytes or took under 50 ms (a conversation that was
+// mostly imaged already is a fast park of little: it must not price the next one). PICO_OLD_RULES: any sample.
+constexpr double kParkSampleMinBytes = 64.0 * 1048576;
+inline double park_rate_sample(double bytes, double dt) {
+#ifdef PICO_OLD_RULES
+  return dt > 0 ? bytes / dt : 0;
+#else
+  return bytes >= kParkSampleMinBytes && dt >= 0.05 ? bytes / dt : 0;
 #endif
 }
 

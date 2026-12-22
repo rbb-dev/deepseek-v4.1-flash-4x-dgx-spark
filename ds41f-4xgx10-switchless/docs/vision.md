@@ -148,10 +148,28 @@ not all at the request's begin, and the numbers wholly behind the read go back a
 - **The known limit**: the store is full and requests that decode wait for room to grow while a reader waits for its next
   image's pixels. The room they need is the reader's line reservation for the prompt positions it has not read yet. A text
   prompt of the same length holds the same reservation, but only for its compute time.
-  - With a disk tier and two or more requests waiting to grow, the standstill parks one on the SSD after 2 s and the others
-    go on.
-  - With one request waiting, or with no disk tier, nothing moves until the pixels come or `--pull-timeout-s` ends the
-    image request: the stall is bounded by the pixel wait. Parking a single waiter would free room nobody needs.
+  - **With a disk tier that has room for the borrower, the reader lends, when it pays.** A request that waits to grow beside it gets, in that pass, the room it needs from the
+    reader's reservation and from nothing else: the reader keeps its position and two pieces, what the request does not take goes back to the
+    reader at once, and the few numbers a step of the line leaves over are held as the reader's image numbers, so no admission, join or window is
+    let into the lent room. The request decodes through the pixel wait. The lend is made only when the borrower decodes for at least two parks'
+    time: the read must be able to go on, at the rate of its last four intervals (five pieces), for that long before it needs the room back (and have
+    that long to run), and a park is priced at most the conversation's resident bytes at the rate parks have written (the parked conversation's own
+    new image bytes over the command; a park that wrote under 64 MiB or took under 50 ms gives no rate; 1 GB/s until one is timed, at least 1 s: an
+    estimate). A short read lends nothing. A refused lend is not asked again for half a second, and the engine says why once for a read (no rate yet,
+    the tier, the lend does not pay) with its numbers. The tier must have free room for the borrower's bytes, those of the borrowers the read lent to
+    already and the bookmarks a park writes (a count, not a promise: a park that finds no room fails and the wait is bounded as below).
+    Before the piece that needs the room, the reader asks for it back (never past the prompt's end: the last piece takes its rows only); when the
+    store has none, a borrower is parked on the SSD (at most once for its loan) and the loan goes back; while a tier (the Engram cache's group, the
+    prefill's second set when no prompt is read on it) can still give, the read waits for it up to two seconds first, as a decoder's extension does. The same goes for a read that waits for
+    room for its image rows (that park is not priced by the gate: after a lend any image take beyond the allowance asks for it), and at the read's end
+    for the reply's horizon, after the first token. A borrower that ends or goes pays its loan back
+    as it leaves. A parked borrower comes back when the pool holds it and no reader waits for room. The wait is bounded by one park for each
+    borrower or, when none can be parked, by the store's own standstill rule.
+  - A reader whose unread reservation is less than the request needs lends nothing, nor does one with no disk tier, one read
+    whole, or one whose images are encoded ahead. Then, with a disk tier and two or more requests waiting to grow, the standstill
+    parks one on the SSD after 2 s and the others go on. With one request waiting, or with no disk tier, nothing moves until the
+    pixels come or `--pull-timeout-s` ends the image request: the stall is bounded by the pixel wait. Parking a single waiter
+    would free room nobody needs.
   - In the same store with no disk tier, a text prompt ends in the long-standing standstill of decoders that wait for each
     other, so this is no worse in the end.
 

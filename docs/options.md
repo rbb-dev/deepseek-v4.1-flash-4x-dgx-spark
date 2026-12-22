@@ -336,9 +336,10 @@ carries none of their code.
 `DSGB10_LEND_FAIL`, `DSGB10_PFLOAN_FAIL`, `DSGB10_LOAN_GATE`, `DSGB10_VIT_FAIL`, `DSGB10_VIT_FREEZE`, `DSGB10_VIT_POISON`,
 `DSGB10_VIT_DUMP`, `DSGB10_VIT_MIDTEST`, `DSGB10_VIT_BUDGET_MS`, `DSGB10_IMAGE_SLOW`, `DSGB10_PULL_STALL_MS`, `DSGB10_YIELD_WAITS`,
 `DSGB10_JOIN_SHORT`, `DSGB10_JOIN_SHORT_MS`, `DSGB10_ALLOC_TOP`, `DSGB10_ALLOC_OUTSIDE`, `DSGB10_VACATE_BUSY`, `DSGB10_MOVE_FAULT`,
-`DSGB10_ENGRAM_BREAK`, `DSGB10_IMAGES_ANY_MODE`. Each is read only by the tests that use it. `DSGB10_LEND_FAIL=rank:R,step:B|C|back|win
+`DSGB10_ENGRAM_BREAK`, `DSGB10_IMAGES_ANY_MODE`, `DSGB10_NO_LEND`. Each is read only by the tests that use it. `DSGB10_LEND_FAIL=rank:R,step:B|C|back|win
 [,skip:N][,tenant:T][,count:C]` fails that rank's step of tenant T's changes at its occurrences N+1 to N+C (once by default;
-`engine/model/lend_fault.h`).
+`engine/model/lend_fault.h`). `DSGB10_NO_LEND=1` (rank 0) stops an image read that waits for pixels from lending its line (docs/vision.md "The known limit"): the
+control arm of `pull_store_test.py lend`.
 
 ## Build options
 
