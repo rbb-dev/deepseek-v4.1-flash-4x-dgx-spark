@@ -370,7 +370,10 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
   1-2K tokens; with several users the TG line counts only the tokens generated while every user generates). The README's
   one-user figures are medians of 27 requests of each kind after a clean boot of all four Sparks; 9 is a quicker check. With
   `BENCH_SEED=N` set every run sends the same prompts (`BENCH_DUMP=FILE` records each reply's hash, to show two builds decoding the
-  same texts); the README's figures run each test once to warm, then measure it.
+  same texts); the README's figures run each test once to warm, then measure it. `tools/bench/readme-bench.sh OUT_DIR` takes the
+  README's measured-results table that way, but for its exact-replies row (about 3 hours); its long-context test needs the Python package `tokenizers` (`pip install tokenizers`) and the
+  model's tokenizer file, and the script checks before the first test that the package imports, the file loads and every
+  `LONGCTX_TOKENS` size fits the served window (the models route's `max_model_len`).
 - **Correctness:** `python3 engine/server/tests/serve_test.py --ced --socket ~/dsgb10/run/engine.sock --tokens <tokens.npy>` against the running
   engine, with `<tokens.npy>` made as [`golden/README.md`](../ds41f-4xgx10-switchless/golden/README.md) describes. The reference hashes (`golden/refhash.sh`, engine
   stopped) need the golden data of that page, which the repository does not ship. The reference hashes in pico-dgx-ds4's engine README

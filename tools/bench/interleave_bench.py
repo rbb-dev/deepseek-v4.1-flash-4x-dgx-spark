@@ -2,8 +2,9 @@
 """A long cold prompt arriving while other sessions generate, through an OpenAI-compatible endpoint (stdlib only).
 
 S decoders start (the bench's coding prompts, a random prefix each, greedy, thinking off, up to --dec-tokens each);
-after --lead-s the long prompt arrives (a cold document of --long-k thousand tokens from ds41f-4xgx10-switchless/bench/bench.py's
-make_doc, its own random prefix, 32 output tokens), and from then on a short prompt every --short-every-s seconds
+after --lead-s the long prompt arrives (a cold document of --long-k thousand tokens, nominal: it is cut to 3.6 characters a token and
+the tokens are not counted, from ds41f-4xgx10-switchless/bench/bench.py's make_doc, its own random prefix, 32 output tokens),
+and from then on a short prompt every --short-every-s seconds
 until the long prompt's first token. Reports, per long prompt: its time to first token; the decoders' tokens/s over
 the long prompt's read (its arrival to its first token) and their longest silence in that span; every short prompt's
 time to first token (median, slowest).

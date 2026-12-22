@@ -382,7 +382,19 @@ engine reads them (edit, bank and direction kinds), against Blackfrost's vendore
   (N users). `BENCH_SEED=N` sends the same prompts in every run; `BENCH_DUMP=FILE` records each reply's hash, first token, longest
   gap and end; `BENCH_LONG=1` asks each chat prompt for about 1,500 words; `BENCH_MAX_TOKENS=N` caps a reply. With several users it
   reports TG between the last user's first token and the first user's last.
-- `tools/bench/readme-bench.sh`: the README's measurements on your Sparks; `tools/bench/summary.py` rebuilds a run's table.
+- `tools/bench/readme-bench.sh`: the README's measured-results table on your Sparks, the long contexts included (`longctx_tg.py`), except its exact-replies row;
+  `tools/bench/summary.py` rebuilds a run's table, long-context rows included. The long-context test needs the Python package `tokenizers`
+  (`pip install tokenizers`) and the model's tokenizer file (`PICO_TOKENIZER`, `~/dsgb10/model/tokenizer.json`); before the first test the script checks that the package imports, the file
+  loads and each size fits the served window with its replies, and refuses the run otherwise (the host test covers each refusal).
+- `tools/bench/test_readme_bench.py` (`python3 -m unittest test_readme_bench -v` in `tools/bench/`, or run the file; its run of the real
+  long-context tool needs the host's `/usr/lib/python3*` sources, and is skipped, with its reason under `-v`, where they are missing): `readme-bench.sh`'s warm
+  pass and measured pass of the edit test write into different folders (`warm/edit` and `edit`) and `summary.py` counts the measured pass alone,
+  against a stand-in bench client that appends to the folder it is given, as `editbench.py` does, also in a folder whose name holds `&` and
+  spaces. The longctx test: the real `longctx_tg.py` against a fake OpenAI server with a prefix cache and a stand-in `tokenizers` module, so the
+  warm and measured passes are shown to send different prompts (the measured pass cold to the cache; the same test shows a tool without the
+  seed failing it), the sizes and 9 replies a kind reach the server, the tokenizer and size defaults reach the tool, and a missing `tokenizers`
+  package or tokenizer file stops the run before the first test. `summary.py`'s long-context rows from `longctx.json` and from the earlier
+  run's text. Host only; no engine.
 - `tools/gate/bench_seeded.py` (fixed prefix and seed per request), `bench_maxtok.py` (the cap as `BENCH_MAX_TOKENS`),
   `compare_dumps.py` (two runs' reply hashes).
 - `engine/kernels/tests/abserve.sh`, `abload.py`, `abcmp.py`: an engine A/B through rank 0's socket.

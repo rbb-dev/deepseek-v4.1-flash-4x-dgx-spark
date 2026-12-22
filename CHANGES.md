@@ -80,6 +80,8 @@ dashboard and the log show what holds the store's chunks, by kind.
 **Contexts that grow to 4M on their own.** Each request runs in the smallest window that holds it: 1M, 2M or 4M, with the matching YaRN
 factor. A conversation that outgrows its window is read again once at the next size and gives the same output as a cold start.
 - Settings: `--max-ctx` (4,194,304), `--extend on|off`, and ALLOW 4M CONTEXT on the dashboard.
+- Measured on the build of 17 December, a cold prompt and then the one-user prompts as follow-ups; the files are in
+  [`tools/bench/readme-run/longctx-1217`](tools/bench/readme-run/longctx-1217/longctxtg-cold.txt):
 
 | Cold prompt | Prompt Processing | TG after it, chat / code |
 |---|---|---|
@@ -117,7 +119,7 @@ minute, and shown on the dashboard's SSD CACHE tile.
 
 **Conversations kept across a planned restart.** This is on in the served settings. Conversations saved with another engine binary, other
 weights or another image encoder start cold.
-- Setting: `KEEP_GIB` (64).
+- Setting: none. `--keep-gib` is accepted and ignored; the cache file is always kept whole.
 - Measured: the next turn of a 64K-token conversation after a restart, first token in 0.23 s; 6.55 s cold.
 
 **The front-end is told which conversations the engine drops.** The engine sends a `DROPPED` frame (protocol 9) when it evicts a

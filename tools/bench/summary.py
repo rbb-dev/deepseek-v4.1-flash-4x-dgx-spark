@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """The README's table from tools/bench/readme-bench.sh runs: one column a run folder, one row a measurement (the median of the
-measured runs; the warm runs are not counted). Writes SUMMARY.md beside the first folder's parent and prints it.
+measured runs; the warm runs are not counted: RUN_DIR/warm is never read, the edit sessions' records of the measured pass are
+RUN_DIR/edit, the warm pass's are RUN_DIR/warm/edit). Writes SUMMARY.md beside the first folder's parent and prints it. The long
+prompts beside decoders are named by the size the bench asked for (nominal: 3.6 characters a token, the tokens are not counted).
+The long-context test's rows (readme-bench.sh's longctx) come from RUN_DIR/longctx.json, or for an earlier run from the text
+RUN_DIR/longctx.txt (the cold read and TG lines of longctx_tg.py); with the json they say how much of the cold prompt the engine had cached.
   tools/bench/summary.py RUN_DIR [RUN_DIR ...]"""
 import json, os, re, statistics, sys
 
@@ -20,6 +24,23 @@ def f1(x):
     return '-' if x is None else f'{x:,.1f}'
 
 
+def longctx(d):
+    """[(target, prompt tokens, cold read s, PP tokens/s, cached tokens or None, TG chat, TG code, replies a kind)] of the run's long-context test."""
+    p = os.path.join(d, 'longctx.json')
+    if os.path.exists(p):
+        return [(x['target'], x['cold'].get('prompt_tokens'), x['cold'].get('ttft_s'), x.get('prefill_tok_s'), x['cold'].get('cached'),
+                 x.get('tg_chat_median'), x.get('tg_code_median'), len(x['requests']['chat'])) for x in json.load(open(p))]
+    text, rows = rd(d, 'longctx.txt'), {}
+    for m in re.finditer(r'^([\d,]+): prompt ([\d,]+) tokens, cold read ([\d.]+) s \(([\d,]+) tokens/s\)', text, re.M):
+        rows[int(m.group(1).replace(',', ''))] = [int(m.group(2).replace(',', '')), float(m.group(3)), float(m.group(4).replace(',', ''))]
+    out = []
+    for m in re.finditer(r'^([\d,]+): TG after it, chat ([\d.]+) / code ([\d.]+) tok/s \(medians of (\d+)\)', text, re.M):
+        t = int(m.group(1).replace(',', ''))
+        if t in rows:
+            out.append((t, rows[t][0], rows[t][1], rows[t][2], None, float(m.group(2)), float(m.group(3)), int(m.group(4))))
+    return out
+
+
 def run_rows(d):
     r = {}
     c1 = rd(d, 'c1.txt')
@@ -30,6 +51,7 @@ def run_rows(d):
         texts = [rd(d, f'{name}-{i}.txt') for i in (1, 2, 3)]
         r[key + '_tg'] = med([float(m.group(1)) for t in texts for m in [re.search(r'users: TG ([\d.]+) tok/s while all', t)] if m])
         r[key] = med([float(m.group(1)) for t in texts for m in [re.search(r'users: ([\d.]+) tok/s total', t)] if m])
+    r['lc'] = longctx(d)
     r['prefill'] = [(int(t), float(s), float(rate)) for _, t, s, rate in
                     re.findall(r'prefill ~(\w+): prompt_tokens=(\d+) cached=0 total=([\d.]+)s -> (\d+) tok/s', rd(d, 'prefill.txt'))]
     try:
@@ -85,10 +107,18 @@ def main():
             live = [g for g in x.get('decoders_longest_silence_answering_s') or [] if g is not None]
             return (f"first token {x['long_ttft_s']:.1f} s; the decoders' longest silence while answering {max(live, default=0):.2f} s; "
                     f"short prompts' first token {x['short_ttft_median_s']} s median, {x['short_ttft_max_s']} s slowest")
-        row(f'a {k:g}K-token cold prompt arriving beside 4 decoders', il)
-    row('a 200K-token cold prompt arriving beside 16 decoders (median of 3)',
+        row(f'a cold prompt of {k:g}K tokens (nominal) arriving beside 4 decoders', il)
+    row('a cold prompt of 200K tokens (nominal) arriving beside 16 decoders (median of 3)',
         lambda r: '-' if not r['il16'] else (f"first token {r['il16'][0]:.1f} s; the decoders' longest silence while answering "
                                             f"{r['il16'][1]:.2f} s; short prompts' first token {r['il16'][2]:.2f} s median"))
+    for target in sorted({x[0] for r in R.values() for x in r['lc']}):
+        def lc(r, target=target):
+            x = next((y for y in r['lc'] if y[0] == target), None)
+            if x is None: return '-'
+            _, pt, s, pp, cached, chat, code, n = x
+            read = f"cold read {s:.1f} s ({pp:,.0f} tokens/s" + ('' if cached is None else f", {cached:,} of {pt:,} tokens cached") + ')'
+            return f"{read}; TG after it, chat {chat:.1f} / code {code:.1f} tok/s (median of {n})"
+        row(f'long context: a cold prompt of {target:,} tokens, then the one-user prompts', lc)
     for mode in sorted({m for r in R.values() for m in r['edit']}):
         def er(r, mode=mode):
             e = r['edit'].get(mode)

@@ -617,9 +617,9 @@ cold 200K-token prompt. Instead, a long prompt is processed in pieces between th
   reply is not paused for the others' prompts.
 - All settings change live from the dashboard. `--no-interleave` turns it off.
 
-Beside 16 decoders, a prompt of about 170K tokens got its first token 8.8 % sooner with the piece size following the measured step
+Beside 16 decoders, a prompt of 200K tokens (nominal: see [docs/interleave.md](docs/interleave.md)) got its first token 8.8 % sooner with the piece size following the measured step
 (94.2 to 85.9 s), the decoders generated 4.9 % faster, and their longest silence was 0.54 to 0.57 s. Through the front-end with
-four sessions generating code and a short prompt every 2 s, a cold prompt of about 170K, then about 785K tokens: the short prompts'
+four sessions generating code and a short prompt every 2 s, a cold prompt of 200K, then 900K tokens (nominal): the short prompts'
 first token 0.6 / 0.84 s median, 1.08 / 1.79 s slowest; the long prompt's own first token 53.7 / 139.9 s. A prompt processed beside
 decoders has the tokens and log-probabilities of its run alone. Reference and measurements:
 [`docs/interleave.md`](docs/interleave.md).
@@ -640,8 +640,8 @@ it, one run each from a clean boot:
 | Cold prompt, 4.15M | 7,005 t/s | 7,509 t/s (+7.2 %) |
 | TG after 1M / 2.05M | 104.7 / 103.6 t/s | 105.5 / 105.0 t/s |
 | TG after 4.15M | 103.6 t/s | 95.8 t/s |
-| About 785K tokens beside 4 decoders, first token | 151.1 s | 139.9 s (7.4 % sooner) |
-| About 170K tokens beside 4 decoders, first token | 51.0 s | 53.7 s (5.3 % later) |
+| 900K tokens (nominal) beside 4 decoders, first token | 151.1 s | 139.9 s (7.4 % sooner) |
+| 200K tokens (nominal) beside 4 decoders, first token | 51.0 s | 53.7 s (5.3 % later) |
 
 ### Batching and drafting
 
