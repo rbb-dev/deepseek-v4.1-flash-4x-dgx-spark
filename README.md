@@ -185,7 +185,7 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
 
 ```
 --max-ctx 4194304 --slots 32 --big-slots 0 --pool-free-gib 6.3 \
-  --engram-vram on --engram-cache-mib 2032 --disk-gib 512 --front-mib 840 --pscan all --kv-split tiered \
+  --engram-vram on --engram-cache-mib 2032 --disk-gib 512 --front-mib 840 --media-mib 2048 --pscan all --kv-split tiered \
   --prefill-rows-max 16384 --leases --memlimit-socket ~/dsgb10/run/pico-memlimit.sock \
   --draft-head4 --draft-markov8 --ablit /home/<user>/dsgb10/ablit/ablit.bin --ablit /home/<user>/dsgb10/ablit/derisked.bin --vision-weights /home/<user>/dsgb10/vision/vision.rank{rank}.dsw \
   --weights ~/dsgb10/weights/rank{rank}.dsw \
@@ -198,7 +198,8 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
   --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_HEADG=2 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_REUSE_EXACT=1 \
   --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_WIDE_EXACT_SH=1 \
   --setenv DSGB10_WIDE_EXACT_RS=1 --setenv DSK_MOE_DOWN=1 --setenv DSK_DOWN16=1 --setenv DSK_DOWN128=7 \
-  --setenv DSGB10_MOVE_CHECK=1 --setenv DSGB10_PF_DP=1
+  --setenv DSGB10_MOVE_CHECK=1 --setenv DSGB10_PF_DP=1 --setenv DSGB10_DRAFT_HEAD4_BATCH=160 --setenv DSGB10_DRAFT_SPLITS=1 \
+  --setenv DSGB10_PF_OVL_FFN=1 --setenv DSGB10_PF_DEEPSELECT=1 --setenv DSGB10_PF_DOWN_CS=1
 ```
 
 `--weights`, `--ablit`, `--vision-weights` and `DSGB10_CF_MLP` name files, so they have no default. Without `DSGB10_CF_MLP`
@@ -217,7 +218,7 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 | `--engram-vram on\|off\|require` | on | Put the Engram cache in the display reservation. The engine's user must own `/dev/dri/card0` and no screen may be connected. |
 | `--engram-cache-mib N` | 2032 | The Engram row cache's size at start. Changes live from the dashboard. |
 | `--prefill-rows-max N` | 16384 | Long prompts are processed 16,384 rows per pass on a second set of buffers lent by the store. 0 means 8,192 rows only. |
-| `--ablit FILE`, `--vision-weights FILE` | files | Files for the `-ablit` name and for images and video. Leave them out to serve without those features. |
+| `--ablit FILE`, `--vision-weights FILE` | files | The abliteration variants' files (one `--ablit` per variant, slots 1 to 4 in order) and the image encoder's file. Leave them out to serve without those features. |
 | `DSGB10_RING_DIRECT=2` | 2 | On one switch every rank writes to every other directly. Set it to 0 on a cabled ring. |
 | `GPU_CLOCK` (`pico.env`) | 2200 | GPU clock limit in MHz, set at every start: 2400, 2200, 2000 or 1800. Never unlocked. |
 | `--thinking` / `--no-thinking` (front-end) | on | Thinking for a request that does not say. The default effort is `high`. |
@@ -241,6 +242,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | | `DSGB10_BUDGET=1` | A session may draft into the rows other sessions leave free. |
 | | `DSGB10_DRAFT1=4` | A step of 4 or more sessions makes all their drafts in one pass. |
 | | `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=4` | A request decoding alone verifies up to 7 draft-head drafts a step; the long block runs only after a step that accepted at least 4. |
+| | `DSGB10_DRAFT_HEAD4_BATCH=160`, `DSGB10_DRAFT_SPLITS=1` | A batch draft pass of up to 160 rows reads the 4-bit head once for all its sessions; from 48 rows its attention runs in one split per row. Only drafts change, never a reply. |
 | | `DSGB10_HEAD4_C1=1` | The 4-bit draft head serves one-user drafts only; batches use the FP8 copy. |
 | | `DSGB10_CF_ALPHA=1.0`, `DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=19,2.9` | The confidence network's threshold, and the draft count for several sessions with its step cost (19 + 2.9 ms per row). |
 | | `DSGB10_COPY_ROWS=64` | A request decoding alone that repeats text may verify up to 63 copy drafts in one exact step. Every Spark. |
@@ -252,6 +254,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | Kernels | `DSK_DOWN16=1`, `DSK_DOWN128=7`, `DSGB10_DOWN_NCH=4` | Faster forms of the experts' down kernel for 9-16 rows, for 97-128 rows, and its weight-copy form. Same bits. |
 | | `DSGB10_PF_DP=1` | In PP passes of 1,024 tokens or more, each Spark computes attention for its quarter of the tokens with every head, so less crosses the network. Same bits. Holds 1,081 MiB more weights per Spark, taken from the store. |
 | | `DSGB10_PF_TUNE=hc,small,down` | Prefill kernel shapes per row count. |
+| | `DSGB10_PF_OVL_FFN=1`, `DSGB10_PF_DEEPSELECT=1`, `DSGB10_PF_DOWN_CS=1` | In prompt passes of 1,024 rows or more the FFN's all-gather overlaps the shared expert; a long prompt's indexer picks its top 512 without writing the scores; the down kernel reads the coded scales. Same bits. |
 | Ring | `DSGB10_RING_RSBAL=1` | The prefill reduce-scatter spreads each neighbour's share evenly over the card's two PCIe functions. |
 
 Every option, including test controls, kernel variants and diagnostics, is in [`docs/options.md`](docs/options.md).
@@ -275,7 +278,8 @@ dsfront serve --listen 127.0.0.1:18890 --api-key-file KEYFILE --engine-socket /p
 | `--node-stats ADDR:PORT,...` | Each rank's node sampler (port 9760), for the dashboard's node health table. |
 | `--fan-tool PATH` | The fan and clock tool behind the dashboard's COOLING AND CLOCK box. |
 | `--hold-s N` | How long a request waits while the engine restarts (900 s), then a 503 with `Retry-After: 60`. |
-| `--model-name NAME` | The served name (`deepseek-v4.1-flash-1214`); `NAME-ablit` is served beside it unless `--no-ablit-alias`. |
+| `--model-name NAME` | The served name (`deepseek-v4.1-flash-1214`). |
+| `--ablit-alias SUFFIX` | Serve `NAME-SUFFIX` on the next abliteration slot; repeat it per variant, in the engine's `--ablit` order (served: `ablit`, `derisked`). Without it, `NAME-ablit` on slot 1; `--no-ablit-alias` serves `NAME` only. |
 | `--loop-repair off`, `--no-loop-guard` | Turn off Loop Repair, or the loop guard itself. |
 | `--no-prefix` | Send every prompt whole (turns off [token ids kept once](#token-ids-kept-once)). |
 
@@ -742,7 +746,7 @@ reference kernel. Each change, its measurements and the commands to reproduce th
 
 A published abliteration edits two weights of each layer, `attn.wo_b` and `ffn.shared_experts.w2`, as `W' = W - s Q Q^T W`. The
 engine loads the edit (`--ablit FILE`, up to four; built at setup by `tools/ablit/make_ablit.py` from each publisher's pinned file, listed in `deploy/ablit.conf`) and
-applies the same edit to those weights' outputs, `y' = y - s Q (Q^T y)`, only for requests to the `-ablit` name. The weights stay
+applies the same edit to those weights' outputs, `y' = y - s Q (Q^T y)`, only for requests to a variant's name (`-ablit`, `-derisked`). The weights stay
 the checkpoint's; a request for the plain name gets exactly the checkpoint's output, and both run in the same batch. The speeds in
 [Measured results](#measured-results) were measured with the edit loaded and the plain model requested. Reference:
 [`docs/ablit.md`](docs/ablit.md).
@@ -766,6 +770,8 @@ the checkpoint's; a request for the plain name gets exactly the checkpoint's out
 | `docs/` | This repository's documents ([index](docs/README.md)). |
 | `network/`, `NETWORK.md` | The switch and Spark network configuration. |
 | `tools/bench/` | The benchmark client and the runs behind [Measured results](#measured-results). |
+| `assets/` | The README's header, charts and dashboard recording. |
+| `altar1-4xgx10-switchless/` | Not part of this engine: the upstream's separate engine for AikidoSec/altar-1 (a pruned GLM-5.3), kept as the upstream left it. Nothing here builds, installs or serves it, and its links to `glm53-4xgx10-switchless` point to a tree this repository does not hold. |
 
 The folder name `ds41f-4xgx10-switchless` is the upstream's; "switchless" is its cabled-ring configuration, and the same engine runs
 on a switch with `DSGB10_RING_DIRECT=2`, as served here. Engine and front-end paths in this README are relative to that folder;

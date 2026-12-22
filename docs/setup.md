@@ -355,7 +355,7 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
 
 - **Memory.** On every Spark `awk '/^MemAvailable:/ {print $2/1048576 " GiB"}' /proc/meminfo` shows more than the `--pool-free-gib` you set at an idle engine, because the
   outside users of memory are not at their caps then ([store.md](store.md#what-stays-free)).
-- **The `-ablit` and `-derisked` names** answer with `"model":"deepseek-v4.1-flash-1214-ablit"` and `"model":"deepseek-v4.1-flash-1214-derisked"`; without `--ablit` on the engine they run as the plain name.
+- **The `-ablit` and `-derisked` names** answer with `"model":"deepseek-v4.1-flash-1214-ablit"` and `"model":"deepseek-v4.1-flash-1214-derisked"`; a name whose file the engine did not load is refused (404), never answered by the plain model.
   A client that still sends the names of the 1017 engine, `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit`, is answered as
   it was: the plain one on the plain path and the `-ablit` one with the edit, each under the name it sent; `/v1/models` lists the 1214 pair only.
 - **Images:** `KEYFILE=~/dsgb10/api-key MODEL=deepseek-v4.1-flash-1214 python3 tools/vision/imgtest.py http://127.0.0.1:8000/v1/chat/completions IMGDIR OUT.json`

@@ -15,7 +15,7 @@ with `deploy/` or `tools/bench/`. Each test's own header says more, including it
 | **Front-end HTTP** | a running front-end | Against `dsfront serve` with the engine, or with `dsfront mock-engine` where the test says so. |
 | **Source scans** | Python, no GPU | `engine/server/tests/selftests.sh`: the eight scans and self-tests below, seconds; exit 0 all pass. |
 | **CPU unit tests** | Python, no GPU | `python3 -m unittest discover -s tools/vision -p 'test_*.py' -v` (some need Pillow, PyAV, numpy or torch on the CPU, as each header says). |
-| **Front-end unit tests** | Rust toolchain | `(cd frontend && cargo test --release)`. |
+| **Front-end unit tests** | Rust toolchain and Node.js | `(cd frontend && cargo test --release)`. The dashboard's JavaScript checks run the page's functions in `node`: on a host without it they fail, naming the missing program. `DSFRONT_SKIP_NODE_TESTS=1` skips them (each prints a skip line) on a host that has no Node. |
 
 Exit codes of the engine-socket tests: 0 every check passed; 1 (or the number of failed lines, where the header says so) a check
 failed; 2 (or 100, printed `NOT REACHED`) the run did not reach the path the test is for, which is no verdict about the engine. A
@@ -30,6 +30,11 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 
 | Test | Proves |
 |---|---|
+| `admission_ops_test` | A request's admission state operations for every combination the server decides, against the inline code they replaced, line for line. |
+| `arg_refusal_test` | A bad argument refuses the start (the message, then exit 78, which the unit does not restart), never a crash. |
+| `start_vote_test` | The start-up vote of the encoder beside decode: a rank that cannot start ends the start in a refusal on every rank, never a hang (with controls that show a hang is seen). |
+| `stream_prio_test` | The engine's stream priorities: the main stream one level above the encoder, the side streams highest, the store's image stream at the main stream's level; a tie is refused. |
+| `engine_test_copies_test.py` | `engine-test.sh` takes the serving installation's kept copies (`pico.env.serving`, `bin/dsgb10_rank.serving`) only while they are the serving ones. Python, host only (`python3 -m unittest engine_test_copies_test -v` in `engine/server/tests`). |
 | `admit_test` | The admission count for a request whose conversation is partly on the SSD tier, and the read-back's budget. |
 | `ablit_print_test` | The abliteration variants' fingerprint: FNV-1a 64's published values, a file hashed in parts as whole, every byte counts, and the set's print changes with a file, a slot or their order. |
 | `alloc_seal_test` | Allocation scopes before and after the sizing read; an outside allocation is printed once per site. |
@@ -43,8 +48,8 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `img_hold_test` | A request's image rows: taken once, held across resumes, freed at every end. |
 | `interleave_test` | Interleaved prefill's decisions against a table of cases. |
 | `join_wait_test` | A split conversation's return into a short pool waits beside the decoders, never in their way. |
-| `lease_table_test` | The image leases as one state machine: a randomized run over every event, the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends). |
-| `lease_test` | Image memory lent per request (protocol 9). |
+| `lease_table_test` | The image leases as one state machine: a randomized run over every event, the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends); the work areas follow the last image, and stay for a request promoted to admission until it is admitted. |
+| `lease_test` | Image memory lent per request (protocol 9), and the predicate that says a read has encoded every image (`encode_finished`: its boundaries and what leaves the work areas owed). |
 | `lend_pace_test` | What pauses a decoding run (the memory watch does not). |
 | `limiter_test` | The memory-limit client against a stand-in helper: limits raised for what is lent, set back when the engine stops. |
 | `mem_watch_test` | When a memory reading is a new low worth a log line. |
@@ -54,7 +59,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `pmaudit_test` | The `DSGB10_COPY_DELTA=2` audit, with faults of the tail's path; red cases fail against the earlier audit (`-DPICO_PMAUDIT_V1`). |
 | `pmirror_test` | The prompt's tokens under `DSGB10_COPY_DELTA`: what rank 0 sends, the ranks' records, a record out of step. |
 | `pool_rules_test` | The chunk pool's rules. |
-| `preload_test` | The encoder beside decode loads every kernel it launches before anything decodes. |
+| `preload_test` | The encoder beside decode loads every kernel it launches before anything decodes; and, read from the sources, the wiring of the dropped-flight book, the promoted request, `encode_finished` and `agree_env_hash` (each deletion is held by `preload_mutations.sh`). |
 | `prefix_test` | A request that carries only its suffix: the prompt built from the server's history, the epoch rule, the conversation's record in a marker. |
 | `publish_bench` | What publishing STATS from the decode loops costs on the host (prints ns). |
 | `pull_test` | Pulled images: the slot table, the window, the arrived prefix, the bounded wait. |
@@ -70,6 +75,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `turns_test` | Which waiting request leads the next run. |
 | `vit_sched_test` | What an image costs on the four ranks; the next unit of a pixel request. |
 | `vit_slots_test` | The encoder's output slots beside decode: a randomized run of the engine and the worker. |
+| `vit_drops_test` | The encoder beside decode and a flight freed before its jobs end: a dropped job leaves no record, a dropped stored image's load is released only after its worker ended it, a later job of the same name is not taken for it. |
 | `wait_note_test` | What a request that waits for memory says, and when; the protocol versions that get the frame. |
 | `wiring_test` | The lines that make the engine use what its other host tests prove, read from the sources: every stream is made at a named priority (the store's image stream at the main stream's level), the copy at a request's end asks for the encoder's state, the burst's, the loan's, the limits' and the writer's wiring in `serve.cpp`, the encoder's one start vote. `serve_wiring_mutations.sh` puts each defect into a copy of the tree and requires this test to fail on it. |
 | `win_snaps_test` | Which window snapshots a session keeps, and its fork point. |
@@ -92,21 +98,25 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 
 | Test | Proves |
 |---|---|
+| `image_ends_test` | The end events of image commands: a steady load, nothing done, a slow rank. |
+| `img_results_test` | Stored image results without a GPU: the key and its zone, the table's victims, pins and drops, an entry written and read back equal, and every kind of damage refused with its own verdict, never read as rows. |
+| `img_results_store_test` | Stored image results in the store over the fake device: file space from the tier's blocks, one eviction clock with the conversations (a held entry never goes), a smaller file, a start's scan, and a kill and start through a real file. |
 | `block_pool_test` | The disk tier's blocks: the block freed longest ago is taken first, a retired block waits for its count and joins the queue in the order it was retired, a pool opened with some blocks already in use, growing and shrinking. |
 | `chunks_test` | Lowest free chunk first, all-or-none multi-takes, counts, and an order-free digest, against a reference over a million random operations; four simulated ranks replaying one stream agree; one that skips an operation does not. |
 | `copy_adapt_test` | Copy drafting's learner against its cases and a simulated stream. |
 | `copy_match_test` | Copy drafting's matcher against a plain reference. |
 | `copy_run_test` | Long copy steps (`DSGB10_COPY_ROWS`, `_ENTER`, the 7-draft block's rule) on planted streams, each rule with a wrong-rule control. |
 | `embed_shard_test` | The embedding's vocabulary cut and its exchange against the replicated row, all 129,280 ids. |
-| `exact_rule_test` | The exact shared steps' settings: their ranges and refusals. |
+| `exact_rule_test` | The exact shared steps' settings: their ranges and refusals, and which settings the four ranks must agree on (`DSGB10_PF_WOB_DIST` by its effective value, the others by text). |
 | `four_rank_test` | Four store cores in step over four fake devices whose collectives meet at a barrier. |
 | `img_rows_test` | A request's image rows as store chunks: geometry, runs, the ledger against the allocator, the reservation. |
 | `l2pf_skip_test` | `DSGB10_L2PF_SKIP`'s parser. |
 | `lend_test` | The lent groups' ledger, the hand-over proof, the Engram cache's sizes and resize plan, over the real allocator on a fake driver. |
 | `quarter_map_test` | A piece's quarters: ownership maps and layout against an oracle, the sums, and a marker's slice cut into blocks, read back, exchanged and joined (every byte once, every rank, with and without the draft module). |
 | `block_head_test` | A block's head and zone (`block_head.h`): its words against an independent oracle, every refusal, a torn page, a marker's blocks, the zone the writer thread makes (a reused slot reads zero in pages 2 to 14, a half-new zone is refused). |
+| `prefill_profile_test` | The prefill's timing structs (`prefill_profile.h`): field order and count as the model fills them and the log prints them, and their sums. |
 | `file_header_test` | The file's header (two copies in block 0: torn in A, in B, in both, an update torn between them, another block size) and the start's scan of every block's head, with real files: the words against an oracle, a file of any size, holes, torn heads, 1 to 100 reads at once. |
-| `spill_test` | The disk tier's file writer with real files and its real thread, on a stand-in for the CUDA runtime (no GPU): the zone is made after the stream's event and before the write, in a reused slot, in merged writes, from the copy path and the staging path alike. |
+| `spill_test` | The disk tier's file writer with real files and its real thread, on a stand-in for the CUDA runtime (no GPU): the zone is made after the stream's event and before the write, in a reused slot, in merged writes, from the copy path and the staging path alike; a cut of the file waits for a stored result's write on the cut bytes. |
 | `record_test` | The bytes of a marker's record (`record.h`): every field comes back, every count that does not add up to the zone's length is refused, the most a record holds fits the pages. |
 | `row_attn_rule_test` | The prompt attention split by tokens (`DSGB10_PF_DP`): which layers and passes, the bytes. |
 | `samp_rule_test` | The sampler's shared rules (the Gumbel path, the certified head's row test, the noise), each with a wrong-rule control. |
@@ -125,6 +135,11 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 
 | Test | Proves |
 |---|---|
+| `comm/ag_chunk_test` | The ring piece of a multi-buffer all-gather (rounded, bounded, pieces that add up) and the thin all-gather's registers beside the encoder's kernels. |
+| `vision/vit_chunk_test` | The encoder's row-chunk pipeline: plan, schedule, layout, byte ranges and its paper model. |
+| `engine/comm/tests/ag_shape_check.sh` | The all-gather kernels' registers and SASS (compiled for sm_121a, read with cuobjdump): the wide kernel unchanged from its base, the thin one within its register limit. Needs nvcc. |
+| `engine/comm/tests/ag_shape_check_test.sh` | `ag_shape_check.sh` fails when it cannot check the wide kernel's SASS (no stored md5 and no base commit). |
+| `engine/tools/sass_pdl_vit_check.sh` | Every image-encoder kernel with a `griddepcontrol.wait` reads none of its predecessor's output before the wait; two controls with the wait moved must be reported. Needs nvcc and cuobjdump. |
 | `comm/argmax_row_test` | The argmax rows' layout, winner rule and carried row against the whole table. |
 | `comm/flag_order_test` | A relay never takes a flag's new sequence number with the slot's old size and op. |
 | `comm/gid_pick_test` | Which GID entry a link uses for its fleet address. |
@@ -151,6 +166,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 
 | Test | Proves | Notes |
 |---|---|---|
+| `vision/vit_bits_test` | The encoder's GEMM and attention against their earlier forms, byte for byte, at every shape the tower runs; controls with another summation order must differ. | Engine stopped |
 | `attn/attn_tests` | The attention-side kernels against reference data (`gen_attn.py`). | |
 | `attn/fused_tests` | The fused decode path against the separate kernels, bit for bit. | |
 | `attn/slot_tests` | Steps of 2-4 sessions in shuffled slots against each session alone, bit for bit. | |
@@ -158,7 +174,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `attn/rope_factor_test` | The rotary tables per YaRN factor; the computed rotation equals the table. | |
 | `attn/rope_alias_test` | The drafter's rotary table can alias the model's. | |
 | `attn/mma_fp4_probe` | The block-scaled FP4 MMA's operand layout against a CPU reference. | |
-| `kernels/test_kernels [data dir] [only]` | The decode and prefill kernels against reference data (`gen_ref.py`, `gen_ref_prefill.py`). Modes include `moev2` (the second-form decode MoE kernels against the served ones, byte for byte, with the launch counts), `moealt` (the third-form ones, 2 to 16 rows, the same way, with the control that weights without the scale code keep the served kernels), `moersv` (the up kernels' grid leaving SMs free against the full grid, byte for byte, with the cut counts), `wobdist` (wo_b of a prefill pass run per rank's rows through every slice against every row through one slice, partials and sums byte for byte, with a wrong-slice control that must differ), `rg` (the exact row-group kernels against 8-row calls at 9 to 128 rows), `upx` (the whole-word e2m1 expansion), `rows16`, `headrg`, `nmoe`; `TK_ONEROW=1` with `rg` times and hashes one request's MoE. | |
+| `kernels/test_kernels [data dir] [only]` | The decode and prefill kernels against reference data (`gen_ref.py`, `gen_ref_prefill.py`). Modes include `moev2` (the second-form decode MoE kernels against the served ones, byte for byte, with the launch counts), `moealt` (the third-form ones, 2 to 16 rows, the same way, with the control that weights without the scale code keep the served kernels), `moersv` (the up kernels' grid leaving SMs free against the full grid, byte for byte, with the cut counts), `moeenv` (the six `DSGB10_MOE_*` switches as `moe.cu` reads them from the environment, with no setter: each case in a fresh forked process, nothing set, empty and `0`, each switch alone, all six; host only, runs first in a full run; a mutation test: it cannot be RED on main), `wobdist` (wo_b of a prefill pass run per rank's rows through every slice against every row through one slice, partials and sums byte for byte, with a wrong-slice control that must differ), `rg` (the exact row-group kernels against 8-row calls at 9 to 128 rows), `upx` (the whole-word e2m1 expansion), `rows16`, `headrg`, `nmoe`; `TK_ONEROW=1` with `rg` times and hashes one request's MoE. | |
 | `kernels/rope_kernels_test` | Every YaRN-rotating kernel gives the same bits from the table and the computed rotation. | |
 | `kernels/test_pattn` | The prefill attention side against the decode kernels and reference cases. | |
 | `kernels/test_moedown` | The exact down kernel's forms: bits, controls that must differ, timing. | On request |
@@ -222,6 +238,8 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `release_unwritten_test.py` | A line that lets its conversation go gives back the chunks nothing was written to. |
 | `wait_say_test.py` | A request that waits for memory says so and is never ended for it (fault build). |
 | `ablit_batch_test.py` | The abliteration in every step kind; a request for it beside another gives what it gives alone. |
+| `pf_wob_dist_test.py` | `DSGB10_PF_WOB_DIST` reaches the prefill: rank 0's start line shows the setting's row limit and is absent at 0; run once per start (0, 64, unset, 128), the commands in its header. A mutation test: it cannot be RED on main. |
+| `ablit_ffn_test.py` | The full-FFN abliteration (file flag 4) reaches both of its call sites: the prefill's first token or its log-probability differs from stock, and the decode's tokens match the edited prefill's last row to within a small part of the edit's effect. A mutation test (it passes the engine as built; delete either call site and it fails; exit 3 is no verdict). Made with `--make FILE`, run with `NOABLIT=1` and that file as the only `--ablit`; about 40 single-request runs, a few minutes. |
 | `bit_probe.py` | Two builds or settings compared bit for bit on the decode path: every token's id, log-probability and top two. |
 | `row_attn_bits.py` | `DSGB10_PF_DP` on and off, bit for bit, in `bit_probe.py`'s format. |
 | `pmirror_ab.py` | `DSGB10_COPY_DELTA` at 0, 1 and 2: replies bit for bit, and the time of each request's token set. |
@@ -284,7 +302,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `image_park_test.py` | An image conversation parked on the SSD in the middle of its reply comes back and ends with the reply it gives alone, log-probabilities included. |
 | `pull_store_test.py` | A pulling request's image rows in the store. |
 | `pull_serve_test.py` | Pulled images: bit equality beside decoders, a frozen encoder that must not stall the decoders, the 600-image reference, a decoder cancelled mid-read. |
-| `lease_serve_test.py` | Image memory lent per request on an engine with `--leases`. |
+| `lease_serve_test.py` | Image memory lent per request on an engine with `--leases`; the `areas` arm shows the work areas back before the request's DONE, with its lease open. |
 | `recall_test.py` | An image conversation's next turn reuses its cache, for 1, 10 and 600 images. |
 | `image_ab_test.py` | An image request costs the other users what a text request of the same length costs, on whole decode steps; the image user's own speed. |
 | `quarter_gate.sh` | Every rank writes only its quarter of each image row. |
@@ -313,6 +331,9 @@ Shared helpers, not tests: `lease_client.py`, `pixel_client.py`, `move_lib.py`, 
 | `frontend/tools/lossy_live_check.py` | The SPEED PROFILE switch while requests run. | Running engine, no users |
 | `frontend/tools/fe_bench.py` | Front-end overhead: streamed throughput and time to first event, cold and warm. | Mock engine |
 
+`ref/encoding-1017/test_encoding.py` (`python3 -m pytest ref/encoding-1017/test_encoding.py`): the reference encoder of the 1017 chat template, kept
+beside the goldens it generated, against its own cases.
+
 Generators of the front-end's reference data: `gen_encoding_cases.py`, `gen_tokenizer_cases.py`, `gen_unicode_tables.py`,
 `make_test_tokenizer.py`, `check_against_sglang.py`.
 
@@ -340,9 +361,20 @@ encoder.
 
 ## Deployment
 
-`deploy/test_deploy.py` (`python3 -m unittest test_deploy -v` in `deploy/`): what the installer puts in place for images (the
-memory-limit helper and the media worker on every Spark) and that the settings and docs naming them agree. No systemd, docker or
+`deploy/test_deploy.py` (`python3 -m unittest test_deploy -v` in `deploy/`): what `setup.sh` and `pico-ctl.sh` put in place (the
+units, the memory-limit helper and the media worker on every Spark, the network unit, the rollback copies), how they wait and stop,
+and that the settings and docs agree with the code (the served defaults, the flags, the units, this index). No systemd, docker or
 Spark is touched.
+
+`deploy/pico-memlimit/test_pico_memlimit.py` (`python3 -m unittest test_pico_memlimit -v` in `deploy/pico-memlimit/`): the memory-limit helper
+against a fake Docker Engine API, cgroup folder and systemctl.
+
+`deploy/fabric-xfer`: `make test` builds and runs `tests/test_core` (checksums, SHA and HMAC, memory and sysfs reads, the control channel, the
+address allow-list), `tests/test_engine` (the real sender and receiver over an in-process loopback in place of RDMA) and
+`tests/test_wrapper.sh` (the wrapper's arguments, with ssh, ip and the binary replaced by recorders); no RDMA needed.
+
+`tools/ablit/tests/test_make_ablit.py` (`python3 -m unittest discover -s tools/ablit/tests`): `make_ablit.py`'s files read back as the
+engine reads them (edit, bank and direction kinds), against Blackfrost's vendored projection code, and its source checks. Host only; numpy.
 
 ## Benchmarks
 

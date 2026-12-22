@@ -6,17 +6,18 @@ and the fans and the clock. [`setup.md`](setup.md) builds the installation this 
 
 ## Start, stop, restart, status
 
-Three user units: `pico-engine` (rank 0, and ranks 1-3 on the workers through `pico-ctl.sh`), `pico-front` (`dsfront`: the API and the
-dashboard) and `pico-media` (the media worker).
+Four user units: `pico-engine` (rank 0, and ranks 1-3 on the workers through `pico-ctl.sh`), `pico-front` (`dsfront`: the API and the
+dashboard), and on every Spark `pico-media` (the media worker) and `pico-memlimit` (the helper that moves the media worker's and the
+front-end's memory limits with the image memory the engine lends; `pico-engine` pulls it in with `Wants=`).
 
 | To | Command | What happens |
 |---|---|---|
-| start everything | `systemctl --user start pico-media pico-engine pico-front` | `prepare` sets the GPU clock (`tools/gpu-clock`, in the `ds41f-4xgx10-switchless` folder), copies the engine, `fleet.conf`, `cfmlp_cml.bin` and `ablit.bin` to the workers, drops the page cache of every model file and then every Spark's clean cache, checks `MIN_AVAIL_GIB`, starts ranks 1-3; rank 0 loads; `ready` waits for its socket |
+| start everything | `systemctl --user start pico-memlimit pico-media pico-engine pico-front` | `prepare` sets the GPU clock (`tools/gpu-clock`, in the `ds41f-4xgx10-switchless` folder), copies the engine, `fleet.conf`, `cfmlp_cml.bin` and every abliteration file (`~/dsgb10/ablit/*.bin`) to the workers, drops the page cache of every model file and then every Spark's clean cache, checks `MIN_AVAIL_GIB`, starts ranks 1-3; rank 0 loads; `ready` waits for its socket |
 | stop the engine | `systemctl --user stop pico-engine` | rank 0 ends the request in flight, writes every conversation to the SSD cache, syncs the files and stops ranks 1-3; `reap` ends what is left on the workers. `pico-front` stays up and holds new requests for `HOLD_S`, then answers 503 with `Retry-After` |
 | restart the engine | `systemctl --user restart pico-engine` | a stop and a start; the conversations come back from the SSD cache |
 | restart the front-end alone | `systemctl --user restart pico-front` | the engine is untouched; the session table (`run/front.table`) keeps the conversations |
 | status | `~/dsgb10/bin/pico-ctl.sh status`, `curl -s http://127.0.0.1:8000/health` | the units' state; `/health` answers `{"status": "ok"}` without the key and whole with it |
-| stop everything | `systemctl --user stop pico-front pico-engine pico-media` | |
+| stop everything | `systemctl --user stop pico-front pico-engine pico-media pico-memlimit` | The workers' `pico-media` and `pico-memlimit` keep running; stop them on each worker the same way. |
 
 A start takes a few minutes (`journalctl --user -u pico-engine -f`). `pico-engine` restarts itself with a growing delay (10 s, up to
 an hour) when rank 0 dies; the delay clears after a start that served. A failed start prints the reason in the journal (the
@@ -39,15 +40,16 @@ memory taken and fails its start.
 
 1. On rank 0 in the repository: update the sources, rebuild (`cmake --build engine/build -j4`; `(cd frontend && cargo build --release -j4)`:
    4 jobs beside the running engine, whose memory a build with many jobs would take). `deploy/setup.sh` refuses while the engine runs.
-2. Keep what runs: `cp ~/dsgb10/bin/dsgb10_rank ~/dsgb10/bin/dsgb10_rank.prev; cp ~/dsgb10/bin/dsfront ~/dsgb10/bin/dsfront.prev; cp ~/dsgb10/pico.env ~/dsgb10/pico.env.prev`.
-3. Put the rebuilt binaries and units in place: `../deploy/pico-ctl.sh install "$PWD"` (from `ds41f-4xgx10-switchless`). It enables and starts nothing.
+2. Put the rebuilt binaries and rank 0's units in place: `../deploy/pico-ctl.sh install "$PWD"` (from `ds41f-4xgx10-switchless`). It enables and starts nothing.
+3. What ran is kept for a rollback by that install: when the engine or the front-end binary changes, it copies the running
+   `dsgb10_rank`, `dsfront` and `pico.env` to `.prev` first. Installing the same build again keeps those copies.
 4. A front-end change alone: `systemctl --user restart pico-front`. An engine or settings change: `systemctl --user restart pico-engine`
    (the front-end holds requests meanwhile). The first start copies the rebuilt engine to the workers.
 5. Check the start lines, `/health`, one request, and `MemAvailable` on every Spark (more than `--pool-free-gib` at an idle
    engine: [store.md](store.md#what-stays-free)).
 
 **An upgrade with `deploy/setup.sh`** (the engine and the front-end stopped first: `systemctl --user stop pico-front pico-engine`;
-setup refuses otherwise) does steps 1-4 itself and restarts the media workers on the new image. Its settings step writes `pico.env`
+setup refuses otherwise) does steps 1-4 itself (its install step keeps the `.prev` copies) and restarts the media workers on the new image. Its settings step writes `pico.env`
 from the served defaults and keeps the previous file as `~/dsgb10/pico.env.before-setup` (it prints that line): your own changes
 (an engine argument such as `--pool-free-gib 3`, an added `--listen`) are not carried over. Put them back after setup
 ends, then restart the engine:
@@ -68,13 +70,18 @@ What an upgrade changes for stored data:
   engine reports `PREFIX_GONE`.
 - **Rank files have a version.** An engine refuses a file of another version; cut the files again with `dsw_convert` ([setup.md, 5.1](setup.md#5-the-files-each-spark-needs)),
   and the vision files with `dsw_convert --vision`. Engram shards and the hash map change only when the checkpoint does.
-- **A changed media worker** needs another image tag in `MEDIA_IMAGE` and `systemctl --user restart pico-media`.
+- **The workers' files.** `pico-ctl.sh install` puts only rank 0's files in place. A release that changes the media worker
+  (`tools/vision`), the memory-limit helper (`deploy/pico-memlimit`) or a worker's unit needs them on every Spark: stop the
+  front-end and the engine, then `deploy/setup.sh install media start` (the helper and units to the workers, the worker image
+  built and sent to every Spark under the `MEDIA_IMAGE` that `pico.env` names, each worker's `media.env` pointed at it, every
+  worker and helper restarted, the engine started). For a changed worker, put another tag in `MEDIA_IMAGE` first.
 - **An added or changed engine argument or `DSGB10_*` setting** goes in `pico.env`; change the Spark-wide files (`copy-T.txt`, the files of `ablit/`) on every Spark
   at the same path before the restart.
 
 ## Rollback
 
-Restoring the three kept copies (step 2 of the upgrade) rolls back:
+`pico.env.prev` is the settings file of the last install that changed a binary: after an edit of `pico.env` alone, keep your own
+copy of the file before it. Restoring the three kept copies (step 3 of the upgrade) rolls back:
 
 ```bash
 systemctl --user stop pico-front pico-engine
@@ -96,6 +103,7 @@ new files. Rank files of another version need the engine that reads that version
 | `journalctl --user -u pico-front` | the front-end: requests refused or held, fan and clock changes |
 | `~/dsgb10/logs/rank.<r>.log` (ranks 1-3, on each worker) | that rank's output; each start moves the last log to `rank.<r>.<end time>.log` and keeps the last 20 |
 | `docker logs pico-media` | the media worker |
+| `journalctl --user -u pico-memlimit` (every Spark) | the memory-limit helper: each limit it set for the media worker and the front-end |
 | `~/dsgb10/service/logs` | only with `service.sh`: `service.log`, `rank.0.log`, `front.log`, rotated |
 
 A crashed rank's log is the one to read first: rank 0 reports `socket read: peer closed` when a worker died.

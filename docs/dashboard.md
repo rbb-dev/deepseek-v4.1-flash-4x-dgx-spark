@@ -12,7 +12,7 @@ flight going on in the new mode, and "Applying" shows under it until then, [batc
 ALLOW 4M CONTEXT switch (its label names the window the engine started with, so it may read ALLOW 2M CONTEXT; `status.engine.max_context`: whether a conversation may
 grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), and the served models (SERVED AS): `{name}` on its first line, and on its second every abliteration variant by its engine slot and
 suffix, `1: ablit  2: derisked` (from the front end's `--ablit-alias` list, any number, checked against the count the engine loaded: a
-variant it did not load reads `(not loaded)` and its requests are refused). A request names a variant as `{name}-{suffix}`; the line's
+variant it did not load reads `(not loaded)` and its requests are refused; an engine that does not send its count, or whose CAPS were given up on, has at most one variant, so `/v1/models` lists only the first). A request names a variant as `{name}-{suffix}`; the line's
 tip names each one in full ([protocol.md](protocol.md#the-ablit-flag)).
 
 **Two looks.** LIGHT (the default) is paper and ink: serif headings and large figures, monospace for the rest, thin rules in place of boxes, and colour

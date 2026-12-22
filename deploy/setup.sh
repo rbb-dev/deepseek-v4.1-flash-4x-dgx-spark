@@ -157,6 +157,9 @@ rail_setup_in_place() {  # the same settings (comments aside) in Spark r's netpl
   [[ $want == "$got" ]] &&
     on "$1" "systemctl is-enabled -q roce-pfc.service"
 }
+pfc_applied() {  # Spark r's flow-control unit ran and every rail has PFC on priority 3
+  on "$1" "systemctl is-active -q roce-pfc.service && for d in ${DEVICES[*]}; do net=\$(ls /sys/class/infiniband/\$d/device/net | head -1); dcb pfc show dev \$net | grep -q '3:on' || exit 1; done"
+}
 peer_addresses() {  # the fabric addresses Spark r must reach: every other Spark's addresses, or on a ring its two neighbours' ends of their cables
   local r=$1 s d
   if [[ $CABLING == ring ]]; then
@@ -181,13 +184,29 @@ step_network() {
       rail_plan "$r" | on_in "$r" "sudo -n install -m 600 /dev/stdin /etc/netplan/51-cx7-roce-static.yaml && sudo -n netplan generate && sudo -n netplan apply"
       say "Spark $r: rails addressed ($(rail_plan "$r" | sed -n 's/.*addresses: \[\(.*\)\/24\].*/\1/p' | paste -sd' '), MTU 9000)"
     done
-    local targets=(); for r in "${todo[@]}"; do targets+=("$USER@${LAN[r]}"); done
+    # rank 0 is this machine: installed here, never over ssh to itself (docs/setup.md asks for keys to the other three only)
+    local targets=(); for r in "${todo[@]}"; do if (( r == 0 )); then targets+=(local); else targets+=("$USER@${LAN[r]}"); fi; done
     [[ $CABLING == switch ]] || targets=(--ring --start "${targets[@]}")
     [[ $CABLING == ring ]] || targets=(--start "${targets[@]}")
     "$REPO/network/install-roce-pfc.sh" "${targets[@]}"
   else
     say "the rails' setup is in place on all four Sparks"
   fi
+  # files in place and the unit enabled is not enough: a unit that failed at boot, or settings a driver reload cleared
+  # (NETWORK.md), leave a rail without flow control. Such a Spark gets the unit run again, its netplan left alone.
+  for r in 0 1 2 3; do
+    [[ " ${todo[*]-} " == *" $r "* ]] && continue  # installed and started just now
+    pfc_applied "$r" && continue
+    local why="flow control is not applied on Spark $r (roce-pfc.service failed, or a driver reload cleared it)"
+    [[ $NETWORK == no ]] && die "$why and NETWORK=no: run 'sudo systemctl restart roce-pfc.service' on it, or set NETWORK=ask"
+    if [[ $NETWORK == ask ]]; then
+      [[ -t 0 ]] || die "$why: run deploy/setup.sh network on a terminal, or set NETWORK=yes"
+      read -r -p "$why. Run the unit again now (a fabric link can restart for a few seconds)? [y/N] " ok
+      [[ $ok == [yY]* ]] || die "$why: run 'sudo systemctl restart roce-pfc.service' on it, then run again"
+    fi
+    say "Spark $r: $why: running the unit again"
+    on "$r" "sudo -n systemctl restart roce-pfc.service" || die "Spark $r: roce-pfc.service did not start (journalctl -u roce-pfc.service on it)"
+  done
   # the checks that must pass before the engine runs: each rail up at full PCIe width with flow control on priority 3,
   # GID 3 of type RoCE v2, and a full-size frame with the don't-fragment bit from every Spark to every other, on both rails
   for r in 0 1 2 3; do
@@ -328,7 +347,7 @@ step_weights() {
   cp "$B/weights/dsw_load" "$CUT/bin/"
   for r in "${todo[@]}"; do cut_rank "$r"; (( r == 0 )) || workers+=("$r"); done
   (( ${#workers[@]} == 0 )) || send_to_workers "${workers[@]}"
-  if [[ " ${todo[*]} " == *" 0 "* ]]; then  # rank 0's own files: moved into place, the shared ones copied
+  if [[ " ${todo[*]-} " == *" 0 "* ]]; then  # rank 0's own files: moved into place, the shared ones copied
     mv "$CUT/weights/rank0.dsw" "$PICO/weights/"; mv "$CUT/vision/vision.rank0.dsw" "$PICO/vision/"
     mv "$CUT/engram/engram-l1-r0of4.bin" "$CUT/engram/engram-l14-r0of4.bin" "$PICO/engram/"
     cp "$CUT/engram/engram_hashmap.bin" "$PICO/engram/"; cp "$CUT/bin/dsw_load" "$PICO/bin/"

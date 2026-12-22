@@ -11,7 +11,7 @@ forks, admission and memory given back, the disk tier, the split cache), [Long p
 
 The whole memory account (what lives in the store, how its size is chosen, its tenants, what stays free) is
 [store.md](store.md); the SSD side of the cache is [split.md](split.md). The served settings are
-[`deploy/pico.env.example`](../deploy/pico.env.example).
+built into the engine ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h)) and listed in the README's [served defaults](../README.md#the-served-defaults); [`deploy/pico.env.example`](../deploy/pico.env.example) holds only what differs per installation.
 
 ## Start-up
 

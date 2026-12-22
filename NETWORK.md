@@ -124,7 +124,8 @@ off), and setting PFC can restart the link for a few seconds. Check: `dcb pfc sh
 
 **A reboot or a driver reload clears these settings.** [`network/roce-pfc.service`](network/roce-pfc.service)
 sets them again at every boot (`dcb app replace` is safe to run repeatedly). Install it on every Spark with
-`network/install-roce-pfc.sh --start user@spark1 user@spark2 user@spark3 user@spark4` (it needs passwordless sudo),
+`network/install-roce-pfc.sh --start local user@spark2 user@spark3 user@spark4` on spark1 (`local` is the Spark it runs on;
+it needs passwordless sudo on each, and ssh keys to the others only),
 or by hand: `sudo install -m 644 roce-pfc.service /etc/systemd/system/ && sudo systemctl daemon-reload &&
 sudo systemctl enable --now roce-pfc.service`. After a driver reload, run `sudo systemctl restart
 roce-pfc.service`. After rebooting each Spark, the unit ran at boot, the settings were present and the

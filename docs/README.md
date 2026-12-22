@@ -3,7 +3,7 @@
 The documents of this repository, for the engine it serves. Where pico-dgx-ds4's own records cover a subject (the engine,
 batching, the rank files, the protocol, the ring), the page here holds what this repository changed or added and links the record
 in its first line; operations.md and vision.md are whole pages of their own. The front page is the [README](../README.md); the served settings are
-[`deploy/pico.env.example`](../deploy/pico.env.example).
+built into the engine ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h)) and listed in the README's [served defaults](../README.md#the-served-defaults); [`deploy/pico.env.example`](../deploy/pico.env.example) holds only what differs per installation.
 
 **Running it**
 

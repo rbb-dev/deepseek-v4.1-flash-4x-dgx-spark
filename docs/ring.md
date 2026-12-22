@@ -6,7 +6,7 @@ page describes what the served settings switch on there and what this repository
 
 ## pico-dgx-ds4's ring settings in the served settings
 
-The served settings ([`deploy/pico.env.example`](../deploy/pico.env.example)) run two of pico-dgx-ds4's ring options:
+The served settings ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h), listed in the README's [served defaults](../README.md#the-served-defaults)) run two of pico-dgx-ds4's ring options:
 
 - **`DSGB10_RING_DIRECT=2`**: on one switch every rank writes to every other rank itself, with no relays, and merged. On a cabled
   ring, set it to 0; when it is left out, the served settings use 2. `ring_test` reads it too (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged), so the ring check

@@ -6,7 +6,8 @@
 #
 #   pico-ctl.sh prepare | ready | reap | install SRC_TREE | status
 #
-# Settings: ~/dsgb10/pico.env (pico.env.example). Every file lives under ~/dsgb10 on every Spark.
+# Settings: ~/dsgb10/pico.env (pico.env.example). Every file lives under ~/dsgb10 on every Spark. SSH_WAIT_S (default 600): how long
+# prepare waits, for all workers together, for them to answer ssh (at boot they may still be starting); then the start stops.
 set -euo pipefail
 PICO=${PICO:-$HOME/dsgb10}
 BIN=$PICO/bin RUN=$PICO/run LOGS=$PICO/logs
@@ -40,10 +41,15 @@ reap_text() {
 prepare() {
   load_fleet
   local w r a f low=
-  # at boot the workers may still be starting: wait up to 10 minutes for each to answer ssh, so that the first start
-  # does not fail and back off
+  # at boot the workers may still be starting: wait for them to answer ssh, up to SSH_WAIT_S seconds (10 minutes) for all of
+  # them together, so that the first start does not fail and back off; a worker still silent then stops the start
+  local deadline=$((SECONDS + ${SSH_WAIT_S:-600})) left
   for w in "${FLEET_WORKERS[@]}"; do
-    for a in $(seq 1 60); do "${SSH[@]}" "$w" true 2> /dev/null && break; sleep 10; done
+    until "${SSH[@]}" "$w" true 2> /dev/null; do
+      left=$((deadline - SECONDS))
+      (( left > 0 )) || die "$w did not answer ssh within ${SSH_WAIT_S:-600} s"
+      sleep $(( left < 10 ? left : 10 ))
+    done
   done
   mkdir -p "$RUN" "$LOGS"
   # the GPU clock limit on all four Sparks (GPU_CLOCK, MHz; never unlocked). GPU_CLOCK_TOOL, if set, is run as
@@ -113,10 +119,11 @@ prepare() {
 # the engine serves once rank 0's socket is there (dsfront connects to it); rank 0 must still be running
 ready() {
   local pid i
-  pid=$(systemctl --user show -p MainPID --value pico-engine.service)
   for ((i = 0; i < 3600; i++)); do
+    # read every time: systemd reports MainPID 0 once rank 0 has exited, and "kill -0 0" would test this script's own group
+    pid=$(systemctl --user show -p MainPID --value pico-engine.service)
     [ -S "$RUN/engine.sock" ] && { log "rank 0 (pid $pid) listens on $RUN/engine.sock"; return 0; }
-    kill -0 "$pid" 2> /dev/null || die "rank 0 exited before it served"
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2> /dev/null || die "rank 0 exited before it served"
     sleep 0.5
   done
   die "rank 0 did not listen within 30 minutes"
@@ -135,19 +142,32 @@ reap() {
 # (tools/gpu-clock in that folder) and the units into place (the abliteration files are built into ~/dsgb10/ablit on rank 0 by setup.sh; prepare copies them to the workers)
 do_install() {
   local src=${1:?install SRC_TREE}
+  local here; here=$(cd "$(dirname "$0")" && pwd)
+  # everything this install copies must be there before anything is changed: an install that stops halfway would leave a new engine
+  # beside an old front-end, and its rerun would keep the new engine as .prev
+  local f
+  for f in "$src/engine/build/server/$NAME" "$src/frontend/target/release/dsfront" "$src/engine/server/fleet.sh" "$src/engine/server/tools/evict_cache.py" \
+           "$src/tools/stack4/cfmlp_cml.bin" "$src/tools/gpu-clock" "$src/tools/wait-addr" "$here/pico-engine.service" "$here/pico-front.service" \
+           "$here/pico-media.service" "$here/pico-memlimit/pico_memlimit.py" "$here/pico-memlimit.service" "$here/pico-memlimit.rank0.json.example"; do
+    [ -r "$f" ] || die "$f is missing: build it first (nothing was installed)"
+  done
+  [ -r "$BIN/fleet.conf" ] || die "put your fleet file at $BIN/fleet.conf (deploy/fleet.conf.example)"
   mkdir -p "$BIN" "$RUN" "$LOGS" "$HOME/.config/systemd/user"
+  # what runs now is kept for a rollback (docs/operations.md, Rollback): the engine, the front-end and pico.env as .prev,
+  # all three together and only when a binary changes, so that installing the same build again keeps the earlier copies
+  if { [ -e "$BIN/$NAME" ] && ! cmp -s "$src/engine/build/server/$NAME" "$BIN/$NAME"; } ||
+     { [ -e "$BIN/dsfront" ] && ! cmp -s "$src/frontend/target/release/dsfront" "$BIN/dsfront"; }; then
+    for f in "$BIN/$NAME" "$BIN/dsfront" "$PICO/pico.env"; do [ ! -e "$f" ] || cp -p "$f" "$f.prev"; done
+    log "kept what ran as $BIN/$NAME.prev, $BIN/dsfront.prev and $PICO/pico.env.prev"
+  fi
   install -m 755 "$src/engine/build/server/$NAME" "$BIN/$NAME"
   install -m 755 "$src/frontend/target/release/dsfront" "$BIN/dsfront"
   install -m 644 "$src/engine/server/fleet.sh" "$BIN/fleet.sh"
   install -m 644 "$src/engine/server/tools/evict_cache.py" "$BIN/evict_cache.py"
   install -m 644 "$src/tools/stack4/cfmlp_cml.bin" "$BIN/cfmlp_cml.bin"
-  [ -r "$BIN/fleet.conf" ] || die "put your fleet file at $BIN/fleet.conf (deploy/fleet.conf.example)"
-  [ -r "$src/tools/gpu-clock" ] || die "the clock tool $src/tools/gpu-clock is missing"
   install -m 755 "$src/tools/gpu-clock" "$BIN/gpu-clock"
-  [ -r "$src/tools/wait-addr" ] || die "the address waiter $src/tools/wait-addr is missing"
   install -m 755 "$src/tools/wait-addr" "$BIN/wait-addr"  # pico-front.service's ExecStartPre
   install -m 755 "$0" "$BIN/pico-ctl.sh"
-  local here; here=$(cd "$(dirname "$0")" && pwd)
   install -m 644 "$here/pico-engine.service" "$HOME/.config/systemd/user/pico-engine.service"
   install -m 644 "$here/pico-front.service" "$HOME/.config/systemd/user/pico-front.service"
   install -m 644 "$here/pico-media.service" "$HOME/.config/systemd/user/pico-media.service"

@@ -8,16 +8,18 @@ batch, and each request picks one.
 
 ## Serving it
 
-Start every rank with `--ablit FILE` (repeatable, up to 4 slots). The setup of [setup.md](setup.md) builds the files into `~/dsgb10/ablit/` on rank 0 and names them in `pico.env` (below); the start helper copies them to the workers at every start. The front-end then serves two model names from the one engine:
-`--model-name NAME` runs the checkpoint as published (slot 0), and `NAME-ablit` runs the same request with slot 1 applied.
-With multiple `--ablit FILE` flags (slots 1..4), pass matching repeatable `--ablit-alias SUFFIX` flags on `dsfront` (for example `--ablit-alias ablit --ablit-alias derisked` serves `NAME`, `NAME-ablit` on slot 1, and `NAME-derisked` on slot 2 simultaneously in the same batch).
-`GET /v1/models` lists `NAME` and every configured alias, a request picks one with its `model` field (names match exactly), and the response's
+Start every rank with `--ablit FILE`, once per variant (up to 4; the first is slot 1, the next slot 2, and so on). The setup of [setup.md](setup.md) builds the files into `~/dsgb10/ablit/` on rank 0 and names them in `pico.env` (below); the start helper copies them to the workers at every start.
+`dsfront` serves `--model-name NAME` as published (slot 0) and one name per slot, `NAME-SUFFIX`, from its repeatable `--ablit-alias SUFFIX`
+flags in the same order (without any, one alias `ablit` for slot 1; `--no-ablit-alias` serves `NAME` only). The served setup passes
+`--ablit-alias ablit --ablit-alias derisked`: `NAME-ablit` runs slot 1 and `NAME-derisked` slot 2, beside `NAME` in the same batch.
+`GET /v1/models` lists `NAME` and every alias whose slot the engine loaded, a request picks one with its `model` field (names match exactly), and the response's
 `model` is the name the request asked for; any other `model` runs as `NAME`. On the default `NAME`, `deepseek-v4.1-flash-1214`,
 the names `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit` are still accepted (the plain path and slot 1, the response
 under the name sent), so existing clients keep working; `/v1/models` does not list them, and a front-end started with its own `--model-name` has no such names. Conversations on different slots never share
-a session, since a session is keyed by its slot index (`0..=15`) in both memory and saved tables. `--no-ablit-alias` on the front-end serves `NAME` only.
-The front-end does not know whether the engine has a file: without `--ablit` a request for an alias runs as published,
-so serve each alias only with its corresponding slot loaded.
+a session, since a session is keyed by its slot index (`0..=15`) in both memory and saved tables.
+A name whose slot the engine did not load is refused and never answered by the model as published: with 404 once the engine has
+said how many variants it loaded (the engine refuses such a request too). While no engine is connected (a restart) the request waits
+in the front end's hold like any other and is checked when the engine is back.
 
 ## The variants and how setup builds them
 
@@ -125,6 +127,10 @@ Header (64 bytes, little-endian): magic `DSGB10AB`, six `u32` words `(version, l
 - Prefill (a chunk is one session's): attention's sums are projected on each rank's own rows; the shared expert's dot
   products of every row are all-gathered (8 bytes per row) and each rank corrects its rows. CED's replay goes through the
   same code.
+- For the full FFN output (bit 2): decode edits each rank's fp32 expert partial before the all-reduce, prefill edits the bf16 sum after it. The
+  edit is the same linear map, but the roundings differ, so an edited row's bits differ between the two paths (a stock row's do not: it is never
+  touched). The two call sites are separate (`model.cu` and `prefill.cu`), and `ablit_ffn_test.py` checks both. The other edits' call sites
+  were not compared.
 - A row's variant slot is its session's `Sampling::ablit` (`0` = stock, `1..4` = loaded `--ablit` slot, encoded in `kFlagAblit` + bits 16..19 of `SubmitFlags`).
   One kernel launch per active layer reads the slot table and serves mixed batches of stock and all loaded variants in the same captured graph; a
   row at slot 0 keeps its bits. Prefill skips the edit's launches when the chunk's session is at slot 0.

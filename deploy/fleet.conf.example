@@ -1,4 +1,4 @@
-# ~/dsgb10/fleet.conf: the four Sparks on one switch (pico-ctl.sh install copies it to bin/). Read by the engine and the scripts.
+# ~/dsgb10/fleet.conf: the four Sparks on one switch (setup.sh fills it in and copies it to bin/; pico-ctl.sh install only checks bin/fleet.conf is there). Read by the engine and the scripts.
 # KEY=value, no spaces or quotes; ~/ is the home on the box using it; {rank} is the rank. An unknown or repeated key stops the start.
 
 # One 200G port a Spark, two RDMA devices (rails A and B): next and previous are the same devices. GID index 3 must be RoCE v2.

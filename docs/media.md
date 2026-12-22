@@ -180,7 +180,8 @@ On an engine that leases (protocol version 9, `--leases`), nothing is reserved f
 borrows memory from the engine's store (its tenant 2, [store.md](store.md)) for itself alone, as a lease of three sizes
 ([protocol.md](protocol.md#a-request-under-a-memory-lease)): F, what dsfront holds for it on rank 0's Spark; E, rank 0's frames of its
 pixels; W, what its calls may hold at once on each media worker. The lease is held to the request's end, then given back; the store's
-groups go back at once (`linger_ms` is 0: nothing lingers for a next request).
+groups go back at once (`linger_ms` is 0: nothing lingers for a next request). The encoder's work areas go back when the request's last image is encoded,
+while its lease stays to its end; a request whose lease came while the areas were held keeps them until it is admitted, so they are not given back and taken again.
 
 - **When a request leases.** A body is scanned for image parts (an `image_url`, `input_image` or `video_url` key, or a `type` of an image
   or a clip) before it is parsed; a text request never takes a lease, and a data URL inside text is no image part. A body larger than

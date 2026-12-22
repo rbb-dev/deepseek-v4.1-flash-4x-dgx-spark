@@ -400,6 +400,103 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("is missing", out, out)
         self.assertIn("the rails' setup is in place on all four Sparks", out, out)
 
+    def network_step(self, in_place, on_answer="return 0", network="yes"):
+        """setup.sh's network step with the Sparks stood in for by shell functions: rail_setup_in_place answers from IN_PLACE
+        (bash test text on $1, the rank), `on` logs "RANK COMMAND" and runs ON_ANSWER, the checks of the fabric pass, and
+        network/install-roce-pfc.sh is a stand-in that logs its arguments. Returns (exit code, output, on log, installer log)."""
+        shutil.copytree(os.path.join(REPO, "network"), os.path.join(self.root, "repo", "network"))
+        rec = os.path.join(self.root, "repo", "network", "install-roce-pfc.sh")
+        with open(rec, "w") as f:
+            f.write("#!/bin/bash\necho \"$*\" >> \"$FAKE_ROOT/pfc-install.log\"\n")
+        os.chmod(rec, 0o755)
+        source = open(self.setup_sh).read()
+        fn = source[source.index("# Spark r's address on its cable"):source.index("# ---- main ---")]
+        stubs = ('rail_setup_in_place() { %s; }\n'
+                 'on() { echo "$*" >> "$FAKE_ROOT/on.log"; %s; }\n'
+                 'on_in() { cat > /dev/null; }\non_script() { cat > /dev/null; }\npeer_addresses() { :; }\n') % (in_place, on_answer)
+        script = "set -euo pipefail\nREPO=%s\n%s\nload_config\nNETWORK=%s\n%s\nstep_network\n" % (
+            os.path.join(self.root, "repo"), 'say() { echo "$*"; }; die() { echo "STOPPED: $*" >&2; exit 1; }\n' + fn, network, stubs)
+        p = subprocess.run(["bash", "-c", script], env=self.env, capture_output=True, text=True, timeout=120)
+        log = lambda n: open(os.path.join(self.root, n)).read() if os.path.exists(os.path.join(self.root, n)) else ""
+        return p.returncode, p.stdout + p.stderr, log("on.log"), log("pfc-install.log")
+
+    def test_rank_0s_flow_control_unit_is_installed_here_not_over_ssh_to_itself(self):
+        # only rank 0 lacks the rails' setup (a first install): the installer gets "local" for it, never rank 0's own LAN
+        # address (docs/setup.md asks for ssh keys from rank 0 to the other three Sparks only)
+        rc, out, _, installed = self.network_step(in_place='[[ $1 != 0 ]]')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(installed.split(), ["--start", "local"], installed)
+
+    def test_a_flow_control_unit_that_is_not_applied_is_run_again(self):
+        # every Spark's files in place and the unit enabled, but on Spark 2 the unit is not active (it failed at boot, or a driver
+        # reload cleared PFC): the unit is run again there, and only there; the netplan file is not touched
+        rc, out, on, installed = self.network_step(
+            in_place="true", on_answer='[[ $1 == 2 && $2 == *"is-active -q roce-pfc.service"* ]] && return 1; return 0')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(installed, "", "nothing is installed when the files are in place")
+        restarts = [l for l in on.splitlines() if "systemctl restart roce-pfc.service" in l]
+        self.assertEqual(restarts, ["2 sudo -n systemctl restart roce-pfc.service"], on)
+        self.assertNotIn("netplan", on)
+
+    def test_a_flow_control_unit_that_is_not_applied_is_left_alone_with_network_no(self):
+        # NETWORK=no: setup changes nothing on the network; an unapplied unit stops the setup with the command to run instead
+        rc, out, on, _ = self.network_step(
+            in_place="true", on_answer='[[ $1 == 2 && $2 == *"is-active -q roce-pfc.service"* ]] && return 1; return 0', network="no")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("systemctl restart roce-pfc.service", out)
+        self.assertNotIn("systemctl restart", on, "NETWORK=no restarted the unit")
+
+    def test_a_ring_installs_rank_0s_ring_unit_here_and_the_workers_over_ssh(self):
+        # a cabled ring: the installer gets --ring --start, "local" for rank 0 and the workers' LAN addresses
+        self.ring_conf()
+        rc, out, _, installed = self.network_step(in_place="false")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(installed.split(), ["--ring", "--start", "local", "tester@192.0.2.1", "tester@192.0.2.2", "tester@192.0.2.3"], installed)
+
+    def test_a_spark_whose_unit_was_just_installed_is_not_run_again(self):
+        # the unit installed with --start is not checked and run a second time in the same step (a second link restart)
+        rc, out, on, installed = self.network_step(
+            in_place='[[ $1 != 2 ]]', on_answer='[[ $1 == 2 && $2 == *"is-active -q roce-pfc.service"* ]] && return 1; return 0')
+        self.assertEqual(rc, 0, out)
+        self.assertIn("tester@w2", installed)
+        self.assertNotIn("systemctl restart roce-pfc.service", on, "the Spark just installed was run again")
+
+    def test_the_flow_control_installer_writes_the_ring_unit_with_ring(self):
+        fake = os.path.join(self.root, "fakebin")
+        with open(os.path.join(fake, "dcb"), "w") as f:
+            f.write("#!/bin/bash\necho 'prio-pfc 3:on'\n")
+        os.chmod(os.path.join(fake, "dcb"), 0o755)
+        os.makedirs(os.path.join(self.home[0], "etc", "systemd", "system"), exist_ok=True)
+        p = subprocess.run(["bash", os.path.join(REPO, "network", "install-roce-pfc.sh"), "--ring", "--start", "local"],
+                           env=dict(self.env, ROCE_PFC_ETC="$HOME/etc"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(open(os.path.join(self.home[0], "etc", "systemd", "system", "roce-pfc.service")).read(),
+                         open(os.path.join(REPO, "network", "roce-pfc-ring.service")).read())
+
+    def test_the_flow_control_installer_needs_no_ssh_to_this_spark_and_no_shared_staging_file(self):
+        # install-roce-pfc.sh itself: "local" is this machine, run without ssh; a worker gets the unit on ssh's standard input.
+        # The stand-in scp fails (a copy staged in /tmp is what a fixed, world-writable path allowed others to replace)
+        fake = os.path.join(self.root, "fakebin")
+        with open(os.path.join(fake, "scp"), "w") as f:
+            f.write("#!/bin/bash\necho \"scp $*\" >> \"$FAKE_ROOT/scp.log\"\nexit 1\n")
+        with open(os.path.join(fake, "dcb"), "w") as f:
+            f.write("#!/bin/bash\necho 'prio-pfc pfc-cap 8 macsec-bypass off delay 0 3:on'\n")
+        ssh_log = os.path.join(self.root, "ssh.log")
+        with open(os.path.join(fake, "ssh"), "w") as f:  # the stand-in ssh, logging the host; rank 0 has no key to itself
+            f.write(FAKES["ssh"].replace("host=$1; shift\n", "host=$1; shift\necho \"$host\" >> \"$FAKE_ROOT/ssh.log\"\n"
+                                         "[[ $host == local || $host == *rank0* ]] && { echo 'Permission denied (publickey)' >&2; exit 255; }\n"))
+        for d in (self.home[0], os.path.join(self.root, "tester@w1")):
+            os.makedirs(os.path.join(d, "etc", "systemd", "system"), exist_ok=True)
+        env = dict(self.env, ROCE_PFC_ETC="$HOME/etc")
+        p = subprocess.run(["bash", os.path.join(REPO, "network", "install-roce-pfc.sh"), "--start", "local", "tester@w1"],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        unit = open(os.path.join(REPO, "network", "roce-pfc.service")).read()
+        for d in (self.home[0], os.path.join(self.root, "tester@w1")):
+            self.assertEqual(open(os.path.join(d, "etc", "systemd", "system", "roce-pfc.service")).read(), unit, d)
+        self.assertEqual(open(ssh_log).read().split(), ["tester@w1"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "scp.log")), "a copy was staged with scp")
+
     def build_jobs(self, conf_line=None, engine_active=False):
         """setup.sh build on the stand-in rank 0 (cmake, cargo and make stand-ins log their arguments): the -j of each build."""
         os.makedirs(os.path.join(self.root, "repo", "ds41f-4xgx10-switchless", "frontend"), exist_ok=True)
@@ -597,8 +694,15 @@ class SetupTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
-    def install(self):
-        """pico-ctl.sh install run against a fake source tree, in a temporary HOME, with a systemctl that does nothing."""
+    def install(self, home=None):
+        """pico-ctl.sh install run against a fake source tree, in a temporary HOME, with a systemctl that does nothing (HOME: run
+        again in that one, its source tree and installed files as they are)."""
+        if home is not None:
+            p = subprocess.run(["bash", os.path.join(HERE, "pico-ctl.sh"), "install", os.path.join(home, "src")],
+                               env=dict(os.environ, HOME=home, USER="tester", PATH=os.path.join(home, "fakebin") + ":" + os.environ["PATH"]),
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            return home
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, True)
         src = os.path.join(home, "src")
@@ -638,6 +742,76 @@ class InstallTests(unittest.TestCase):
         home = self.install()
         self.assertTrue(os.path.exists(os.path.join(home, ".config/systemd/user/pico-media.service")))
 
+    def test_install_keeps_what_ran_for_a_rollback_and_a_second_install_keeps_it(self):
+        # an upgrade: the engine, the front-end and pico.env that ran are kept as .prev (docs/operations.md, Rollback);
+        # installing the same build again keeps those copies instead of overwriting them with the new build
+        home = self.install()
+        bin_ = os.path.join(home, "dsgb10", "bin")
+        open(os.path.join(home, "dsgb10", "pico.env"), "w").write("old settings\n")
+        src = os.path.join(home, "src")
+        for p, text in (("engine/build/server/dsgb10_rank", "new engine"), ("frontend/target/release/dsfront", "new front")):
+            open(os.path.join(src, p), "w").write(text)
+        self.install(home)
+        self.assertEqual(open(os.path.join(bin_, "dsgb10_rank.prev")).read(), "x")
+        self.assertEqual(open(os.path.join(bin_, "dsfront.prev")).read(), "x")
+        self.assertEqual(open(os.path.join(home, "dsgb10", "pico.env.prev")).read(), "old settings\n")
+        self.assertEqual(open(os.path.join(bin_, "dsgb10_rank")).read(), "new engine")
+        open(os.path.join(home, "dsgb10", "pico.env"), "w").write("new settings\n")
+        self.install(home)  # the same build again
+        self.assertEqual(open(os.path.join(bin_, "dsgb10_rank.prev")).read(), "x")
+        self.assertEqual(open(os.path.join(home, "dsgb10", "pico.env.prev")).read(), "old settings\n")
+
+    def test_an_install_with_a_binary_missing_changes_nothing_and_a_rerun_keeps_the_old_copies(self):
+        # an install that cannot finish (the front-end not built) must stop before it copies anything: a rerun after the build
+        # then keeps the engine that ran as .prev, never the new one
+        home = self.install()
+        bin_ = os.path.join(home, "dsgb10", "bin")
+        src = os.path.join(home, "src")
+        open(os.path.join(src, "engine/build/server/dsgb10_rank"), "w").write("new engine")
+        os.remove(os.path.join(src, "frontend/target/release/dsfront"))
+        p = subprocess.run(["bash", os.path.join(HERE, "pico-ctl.sh"), "install", src],
+                           env=dict(os.environ, HOME=home, USER="tester", PATH=os.path.join(home, "fakebin") + ":" + os.environ["PATH"]),
+                           capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0, "an install with the front-end missing must stop")
+        self.assertEqual(open(os.path.join(bin_, "dsgb10_rank")).read(), "x", "the engine was replaced by an install that stopped")
+        self.assertFalse(os.path.exists(os.path.join(bin_, "dsgb10_rank.prev")))
+        open(os.path.join(src, "frontend/target/release/dsfront"), "w").write("new front")
+        self.install(home)
+        self.assertEqual(open(os.path.join(bin_, "dsgb10_rank.prev")).read(), "x")
+        self.assertEqual(open(os.path.join(bin_, "dsgb10_rank")).read(), "new engine")
+
+
+class CtlTests(unittest.TestCase):
+    """pico-ctl.sh's ready and prepare against stand-in systemctl and ssh, in a temporary HOME."""
+
+    def ctl(self, verb, systemctl, ssh="#!/bin/bash\nexit 255\n", env=None, timeout=60):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        for d in ("dsgb10/bin", "dsgb10/run", "fakebin"):
+            os.makedirs(os.path.join(home, d))
+        # a fleet of one worker, without the real fleet file's checks
+        open(os.path.join(home, "dsgb10", "bin", "fleet.sh"), "w").write("fleet_load() { FLEET_WORKERS=(tester@w1); }\n")
+        for name, text in (("systemctl", systemctl), ("ssh", ssh)):
+            with open(os.path.join(home, "fakebin", name), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(home, "fakebin", name), 0o755)
+        e = dict(os.environ, HOME=home, USER="tester", PATH=os.path.join(home, "fakebin") + ":" + os.environ["PATH"], **(env or {}))
+        return subprocess.run(["bash", os.path.join(HERE, "pico-ctl.sh"), verb], env=e, capture_output=True, text=True, timeout=timeout)
+
+    def test_ready_stops_at_once_when_rank_0_has_exited(self):
+        # systemd reports MainPID 0 once rank 0 has exited; "kill -0 0" succeeds (it tests the caller's own process group), so
+        # ready waited its full 30 minutes before saying anything. It must stop within a poll or two.
+        p = self.ctl("ready", "#!/bin/bash\n[[ \" $* \" == *\" show \"* ]] && echo 0\nexit 0\n", timeout=20)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("exited before it served", p.stderr)
+
+    def test_prepare_waits_for_a_silent_worker_only_until_its_deadline(self):
+        # a worker that never answers ssh: prepare stops when SSH_WAIT_S has passed (here 3 s), naming the worker, instead of
+        # trying 60 times 10 s and then going on as if it had answered
+        p = self.ctl("prepare", "#!/bin/bash\nexit 0\n", env={"SSH_WAIT_S": "3"}, timeout=30)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("tester@w1 did not answer ssh within 3 s", p.stderr)
+
 
 class AgreeTests(unittest.TestCase):
     def test_the_example_lists_a_media_worker_on_every_spark(self):
@@ -658,6 +832,64 @@ class AgreeTests(unittest.TestCase):
             for old in ("One image at a time", "two groups (356 MiB)", "taken once at start", "never while the engine runs",
                         "two groups of the store, 356 MiB", "128 chunks (356 MiB), from the start on"):
                 self.assertNotIn(old, text, "%s still says: %s" % (doc, old))
+
+    def test_every_front_end_flag_is_on_the_options_page(self):
+        # dsfront's usage text (frontend/src/main.rs) and docs/options.md must name the same flags
+        src = read("ds41f-4xgx10-switchless/frontend/src/main.rs")
+        usage = src[src.index('"usage:'):]
+        usage = usage[:usage.index('"\n')]
+        flags = set(re.findall(r"^\s+(--[a-z][a-z0-9-]+)", usage, re.M))
+        self.assertGreater(len(flags), 20)
+        options = read("docs/options.md")
+        self.assertEqual(sorted(f for f in flags if not re.search(r"`%s[ `]" % re.escape(f), options)), [], "flags of dsfront missing from docs/options.md")
+
+    def test_no_page_says_a_variant_the_engine_did_not_load_runs_as_the_plain_model(self):
+        # the front end and the engine refuse a variant's name whose file is not loaded; it is never answered by the plain model
+        for doc, phrase in (("docs/ablit.md", "a request for an alias runs as published"),
+                            ("docs/setup.md", "without `--ablit` on the engine they run as the plain name")):
+            self.assertNotIn(phrase, read(doc), doc)
+        self.assertRegex(read("docs/ablit.md"), r"did not load is refused", "docs/ablit.md must say an unloaded variant is refused")
+        self.assertRegex(read("docs/options.md"), r"`--ablit-alias SUFFIX`.*refused", "the options page must say an unloaded variant is refused")
+
+    def test_the_operations_pages_name_every_user_unit(self):
+        # deploy/ installs four user units on every Spark; the pages that say how to run them must name all four
+        units = sorted(os.path.basename(f)[:-len(".service")] for f in os.listdir(HERE) if re.match(r"pico-.*\.service$", f))
+        self.assertEqual(len(units), 4, units)
+        ops = read("docs/operations.md")
+        for doc in ("docs/operations.md", "deploy/README.md"):
+            text = read(doc)
+            self.assertNotRegex(text, r"(?i)\bthree (user )?units\b", doc)
+            for u in units:
+                self.assertIn(u, text, "%s does not name %s" % (doc, u))
+        stop = re.search(r"\| stop everything \| `([^`]*)`", ops)
+        self.assertIsNotNone(stop)
+        for u in units:
+            self.assertIn(u, stop.group(1), "operations.md's stop-everything command leaves %s running" % u)
+        self.assertNotIn("and `ablit.bin` to the workers", ops, "prepare copies every file of ~/dsgb10/ablit, not one")
+
+    def test_the_readmes_layout_names_every_top_level_folder(self):
+        readme = read("README.md")
+        layout = readme[readme.index("## Repository layout"):readme.index("## Tests")]
+        tracked = subprocess.run(["git", "-C", REPO, "ls-files"], capture_output=True, text=True, check=True).stdout.split()
+        folders = sorted({p.split("/")[0] for p in tracked if "/" in p and not p.startswith(".")})
+        self.assertEqual([f for f in folders if "`%s/" % f not in layout], [], "folders missing from the README's Repository layout")
+
+    def test_the_test_index_names_every_test(self):
+        # docs/tests.md says it lists every test: every test program a CMakeLists.txt builds, every test script and the fabric-xfer
+        # tests must have a row (the altar1 tree is not this engine's and keeps its own records)
+        tracked = [f for f in subprocess.run(["git", "-C", REPO, "ls-files"], capture_output=True, text=True, check=True).stdout.split()
+                   if not f.startswith(("altar1-4xgx10-switchless/", ".github/"))]
+        names = set()
+        for f in tracked:
+            base = os.path.basename(f)
+            if base == "CMakeLists.txt":
+                names |= {n for n in re.findall(r"add_executable\(\s*([A-Za-z0-9_]+)", read(f)) if "test" in n or "check" in n}
+            elif re.match(r"(test_.*\.(py|sh)|.*_test\.(py|sh)|.*_check\.sh)$", base):  # scripts by file name; compiled tests by target
+                names.add(re.sub(r"\.(py|sh)$", "", base))
+        names |= set(re.findall(r"^TESTS\s*=\s*(.*)$", read("deploy/fabric-xfer/Makefile"), re.M)[0].replace("tests/", "").split())
+        self.assertGreater(len(names), 150)
+        index = read("docs/tests.md")
+        self.assertEqual(sorted(n for n in names if not re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(n), index)), [], "tests missing from docs/tests.md")
 
     def test_no_document_names_a_flag_the_front_end_no_longer_has(self):
         for doc in ("README.md", "docs/vision.md", "docs/media.md", "docs/operations.md", "docs/store.md"):
@@ -695,6 +927,29 @@ class AgreeTests(unittest.TestCase):
         for doc in ("docs/setup.md", "docs/layout.md"):
             self.assertIn(rev, read(doc), "%s does not name the revision" % doc)
         self.assertIn(index, read("docs/setup.md"), "setup.md does not give the index's sha256")
+
+    def test_every_served_default_is_in_the_readmes_served_line_and_the_options_page(self):
+        # engine/server/served.h is what the engine runs with; the README's written-out line and docs/options.md's served
+        # table must name every flag and variable it holds, with its value
+        h = read("ds41f-4xgx10-switchless/engine/server/served.h")
+        h = h[h.index("inline constexpr Flag kFlags[] = {"):h.index("#else")]
+        flags = re.findall(r'\{"(--[a-z0-9-]+)", (?:"([^"]*)"|nullptr), (?:true|false)\}', h)
+        envs = re.findall(r'\{"((?:DSGB10|DSK)_[A-Z0-9_]+)", "([^"]*)"\}', h)
+        self.assertGreater(len(flags), 10)
+        self.assertGreater(len(envs), 30)
+        readme = read("README.md")
+        line = readme[readme.index("### The served engine line"):readme.index("### Settings you are likely to change")]
+        for flag, value in flags:
+            self.assertIn(flag + (" " + value if value else ""), line, "README's served line lacks " + flag)
+        options = read("docs/options.md")
+        served = options[options.index("### Served settings"):options.index("### Other settings")]
+        for name, value in envs:
+            self.assertIn("--setenv %s=%s" % (name, value), line, "README's served line lacks " + name)
+            row = [l for l in served.splitlines() if "`%s`" % name in l]
+            self.assertTrue(row, "docs/options.md's served table lacks " + name)
+            names = re.findall(r"`([A-Z0-9_]+)`", row[0].split("|")[1])  # a row may name two variables, their values ";"-separated
+            values = [v.strip() for v in row[0].split("|")[2].split(";")]
+            self.assertEqual(values[names.index(name)] if len(values) == len(names) else values[0], value, "docs/options.md: " + name)
 
     def test_the_served_name_is_the_same_in_the_front_end_and_the_pages(self):
         name = re.search(r'pub const MODEL_NAME: &str = "([^"]+)"', read("ds41f-4xgx10-switchless/frontend/src/served.rs")).group(1)
