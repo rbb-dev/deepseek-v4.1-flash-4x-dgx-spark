@@ -244,7 +244,7 @@ does. The ones you will most likely change:
 | `--ablit` (one per variant), `--vision-weights` | the abliterated names; images and clips | leave out to serve without them |
 | `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | `0` on a cabled ring (left out, the engine uses 2) |
 | `--prefill-rows-max 16384` | long prompts are processed 16,384 rows per pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows per pass only |
-| `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
+| `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down,sf` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
 | `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
 

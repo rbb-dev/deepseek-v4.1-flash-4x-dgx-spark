@@ -51,6 +51,12 @@ __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool p
 __device__ __forceinline__ void cp_async8(uint32_t dst, const void* src, bool pred) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(dst), "l"(src), "r"(pred ? 8 : 0) : "memory");
 }
+// 4 bytes, of which the source's first n are read (0 to 4) and the rest zero.
+__device__ __forceinline__ void cp_async4(uint32_t dst, const void* src, int n) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src), "r"(n) : "memory");
+}
+// Keeps a running pointer in its registers: the compiler sees a new value each time and cannot work it out again from the loop's index.
+__device__ __forceinline__ void hold(const uint8_t*& p) { asm volatile("" : "+l"(p)); }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
@@ -208,9 +214,19 @@ struct GemmArgs {
   int tile0[kMaxSegs + 1];  // first n-tile of each segment
   uint8_t *hq, *hs;         // SwiGLU out: e4m3 [M][n_inter], ue8m0 [M][n_inter / 32]
   int n_inter;
+  int slab;  // SF: row tiles a slab (0: none)
 };
 
-template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
+// SF (the default tile, K a multiple of 128): the scales come ahead of their stage. A's: a row's scale bytes of two stages are one 4-byte
+// copy into a ring of two pairs after the stages' data, read from there when the stage is multiplied. B's: each lane loads the word of two
+// stages of the one or two 32-row blocks its columns are in, two stages ahead. The copies' sources are pointers that step on from stage to
+// stage. Without it each lane loads every scale by itself from global memory a stage ahead (12 loads and 40 registers), waits for them, and
+// the compiler, short of registers, works the copies' addresses out anew at every stage. The same bytes enter the same MMAs either way.
+// Two CTAs an SM: a CTA's shared memory and the driver's 1,024 bytes must fit half of the 102,400 the SM is set to, so the ring has 1,024.
+template <int BM, int BN, int WM, int WN, int STAGES>
+constexpr bool kScalesAhead = STAGES == 3 && BM == BM / WM * (BN / WN) * 32 && 2 * (STAGES * (BM + BN) * 64 + 2 * BM * 4 + 1024) <= 102400;
+
+template <int BM, int BN, int WM, int WN, int STAGES, int EPI, bool SF>
 __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs a) {
   constexpr int NWM = BM / WM, NWN = BN / WN, NTH = NWM * NWN * 32;
   constexpr int MI = WM / 16, NI = WN / 8;
@@ -221,8 +237,15 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
-  // n-tiles along x: the CTAs that read the same activation rows run together
-  const int m0 = blockIdx.y * BM, nt = blockIdx.x;
+  // n-tiles along x: the CTAs that read the same activation rows run together. With slabs (gemm_slab) the same tiles go slab by slab of row
+  // tiles, inside a slab n-tile by n-tile with the rows fastest.
+  int bx = blockIdx.x, by = blockIdx.y;
+  if constexpr (SF)
+    if (a.slab) {
+      const int nx = gridDim.x, lin = by * nx + bx, s0 = lin / (a.slab * nx) * a.slab, w = lin - s0 * nx, h = min(a.slab, (int)gridDim.y - s0);
+      by = s0 + w % h, bx = w / h;
+    }
+  const int m0 = by * BM, nt = bx;
   int si = 0;
   if (EPI == kEpiBf16)
     while (si + 1 < a.nseg && nt >= a.tile0[si + 1]) ++si;
@@ -257,7 +280,27 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
     bsrc[j] = sg->W + (size_t)(n >> 3) * KT * 512 + (n & 7) * 64 + 16 * c;
     bdst[j] = SA + r * 64 + 16 * (c ^ ((r >> 1) & 3));
   }
-  // scale bytes of both 32-blocks of a stage in one 16-bit load (KB is even), a stage ahead
+  // scale bytes of both 32-blocks of a stage in one 16-bit word (KB is even)
+  constexpr int NB = NI > 4 ? NI / 4 : 1;  // the 32-row blocks of B this warp's columns are in
+  static_assert(!SF || kScalesAhead<BM, BN, WM, WN, STAGES>, "scales ahead: a thread for each row of A, two pairs, two CTAs an SM");
+  const uint8_t* sp = nullptr;  // the scale row of A this thread copies, and the bytes to read of a pair: none past the last row (zeros then)
+  const int sn = m0 + tid < M ? 4 : 0;
+  const uint8_t* bp[NB];
+  uint32_t bc[NB], bn[NB];  // B's scale words: the pair of stages being multiplied, the next
+  if constexpr (SF) {
+    sp = a.xs + (size_t)(sn ? m0 + tid : 0) * KB;
+#pragma unroll
+    for (int j = 0; j < NB; ++j) {
+      const Fp8Seg* sg;
+      const int b = wrow(((wn * WN) >> 5) * 32 + 32 * j, sg) >> 5;
+      bp[j] = sg->S + (size_t)b * KB, hold(bp[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < ACH; ++j) hold(asrc[j]);
+#pragma unroll
+    for (int j = 0; j < BCH; ++j) hold(bsrc[j]);
+    hold(sp);
+  }
   const uint16_t* sfa_p[MI];
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
@@ -278,13 +321,22 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
 #pragma unroll
     for (int ni = 0; ni < NI; ++ni) sfb_n[ni] = __ldg(sfb_p[ni] + kt);
   };
-  const uint32_t s_base = smem_addr(smem);
+  const uint32_t s_base = smem_addr(smem), sc_base = s_base + STAGES * STG;
+  auto ring_at = [&](int kt) { return ((kt >> 1) & 1) * BM * 4; };  // the pair of stage kt: written after the barrier that follows its last read
   auto load_stage = [&](int kt, int buf) {
     const uint32_t s0 = s_base + buf * STG;
+    if constexpr (SF) {  // stages are loaded in order: the pointers step on
 #pragma unroll
-    for (int j = 0; j < ACH; ++j) cp_async16(s0 + adst[j], asrc[j] + kt * 64, aok[j]);
+      for (int j = 0; j < ACH; ++j) cp_async16(s0 + adst[j], asrc[j], aok[j]), asrc[j] += 64, hold(asrc[j]);
 #pragma unroll
-    for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j] + (size_t)kt * 512, true);
+      for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j], true), bsrc[j] += 512, hold(bsrc[j]);
+      if ((kt & 1) == 0) cp_async4(sc_base + ring_at(kt) + tid * 4, sp, sn), sp += 4, hold(sp);
+    } else {
+#pragma unroll
+      for (int j = 0; j < ACH; ++j) cp_async16(s0 + adst[j], asrc[j] + kt * 64, aok[j]);
+#pragma unroll
+      for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j] + (size_t)kt * 512, true);
+    }
   };
 
   float acc[MI][NI][4];
@@ -300,16 +352,42 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
     if (s < KT) load_stage(s, s);
     cp_async_commit();
   }
-  load_sf(0);
+  auto next_words = [&] {
+#pragma unroll
+    for (int j = 0; j < NB; ++j) bn[j] = __ldg(reinterpret_cast<const uint32_t*>(bp[j])), bp[j] += 4, hold(bp[j]);
+  };
+  if constexpr (SF) next_words();
+  else load_sf(0);
   for (int kt = 0; kt < KT; ++kt) {
     uint32_t sfa[2][MI], sfb[2][NI];
+    if (!SF) {
 #pragma unroll
-    for (int mi = 0; mi < MI; ++mi) sfa[0][mi] = sfa_n[mi], sfa[1][mi] = sfa_n[mi] >> 8;
+      for (int mi = 0; mi < MI; ++mi) sfa[0][mi] = sfa_n[mi], sfa[1][mi] = sfa_n[mi] >> 8;
 #pragma unroll
-    for (int ni = 0; ni < NI; ++ni) sfb[0][ni] = sfb_n[ni], sfb[1][ni] = sfb_n[ni] >> 8;
-    if (kt + 1 < KT) load_sf(kt + 1);
+      for (int ni = 0; ni < NI; ++ni) sfb[0][ni] = sfb_n[ni], sfb[1][ni] = sfb_n[ni] >> 8;
+      if (kt + 1 < KT) load_sf(kt + 1);
+    }
     cp_async_wait<STAGES - 2>();
     __syncthreads();
+    if constexpr (SF) {
+      if ((kt & 1) == 0) {
+#pragma unroll
+        for (int j = 0; j < NB; ++j) bc[j] = bn[j];
+        if (kt + 2 < KT) next_words();
+      }
+      const uint8_t* pa = smem + STAGES * STG + ring_at(kt) + (kt & 1) * 2 + (wm * WM + g + 8 * (lane & 1)) * 4;
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        const uint32_t v = *reinterpret_cast<const uint16_t*>(pa + mi * 64);
+        sfa[0][mi] = v, sfa[1][mi] = v >> 8;
+      }
+#pragma unroll
+      for (int j = 0; j < NB; ++j) {
+        const uint32_t v = bc[j] >> (16 * (kt & 1));
+#pragma unroll
+        for (int ni = 4 * j; ni < NI && ni < 4 * j + 4; ++ni) sfb[0][ni] = v, sfb[1][ni] = v >> 8;
+      }
+    }
     {
       const int nk = kt + STAGES - 1;
       if (nk < KT) load_stage(nk, nk % STAGES);
@@ -381,13 +459,13 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   }
 }
 
-template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
-void launch_gemm_fp8(const GemmArgs& a, int ntiles, cudaStream_t st) {
+template <int BM, int BN, int WM, int WN, int STAGES, int EPI, bool SF>
+void launch_gemm_fp8_sf(const GemmArgs& a, int ntiles, cudaStream_t st) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
-  const size_t smem = std::max<size_t>((size_t)STAGES * (BM + BN) * 64, (size_t)BM * (BN + 8) * 2);
+  const size_t smem = std::max<size_t>((size_t)STAGES * (BM + BN) * 64 + (SF ? 2 * BM * 4 : 0), (size_t)BM * (BN + 8) * 2);
   static bool attr = false;
-  if (!attr) set_smem(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, smem), attr = true;
-  launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, dim3(ntiles, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true, a);
+  if (!attr) set_smem(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI, SF>, smem), attr = true;
+  launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI, SF>, dim3(ntiles, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true, a);
 }
 
 // =============================================================================================
@@ -2197,6 +2275,29 @@ void launch_down_ws(const MoePArgs& a, int v, int maxt, bool h, bool cs, cudaStr
   }
 }
 
+// Where the scales ahead of their stage are faster (measured from 128 to 8,192 rows with the engine's widths, 9 and 14 tiles). K = 5120: 1 to 14 %,
+// but not at 140 and 144 tiles, a first wave of two tiles an SM and then about one for each: there the launch ends later than the other kernel's.
+// K = 1280 and 2048: up to 4 % from this much work on; below it the last wave decides, -5 to +4 %.
+bool scales_ahead_wins(int K, int tiles) {
+  return (int64_t)tiles * K >= 960 * 2048 || (K >= 4096 && (tiles <= 136 || tiles > 144));
+}
+
+// Row tiles a slab. Weights larger than the L2 (24 MiB) are read from memory again for every row of tiles when the n-tiles go first; the Engram's
+// (4 x 6,400 columns, K = 6144, 150 MiB) ran at 55 TFLOPS, bound by memory. In slabs whose activations stay in the L2 every weight is read once
+// a slab: 170 to 180 TFLOPS with 9 MiB a slab, 12 row tiles (4 to 20 measured, from 1,024 to 8,192 rows).
+int gemm_slab(int K, int bm, int64_t weights) { return weights > 24 << 20 ? std::max(1, (9 << 20) / (bm * K)) : 0; }
+
+template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
+void launch_gemm_fp8(const GemmArgs& a, int ntiles, cudaStream_t st) {
+  if constexpr (kScalesAhead<BM, BN, WM, WN, STAGES>)
+    if (a.K % 128 == 0 && (g_tune.sf == 2 || (g_tune.sf == 1 && scales_ahead_wins(a.K, ntiles * ((a.M + BM - 1) / BM))))) {
+      GemmArgs b = a;
+      b.slab = g_tune.slab >= 0 ? g_tune.slab : gemm_slab(a.K, BM, (int64_t)ntiles * BN * a.K);
+      return launch_gemm_fp8_sf<BM, BN, WM, WN, STAGES, EPI, true>(b, ntiles, st);
+    }
+  launch_gemm_fp8_sf<BM, BN, WM, WN, STAGES, EPI, false>(a, ntiles, st);
+}
+
 void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, int epi,
                   uint8_t* hq, uint8_t* hs, int n_inter, cudaStream_t st) {
   if (M < 1 || K % 64 || nseg < 1 || nseg > kMaxSegs) die("gemm_fp8_p: M=%d K=%d nseg=%d", M, K, nseg);
@@ -2328,7 +2429,7 @@ int g_pf_rank = -1;
 void pf_apply(const std::string& text) {
   if (text == g_pf_text) return;
   g_pf_text = text;
-  int hc = 0, gate = 0, sh = 0, down = 0, rs = 8, comb = 32, hcr = 32;
+  int hc = 0, gate = 0, sh = 0, down = 0, sf = 0, rs = 8, comb = 32, hcr = 32;
   size_t i = 0;
   while (i < text.size()) {
     size_t j = text.find(',', i);
@@ -2345,19 +2446,21 @@ void pf_apply(const std::string& text) {
     else if (name == "sh") sh = v >= 0 ? v : 256;
     else if (name == "small") gate = sh = v >= 0 ? v : 256;
     else if (name == "down") down = v >= 0 ? v : 4096;
+    else if (name == "sf") sf = v >= 0 ? v : 1;
     else if (name == "rs") rs = v;
     else if (name == "comb") comb = v;
     else if (name == "hcr") hcr = v;
-    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, rs, comb, hcr)", tok.c_str());
+    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, sf, rs, comb, hcr)", tok.c_str());
   }
+  if (sf > 2) die("DSGB10_PF_TUNE: sf=%d (0, 1 or 2)", sf);
   if (hc > 512) die("DSGB10_PF_TUNE: hc=%d (at most 512 rows a rank)", hc);
   // every block of an exchange's kernel waits for the others, so all of them must run at once: at most one per SM
   if (rs < 1 || rs > 48 || comb < 1 || comb > 48) die("DSGB10_PF_TUNE: rs=%d comb=%d (1 to 48 blocks)", rs, comb);
   if (hcr != 4 && hcr != 8 && hcr != 16 && hcr != 32) die("DSGB10_PF_TUNE: hcr=%d (4, 8, 16 or 32 rows)", hcr);
-  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.rs = rs, g_tune.comb = comb;
+  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.sf = sf, g_tune.rs = rs, g_tune.comb = comb;
   hc_boundary_split(hc, 0);
   hc_boundary_tuning(hcr);
-  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d rs %d comb %d hcr %d\n", g_pf_rank, hc, gate, sh, down, rs, comb, hcr);
+  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d sf %d rs %d comb %d hcr %d\n", g_pf_rank, hc, gate, sh, down, sf, rs, comb, hcr);
 }
 }  // namespace
 

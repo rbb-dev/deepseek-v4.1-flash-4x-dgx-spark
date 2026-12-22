@@ -198,7 +198,7 @@ on top of the coarse read.
 ## 6. Prefill MoE down kernel with a mover warp (`k_moe_down_ws`)
 
 `engine/kernels/prefill.cu`: `k_moe_down_ws`, selected from 4,096 rows when `DSGB10_PF_TUNE` has no `down` item; `DSGB10_PF_DWS=0` selects the previous down kernel.
-With the served `DSGB10_PF_TUNE=hc,small,down`, pico-dgx-ds4's column-group down kernel (`k_moe_down_g`) takes every pass of 4,096 rows or more instead, so
+With the served `DSGB10_PF_TUNE=hc,small,down,sf`, pico-dgx-ds4's column-group down kernel (`k_moe_down_g`) takes every pass of 4,096 rows or more instead, so
 the kernel of this section does not run in the served settings.
 `engine/kernels/tests/bench_feed.cu` times it and checks it.
 

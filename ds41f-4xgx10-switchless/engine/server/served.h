@@ -48,7 +48,7 @@ inline constexpr Flag kFlags[] = {
     {"--leases", nullptr, false},           {"--memlimit-socket", "~/dsgb10/run/pico-memlimit.sock", false},
 };
 inline constexpr Env kEnv[] = {
-    {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},       {"DSGB10_PF_TUNE", "hc,small,down"},
+    {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},       {"DSGB10_PF_TUNE", "hc,small,down,sf"},
     {"DSGB10_BUDGET", "1"},        {"DSGB10_WIDE_S", "3"},           {"DSGB10_DOWN_NCH", "4"},
     {"DSGB10_DRAFT_MAX", "7"},     {"DSGB10_DRAFT_DYN", "4"},        {"DSGB10_DRAFT1", "4"},           {"DSGB10_WIDE", "128"},
     {"DSGB10_WIDE_COST", "15.5,3.33,57,1.1"},                           {"DSGB10_HEAD4_C1", "1"},

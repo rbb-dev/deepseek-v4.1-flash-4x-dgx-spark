@@ -28,7 +28,7 @@ static const std::map<std::string, std::string> kFlagValues = {
 };
 static const std::vector<std::string> kSwitches = {"--draft-head4", "--draft-markov8", "--leases"};
 static const std::map<std::string, std::string> kEnvValues = {
-    {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},  {"DSGB10_PF_TUNE", "hc,small,down"},
+    {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},  {"DSGB10_PF_TUNE", "hc,small,down,sf"},
     {"DSGB10_BUDGET", "1"},        {"DSGB10_WIDE_S", "3"},      {"DSGB10_DOWN_NCH", "4"},
     {"DSGB10_DRAFT_MAX", "7"},     {"DSGB10_DRAFT_DYN", "4"},        {"DSGB10_DRAFT1", "4"},      {"DSGB10_WIDE", "128"},
     {"DSGB10_WIDE_COST", "15.5,3.33,57,1.1"},                      {"DSGB10_HEAD4_C1", "1"},
@@ -147,7 +147,7 @@ int main() {
     // a variable the start's environment or a --setenv set wins (the caller's setenv(name, value, 0))
     std::map<std::string, std::string> env = {{"DSGB10_RING_DIRECT", "0"}};
     served::env_for(served::applies({"--mode", "bench", "--served"}), [&](const char* n, const char* v) { env.insert({n, v}); });
-    check(env.at("DSGB10_RING_DIRECT") == "0" && env.at("DSGB10_PF_TUNE") == "hc,small,down", "--served: a variable already set wins");
+    check(env.at("DSGB10_RING_DIRECT") == "0" && env.at("DSGB10_PF_TUNE") == "hc,small,down,sf", "--served: a variable already set wins");
     // --mode serve: the same with or without --served
     check(taken({"--mode", "serve", "--served"}) == taken({"--mode", "serve"}), "--served with serve changes nothing");
     check(served::applies({"--mode", "serve"}) && served::applies({"--mode", "serve", "--served"}), "serve applies the environment");

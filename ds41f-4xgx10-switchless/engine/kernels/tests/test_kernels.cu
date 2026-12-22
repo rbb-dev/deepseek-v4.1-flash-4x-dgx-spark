@@ -1158,7 +1158,10 @@ static void test_pf_tune_env() {
   expect("hc,small,down", false, "prefill tuning hc 344 gate 256 sh 256 down 4096");
   expect("hc=128,gate=64,sh=32,down=2048", false, "prefill tuning hc 128 gate 64 sh 32 down 2048");
   expect("small=100", false, "prefill tuning hc 0 gate 100 sh 100 down 0");
-  expect("bogus", true, "DSGB10_PF_TUNE: unknown item 'bogus' (hc, gate, sh, small, down)");
+  expect("hc,small,down,sf", false, "prefill tuning hc 344 gate 256 sh 256 down 4096 sf 1");
+  expect("sf=2", false, "sf 2");
+  expect("sf=3", true, "DSGB10_PF_TUNE: sf=3 (0, 1 or 2)");
+  expect("bogus", true, "DSGB10_PF_TUNE: unknown item 'bogus' (hc, gate, sh, small, down, sf, rs, comb, hcr)");
   expect("hc=513", true, "DSGB10_PF_TUNE: hc=513 (at most 512 rows a rank)");
 }
 

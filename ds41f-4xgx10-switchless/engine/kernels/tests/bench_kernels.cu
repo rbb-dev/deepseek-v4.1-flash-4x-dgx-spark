@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -661,8 +662,9 @@ static void bench_prefill() {
     int copies = 0;
     std::vector<std::vector<uint8_t*>> W, S;  // [copy][segment]
   };
-  std::vector<D8> d8 = {{"wq_a+wkv", {320, 128}, 5120}, {"wq_b", {8192}, 1280}, {"ix_wq_b", {1024}, 1280},
+  std::vector<D8> d8 = {{getenv("PF_SF") ? "wq_a+wkv full" : "wq_a+wkv", getenv("PF_SF") ? std::vector<int>{1280, 512} : std::vector<int>{320, 128}, 5120}, {"wq_b", {8192}, 1280}, {"ix_wq_b", {1024}, 1280},
                         {"wo_b", {5120}, 2048},         {"sh_w1w3", {576, 576}, 5120}, {"sh_w2", {5120}, 576}};
+  if (getenv("PF_SF")) d8.push_back({"engram", {6400, 6400, 6400, 6400}, 6144});
   uint32_t seed = 100;
   for (auto& d : d8) {
     size_t bytes = 0;
@@ -689,7 +691,7 @@ static void bench_prefill() {
   __nv_bfloat16 *xb, *yb;
   CUDA_CHECK(cudaMalloc(&xb, (size_t)Mmax * 8192 * 2));
   k_fill_bf16<<<1024, 256>>>(xb, (size_t)Mmax * 8192, 9);
-  CUDA_CHECK(cudaMalloc(&yb, (size_t)Mmax * 8192 * 2));
+  CUDA_CHECK(cudaMalloc(&yb, (size_t)Mmax * (getenv("PF_SF") ? 4 * 6400 : 8192) * 2));
   uint8_t *q2, *qs2, *hq, *hs;
   CUDA_CHECK(cudaMalloc(&q2, (size_t)Mmax * 2048));
   CUDA_CHECK(cudaMalloc(&qs2, (size_t)Mmax * 64));
@@ -729,7 +731,13 @@ static void bench_prefill() {
     for (const int M : Ms)
       for (int k = 0; k <= (int)d8.size(); ++k) {
         std::vector<std::function<void(cudaStream_t)>> fns;
-        const int nv = k < (int)d8.size() ? 6 : 4;
+        const bool sf_ab = getenv("PF_SF") != nullptr;  // PF_SF=1: the default tiles, scales from global memory (v0) against by stage (v1; PF_SF=2: at every size)
+        if (sf_ab && k == (int)d8.size()) break;
+        const char* const slabs = getenv("PF_SLAB");  // PF_SLAB="4 8 16": the Engram's multiplication alone, v1 on with these row tiles a slab
+        if (slabs && k != (int)d8.size() - 1) continue;
+        std::vector<int> sl;
+        if (slabs) for (std::istringstream is(slabs); is;) { int x; if (is >> x) sl.push_back(x); }
+        const int nv = slabs ? 2 + (int)sl.size() : sf_ab ? 2 : k < (int)d8.size() ? 6 : 4;
         double fl = 0;
         int reps = woa_copies;
         if (k < (int)d8.size()) {
@@ -742,7 +750,8 @@ static void bench_prefill() {
           fns.push_back([&, M, k, v](cudaStream_t st) {
             dsk::PrefillTuning t;
             if (k < (int)d8.size()) {
-              t.fp8 = v;
+              if (const char* e = getenv("PF_SF")) t.sf = v ? std::max(1, atoi(e)) : 0, t.slab = v >= 2 ? sl[v - 2] : slabs ? 0 : -1;
+              else t.fp8 = v;
               dsk::prefill_tuning(t);
               const D8& d = d8[k];
               for (int c = 0; c < d.copies; ++c) {
@@ -750,7 +759,7 @@ static void bench_prefill() {
                   dsk::gemm_fp8_swiglu_p(xq, xs, M, d.W[c][0], d.S[c][0], d.W[c][1], d.S[c][1], 576, d.K, hq, hs, st);
                   continue;
                 }
-                dsk::Fp8Seg segs[2];
+                dsk::Fp8Seg segs[4];
                 size_t off = 0;
                 for (size_t i = 0; i < d.N.size(); ++i)
                   segs[i] = {d.W[c][i], d.S[c][i], yb + off, d.N[i]}, off += (size_t)M * d.N[i];
@@ -768,6 +777,8 @@ static void bench_prefill() {
         printf("M=%d %-10s", M, k < (int)d8.size() ? d8[k].name : "wo_a");
         for (int v = 0; v < nv; ++v) printf("  v%d %6.1f", v, fl / (ts[v][ts[v].size() / 2] / reps) / 1e6);
         printf("  TFLOPS\n");
+        if (sf_ab) printf("  us: %.1f (min %.1f) against %.1f (min %.1f): %+.1f %%\n", ts[0][ts[0].size() / 2] / reps, ts[0][0] / reps, ts[1][ts[1].size() / 2] / reps,
+                          ts[1][0] / reps, 100 * (ts[1][ts[1].size() / 2] / ts[0][ts[0].size() / 2] - 1));
       }
     return;
   }
@@ -781,7 +792,7 @@ static void bench_prefill() {
         dsk::gemm_fp8_swiglu_p(xq, xs, M, d.W[c][0], d.S[c][0], d.W[c][1], d.S[c][1], 576, d.K, hq, hs, st);
         return;
       }
-      dsk::Fp8Seg segs[2];
+      dsk::Fp8Seg segs[4];
       size_t off = 0;
       for (size_t i = 0; i < d.N.size(); ++i) segs[i] = {d.W[c][i], d.S[c][i], yb + off, d.N[i]}, off += (size_t)M * d.N[i];
       dsk::gemm_fp8_p(xq, xs, M, segs, (int)d.N.size(), d.K, st);

@@ -194,7 +194,7 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
   --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=4 --setenv DSGB10_DOWN_NCH=4 \
   --setenv DSGB10_CF_MLP=/home/<user>/dsgb10/bin/cfmlp_cml.bin --setenv DSGB10_CF_ALPHA=1.0 --setenv DSGB10_BATCH_CF=1 \
   --setenv DSGB10_BATCH_TRIM=1 --setenv DSGB10_BATCH_TRIM_COST=19,2.9 --setenv DSGB10_CERT=1 --setenv DSGB10_RING_DIRECT=2 \
-  --setenv DSGB10_RING_RSBAL=1 --setenv DSGB10_PF_TUNE=hc,small,down \
+  --setenv DSGB10_RING_RSBAL=1 --setenv DSGB10_PF_TUNE=hc,small,down,sf \
   --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_HEADG=2 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_REUSE_EXACT=1 \
   --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_WIDE_EXACT_SH=1 \
   --setenv DSGB10_WIDE_EXACT_RS=1 --setenv DSK_MOE_DOWN=1 --setenv DSK_DOWN16=1 --setenv DSK_DOWN128=7 \
@@ -253,7 +253,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | | `DSGB10_CERT=1` | The certified LM head: a coarse read of the whole head, the exact head only where the winner can lie; sampled rows too. |
 | Kernels | `DSK_DOWN16=1`, `DSK_DOWN128=7`, `DSGB10_DOWN_NCH=4` | Faster forms of the experts' down kernel for 9-16 rows, for 97-128 rows, and its weight-copy form. Same bits. |
 | | `DSGB10_PF_DP=1` | In PP passes of 1,024 tokens or more, each Spark computes attention for its quarter of the tokens with every head, so less crosses the network. Same bits. Holds 1,081 MiB more weights per Spark, taken from the store. |
-| | `DSGB10_PF_TUNE=hc,small,down` | Prefill kernel shapes per row count. |
+| | `DSGB10_PF_TUNE=hc,small,down,sf` | Prefill kernel shapes per row count; the dense 8-bit multiplications get their scales ahead of each stage where that is faster, and the Engram's runs in slabs that fit the cache. |
 | | `DSGB10_PF_OVL_FFN=1`, `DSGB10_PF_DEEPSELECT=1`, `DSGB10_PF_DOWN_CS=1` | In prompt passes of 1,024 rows or more the FFN's all-gather overlaps the shared expert; a long prompt's indexer picks its top 512 without writing the scores; the down kernel reads the coded scales. Same bits. |
 | Ring | `DSGB10_RING_RSBAL=1` | The prefill reduce-scatter spreads each neighbour's share evenly over the card's two PCIe functions. |
 
