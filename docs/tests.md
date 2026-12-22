@@ -331,7 +331,7 @@ Shared helpers, not tests: `lease_client.py`, `pixel_client.py`, `move_lib.py`, 
 |---|---|---|
 | `cargo test` | The front-end's unit and integration tests: the session table, prefix reuse, the chat encoding against goldens, the deepseek-recipe routes (`messages_render_as_chat_does`), tool streams, cancels, pixels, Loop Repair. | Rust |
 | `frontend/tools/smoke_test.py` | The OpenAI surface against `dsfront mock-engine`: models, auth, streaming, reasoning, tool calls, prefix reuse. | Mock engine |
-| `frontend/tools/dashboard_smoke.py` | The dashboard's routes and the `-ablit` name, with four mock node samplers and `fake_fan_tool.py` (each clock limit set and read back; refusals never reach the tool). | Mock engine |
+| `frontend/tools/dashboard_smoke.py` | The dashboard's routes and the `-ablit` name, with four mock node samplers and `fake_fan_tool.py` (each clock limit set and read back; refusals never reach the tool). The mock speaks the newest protocol version and `serve.log` must say so; STATS are asked from the start (a status read 2.5 s after the connection); the prefill prompt is sized in the given tokenizer's tokens to span several mock chunks. | Mock engine |
 | `frontend/tools/lossy_live_check.py` | The SPEED PROFILE switch while requests run. | Running engine, no users |
 | `frontend/tools/fe_bench.py` | Front-end overhead: streamed throughput and time to first event, cold and warm. | Mock engine |
 

@@ -2,11 +2,15 @@
 """End to end checks of the dashboard and the -ablit name: dsfront against its mock engine, four mock node samplers and a
 fake fan tool, all started here (stdlib only; no engine, no GPU).
 
-    dashboard_smoke.py [--bin target/release/dsfront] [--tokenizer tokenizer.json] [--no-timing]
+    dashboard_smoke.py [--bin target/release/dsfront] [--tokenizer tokenizer.json] [--src FRONTEND_DIR] [--no-timing]
+
+The protocol version the mock speaks and the mock's prefill chunk are read from the source tree the binary was built from (the
+directory above its target/, else --src, else the tree this script is in; the run prints which).
 """
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import statistics
@@ -165,8 +169,44 @@ def wait_for(cond, timeout, step=0.1):
     return None
 
 
+def source_tree():
+    """The frontend/ tree the binary was built from, as far as it can be told: --src; else the directory above the target/ that BIN sits
+    under (cargo's layout); else the tree this script is in, with the words that it may not be the binary's."""
+    if "--src" in args:
+        return os.path.abspath(opt("--src", None)), "--src"
+    p = os.path.dirname(os.path.realpath(BIN))
+    while p != os.path.dirname(p):
+        if os.path.basename(p) == "target" and os.path.exists(os.path.join(os.path.dirname(p), "src", "protocol.rs")):
+            return os.path.dirname(p), "the tree --bin was built in"
+        p = os.path.dirname(p)
+    return os.path.abspath(os.path.join(HERE, "..")), "the tree this script is in; --bin is not under a target/ directory, so it may differ from the binary (--src names it)"
+
+
+def rust_src(tree, name):
+    with open(os.path.join(tree, "src", name), encoding="utf-8") as f:
+        return f.read()
+
+
+def newest_version(text):
+    """The version the front-end speaks first: protocol.rs's `VERSION_NEWEST` (it names another VERSION_*); a tree from before that
+    constant: the largest VERSION_*."""
+    nums = {k: int(v) for k, v in re.findall(r"^pub const (VERSION\w*): u32 = (\d+);", text, re.M)}
+    m = re.search(r"^pub const VERSION_NEWEST: u32 = (\w+);", text, re.M)
+    if m:
+        return int(nums.get(m.group(1), m.group(1))), "VERSION_NEWEST"
+    return max(nums.values()), "the largest VERSION_*: no VERSION_NEWEST in that tree"
+
+
 def main():
-    start(["mock-engine", "--socket", SOCK, "--tokenizer", TOK, "--delay-ms", "5", "--prefill-tps", "4000"], "mock.log")
+    # the product's own numbers, from its source: no copy here to fall behind
+    tree, how = source_tree()
+    NEWEST, what = newest_version(rust_src(tree, "protocol.rs"))
+    m = re.search(r"^const CHUNK: usize = (\d+);", rust_src(tree, "mock.rs"), re.M)
+    if not m:
+        raise RuntimeError(f"no 'const CHUNK' in {tree}/src/mock.rs: the mock's prefill chunk is not known")
+    MOCK_CHUNK = int(m.group(1))
+    print(f"     protocol version {NEWEST} ({what}) and mock chunk {MOCK_CHUNK} read from {tree}: {how}", flush=True)
+    start(["mock-engine", "--socket", SOCK, "--tokenizer", TOK, "--delay-ms", "5", "--prefill-tps", "4000", "--mock-version", str(NEWEST)], "mock.log")
     for r, p in enumerate(NODE_PORTS):
         start(["mock-node-stats", "--port", str(p), "--rank", str(r)], f"node{r}.log")
     time.sleep(0.5)
@@ -181,6 +221,22 @@ def main():
     check(bool(up), "dsfront serves and is connected to the mock engine")
     if not up:
         return
+    t_up = time.monotonic()
+    # the front-end says its newest version first and a mock of that version is never refused: a version bump the mock or the front-end
+    # does not take shows here as a lower one (the mock logs "front-end speaks version N" for each it refuses)
+    with open(os.path.join(TMP, "serve.log"), encoding="utf-8", errors="replace") as f:
+        said = sorted(set(re.findall(r"engine: version (\d+)", f.read())))
+    check(said == [str(NEWEST)], f"the front-end settled on the newest protocol version {NEWEST}: serve.log says {said}")
+
+    # ---- STATS are asked from the start, every 10 s while nobody watches (dashboard.rs stats_due; the CACHE chart's history). The first ask
+    # is due at the first tick that finds the engine connected, 1 s after it at most. Read the status once, before the page: a dashboard
+    # request starts the watch (an ask every second), so a later read would pass on the watch. The unfixed front dropped that first ask
+    # and asked at 10 s: a read between the two sees no sessions. Straight after the connection, so the read is 2.5 s in whatever the
+    # tokenizer (the requests below take longer with one whose replies are long).
+    time.sleep(max(0.0, 2.5 - (time.monotonic() - t_up)))
+    st, s0 = get_json("/dashboard/api/v1/status")
+    check(st == 200 and s0["sessions"] is not None,
+          f"STATS are asked from the start, before the dashboard is first watched (read {time.monotonic() - t_up:.1f} s after the connection)")
 
     # ---- the names
     st, models = get_json("/v1/models")
@@ -208,8 +264,7 @@ def main():
     st, r = chat(NAME + "-ablit", base + "first")
     check(st == 200 and r["usage"]["prompt_tokens_details"]["cached_tokens"] > 0, "an ablit request continues an ablit session")
 
-    # ---- the page and the routes. Nothing asked the engine for STATS before this first dashboard request.
-    time.sleep(2.2)
+    # ---- the page and the routes
     st, raw, resp = http_("GET", "/dashboard")
     html = raw.decode()
     check(st == 200 and resp.getheader("content-type", "").startswith("text/html") and "DSFRONT" in html and "/api/v1/" in html, "GET /dashboard is the page")
@@ -251,14 +306,11 @@ def main():
     check(http_("POST", "/dashboard/api/v1/settings", '{"share": 60}', headers={"Content-Type": "text/plain"})[0] == 415,
           "POST settings as text/plain (what another site's form can send) is 415")
     check(http_("GET", "/v1/models", headers={"Authorization": None})[0] == 401, "/v1 needs the same key")
-    st, s0 = get_json("/dashboard/api/v1/status")
-    # the front asks the engine for STATS from its start, every 10 s while nobody watches (the CACHE chart's history,
-    # dashboard.rs stats_due), every second while watched
-    check(st == 200 and s0["sessions"] is not None, "STATS are asked from the start, before the dashboard is first watched")
     s = wait_for(lambda: (lambda x: x if x["sessions"] else None)(get_json("/dashboard/api/v1/status")[1]), 5)
     check(bool(s), "STATS arrive once the dashboard is watched")
     s = s or s0
-    check(s["ablit"] == {"alias": NAME + "-ablit"} and s["model_name"] == NAME, "status.ablit names the -ablit name only (no switch)")
+    check(s["ablit"] == {"variants": [{"slot": 1, "suffix": "ablit", "name": NAME + "-ablit", "loaded": True}]} and s["model_name"] == NAME,
+          "status.ablit names the variants: the -ablit name, slot 1, loaded (no switch)")
     hl = s["health"]
     live = hl["live"]
     check(hl["max_batch_size"] == 64, "health.max_batch_size is the HELLO max_sessions")
@@ -345,8 +397,20 @@ def main():
     check(st == 200 and [x["rank"] for x in led["ranks"]] == [0, 1, 2, 3] and len(led["entries"]) == 12, "ledger: four ranks, three entries each")
     check({e["feature_id"] for e in led["entries"]} == {"weights", "store", "work"} and all(x["device_bytes"] > 0 for x in led["ranks"]), "ledger feature ids")
 
-    # ---- a request's states through the requests route. The prompt takes 5 s to prefill at 4,000 tokens/s.
-    long_prompt = "word " * 4000
+    # ---- a request's states through the requests route. The prompt is sized in the tokenizer's own tokens to take five mock chunks, and
+    # the template's few tokens more make a sixth (5 s at 4,000 tokens/s): the mock sends PROGRESS after each chunk, the front-end shows "prefill" from the first PROGRESS to the first
+    # token, so a prompt of one chunk has no prefill to see (the checkpoint's tokenizer counts a word as one token, the test one as five).
+    # "word " * n is measured twice, the difference cancelling the chat template's tokens.
+    counts = {}
+    for words in (100, 200):
+        st, r = chat(NAME, "word " * words, extra={"max_tokens": 1})
+        got = st == 200 and "usage" in r
+        check(got, f"a {words}-word prompt is answered, for its token count")
+        if not got:
+            return
+        counts[words] = r["usage"]["prompt_tokens"]
+    per_word = max((counts[200] - counts[100]) / 100, 0.1)
+    long_prompt = "word " * int(5 * MOCK_CHUNK // per_word)
     seen = {"states": [], "pass": None, "rate": 0, "key": None, "ablit": None, "row": None}
     done = threading.Event()
 
@@ -372,6 +436,11 @@ def main():
         seen["rate"] = max(seen["rate"], sj["health"]["live"]["prefill_tokens_per_second"])
         time.sleep(0.15)
     th.join()
+    _, rq = get_json("/dashboard/api/v1/requests")
+    f0 = rq["recent"][0]
+    todo = f0["prompt_tokens"] - f0["cached_tokens"]
+    check(todo > 3 * MOCK_CHUNK, f"the long prompt spans several mock chunks: {-(-todo // MOCK_CHUNK)} of {MOCK_CHUNK} tokens "
+          f"({todo} uncached of {f0['prompt_tokens']}; {per_word:g} tokens a word)")
     st = seen["states"]
     check(st[:1] == ["queued"] or st[:1] == ["prefill"], f"states seen {st}")
     check("prefill" in st and st[-1] == "decode", "the request went through prefill to decode")
@@ -382,8 +451,6 @@ def main():
     rw = seen["row"] or {}
     check(0 < rw.get("computed", 0) <= rw.get("to_compute", 0) and rw.get("cached_tokens") == rw.get("prompt_tokens", -1) - rw.get("to_compute", 0),
           f"a prefilling row carries its own progress and cached part: {({k: rw.get(k) for k in ('computed', 'to_compute', 'cached_tokens', 'prompt_tokens')})}")
-    _, rq = get_json("/dashboard/api/v1/requests")
-    f0 = rq["recent"][0]
     check(all(k in f0 for k in ("ttft_s", "prompt_tokens", "cached_tokens", "ablit")) and f0["ablit"] is True and f0["ttft_s"] > 0.5, f"recent[0]: {f0}")
     ix = rq["in_flight"]
     check(ix == [], "nothing in flight after the stream ended")

@@ -397,7 +397,8 @@ The served values are the defaults (`frontend/src/served.rs`).
 `--effort` and `--encoding` are retired: given, they are ignored with a warning line, so an older settings file still starts.
 
 Other `dsfront` commands: `admin --socket PATH WORDS` (one command to a running front-end), `mock-engine` (a stand-in engine for
-tests: `--socket`, `--delay-ms` 5, `--prefill-tps` 20000, `--max-context` 1048576, `--mock-version`), `mock-node-stats --port P
+tests: `--socket`, `--delay-ms` 5, `--prefill-tps` 20000, `--max-context` 1048576, `--mock-version` the newest protocol version
+it speaks, by default the front-end's newest, `VERSION_NEWEST` in `frontend/src/protocol.rs`), `mock-node-stats --port P
 --rank R`, `tokcheck`, `enccheck [--encoding E]`, `tokenize`, `tokbench`. Every command that tokenises takes `--tokenizer PATH`.
 
 ## Deployment settings

@@ -25,6 +25,11 @@ pub const VERSION_LEASE: u32 = 9;
 /// The version of a front-end that names each image of a pulling request by the SHA-256 of its bytes (`FLAG_IMAGE_KEYS`); an engine of an older
 /// version closes at it and the front-end then says `VERSION_LEASE` and sends no keys.
 pub const VERSION_KEYS: u32 = 10;
+/// The newest version the front-end speaks: the top of the versions a connection may settle on (engine.rs, mock.rs) and what a mock engine
+/// speaks unless told otherwise (`dsfront mock-engine --mock-version`, tools/dashboard_smoke.py). A new `VERSION_*` is added above and
+/// this moves to it (`version_newest_is_the_largest_version_constant` fails otherwise); the ladder of `try_*` flags in engine.rs
+/// `connection` still gets its new rung.
+pub const VERSION_NEWEST: u32 = VERSION_KEYS;
 /// The text of a `PrefixGone` DONE whose entry the engine does not hold at all (engine/server/prefix.h `gone_text`, `Gone::kNoEntry`).
 /// A request that named it may continue another entry; every other `PrefixGone` names an entry the engine still holds, changed.
 pub const GONE_NO_ENTRY: &str = "no such conversation at the prompt's window";
@@ -2122,5 +2127,15 @@ mod tests {
         f77[12..16].copy_from_slice(&77u32.to_le_bytes());
         let Frame::Stats(got) = Frame::decode(T_STATS, &f77[8..], |_| 0).unwrap() else { panic!() };
         assert_eq!((got.returns_read_total, got.split_reader_waits_total), (0, 0));
+    }
+
+    /// `VERSION_NEWEST` is the largest `pub const VERSION*: u32 = N;` of this file: a version added without moving it fails here.
+    #[test]
+    fn version_newest_is_the_largest_version_constant() {
+        let newest = include_str!("protocol.rs")
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub const VERSION")?.split_once(": u32 = ")?.1.strip_suffix(';')?.parse::<u32>().ok())
+            .max();
+        assert_eq!(newest, Some(VERSION_NEWEST), "a newer VERSION_* was added: move VERSION_NEWEST to it");
     }
 }

@@ -499,6 +499,11 @@ impl Telemetry {
         due
     }
 
+    /// The ask `stats_due` just counted went nowhere (`request_stats` said false): forget it, so the next call is due again at once.
+    pub fn stats_unasked(&self) {
+        self.stats_asked_ms.store(0, Ordering::Relaxed);
+    }
+
     /// The Engram cache's hit rate over the last minute of STATS (None: no row looked up in it).
     pub fn engram_hit_rate(&self) -> Option<f64> {
         self.engram_hits.lock().unwrap().rate(Instant::now())
@@ -1453,6 +1458,15 @@ async fn series(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Re
 
 // ------------------------------------------------------------------ background
 
+/// One tick of the STATS poller: `ask` (true: the frame went out) when `stats_due`. An ask that went nowhere (no engine connected, or
+/// its writer gone) is not counted, so the next tick asks again instead of the dashboard waiting `IDLE_STATS_S` for its first STATS
+/// after a start.
+fn poll_stats(t: &Telemetry, now_ms: u64, ask: impl FnOnce() -> bool) {
+    if t.stats_due(now_ms) && !ask() {
+        t.stats_unasked();
+    }
+}
+
 /// The 1 Hz task (counters into rates and series; a STATS request to the engine while the dashboard is
 /// watched) and the sampler poller (every 2 s while watched, one connection per rank).
 pub fn spawn(app: Arc<App>, node_addrs: Vec<String>) {
@@ -1466,9 +1480,7 @@ pub fn spawn(app: Arc<App>, node_addrs: Vec<String>) {
             loop {
                 every.tick().await;
                 t.tick(Instant::now(), unix_ms());
-                if t.stats_due(unix_ms()) {
-                    engine.request_stats();
-                }
+                poll_stats(&t, unix_ms(), || engine.request_stats());
             }
         });
     }
@@ -2673,6 +2685,35 @@ mod tests {
         // watched: every second
         t.watched_ms.store(at(11), Ordering::Relaxed);
         assert!(t.stats_due(at(12)) && t.stats_due(at(13)) && t.stats_due(at(14)), "a watched dashboard asks every second");
+    }
+
+    #[test]
+    fn an_ask_that_found_no_engine_is_asked_again_next_second() {
+        let t = Telemetry::new();
+        let at = |s: u64| 5000 * S + s * S;
+        let tries = std::cell::Cell::new(0u32);
+        // one tick of the poller; `up`: an engine is connected, so the ask goes out
+        let tick = |s: u64, up: bool| poll_stats(&t, at(s), || { tries.set(tries.get() + 1); up });
+        // the first ticks run before the engine connects: each asks again, none waits ten seconds
+        tick(0, false);
+        tick(1, false);
+        tick(2, false);
+        assert_eq!(tries.get(), 3, "no engine: asked at every tick");
+        tick(3, true);
+        assert_eq!(tries.get(), 4, "connected: the next tick asks");
+        // an ask that went out holds for ten seconds
+        tick(4, true);
+        tick(12, true);
+        assert_eq!(tries.get(), 4, "sent at 3 s: not again before 13 s");
+        tick(13, true);
+        assert_eq!(tries.get(), 5, "ten seconds on");
+        // watched, the engine gone again: every tick tries; nothing was counted, so the first tick after the watch lapses (10 s) asks at once
+        t.watched_ms.store(at(20), Ordering::Relaxed);
+        tick(21, false);
+        tick(22, false);
+        assert_eq!(tries.get(), 7, "watched, no engine: asked at every tick");
+        tick(31, true);
+        assert_eq!(tries.get(), 8, "the watch lapsed and nothing was counted: asked at once");
     }
 
     #[test]

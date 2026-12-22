@@ -2,7 +2,7 @@
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
 use crate::dashboard::{ReqLive, ReqMeta, Telemetry};
-use crate::protocol::{pixels_head, read_frame, Caps, Done, DoneReason, Frame, HelloEngine, Stage, Staged, Submit, Tokens, STAGED_CLOSED, STAGED_GRANTED, STAGED_READ_ENDED, STAGED_REFUSED, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT, CAPS_HELD_FOLLOWS, HELLO_DROPPED};
+use crate::protocol::{pixels_head, read_frame, Caps, Done, DoneReason, Frame, HelloEngine, Stage, Staged, Submit, Tokens, STAGED_CLOSED, STAGED_GRANTED, STAGED_READ_ENDED, STAGED_REFUSED, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_NEWEST, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT, CAPS_HELD_FOLLOWS, HELLO_DROPPED};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -372,9 +372,10 @@ impl EngineClient {
         Ok((req_id, rx))
     }
 
-    /// Ask rank 0 for a STATS frame (the answer lands in the telemetry).
-    pub fn request_stats(&self) {
-        self.send(Frame::StatsReq);
+    /// Ask rank 0 for a STATS frame (the answer lands in the telemetry). False: the frame went nowhere (no engine is connected, or its
+    /// connection's writer is gone).
+    pub fn request_stats(&self) -> bool {
+        self.send(Frame::StatsReq)
     }
 
     /// Interleaved prefill's settings to rank 0, applied at once (the dashboard's live settings).
@@ -598,7 +599,7 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         Frame::HelloEngine(h) => h,
         f => return Err(format!("expected HELLO, got {f:?}")),
     };
-    if !(greeting.version == VERSION || (VERSION_PREFIX..=VERSION_KEYS).contains(&greeting.version)) {
+    if !(greeting.version == VERSION || (VERSION_PREFIX..=VERSION_NEWEST).contains(&greeting.version)) {
         return Err(format!("engine speaks protocol version {}, we speak {VERSION}", greeting.version));
     }
     eprintln!(
@@ -1346,5 +1347,20 @@ mod claim_test {
         assert!(e.submit(plain_submit(crate::protocol::ablit_flags(1), None), some_meta()).is_ok());
         let msg = e.submit(plain_submit(crate::protocol::ablit_flags(2), None), some_meta()).expect_err("variant 2 on an engine that has one at most");
         assert!(msg.contains("abliteration variant"), "{msg}");
+    }
+
+    /// `request_stats` says whether its frame went out: false while no engine is connected (the dashboard's 1 Hz task then asks again
+    /// next second, dashboard.rs `poll_stats`), true on a connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stats_ask_says_whether_it_reached_an_engine() {
+        let dir = SockDir::new("stats-ask");
+        let path = dir.sock();
+        let e = EngineClient::start(path.clone());
+        assert!(!e.request_stats(), "no engine behind the socket yet: nothing was sent");
+        let cfg = crate::mock::MockConfig { socket: path, tok: Arc::new(crate::tokenizer::synthetic::tokenizer()), delay: Duration::from_millis(1), prefill_tok_per_s: 0.0, max_context: 1 << 20,
+                                            version: crate::protocol::VERSION_LEASE, seen: None, ablit_slots: 4, lease_max: crate::mock::MOCK_LEASES };
+        tokio::spawn(crate::mock::run(cfg));
+        assert!(e.wait_connected(Duration::from_secs(10)).await.is_some());
+        assert!(e.request_stats(), "connected: the frame was sent");
     }
 }

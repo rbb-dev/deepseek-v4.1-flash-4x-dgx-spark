@@ -199,7 +199,10 @@ under TEMP.). Without `--fan-tool` both are absent.
 
 ## Tests without an engine
 
-`frontend/tools/dashboard_smoke.py` starts `dsfront mock-engine`, four `mock-node-stats` and `dsfront serve`, and checks
-every route, the page, the two model names (and that no switch route exists), a request's states, STATS only while
-watched, the FANS routes through `frontend/tools/fake_fan_tool.py` (the key, every profile set and read back, the refusals, a pin, a Spark
-down, no tool, no engine), and the stream's timing with and without the page polling.
+`frontend/tools/dashboard_smoke.py` starts `dsfront mock-engine` (at the newest protocol version, `VERSION_NEWEST`, which it reads from
+the source tree the binary was built from), four `mock-node-stats` and `dsfront serve`, and checks that the front-end settled on that
+version (`serve.log`), that STATS are asked from the start (one status read 2.5 s after the connection, before the page), every route,
+the page, the two model names (and that no switch route exists), `status.ablit` (the variants list), a request's states (its prompt is
+sized in the given tokenizer's tokens to span several of the mock's prefill chunks, whichever tokenizer it is, and the run says how many),
+STATS only while watched, the FANS routes through `frontend/tools/fake_fan_tool.py` (the key, every profile set and read back, the
+refusals, a pin, a Spark down, no tool, no engine), and the stream's timing with and without the page polling.
