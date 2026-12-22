@@ -80,6 +80,8 @@ class PromptTokenizer:
         self.added = {t["content"]: t["id"] for t in raw["added_tokens"]}
         raw["added_tokens"] = []
         self.plain = Tokenizer.from_str(json.dumps(raw))
+        # tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+        self.plain = self.plain if hasattr(self.plain, "encode") else self.plain.compile()
 
     def encode_ids(self, text, ranges):
         b = text.encode("utf-8")

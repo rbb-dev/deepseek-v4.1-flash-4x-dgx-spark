@@ -48,6 +48,8 @@ hf = AutoTokenizer.from_pretrained(MODEL)
 with open(MODEL + "/chat_template.jinja") as fh:
     assert hf.chat_template == fh.read(), "the tokenizer's chat template is not MODEL_DIR/chat_template.jinja"
 tk = Tokenizer.from_file(MODEL + "/tokenizer.json")
+# tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+tk = tk if hasattr(tk, "encode") else tk.compile()
 R = random.Random(20261013)
 
 TEXTS = [

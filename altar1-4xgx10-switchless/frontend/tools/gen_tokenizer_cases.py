@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reference token ids for the front-end tokeniser tests, from the Hugging Face `tokenizers` library.
 
-Needs `tokenizers` (0.22) and `transformers` (any 5.x); CPU only:
+Needs `tokenizers` (0.22) and `transformers` (any 5.x; 5.12 to 5.27 pin tokenizers below 0.24, so the compile line below serves a
+`--no-deps` install and the day that pin lifts; not run on 1.x here); CPU only:
 
     gen_tokenizer_cases.py MODEL_DIR OUT_DIR
 
@@ -28,6 +29,8 @@ from transformers import AutoTokenizer
 MODEL, OUT = sys.argv[1], sys.argv[2]
 TJ = os.path.join(MODEL, "tokenizer.json")
 tk = Tokenizer.from_file(TJ)
+# tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+tk = tk if hasattr(tk, "encode") else tk.compile()
 spec = json.load(open(TJ))
 ADDED = [t["content"] for t in spec["added_tokens"]]
 SPECIALS = ADDED + ["<think", "</tool_call", "<|user|", "[gMASK", "<arg_key>x</arg_key>", "<|", "|>"]
@@ -61,6 +64,7 @@ def ignore_merges_tokens():
     spec2 = json.loads(json.dumps(spec))
     spec2["model"]["ignore_merges"] = False
     plain = Tokenizer.from_str(json.dumps(spec2))
+    plain = plain if hasattr(plain, "encode") else plain.compile()
     dec = {v: k for k, v in tk.get_vocab(with_added_tokens=False).items()}
     out = []
     for i in range(len(dec)):

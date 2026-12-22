@@ -391,8 +391,8 @@ engine reads them (edit, bank and direction kinds), against Blackfrost's vendore
   reports TG between the last user's first token and the first user's last.
 - `tools/bench/readme-bench.sh`: the README's measured-results table on your Sparks, the long contexts included (`longctx_tg.py`), except its exact-replies row;
   `tools/bench/summary.py` rebuilds a run's table, long-context rows included. The long-context test needs the Python package `tokenizers`
-  (`pip install tokenizers`) and the model's tokenizer file (`PICO_TOKENIZER`, `~/dsgb10/model/tokenizer.json`); before the first test the script checks that the package imports, the file
-  loads and each size fits the served window with its replies, and refuses the run otherwise (the host test covers each refusal).
+  (`pip install tokenizers`; 0.x, tested on 0.23.3, or 1.x, tested on 1.0.0, which needs Python 3.11; pip on 3.10 gives 0.23.3) and the model's tokenizer file (`PICO_TOKENIZER`, `~/dsgb10/model/tokenizer.json`); before the first test the script checks that the package imports, the file
+  loads, encodes and cuts a text at a token, and each size fits the served window with its replies, and refuses the run otherwise (the host test covers each refusal).
 - `tools/bench/test_readme_bench.py` (`python3 -m unittest test_readme_bench -v` in `tools/bench/`, or run the file; its run of the real
   long-context tool needs the host's `/usr/lib/python3*` sources, and is skipped, with its reason under `-v`, where they are missing): `readme-bench.sh`'s warm
   pass and measured pass of the edit test write into different folders (`warm/edit` and `edit`) and `summary.py` counts the measured pass alone,
@@ -400,8 +400,18 @@ engine reads them (edit, bank and direction kinds), against Blackfrost's vendore
   spaces. The longctx test: the real `longctx_tg.py` against a fake OpenAI server with a prefix cache and a stand-in `tokenizers` module, so the
   warm and measured passes are shown to send different prompts (the measured pass cold to the cache; the same test shows a tool without the
   seed failing it), the sizes and 9 replies a kind reach the server, the tokenizer and size defaults reach the tool, and a missing `tokenizers`
-  package or tokenizer file stops the run before the first test. `summary.py`'s long-context rows from `longctx.json` and from the earlier
+  package or tokenizer file stops the run before the first test, as does a tokenizer that does not encode, or, on 1.x, does not decode a text back (stand-ins that
+  model tokenizers 1.0: no `encode` on the `Tokenizer`, no `offsets`; the refusal shows the pre-flight's last error line). `summary.py`'s long-context rows from `longctx.json` and from the earlier
   run's text. Host only; no engine.
+- `tools/bench/test_tokenizers_compat.py` (`python3 -m unittest test_tokenizers_compat -v` in `tools/bench/`; needs the package `tokenizers` and is
+  skipped without it; run it under each version you support): the Python tools' `tokenizers` calls on a tiny byte-level tokenizer built in the test, with the same
+  ids and strings on 0.23.3 and 1.0.0 (1.0's `Tokenizer` has no `encode`: every tool compiles what it loads, and 1.0's encodings have no `offsets`:
+  `longctx_bench.text_through` cuts at a token without them: the same cut as 0.23.3's offsets for every token of texts with a literal U+FFFD, a 4-byte
+  character and special tokens spelled in them, through DeepSeek's own pre-tokenizer and post-processor, and refuses a decode that does not give the
+  text back), the real `longctx_tg.py` end to end, `needles_boundary.py`'s `Tok`, and a check of the source that every `Tokenizer.from_file` / `from_str`
+  in the repo's tools is followed by the compile line. Not the same on the two versions, and not used by the tools: `get_vocab` /
+  `get_vocab_size` with added tokens on DeepSeek's file (its first added tokens are also in `model.vocab`: 129,280 on 0.23.3, 129,283 on 1.0.0; the
+  pico's tools ask for the vocabulary without the added tokens, which is equal). Host only; no engine.
 - `tools/gate/bench_seeded.py` (fixed prefix and seed per request), `bench_maxtok.py` (the cap as `BENCH_MAX_TOKENS`),
   `compare_dumps.py` (two runs' reply hashes).
 - `engine/kernels/tests/abserve.sh`, `abload.py`, `abcmp.py`: an engine A/B through rank 0's socket.

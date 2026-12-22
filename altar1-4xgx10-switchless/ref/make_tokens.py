@@ -139,6 +139,8 @@ def main():
         SCRUB.append((re.compile(re.escape(name)), rep))
     os.makedirs(args.out_dir, exist_ok=True)
     tok = Tokenizer.from_file(os.path.join(args.ckpt, "tokenizer.json"))
+    # tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+    tok = tok if hasattr(tok, "encode") else tok.compile()
     tmpl = read(os.path.join(args.ckpt, "chat_template.jinja"))
     hf = None
     if args.check_transformers:

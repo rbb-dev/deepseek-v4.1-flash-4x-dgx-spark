@@ -1,6 +1,7 @@
 torch>=2.10.0
 transformers
-tokenizers
+# ours: engram.py calls normalizers.Sequence.normalize_str, which tokenizers 1.0 lacks; upstream (V4.1-Flash and -1017) leaves it unpinned
+tokenizers<1
 safetensors>=0.7.0
 numpy
 sympy

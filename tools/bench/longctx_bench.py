@@ -14,6 +14,25 @@ HEAD = "Here is a source dump:\n"
 TAIL = "\n\nDescribe what each of the first ten files above does, file by file, in detail."
 
 
+def load_tokenizer(path):
+    """Tokenizer.from_file with the calls of 0.x on tokenizers 1.x too (1.0: the Tokenizer is the editable spec; compile() encodes)."""
+    tok = Tokenizer.from_file(path)
+    tok = tok if hasattr(tok, "encode") else tok.compile()
+    return tok
+
+
+def text_through(tok, text, enc, n):
+    """`text` up to the end of token n of `enc` (tok.encode(text)). 1.x's Encoding has no offsets, so the first n ids are decoded: a
+    character the token cuts decodes as one U+FFFD, so the cut is as long as the decoded head, as the offsets take it (the text's own
+    U+FFFD stay). Needs a decoder that gives back the text it was given (a byte-level BPE does); the 0.x path is unchanged."""
+    if hasattr(enc, "offsets"):
+        return text[:enc.offsets[n - 1][1]]
+    head = tok.decode(enc.ids[:n], skip_special_tokens=False)
+    if not (text.startswith(head) or (head.endswith("\ufffd") and text.startswith(head[:-1]))):
+        sys.exit("the tokenizer's decode does not give back the text it encoded: cannot cut the document at a token (tokenizers 1.x has no offsets)")
+    return text[:len(head)]
+
+
 def post(a, content, max_tokens, stream):
     body = {"model": a.model, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens,
             "temperature": 0.0, "chat_template_kwargs": {"thinking": False}}
@@ -53,7 +72,7 @@ def main():
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     a.key = open(a.key_file).read().strip()
-    tok = Tokenizer.from_file(a.tokenizer)
+    tok = load_tokenizer(a.tokenizer)
     # the template's tokens: a short request's prompt_tokens less its content's own tokens
     probe = "Reply with one word: ok"
     r = json.load(post(a, probe, 1, False))
@@ -68,7 +87,7 @@ def main():
         enc = tok.encode(doc, add_special_tokens=False)
         if len(enc.ids) < want:
             sys.exit(f"{target}: the text gives {len(enc.ids)} tokens, {want} wanted")
-        doc = doc[:enc.offsets[want - 1][1]]
+        doc = text_through(tok, doc, enc, want)
         content = tag + HEAD + doc + TAIL
         t0 = time.time(); t_first = t_last = None; usage = None; chunks = 0
         with post(a, content, a.new, True) as resp:

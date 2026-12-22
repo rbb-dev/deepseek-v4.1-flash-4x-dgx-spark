@@ -66,6 +66,33 @@ class Tokenizer:
     def encode(self, text, add_special_tokens=True):
         return _Enc(text)
 '''
+# tokenizers 1.0 as longctx_bench.py meets it: the Tokenizer has no encode, compile() returns what encodes (one token a character)
+# and decodes, and the encoding has no offsets
+TOKENIZERS_1X_STUB = '''class _Enc:
+    def __init__(self, text):
+        self.ids = [ord(c) for c in text]
+
+
+class _Compiled:
+    def encode(self, text, *, add_special_tokens=True):
+        return _Enc(text)
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(chr(i) for i in ids)
+
+
+class Tokenizer:
+    @classmethod
+    def from_file(cls, path):
+        return cls()
+
+    def compile(self):
+        return _Compiled()
+'''
+# its decode does not give the text back (a normalizer, say); a file that does not load; offsets whose last token ends one short
+TOKENIZERS_1X_LOSSY = TOKENIZERS_1X_STUB.replace('return "".join(chr(i) for i in ids)', 'return "".join(chr(i) for i in ids).upper()')
+TOKENIZERS_NOT_A_FILE = TOKENIZERS_1X_STUB.replace("        return cls()", '        raise ValueError("not a tokenizer.json")')
+TOKENIZERS_SHORT_OFFSETS = TOKENIZERS_STUB.replace("min(i * 4 + 4, len(text)))", "min(i * 4 + 4, len(text)) - (i == n - 1))")
 TOKENIZERS_MISSING = 'raise ImportError("No module named tokenizers (the stand-in for a host without it)")\n'
 # the fake server answers in no time and the tool sleeps 10 s between sizes: no sleeping in the tool under test
 NO_SLEEP = "import time\ntime.sleep = lambda s: None\n"
@@ -164,7 +191,7 @@ class LongctxForwardingTests(unittest.TestCase):
     """readme-bench.sh's longctx test with a stand-in tool: what reaches it, and what stops the run before it."""
 
     def setUp(self):
-        self.t = Tree(self.addCleanup)
+        self.t = Tree(self.addCleanup, tools=("readme-bench.sh", "summary.py", "longctx_bench.py"))  # the script's tokenizer check imports it
         write(os.path.join(self.t.tb, "longctx_tg.py"), LONGCTX_STAND_IN)
         write(os.path.join(self.t.pythonpath, "tokenizers", "__init__.py"), TOKENIZERS_STUB)
         write(os.path.join(self.t.root, "ds41f-4xgx10-switchless", "bench", "bench.py"), STAND_IN)
@@ -214,6 +241,30 @@ class LongctxForwardingTests(unittest.TestCase):
             argv = self.got(path)["argv"]
             self.assertEqual(argv[argv.index("--tokenizer") + 1], self.t.tokenizer)
             self.assertEqual(argv[argv.index("--tokens") + 1], "1000000,2050000,4150000")
+
+    def refused(self, stub, why):
+        write(os.path.join(self.t.pythonpath, "tokenizers", "__init__.py"), stub)
+        r = self.t.run(TESTS="edit longctx")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PICO_TOKENIZER", r.stderr)
+        self.assertIn(why, r.stderr)  # the pre-flight's own last line, not only its message
+        self.assertFalse(os.path.exists(os.path.join(self.t.out, "warm")), "a test ran before the check")
+
+    def test_a_tokenizers_1_x_that_compiles_and_decodes_passes_the_check(self):
+        # the Tokenizer has no encode and the encoding no offsets: the check passes through compile() and decode
+        write(os.path.join(self.t.pythonpath, "tokenizers", "__init__.py"), TOKENIZERS_1X_STUB)
+        r = self.t.run(TESTS="longctx")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_decode_that_does_not_give_the_text_back_stops_the_run(self):
+        self.refused(TOKENIZERS_1X_LOSSY, "does not give back the text")
+
+    def test_a_tokenizer_file_that_does_not_load_stops_the_run(self):
+        self.refused(TOKENIZERS_NOT_A_FILE, "not a tokenizer.json")
+
+    def test_offsets_that_cut_short_stop_the_run(self):
+        # 0.x: the cut at the last token must be the whole text
+        self.refused(TOKENIZERS_SHORT_OFFSETS, "AssertionError")
 
     def test_a_missing_tokenizers_package_stops_the_run_before_any_test(self):
         write(os.path.join(self.t.pythonpath, "tokenizers", "__init__.py"), TOKENIZERS_MISSING)

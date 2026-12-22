@@ -41,6 +41,8 @@ def main():
     if a.tokenizer:
         from tokenizers import Tokenizer
         tk = Tokenizer.from_file(a.tokenizer)
+        # tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+        tk = tk if hasattr(tk, "encode") else tk.compile()
     res = {"sequences": {}, "layers": {}, "mtp": {}}
 
     fin = os.path.join(a.out, "final")

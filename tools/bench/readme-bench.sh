@@ -15,9 +15,9 @@
 # which is OUT_DIR/warm in the warm pass and OUT_DIR in the measured one: the table counts the measured pass alone.
 # The lossy MoE re-route's column: turn on SPEED PROFILE on the dashboard, then run the 16- and 32-user tests into
 # another folder with TESTS="chat16 distinct16 copies16 chat32 distinct32 copies32".
-# The longctx test sizes its prompts with the model's tokenizer: it needs the Python package `tokenizers` (pip install tokenizers) and
-# the tokenizer file; before the first test the script checks that the package imports, the file loads and each size fits
-# the served window with its replies.
+# The longctx test sizes its prompts with the model's tokenizer: it needs the Python package `tokenizers` (pip install tokenizers; 0.x, tested
+# 0.23.3, or 1.x, tested 1.0.0) and the tokenizer file; before the first test the script checks that the package imports, the file
+# loads, encodes and cuts a text at a token, and each size fits the served window with its replies.
 # Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL, TESTS, and for longctx PICO_TOKENIZER
 # (~/dsgb10/model/tokenizer.json) and LONGCTX_TOKENS (1000000,2050000,4150000: each needs a served window that holds it).
 # tools/bench/readme-run/ holds the README's own run: exact/ and lossy-moe-reroute/ were made this way; exact/multistream-* came from
@@ -43,10 +43,14 @@ curl -sf "${URL%/v1}/health" > /dev/null || { echo "pico does not answer at $URL
 # hours of the others, with no table
 if [[ " $(printf '%s ' $TESTS) " == *" longctx "* ]]; then  # TESTS split as the loop below splits it (any whitespace)
   python3 -c 'import tokenizers' 2> /dev/null ||
-    { echo "the longctx test needs the Python package tokenizers (pip install tokenizers): install it, or leave longctx out of TESTS" >&2; exit 1; }
+    { echo "the longctx test needs the Python package tokenizers, 0.x (tested 0.23.3) or 1.x (tested 1.0.0): pip install tokenizers, or leave longctx out of TESTS" >&2; exit 1; }
   [[ -r $TOKENIZER ]] || { echo "no tokenizer file at $TOKENIZER (PICO_TOKENIZER)" >&2; exit 1; }
-  python3 -c 'import sys; from tokenizers import Tokenizer; Tokenizer.from_file(sys.argv[1])' "$TOKENIZER" 2> /dev/null ||
-    { echo "the tokenizer file $TOKENIZER does not load (PICO_TOKENIZER)" >&2; exit 1; }
+  # the file loads, and encodes and cuts as longctx_tg.py will (tokenizers 1.0's Tokenizer alone has no encode); the last line of
+  # the error is shown
+  err=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[2]); from longctx_bench import load_tokenizer, text_through
+t = load_tokenizer(sys.argv[1]); s = "def f(x):\n    return x  # \u00e9\u65e5\n"; e = t.encode(s, add_special_tokens=False)
+assert text_through(t, s, e, len(e.ids)) == s, "a cut at the last token is not the whole text"' "$TOKENIZER" "$TB" 2>&1) ||
+    { echo "the tokenizer file $TOKENIZER does not load, does not encode, or (tokenizers 1.x) does not decode a text back (PICO_TOKENIZER): ${err##*$'\n'}" >&2; exit 1; }
   # every size must fit the served window (the models route's max_model_len), or the largest fails last, hours in
   # the key goes to curl as a header file on standard input, never on its command line
   win=$(printf 'Authorization: Bearer %s\n' "$(cat "$KEY")" | curl -sf -H @- "$URL/models" | python3 -c 'import sys, json

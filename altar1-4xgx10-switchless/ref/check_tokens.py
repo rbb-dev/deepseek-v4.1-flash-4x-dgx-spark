@@ -21,6 +21,8 @@ def main():
     a = ap.parse_args()
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tokens")
     tok = Tokenizer.from_file(os.path.join(a.ckpt, "tokenizer.json"))
+    # tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+    tok = tok if hasattr(tok, "encode") else tok.compile()
     with open(os.path.join(a.ckpt, "chat_template.jinja")) as f:
         tmpl = f.read()
     from transformers import AutoTokenizer

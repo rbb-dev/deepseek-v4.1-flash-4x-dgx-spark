@@ -25,7 +25,10 @@ spec = importlib.util.spec_from_file_location("encoding", args.encoding)
 enc = importlib.util.module_from_spec(spec)
 sys.modules["encoding"] = enc
 spec.loader.exec_module(enc)
-tokenizer = SimpleNamespace(backend_tokenizer=Tokenizer.from_file(args.tokenizer))
+backend = Tokenizer.from_file(args.tokenizer)
+# tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+backend = backend if hasattr(backend, "encode") else backend.compile()
+tokenizer = SimpleNamespace(backend_tokenizer=backend)
 
 GROUNDING = ["<｜ref｜>", "<｜/ref｜>", "<｜box｜>", "<｜/box｜>", "<｜point｜>", "<｜/point｜>", "<｜polygon｜>", "<｜/polygon｜>"]
 OTHER_CONTROL = ["<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "</think>", "<think>", "｜DSML｜", "<｜end▁of▁sentence｜>",

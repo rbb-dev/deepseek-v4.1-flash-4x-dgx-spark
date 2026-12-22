@@ -11,12 +11,11 @@ column, the same work as the README's one-user row on an empty context.
 
 BENCH_SEED (the environment) picks the document and the tag of each size, and the tag of each follow-up: give every pass a different
 one (readme-bench.sh does: the warm pass and the measured pass), or the second pass reads the first one's prompt from the cache and
-its cold read is no cold read. Unset, it is 0: the same documents every run. Needs the Python package `tokenizers`."""
+its cold read is no cold read. Unset, it is 0: the same documents every run. Needs the Python package `tokenizers` (0.x or 1.x)."""
 import argparse, ast, json, os, random, statistics, sys, time
-from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from longctx_bench import HEAD, TAIL, post, source_text  # noqa: E402
+from longctx_bench import HEAD, TAIL, load_tokenizer, post, source_text, text_through  # noqa: E402
 
 BENCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench.py")
 LONG = " Answer in about 1,500 words."  # bench.py's BENCH_LONG suffix (chat only, as the README run)
@@ -68,7 +67,7 @@ def main():
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     a.key = open(a.key_file).read().strip()
-    tok = Tokenizer.from_file(a.tokenizer)
+    tok = load_tokenizer(a.tokenizer)
     chat, code = bench_prompts(BENCH)
     # readme-bench.sh gives the warm run and the measured run different BENCH_SEEDs: the document and the tag follow it, so the
     # measured run reads another slice of the source of the same size, cold (with one seed nearly all of it was read from the cache)
@@ -87,7 +86,7 @@ def main():
         enc = tok.encode(doc, add_special_tokens=False)
         if len(enc.ids) < want:
             sys.exit(f"{target}: the text gives {len(enc.ids)} tokens, {want} wanted")
-        doc = doc[:enc.offsets[want - 1][1]]
+        doc = text_through(tok, doc, enc, want)
         content = tag + HEAD + doc + TAIL
         cold, reply = stream(a, [{"role": "user", "content": content}], 256)
         pp = cold["prompt_tokens"] / cold["ttft_s"] if cold["prompt_tokens"] and cold["ttft_s"] else None

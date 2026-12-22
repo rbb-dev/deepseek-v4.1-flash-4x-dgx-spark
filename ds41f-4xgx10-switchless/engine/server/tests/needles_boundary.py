@@ -8,7 +8,7 @@ when a line of the answer holds its name and code; exit 1 when the exact arm mis
         [--also-2m] [--out needles.json] [--release]
   python3 engine/server/tests/needles_boundary.py --selftest        (the instrument's checks, no engine, no tokenizer)
 
-Needs python with `tokenizers`; the engine must run with --max-ctx 2097152 or
+Needs python with `tokenizers` (0.x or 1.x); the engine must run with --max-ctx 2097152 or
 more (4194304 with --also-2m, whose 2M scenario needs room past 2,097,152 + the question).
 """
 import argparse
@@ -32,8 +32,10 @@ class Tok:
         try:
             from tokenizers import Tokenizer
         except ImportError:
-            sys.exit('needles_boundary: needs the tokenizers library (pip install tokenizers) and --tokenizer tokenizer.json')
+            sys.exit('needles_boundary: needs the tokenizers library (pip install tokenizers; 0.x or 1.x) and --tokenizer tokenizer.json')
         self.t = Tokenizer.from_file(path)
+        # tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+        self.t = self.t if hasattr(self.t, "encode") else self.t.compile()
 
     def enc(self, s):
         return self.t.encode(s, add_special_tokens=False).ids

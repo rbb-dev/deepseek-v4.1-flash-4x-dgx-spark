@@ -25,6 +25,8 @@ from transformers import AutoTokenizer
 
 OUT = "/out"
 tk = Tokenizer.from_file("/models/tokenizer.json")
+# tokenizers 1.x: only the compiled tokenizer encodes (0.x: the Tokenizer itself)
+tk = tk if hasattr(tk, "encode") else tk.compile()
 hf = AutoTokenizer.from_pretrained("/models")
 
 SPECIALS = ["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "<｜System｜>",
