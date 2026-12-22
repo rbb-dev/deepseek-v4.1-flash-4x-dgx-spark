@@ -5,6 +5,7 @@ short prompts, a window opens for a long one and shrinks the pool by whole group
 --idle-s and the pool returns exactly; (e) it opens again. Needs the engine alone (the pool is compared before and after).
 
   python3 engine/server/tests/lazy_window_test.py --socket S --tokens T.npy --log engine.log [--log-1m engine1m.log]
+  (the engine with --setenv DSGB10_LOG_DETAIL=1: (b) reads the request's 'factor 32 (window ...)' line, a detail line)
          [--only s,a,b,c,d,e]
 
 (f) needs a fault build (DSGB10_TEST_FAULTS) started with DSGB10_LEND_FAIL=rank:R,step:win: the first window's memory check fails on

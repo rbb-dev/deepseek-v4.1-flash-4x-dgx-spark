@@ -5405,7 +5405,9 @@ class Server {
         continue;
       }
       f.paused_s += now_s() - f.t_paused;
-      // a resume with more rows to read than a prompt read whole: read in pieces like a long prompt, between windows
+      // a resume with more rows to read than a prompt read whole: read in pieces like a long prompt, between windows.
+      // Not `live` only after a crossing, a park, or (--big-slots) an outgrown small slot: a paused flight keeps its line
+      // (served rules; PICO_OLD_RULES lets pick_slot and give_back take it)
       JoinAsk ja;
       pass_taken_ = (int)fl.size();  // the decoders this pass already holds count beside the resume (its join and its read)
       const int rows = !live && il_.on ? rows_to_compute(f, true, &ja) : !live && f.rq.pulling ? rows_to_compute(f, true) : 0;

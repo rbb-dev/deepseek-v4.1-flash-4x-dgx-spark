@@ -34,7 +34,7 @@ import pull_serve_test as pst  # noqa: E402
 from pixel_client import enable_leases, pixel_submit, rows_of  # noqa: E402
 from serve_test import CANCEL, load_npy_i32  # noqa: E402
 
-S = 0x696d677061000000  # 'imgpa': this test's sessions
+S = 0x6970000000000000 | (int(time.time()) & 0xffffff) << 24  # this test's sessions, fresh in every run: the test cache is kept, and an earlier run's conversation of the same number would be reused
 VARIANTS = 5  # different images a prompt cycles through: jobs of two never hold the same pair twice in a row
 QUEUED = 32  # images the encoder's queue holds at most when the small prompt comes: 16 jobs of two
 seq = [0]

@@ -95,10 +95,16 @@ A hand-over is a collective every rank joins; it runs at a run boundary, between
 A take that cannot be satisfied does one of three things: `no room` (the store could not still hold one conversation of
 `--max-ctx`), `busy` (running requests hold what the cut takes; nothing leaves the store, and the conversations evicted on the
 way stay evicted) or `failed` (the driver's accounting did not match, so the groups are back or owed). After a hand-over every
-rank proves that memory really moved: the pool's handles and the box's available memory are read before and after, and the
-change must match within the larger of a measured null and 256 MiB. A failed size is not tried again for five minutes unless
-the setting changes. A run that has to pause for a tenant's change, a setting or owed groups says so in the log (`serve: the
-run was paused for ...`), because every pause costs each decoder a whole step.
+rank proves that memory really moved. A grow: the pool's handle count fell by exactly the groups' chunks, the box's available
+memory rose by at least what they released less the larger of a measured null and 256 MiB (one-sided: a rise beyond it is
+normal), and once the block is made that memory has not fallen below its reading before the take by more than the same, with
+the block's resident pages up by what was committed. A shrink: the block's resident pages fell by what was released and the
+pool's handle count rose by exactly the groups' chunks. The box's available memory is not part of a shrink's proof: the pool
+releases and re-creates 2 MiB driver handles, and a round trip lands it 115 to 366 MiB off the arithmetic of groups and block (two
+recorded runs), once; three more round trips in one of them stayed flat. `engram_lend_test.py resize` judges that drift by bands, not by the proof's floor, and, given `--log` (the trace recording does), reads the proof from rank 0's log.
+A shrink whose proof fails is counted (`proof_failed`) and logged, and the change stands. A failed size is not tried again for
+five minutes unless the setting changes. A run that has to pause for a tenant's change, a setting or owed groups says so in the
+log (`serve: the run was paused for ...`), because every pause costs each decoder a whole step.
 
 ## The sizing rule
 

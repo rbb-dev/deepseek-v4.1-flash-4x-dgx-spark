@@ -2851,6 +2851,66 @@ async fn a_prompt_past_what_the_engine_holds_is_400_prompt_too_long_on_every_rou
     }
 }
 
+/// A stream held at the gate opens before the engine is asked, so a prompt past the window ends it with the error event, not a 400.
+/// The code is `context_length_exceeded` however the prompt is found too long (the front's check; the engine's refusal for its
+/// context or its pool), on Responses and chat. Any other failure keeps its own code: the control.
+#[tokio::test]
+async fn a_prompt_past_the_window_found_after_the_stream_opened_has_the_context_code() {
+    let r = rig_versioned("ctxevent", None, false, |_| {}, 256, crate::tokenizer::synthetic::tokenizer(), Duration::ZERO, crate::protocol::VERSION_REFUSE).await;
+    let long: String = (0..400).map(|i| format!("w{i} ")).collect();
+    for path in ["/v1/responses", "/v1/chat/completions"] {
+        for (what, input, code, message) in [
+            ("front's check", long.as_str(), "context_length_exceeded", "prompt is too long: "),
+            ("engine, context", "MOCK_REFUSE too_long", "context_length_exceeded", "prompt is too long: "),
+            ("engine, pool", "MOCK_REFUSE memory", "context_length_exceeded", "prompt is too long: "),
+            ("control: engine failure", "MOCK_FAIL_AFTER 3", "server_error", "mock: the engine failed mid-reply"),
+        ] {
+            let what = format!("{path} {what}");
+            // the ring is lent: the request waits at the gate, its stream open
+            let t0 = std::time::Instant::now();
+            while let Err(busy) = r.app.gate.hold(Duration::ZERO) {
+                assert!(t0.elapsed() < Duration::from_secs(5), "{what}: gate not held: {busy}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (addr, body) = (r.addr, refusal_body(path, input, true));
+            let client = tokio::spawn(async move { post_head(addr, path, &body, &[]).await });
+            while !r.app.gate.status(true).contains("waiting 1") {
+                assert!(t0.elapsed() < Duration::from_secs(5), "{what}: never waited at the gate: {}", r.app.gate.status(true));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            r.app.gate.release();
+            let (status, _, text) = tokio::time::timeout(Duration::from_secs(30), client).await.unwrap_or_else(|_| panic!("{what}: no answer in 30 s")).unwrap();
+            assert_eq!(status, 200, "{what}: {text}");
+            assert!(text.contains(": waiting for the engine"), "{what}: the stream opened with its wait: {text}");
+            let mut ev: Vec<(String, Value)> = Vec::new();
+            let mut name = String::new();
+            for line in text.lines() {
+                if let Some(n) = line.strip_prefix("event: ") {
+                    name = n.to_string();
+                } else if let Some(d) = line.strip_prefix("data: ").filter(|d| *d != "[DONE]") {
+                    ev.push((std::mem::take(&mut name), serde_json::from_str(d).unwrap_or_else(|e| panic!("{what}: {e}: {d}"))));
+                }
+            }
+            assert!(!ev.is_empty(), "{what}: no event: {text}");
+            let last = &ev[ev.len() - 1];
+            let (got, msg) = if path == "/v1/responses" {
+                let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+                assert_eq!(names.last(), Some(&"error"), "{what}: ends with the error event: {names:?}");
+                assert!(!names.iter().any(|n| *n == "response.completed" || *n == "response.incomplete"), "{what}: nothing says it finished: {names:?}");
+                assert_eq!(last.1["type"], "error", "{what}: {}", last.1);
+                (last.1["code"].clone(), last.1["message"].as_str().unwrap_or(""))
+            } else {
+                assert!(last.1.get("error").is_some(), "{what}: ends with the error chunk: {}", last.1);
+                (last.1["error"]["code"].clone(), last.1["error"]["message"].as_str().unwrap_or(""))
+            };
+            // chat's code is the status unless the prompt is too long
+            let want = if path == "/v1/responses" || code == "context_length_exceeded" { json!(code) } else { json!(500) };
+            assert_eq!(got, want, "{what}: {}", last.1);
+            assert!(msg.starts_with(message), "{what}: {}", last.1);
+        }
+    }
+}
+
 /// A request the engine will never run as sent (here a sampling value out of its range) is 400 `invalid_request_error` on every route
 /// with the engine's reason, streamed or not.
 #[tokio::test]
@@ -3051,4 +3111,251 @@ async fn top_p_zero_is_refused_on_every_route() {
         }
         assert!(sampled(&r).is_empty(), "{route}");
     }
+}
+
+// ---- the memory of one long whole reply with log-probabilities
+
+const PROBE_TOKENS: u64 = 30_000;
+/// The sentence the mock's `MOCK_LOOP` repeats.
+const LOOP_TEXT: &str = "Let me think about this again. ";
+
+/// Merges that make each word one token (a chain of pairs, each prefix once): tokens of 3 to 6 bytes, as prose has.
+fn prose_tokenizer() -> crate::tokenizer::Tokenizer {
+    let words: Vec<&str> = ["Let", " me", " think", " about", " this", " again"].into_iter().chain(crate::mock::ALT_WORDS).collect();
+    let mut merges: Vec<(String, String)> = Vec::new();
+    for w in words {
+        for k in 2..=w.len() {
+            let pair = (w[..k - 1].to_string(), w[k - 1..k].to_string());
+            if !merges.contains(&pair) {
+                merges.push(pair);
+            }
+        }
+    }
+    let pairs: Vec<(&str, &str)> = merges.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    crate::tokenizer::synthetic::tokenizer_with_merges(&pairs)
+}
+
+/// The probe's tokenizer, and its mean bytes an id of the loop and an alternative. Without `prose`: one byte each, a floor.
+fn probe_tokenizer(prose: bool) -> (crate::tokenizer::Tokenizer, f64, f64) {
+    let tok = if prose { prose_tokenizer() } else { crate::tokenizer::synthetic::tokenizer() };
+    let per_id = LOOP_TEXT.len() as f64 / tok.encode(LOOP_TEXT).len() as f64;
+    let alts: Vec<usize> = if prose {
+        crate::mock::ALT_WORDS.iter().map(|w| tok.encode(w)).filter(|i| i.len() == 1).map(|i| tok.token_bytes(i[0]).len()).collect()
+    } else {
+        vec![1]
+    };
+    let per_alt = alts.iter().sum::<usize>() as f64 / alts.len().max(1) as f64;
+    (tok, per_id, per_alt)
+}
+
+/// The probe's whole (not streamed) request: `PROBE_TOKENS` ids of the mock's loop. `plain`: no log-probabilities (the control).
+/// `chat`, `responses`: top_logprobs 20 on one-byte tokens (a floor). `*_prose`: the same on word tokens and word alternatives.
+fn probe_request(mode: &str) -> (&'static str, Value) {
+    let text = if mode.ends_with("_prose") { "MOCK_LOOP MOCK_ALT_WORDS" } else { "MOCK_LOOP" };
+    match mode {
+        "responses" | "responses_prose" => ("/v1/responses", json!({"model": "m", "max_output_tokens": PROBE_TOKENS, "reasoning": {"effort": "none"}, "input": text,
+            "include": ["message.output_text.logprobs"], "top_logprobs": 20})),
+        "chat" | "chat_prose" => ("/v1/chat/completions", json!({"model": "m", "max_tokens": PROBE_TOKENS, "thinking": {"type": "disabled"}, "logprobs": true, "top_logprobs": 20,
+            "messages": [{"role": "user", "content": text}]})),
+        _ => ("/v1/chat/completions", json!({"model": "m", "max_tokens": PROBE_TOKENS, "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": text}]})),
+    }
+}
+
+/// A POST read in pieces and not kept (the probe reads the process's peak): the status, the size, the `"token":` entries, the last 8 KiB,
+/// and the `"bytes":[..]` arrays with their elements (the reply's own bytes an entry).
+async fn post_counted(addr: std::net::SocketAddr, path: &str, body: &Value) -> (u16, usize, usize, Vec<u8>, usize, usize) {
+    let body = body.to_string();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    const KEY: &[u8] = b"\"token\":";
+    let (mut total, mut entries) = (0usize, 0usize);
+    let (mut first, mut carry, mut tail): (Vec<u8>, Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut buf = vec![0u8; 64 << 10];
+    const ARR: &[u8] = b"\"bytes\":[";
+    let (mut arrays, mut elems, mut in_arr, mut has) = (0usize, 0usize, false, false);
+    let mut win: Vec<u8> = Vec::with_capacity(ARR.len());
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(300), s.read(&mut buf)).await.expect("no answer in 300 s").unwrap();
+        if n == 0 {
+            break;
+        }
+        total += n;
+        for &c in &buf[..n] {
+            if in_arr {
+                match c {
+                    b']' => {
+                        elems += has as usize;
+                        in_arr = false;
+                    }
+                    b',' => elems += 1,
+                    b'0'..=b'9' => has = true,
+                    _ => {}
+                }
+                continue;
+            }
+            if win.len() == ARR.len() {
+                win.remove(0);
+            }
+            win.push(c);
+            if win == ARR {
+                arrays += 1;
+                (in_arr, has) = (true, false);
+                win.clear();
+            }
+        }
+        if first.len() < 16 {
+            first.extend_from_slice(&buf[..n.min(16 - first.len())]);
+        }
+        // the key is 8 bytes; `carry` keeps the last 7 of the read before, so one split across reads is found once
+        carry.extend_from_slice(&buf[..n]);
+        entries += carry.windows(KEY.len()).filter(|w| *w == KEY).count();
+        let keep = (KEY.len() - 1).min(carry.len());
+        carry.drain(..carry.len() - keep);
+        tail.extend_from_slice(&buf[..n]);
+        if tail.len() > 8192 {
+            tail.drain(..tail.len() - 8192);
+        }
+    }
+    let status = String::from_utf8_lossy(&first).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, total, entries, tail, arrays, elems)
+}
+
+/// VmHWM set to the resident size now (proc_pid_clear_refs(5): 5 resets the peak).
+fn reset_hwm() -> std::io::Result<()> {
+    std::fs::write("/proc/self/clear_refs", "5")
+}
+
+/// One probe, in a process of its own: the served allocator setting, a runtime of four workers, a warm request, the instrument
+/// checked (the reset takes, a quiet 200 ms moves nothing, 192 MiB written moves the peak by that), the reset again, the request,
+/// the peak. Prints one `hwm probe` line. Asserts the reply is the one asked for and that it fits the cap beside the base.
+fn hwm_probe(mode: &str) {
+    crate::memory::fix_mmap_threshold();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    rt.block_on(async {
+        let prose = mode.ends_with("_prose");
+        let (tok, per_id, per_alt) = probe_tokenizer(prose);
+        let r = rig_tok("hwmprobe", None, false, |_| {}, 1 << 20, tok).await;
+        let warm = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "hello"}]})).await;
+        drop(warm);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mib = |b: usize| b as f64 / 1048576.0;
+        let hwm = || crate::session::vm_hwm_bytes().expect("VmHWM");
+        let rss = || crate::session::vm_rss_bytes().expect("VmRSS");
+        // the instrument
+        reset_hwm().unwrap_or_else(|e| panic!("cannot reset the peak (/proc/self/clear_refs: {e}): it would be the peak of the whole run"));
+        let (rss_a, hwm_a) = (rss(), hwm());
+        assert!(hwm_a <= rss_a + (8 << 20), "the reset did not take: peak {:.0} MiB over resident {:.0} MiB", mib(hwm_a), mib(rss_a));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(hwm() <= hwm_a + (4 << 20), "the peak moved with nothing running: {:.0} -> {:.0} MiB", mib(hwm_a), mib(hwm()));
+        let block = vec![1u8; 192 << 20];
+        std::hint::black_box(&block);
+        let seen = hwm().saturating_sub(hwm_a);
+        drop(block);
+        assert!(seen >= 160 << 20, "192 MiB written moved the peak by {:.0} MiB", mib(seen));
+        reset_hwm().unwrap();
+        let (rss0, hwm0) = (rss(), hwm());
+        // the measurement
+        let (path, body) = probe_request(mode);
+        let t0 = std::time::Instant::now();
+        let (status, bytes, entries, tail, arrays, elems) = post_counted(r.addr, path, &body).await;
+        let got = elems as f64 / arrays.max(1) as f64;  // the reply's own bytes an entry
+        let secs = t0.elapsed().as_secs_f64();
+        let (rss1, hwm1) = (rss(), hwm());
+        let tail = String::from_utf8_lossy(&tail).to_string();
+        let grown = hwm1.saturating_sub(rss0);
+        let cap = crate::served::FRONT_MIB;
+        let kind = if prose { "prose" } else { "FLOOR: one-byte tokens, a real reply holds more" };
+        println!(
+            "hwm probe {mode} [{kind}; tokenizer {per_id:.1} bytes an id, {per_alt:.1} an alternative; reply {got:.1} bytes an entry]: status {status} in {secs:.1} s; answer {:.1} MiB, {entries} \"token\" entries; \
+             resident {:.0} MiB and peak {:.0} MiB at the reset, peak {:.0} MiB after: the reply took {:.0} MiB ({:.1} KiB an id); resident {:.0} MiB at the end; \
+             cap {cap} MiB, base {FRONT_BASE_MIB} MiB, margin over base and table {} MiB",
+            mib(bytes), mib(rss0), mib(hwm0), mib(hwm1), mib(grown), grown as f64 / 1024.0 / PROBE_TOKENS as f64, mib(rss1), cap - cap * 10 / 11
+        );
+        assert_eq!(status, 200, "{mode}: {tail}");
+        if mode != "plain" {  // the instrument sees what it claims: word entries several bytes long, letters one
+            assert!(if prose { got >= 3.0 } else { got <= 1.5 }, "{mode}: the reply holds {got:.2} bytes an entry ({elems} in {arrays} arrays)");
+        }
+        let key = if mode.starts_with("responses") { "output_tokens" } else { "completion_tokens" };
+        assert!(tail.contains(&format!("\"{key}\":{PROBE_TOKENS}")), "{mode}: not {PROBE_TOKENS} ids: {tail}");
+        if mode == "plain" {
+            assert_eq!(entries, 0, "{mode}: no log-probabilities asked for");
+        } else {
+            // an id's own entry and 18 alternatives are sent: 20 an id
+            assert!(entries >= 19 * PROBE_TOKENS as usize, "{mode}: {entries} \"token\" entries for {PROBE_TOKENS} ids");
+        }
+        // the cap counts a base besides the sessions: one reply past the rest of the cap fills it alone
+        let (base, limit) = (FRONT_BASE_MIB as f64, cap as f64);
+        assert!(mib(grown) + base <= limit, "{mode}: the reply took {:.0} MiB; with the {FRONT_BASE_MIB} MiB base that is past the {cap} MiB cap", mib(grown));
+    });
+}
+
+#[test]
+#[ignore = "whole-process peak: run alone (--exact), or by a_30k_token_reply_with_top_logprobs_20_fits_the_front_ends_cap"]
+fn hwm_probe_plain() {
+    hwm_probe("plain");
+}
+
+#[test]
+#[ignore = "whole-process peak: run alone (--exact), or by a_30k_token_reply_with_top_logprobs_20_fits_the_front_ends_cap"]
+fn hwm_probe_chat() {
+    hwm_probe("chat");
+}
+
+#[test]
+#[ignore = "whole-process peak: run alone (--exact), or by a_30k_token_reply_with_top_logprobs_20_fits_the_front_ends_cap"]
+fn hwm_probe_responses() {
+    hwm_probe("responses");
+}
+
+#[test]
+#[ignore = "whole-process peak: run alone (--exact), or by a_30k_token_reply_with_top_logprobs_20_fits_the_front_ends_cap"]
+fn hwm_probe_chat_prose() {
+    hwm_probe("chat_prose");
+}
+
+#[test]
+#[ignore = "whole-process peak: run alone (--exact), or by a_30k_token_reply_with_top_logprobs_20_fits_the_front_ends_cap"]
+fn hwm_probe_responses_prose() {
+    hwm_probe("responses_prose");
+}
+
+/// Runs the five probes, each in a process of its own, and prints their lines. Ignored until the numbers are read.
+#[test]
+#[ignore = "reads a number: run by hand with --ignored --nocapture"]
+fn a_30k_token_reply_with_top_logprobs_20_fits_the_front_ends_cap() {
+    for mode in ["plain", "chat", "responses", "chat_prose", "responses_prose"] {
+        let name = format!("server::recipe_test::hwm_probe_{mode}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.as_str(), "--ignored", "--nocapture", "--test-threads", "1"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("1 passed") || text.contains("1 failed"), "the {mode} probe did not run: {text}");
+        for line in text.lines().filter(|l| l.starts_with("hwm probe")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "{mode}: {text}");
+    }
+}
+
+/// The realistic probes' premise: the prose tokenizer makes the loop and the alternatives word tokens of 3 to 6 bytes, and
+/// `MOCK_ALT_WORDS` gives word alternatives (19 places an id, the second the first word).
+#[tokio::test]
+async fn the_prose_probe_has_word_tokens_and_word_alternatives() {
+    let (tok, per_id, per_alt) = probe_tokenizer(true);
+    assert!((3.0..=5.0).contains(&per_id) && (4.0..=6.0).contains(&per_alt), "bytes an id {per_id:.2}, an alternative {per_alt:.2}");
+    let r = rig_tok("prosetok", None, false, |_| {}, 1 << 20, tok).await;
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "thinking": {"type": "disabled"}, "logprobs": true, "top_logprobs": 20,
+        "messages": [{"role": "user", "content": "MOCK_ALT_WORDS MOCK_RAW Let me think about this again."}]})).await;
+    let list = m["choices"][0]["logprobs"]["content"].as_array().unwrap_or_else(|| panic!("{m}"));
+    assert_eq!(list.len(), 7, "Let, me, think, about, this, again, `.`: {m}");
+    assert_eq!(logprob_bytes(&m["choices"][0]["logprobs"]["content"]), b"Let me think about this again.".to_vec(), "{m}");
+    assert_eq!(list[0]["bytes"], json!([76, 101, 116]), "{m}");
+    let top = list[0]["top_logprobs"].as_array().unwrap_or_else(|| panic!("{m}"));
+    assert_eq!(top.len(), 19, "{m}");
+    assert_eq!((top[1]["token"].as_str(), &top[1]["bytes"]), (Some(" the"), &json!([32, 116, 104, 101])), "{m}");
 }

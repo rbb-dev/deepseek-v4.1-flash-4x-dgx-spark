@@ -80,7 +80,7 @@ import notreached  # noqa: E402
 WAIT = 0x86  # frontend_protocol.h kWait: (req_id, kind, seconds); kind 2 the pool (kWaitPool)
 
 fails = 0
-S = 0x70756c6c73760000  # 'pullsv': this test's sessions
+S = 0x7076000000000000 | (int(time.time()) & 0xffffff) << 24  # this test's sessions, fresh in every run: the test cache is kept, and an earlier run's conversation of the same number would be reused
 
 
 class NotReached(Exception):

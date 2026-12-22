@@ -1,12 +1,13 @@
 #!/bin/bash
 # The Python source scans and self-tests of the GPU tests: no GPU, no sockets,
 # a few seconds. Each reads engine sources or the GPU test beside it; run this
-# after changing those. A new *_selftest.py is run without being listed.
+# after changing those. A new *_selftest.py is run without being listed; the two
+# *_test.py files are named (a unittest or a plain script that exits 0 or 1).
 # Command: selftests.sh     exit 0: every script passes; a failing script's FAIL lines follow its name.
 set -u
 cd "$(dirname "$0")" || exit 2
 export PYTHONDONTWRITEBYTECODE=1
-scripts=(*_selftest.py pmirror_ab_log_test.py)
+scripts=(*_selftest.py pmirror_ab_log_test.py engram_lend_judge_test.py)
 failed=0
 for t in "${scripts[@]}"; do
   if [ ! -f "$t" ]; then echo "FAIL $t: not here"; failed=$((failed + 1)); continue; fi

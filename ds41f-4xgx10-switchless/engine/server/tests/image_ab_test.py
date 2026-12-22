@@ -58,7 +58,7 @@ import pull_serve_test as pst  # noqa: E402
 from pixel_client import enable_leases, pixel_submit, rows_of  # noqa: E402
 from serve_test import CANCEL, load_npy_i32  # noqa: E402
 
-S = 0x696d676162000000  # 'imgab': this test's sessions
+S = 0x6961000000000000 | (int(time.time()) & 0xffffff) << 24  # this test's sessions, fresh in every run: the test cache is kept, and an earlier run's conversation of the same number would be reused
 
 
 def pct(v, p):

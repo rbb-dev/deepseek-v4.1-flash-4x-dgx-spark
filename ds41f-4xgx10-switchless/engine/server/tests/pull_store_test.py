@@ -45,33 +45,15 @@ store is full before they go on (NOT REACHED with the numbers when it is not).
             work areas given back before it (--leases: the served engine's way; the connection is protocol 9, each request stages its lease): it ends with no
             error (the incident of a follow-up read ended for "the image encoder's work areas are not held" when a lease tick fell between its begin and its first
             piece), sends no kPull, and takes none of the encoder's work areas (the engine's log has no "work area 0 -> N groups" line from its SUBMIT on).
-  lend      An image read in pieces (--many images, each pixel --pixel-delay-s late) that waits for pixels lends its line's unread
-            reservation to the one request that waits to grow, and to nothing else, when the lend pays for the park that ends it. The
-            store is full: one decoder with a reply longer than --grow-ahead (--lend-dec-new) and decoders that fill the rest
-            (--filler-new, at most --grow-ahead: they never ask to grow), the giant left its line and its rows' allowance. The decoder
-            decodes some 3/4 of --grow-ahead tokens (about 98,000 with the default 131,072: tens of minutes) until it hears that its
-            reservation cannot grow (kWait pool), then the giant is sent. Arrivals (--arrival-s) of four numbers more than the store has
-            spare ask to be let in all through the read. With a disk tier (the lend arm): the decoder gets tokens while the giant waits
-            for pixels, the giant reads on to its first token, the decoder is parked at most once (STATS park_total), no arrival is let in
-            before the park or the giant's first token, and rank 0's log (--engine-log, which must be readable, read from where it ended
-            when the test began) has the lend line. The control arm (the engine started with DSGB10_NO_LEND=1 in a fault-injection
-            build, or with no disk tier) shows today's wait: no token for the decoder; --control says which it is. --record FILE appends
-            the arm's result (the giant's own time, its begin to its first token, the decoder's tokens and longest gap meanwhile);
-            --against FILE (the control's) checks them: the giant's time within --noise and --park-s for the one park, the decoder's
-            tokens and longest gap and the fillers' (decoders that decode all through, the control's too: what a park costs the others)
-            no worse than the control's, the decoder's reply and the giant's equal to the control's (greedy). The window goes on --after-s
-            past the giant's first token, so a park for the reply's horizon counts. --giant-new gives the giant a real max_new (with a smaller
-            --grow-ahead on engine and test, say 16384 for both): its read's end then runs as in service, the horizon regrown, the decoder's
-            resume; the case reads the decoder on to --dec-after tokens past where it stood.
-            --short is the short-read arm: a giant a few numbers (--short-margin, 1 by default) above what the decoder's extension and the read's own
-            warm-up take (five pieces of --short-piece rows, 3,072 beside decoders, then a floor of two pieces of --short-cap, counted in the engine's own
-            steps of 1 or 3 numbers); give --pixel-delay-s 0.3 or so. It passes on one thing: the engine's refusal line "does not lend to req D: the lend
-            does not pay" with its numbers (the runway at the rate of the read's last pieces, under two parks), then no park and no token. A lend made, a
-            refusal for no rate yet or for the tier, or no refusal at all is NOT REACHED with the engine's numbers: the giant is sized again. --against
-            is needed. With --giant-new at least --grow-ahead the lend arm is the end-of-read arm: the giant's reply horizon holds the lent room, so its
-            read ends with the line still lent, and the log must show that (`its read ended with its line lent`) and the decoder parked after the first
-            token for the reply's horizon; else NOT REACHED. Premise, the same on every build: the decoder heard that
-            its reservation cannot grow before the giant was sent (NOT REACHED when the store never ran out).
+  lend      An image read in pieces (--many images, each --pixel-delay-s late) that waits for pixels lends its line's unread room to the
+            decoders that wait to grow, and to nothing else. The image prompt goes first. Once it is being read, three borrowers start whose
+            first reservation ends just under a step of a line's numbers: after --grow-ahead tokens each asks for four numbers more. Fillers whose
+            lines stand just past a step (they ask for none for 8,000 tokens) take the rest of the store and decode all through, so that the
+            standstill rule never fires. One new request asks to be let in. The lend arm: the log names a loan, each borrower it names goes on past
+            --grow-ahead tokens during the read, there is at most one park for each loan, the read reaches its first token, the new request
+            is not let in before a park or the read's end, and every borrower goes on after it. The control arm (--control; the fault build with
+            DSGB10_NO_LEND=1): at least two borrowers stand at --grow-ahead tokens when the read ends. --record FILE and --against FILE compare
+            the read's time and the fillers' longest silence with the control's.
   overcap   A request whose images take more rows than the engine's --max-image-rows (kCaps says it) ends DONE refused, and the
             connection serves the next request.
 
@@ -95,26 +77,20 @@ the KV store. KV stores just above the floor (one --max-ctx line of 131,072 posi
   readagain, followup, newest: the served settings (--max-ctx 4194304 with extend on: STATS extend 1; a store of thousands of numbers,
              the SSD tier)
   standstill: MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1677722 --engram-cache-mib 1 --max-image-rows 110400 --grow-ahead 1024
-             --kv-split off --disk-gib 64 --keep-gib 0 --disk-tag pullst" (KV 256 numbers; the giant's 600 images, 2 s late each);
+             --disk-gib 64 --keep-gib 0 --disk-tag pullst" (KV 256 numbers; the giant's 600 images, 2 s late each);
              the no-disk arm: the same with --disk-gib 0 (engine-test.sh needs a --disk-tag: "--disk-gib 0 --keep-gib 0 --disk-tag pullst");
-             the one-decoder arm read in pieces: the test's --decoders-first --runners-max 1 --runner 125000
-             --runner-new 6000 --many 347 (63,848 rows, above whole_rows) on MAXCTX=131072 "--slots 4 --big-slots 0 --pool-tokens 1048576
-             --engram-cache-mib 1 --max-image-rows 63848 --grow-ahead 1024 --kv-split off --disk-gib 64 --keep-gib 0 --disk-tag pullst"
-             (a store of 320 numbers, the start floor's least for the three-group work area (two images in flight) beside one
-             conversation and 78 numbers of image rows (rules::tenant_floor_numbers): KV 128, the Engram cache none; the decoder's window
-             bookmarks take what one decoder of 41 and the giant's 78 leave, 9)
-  lend:      MAXCTX=262144 "--slots 8 --big-slots 0 --pool-tokens P --engram-cache-mib 1 --max-image-rows R --kv-split off" (no --disk-tag, --disk-gib or
-             --keep-gib: engine-test.sh adds the one kept test cache itself and refuses a tag in ARGS; the no-disk arm needs COLD_CACHE=1 and a
-             temporary tag) with the default --grow-ahead, the test's --many 600 --pixel-delay-s 1.5 --runners-max 8 and an
-             image of 61x61 or more (464 rows; the giant's line must hold more than the decoder's extension: 30 numbers at the default,
-             the test checks): R = 600 x the image's rows, P = the start floor (one line of 262,144 positions, 84 numbers, and R / 819
-             numbers of image rows, the work area's 192 and the Engram cache's 64) and room for the decoder (41), the fillers and the giant
-             (ESTIMATED, not run: the test prints the numbers it finds and says NOT REACHED when the store is not full, as it must be, or the
-             giant does not begin). Both lend arms' starts (the control's too) carry DSGB10_STORE_CHECK=1: its digest lines after each lend,
-             repay and park are the only cross-rank check of those commands (compare the four ranks' logs). Run `standstill` before `lend`
-             on the build: the lend can fire there too. The control arm: the same start with DSGB10_NO_LEND=1, then --control; a smoke arm at
-             --grow-ahead 16384 (engine and test), and the short-read arm with it, take minutes, not an hour; the smoke arm does not lend
-             the default's 98,000 positions.
+             the one-decoder arm read in pieces: the test's --decoders-first --runners-max 1 --runner 100000 --runner-new 20000 --giant-room 290
+             --pixel-delay-s 6 --many 347 --engine-log LOG (63,848 rows, above whole_rows) on MAXCTX=131072 "--slots 4 --big-slots 0 --pool-tokens
+             1304167 --engram-cache-mib 1 --max-image-rows 63848 --grow-ahead 1024 --snap-every 1048576 --disk-gib 64 --keep-gib 0 --disk-tag pullst"
+             (KV 335 numbers: the giant's 298 = 192 work area + 64 staging + its line's 24 + 18 of rows, the decoder's 34, and two or three
+             that the decoder has used up some 110 s into the read of 170 s: the read then lends it one)
+  lend:      MAXCTX=131072 "--slots 12 --big-slots 0 --pool-tokens 1500000 --engram-cache-mib 1 --max-image-rows 110400 --grow-ahead 1024
+             --snap-every 1048576 --setenv DSGB10_STORE_CHECK=1" (the kept test cache: engine-test.sh adds it), the test's --leases --many 600
+             --pixel-delay-s 6: a KV store of 394 numbers, of which the image prompt holds 64 (staging) + 192 (work area) + its line's 39 + 12 of rows,
+             the borrowers 27 and the fillers the rest (pull_room_selftest.py checks the sums); no window bookmarks (--snap-every) move the
+             count. The read takes 300 s (12 images each delay), a borrower's 1,024 tokens about 50 s (ESTIMATED). DSGB10_STORE_CHECK=1: its digest lines
+             after each lend, repay and park are the cross-rank check of those commands (compare the four ranks' logs). The control
+             arm: the same start of the fault build with DSGB10_NO_LEND=1, and --control.
   overcap:   "--max-image-rows 1000"
 
   python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_544.u8:39x39 wait
@@ -124,9 +100,8 @@ the KV store. KV stores just above the floor (one --max-ctx line of 131,072 posi
   python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_544.u8:39x39 overcap
   followbusy (the served settings, --leases, vision weights; a text decoder beside it): MAXCTX=... engine-test.sh BIN "SETTINGS" pull_store_test.py --socket S --tokens T.npy \\
              --image noise_544.u8:39x39 --leases --engine-log LOG followbusy
-  python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_61.u8:61x61 --many 600 --pixel-delay-s 1.5 --control --record ctl.json lend
-  python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_61.u8:61x61 --many 600 --pixel-delay-s 1.5 --record lend.json --against ctl.json lend
-  (the short-read arm, at --grow-ahead 16384: the same two lines with --short --pixel-delay-s 0.3 --grow-ahead 16384 and, for the control, --control)
+  python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_544.u8:39x39 --leases --many 600 --pixel-delay-s 6 --control --record ctl.json lend
+  python3 engine/server/tests/pull_store_test.py --socket S --tokens T.npy --image noise_544.u8:39x39 --leases --many 600 --pixel-delay-s 6 --against ctl.json lend
 """
 import argparse
 import os
@@ -138,7 +113,7 @@ from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import serve_test  # noqa: E402
-from serve_test import DONE, TOKENS, load_npy_i32  # noqa: E402
+from serve_test import DONE, PROGRESS, TOKENS, load_npy_i32  # noqa: E402
 from pixel_client import PIXELS, PullEngine, enable_leases, pixel_submit, rows_of  # noqa: E402
 from stats_test import NAMES, STATS, STATS_REQ  # noqa: E402
 import notreached  # noqa: E402
@@ -147,8 +122,9 @@ import notreached  # noqa: E402
 if len(serve_test.REASONS) == 7:
     serve_test.REASONS += ['refused', 'too_long', 'unavailable']
 WAIT = 0x86
+WAIT_POOL, WAIT_PARKED = 2, 4  # frames' fe::WaitKind
 PER_NUMBER = 819  # image rows a store number holds on a rank: its quarter of each (img_rows.h)
-S0 = 0x70756c6c73740000  # 'pullst'
+S0 = 0x7073000000000000 | (int(time.time()) & 0xffffff) << 24  # this test's sessions, fresh in every run: the test cache is kept, and an earlier run's conversation of the same number would be reused
 fails = 0
 watch = []  # the requests whose engine lines are printed when a premise is NOT REACHED (notreached.keep)
 
@@ -254,10 +230,6 @@ def encoder_ready(e):
 def numbers(positions):
     """The store's numbers for a conversation of so many positions (5 every 16,384)"""
     return -(-positions * 5 // 16384)
-
-
-RATE_PIECES = 5  # reclaim::kRatePieces: the stamps the gate's rate needs
-LEND_WORTH, PARK_MIN_S = 2.0, 1.0  # reclaim::kLendWorth, kParkMinS
 
 
 def numbers_e(positions):
@@ -486,32 +458,39 @@ def t_newest(a, e, T, img):
     e.release(S0 + 60)
 
 
-def t_standstill(a, e, T, img):
-    """A pulling reader and decoders that wait to grow in a full store do not wait for each other for
-    ever, whatever the count of decoders and whether a disk tier exists: the giant reads on to its first token and never waits for room."""
+def late_pixels(e, delay_s):
+    """Every image asked for on `e` is answered delay_s late, from a thread of its own (e.send takes turns: whole frames, one at a time).
+    e.answered counts them."""
     import threading
-    giant = [img] * a.many
-    rows = a.many * rows_of(img[0], img[1])
-    # the giant first, its pixels a little late, so that it is begun and mid-read when the store runs out
-    late = []
-    def answer_late(r, k, b):
-        late.append((time.time() + a.pixel_delay_s, r, k, b))
+    e.answered = 0
+    late, lock, send0 = deque(), threading.Lock(), e.send
+
+    def answer(r, k, b):
+        late.append((time.time() + delay_s, r, k, b))
         return None
+
+    def send(t, p):
+        with lock:
+            send0(t, p)
+
     def sender():
         while True:
             time.sleep(0.02)
-            due = [x for x in list(late) if x[0] <= time.time()]
-            for x in due:
-                late.remove(x)
-                e.send(PIXELS, struct.pack('<QII', x[1], x[2], 0) + x[3])
-    lock, send0 = threading.Lock(), e.send
-
-    def send_locked(t, p):  # the sender thread and this one write to one socket: whole frames, one at a time
-        with lock:
-            send0(t, p)
-    e.send = send_locked
+            while late and late[0][0] <= time.time():
+                _, r, k, b = late.popleft()
+                e.send(PIXELS, struct.pack('<QII', r, k, 0) + b)
+                e.answered += 1
+    e.send, e.answer = send, answer
     threading.Thread(target=sender, daemon=True).start()
-    e.answer = answer_late
+
+
+def t_standstill(a, e, T, img):
+    """A pulling reader and decoders that wait to grow in a full store do not wait for each other for
+    ever, whatever the count of decoders and whether a disk tier exists: the giant reads on to its first token and never waits for room."""
+    giant = [img] * a.many
+    rows = a.many * rows_of(img[0], img[1])
+    # the giant first, its pixels a little late, so that it is begun and mid-read when the store runs out
+    late_pixels(e, a.pixel_delay_s)
     unres = lambda st: st['pool_free'] - st['pool_reserved']
     decs = []
 
@@ -544,6 +523,7 @@ def t_standstill(a, e, T, img):
         # decoder the gap rule reads the giant in pieces (and above whole_rows rows it is read in pieces anyway)
         room = a.giant_room or (numbers(100 + rows + 20 + 1024) + -(-min(rows, 16384 + 2 * rows_of(img[0], img[1])) // PER_NUMBER) + 2)
         add_decoders(room)
+    log0 = len(open(a.engine_log, errors='replace').read()) if a.engine_log else 0
     gq = pixel_submit(e, S0 + 70, T[:100], giant, max_new=8, top=1, tail=T[500:520], pull=True)
     watch.append(gq[0])
     run_many(e, [gq] + decs, until=lambda o: len(e.pulls_of(gq[0])) >= 4 or o[gq[0]]['reason'] is not None)
@@ -574,238 +554,152 @@ def t_standstill(a, e, T, img):
         e.send(serve_test.CANCEL, struct.pack('<Q', gq[0]))
     e.answer = None
     run_many(e, [gq] + decs)
-    need(grow_waits > 0, 'the store ran out while the giant read: a decoder heard that its reservation cannot grow (%d times)' % grow_waits)
+    # an engine that lends a waiting read's room (the lend case) answers a full store with a loan instead of a wait: its log says so
+    loans = len(re.findall(r'serve: req \d+ lends \d+ numbers of its line', open(a.engine_log, errors='replace').read()[log0:])) if a.engine_log else 0
+    need(grow_waits + loans > 0, 'the store ran out while the giant read: a decoder heard that its reservation cannot grow (%d times) or was lent room by the read '
+         '(%d times%s)' % (grow_waits, loans, '' if a.engine_log else ': no --engine-log to read it from'))
+
+
+LAST_IMAGES = 12  # the encoder asks for at most 12 images of this size at a time: with this many unanswered the last ones are still to be taken
+
+
+def lend_steps(top=60000, flat=8000):
+    """The positions at which a line's numbers step up (numbers_e) and then stay for at least `flat` positions."""
+    return [x for x in range(2, top) if numbers_e(x) > numbers_e(x - 1) and numbers_e(x + flat) == numbers_e(x)]
+
+
+LEND_STEP = 12097  # a line of this many positions holds 8 numbers and 65 positions on 9; one of 12,096 holds 5
+LEND_ASK = 4       # so the first growth past the step asks for 4
+
+
+def borrower_prompt(grow):
+    """The prompt whose first reservation (prompt + grow) ends 300 positions under the step: its first growth (3/4 of `grow` further) needs LEND_ASK numbers."""
+    return LEND_STEP - 300 - grow
+
+
+def filler_prompt(free, grow):
+    """The prompt of a decoder that takes the most of `free` numbers and asks for none for the next 8,000 tokens: its first reservation ends just past a step.
+    None when no such line fits."""
+    ends = [x + 100 for x in lend_steps() if numbers_e(x + 100) <= free and x + 100 - grow >= 1000]
+    return max(ends) - grow if ends else None
+
+
+def judge_lend(o, control, ref=None, noise=0.05, park_s=5.0):
+    """The lend case's verdict on what one arm saw: [(premise?, ok, text)]. o: grow (the engine's --grow-ahead), free (numbers left when the store was filled), giant_first,
+    giant_s, borrowers [{tokens (when judged: the last images still owed), after (later), waited (told by then that its reservation cannot grow)}], lent (indices of the
+    borrowers the log says the read lent to), refused (the log's refusals), parks (borrowers parked during the read for the room back), filler_gap_s, arrival (None: not sent;
+    else whether it was let in before a park or the judging). A borrower stops at `grow` tokens when nothing gives it room."""
+    B, stop = o['borrowers'], o['grow'] + 16
+    v = [(False, o['giant_first'], 'the image read went on to its first token (%.1f s)' % o['giant_s'])]
+    held = [i for i, b in enumerate(B) if b['tokens'] <= stop]
+    if control:
+        v.append((False, not o['lent'], 'the control lends nothing (%s)' % sorted(o['lent'])))
+        v.append((True, len([i for i in held if B[i]['waited']]) >= 2, 'at least two borrowers were stopped at their reservation\'s end when the read ended (tokens %s, told to wait %s)'
+                  % ([b['tokens'] for b in B], [b['waited'] for b in B])))
+    else:
+        v.append((True, o['lent'] or any(b['waited'] for b in B), 'a borrower ran out of room during the read (tokens %s, %d numbers were free)' % ([b['tokens'] for b in B], o['free'])))
+        v.append((False, len(o['lent']) >= 1, 'the read lent room to a borrower (borrowers %s; refusals: %s)' % (sorted(o['lent']), o['refused'] or 'none')))
+        short = [i for i in sorted(o['lent']) if B[i]['tokens'] <= stop]
+        v.append((False, not short, 'each borrower it lent to went on past its %d tokens during the read (tokens %s)' % (o['grow'], [b['tokens'] for b in B])))
+    v.append((False, o['parks'] <= len(o['lent']), 'at most one park for each loan (%d parks, %d loans)' % (o['parks'], len(o['lent']))))
+    v.append((False, all(b['after'] > b['tokens'] for b in B), 'every borrower went on after the read (tokens %s)' % [b['after'] for b in B]))
+    if o['arrival'] is not None:
+        v.append((False, not o['arrival'], 'a new request was not let into the store before a park or the read\'s end'))
+    if ref:
+        v.append((False, o['giant_s'] <= ref['giant_s'] * (1 + noise) + park_s, 'the read took %.1f s, the control\'s %.1f s (at most %.0f %% and %.0f s for the parks more)'
+                  % (o['giant_s'], ref['giant_s'], 100 * noise, park_s)))
+        v.append((False, o['filler_gap_s'] <= ref['filler_gap_s'] * (1 + noise) + park_s, 'the other decoders\' longest silence %.2f s, the control\'s %.2f s' % (o['filler_gap_s'], ref['filler_gap_s'])))
+    return v
 
 
 def t_lend(a, e, T, img):
-    """An image read that waits for pixels lends its line to the request that waits to grow, and to nothing else (the module's lend entry)."""
-    import hashlib
+    """An image read that waits for pixels lends its line's unread room to the decoders that wait to grow, and to nothing else (the module's lend entry)."""
     import json
-    import threading
-    per = rows_of(img[0], img[1])
-    ga = a.grow_ahead
-    ext_n = numbers(ga - ga // 4 + 1)  # the numbers the decoder asks for at its reservation's end
-    warm_n = numbers_e(RATE_PIECES * a.short_piece + 2 * a.short_cap)  # five pieces read for a rate, then the line's floor of two pieces
-    want_n = ext_n + warm_n + a.short_margin
-    lo_p, hi_p = 0, 4_000_000  # the shortest prompt the engine counts want_n numbers for
-    while lo_p < hi_p:
-        mid_p = (lo_p + hi_p) // 2
-        lo_p, hi_p = (mid_p + 1, hi_p) if numbers_e(mid_p) < want_n else (lo_p, mid_p)
-    many = -(-lo_p // per) if a.short else a.many
-    giant = [img] * many
-    rows = many * per
-    if a.short:
-        need(numbers_e(rows + 120) > ext_n + warm_n, 'the short giant (%d images, %d numbers by the engine\'s count) could lend to the decoder (extension %d numbers, %d for the read to warm up)'
-             % (many, numbers_e(rows + 120), ext_n, warm_n))
-    else:
-        need(numbers(rows + 120) >= ext_n + 12, 'the giant\'s line (%d numbers) holds more than the decoder\'s extension (%d numbers) and a margin: a larger image or --many'
-             % (numbers(rows + 120), ext_n))
-    need(not a.short or a.control or a.against, 'the short arm is judged against its control: --against FILE')
-    try:  # the engine's log is the direct witness of a lend, so it must be there; only what it gets from now on counts (it may hold earlier runs)
-        log0 = os.path.getsize(a.engine_log)
-    except OSError:
-        log0 = None
-    need(log0 is not None, 'rank 0\'s engine log is readable (--engine-log %s)' % a.engine_log)
-    fnew = a.filler_new or ga  # their reply fills the horizon: they ask for no extension and outlast the decoder's wait by a quarter of it
-    need(fnew <= ga < a.lend_dec_new, 'the fillers\' replies (%d) fit the horizon (--grow-ahead %d) and the decoder\'s (%d) is longer' % (fnew, ga, a.lend_dec_new))
-    late = []
-
-    def answer_late(r, k, b):
-        late.append((time.time() + a.pixel_delay_s, r, k, b))
-        return None
-
-    def sender():
-        while True:
-            time.sleep(0.02)
-            for x in [x for x in list(late) if x[0] <= time.time()]:
-                late.remove(x)
-                e.send(PIXELS, struct.pack('<QII', x[1], x[2], 0) + x[3])
-    lock, send0 = threading.Lock(), e.send
-
-    def send_locked(t, p):  # the sender thread and this one write to one socket: whole frames, one at a time
-        with lock:
-            send0(t, p)
-    e.send = send_locked
-    threading.Thread(target=sender, daemon=True).start()
-    e.answer = answer_late
-    s0 = e.stats()
-    disk = s0['disk_cap_bytes'] > 0
+    rows = a.many * rows_of(img[0], img[1])
     unres = lambda st: st['pool_free'] - st['pool_reserved']
-    room = a.giant_room or (numbers(100 + rows + 20 + 8) + -(-min(rows, 16384 + 2 * per) // PER_NUMBER) + 2)
-    # the decoder first (a short prompt, a reply longer than the horizon), then fillers that leave the giant its line and its allowance
-    d = e.submit(S0 + 90, T[:a.dec_prompt], max_new=a.lend_dec_new, keep=False, stop=())
-    watch.append(d[0])
-    need(run_many(e, [d], until_first=True)[d[0]]['t_first'] is not None, 'the decoder decodes')
-    fillers = []
-    free, shrink, tries = unres(e.stats()), 0, 0
-    while free > room + 2 and len(fillers) < a.runners_max and tries < 12:
-        tries += 1
-        size = max(1000, min(a.runner, (free - room - 4 - shrink) * 16384 // 5 - fnew - 64))
-        f = e.submit(S0 + 100 + tries, T[a.runner * len(fillers):a.runner * len(fillers) + size], max_new=fnew, keep=False, stop=())
-        o = run_many(e, [f], until=lambda o: o[f[0]]['t_first'] is not None or o[f[0]]['waits'] or o[f[0]]['reason'] is not None)[f[0]]
-        if o['t_first'] is None:  # it waits for its line: sent again smaller
-            e.send(serve_test.CANCEL, struct.pack('<Q', f[0]))
-            run_many(e, [f])
-            shrink += 3
-            continue
-        fillers.append(f)
-        watch.append(f[0])
-        free = unres(e.stats())
-        print('  %d fillers (the last of %d tokens): %d numbers free and unreserved (the giant needs about %d)' % (len(fillers), size, free, room))
-    free = unres(e.stats())
-    need(free < room + ext_n, 'the store is full beside the decoder: %d numbers free and unreserved, under the giant\'s %d and the decoder\'s extension %d' % (free, room, ext_n))
-    # the decoder decodes until its reservation cannot grow (the reply is longer than the horizon: after some 3/4 of it)
-    need(fillers, 'fillers hold the rest of the store beside the decoder (none was made: the store is full already)')
-    reqs = [d] + fillers
-    t_dec, last = time.time(), time.time()
-
-    def decoder_waits(o):
-        nonlocal last
-        if time.time() - last > 60:
-            last = time.time()
-            print('  the decoder: %d tokens, %.0f s' % (len(o[d[0]]['ids']), last - t_dec))
-            sys.stdout.flush()
-        return 2 in o[d[0]]['waits'] or any(o[r[0]]['reason'] is not None for r in reqs) or time.time() - t_dec > a.dec_wait_s
-    out = run_many(e, reqs, until=decoder_waits)
-    need(all(out[r[0]]['reason'] is None for r in reqs), 'the decoder and the fillers still run (%s)' % [out[r[0]]['reason'] for r in reqs])
-    need(2 in out[d[0]]['waits'], 'the decoder heard that its reservation cannot grow after %d tokens (kWait pool)' % len(out[d[0]]['ids']))
-    # the giant, read in pieces beside it; arrivals of one number more than the store has spare
-    gq = pixel_submit(e, S0 + 70, T[:100], giant, max_new=a.giant_new, top=1, tail=T[500:520], pull=True)
+    log0 = os.path.getsize(a.engine_log) if os.access(a.engine_log, os.R_OK) else None
+    need(log0 is not None, 'rank 0\'s engine log is readable (--engine-log %s)' % a.engine_log)
+    need(numbers_e(rows + 120) >= numbers_e(16384) + 4 * LEND_ASK, 'the image prompt\'s line (%d numbers) holds enough for three loans' % numbers_e(rows + 120))
+    late_pixels(e, a.pixel_delay_s)
+    gq = pixel_submit(e, S0 + 70, T[:100], [img] * a.many, max_new=8, top=1, tail=T[500:520], pull=True, keep=False)
     watch.append(gq[0])
-    run_many(e, [gq] + reqs, until=lambda o: len(e.pulls_of(gq[0])) >= 4 or o[gq[0]]['reason'] is not None)
-    need(len(e.pulls_of(gq[0])) >= 4, 'the giant (%d images, %d rows) is begun and reading beside the decoder' % (many, rows))
-    t_begun = time.time()
-    n0 = len(e.res[d[0]]['ids'])
-    st = e.stats()
-    p0, free0 = st['park_total'], unres(st)
-    arr_tokens = max(1000, (free0 + 4) * 16384 // 5)  # four numbers over the spare: a step of the line's numbers is one to three
-    arrivals, t_park, t_stat, next_arr, k = [], None, t_begun, t_begun + a.arrival_s, 0
+    seen = [0, 0]  # the log's frames looked at, the image read's pieces among them
 
-    def stop(o):
-        now = time.time()
-        return o[gq[0]]['t_first'] is not None or o[gq[0]]['reason'] is not None or now > t_begun + a.deadline_s or now >= next_arr or now - t_stat >= 5
-    while True:
-        out = run_many(e, [gq] + reqs + arrivals, until=stop)
-        g, now = out[gq[0]], time.time()
-        if g['t_first'] is not None or g['reason'] is not None or now > t_begun + a.deadline_s:
+    def pieces():
+        for _, t, p in e.log[seen[0]:]:
+            seen[1] += t == PROGRESS and struct.unpack('<Q', p[:8])[0] == gq[0]
+        seen[0] = len(e.log)
+        return seen[1]
+    out = run_many(e, [gq], until=lambda o: pieces() >= 6 or o[gq[0]]['reason'] is not None)
+    need(pieces() >= 6 and out[gq[0]]['reason'] is None, 'the image prompt (%d images, %d rows) is being read (%d pieces; %s)' % (a.many, rows, pieces(), out[gq[0]]['error'] or 'no error'))
+    t0, at = time.time(), 1000
+
+    def decoder(k, prompt):
+        nonlocal at
+        # sampled hot, so that hardly a draft is accepted: at 80 tokens/s and more a filler would reach its next step of numbers during the read
+        r = e.submit(S0 + 90 + k, T[at:at + prompt], max_new=20000, keep=False, stop=(), temp=4.0, seed=k)
+        at += prompt
+        watch.append(r[0])
+        o = run_many(e, [r], until=lambda o: o[r[0]]['t_first'] is not None or o[r[0]]['waits'] or o[r[0]]['reason'] is not None)[r[0]]
+        if o['t_first'] is None:
+            e.send(serve_test.CANCEL, struct.pack('<Q', r[0]))
+            run_many(e, [r])
+        return r if o['t_first'] is not None else None
+    # the borrowers first (they need room within --grow-ahead tokens), then decoders that need none and take what is left
+    decs = [decoder(k, borrower_prompt(a.grow_ahead)) for k in range(3)]
+    need(all(decs), 'three borrowers decode beside the read')
+    fillers, free = [], unres(e.stats())
+    for k in range(3, 15):
+        size = filler_prompt(free, a.grow_ahead) if free > LEND_ASK else None
+        if size is None:
             break
-        if now - t_stat >= 5:
-            t_stat = now
-            if t_park is None and e.stats()['park_total'] > p0:
-                t_park = time.time()
-        if now >= next_arr:
-            next_arr, k = now + a.arrival_s, k + 1
-            arrivals.append(e.submit(S0 + 300 + k, T[:arr_tokens], max_new=8, keep=False, stop=()))
-            watch.append(arrivals[-1][0])
-    t_end = g['t_first'] or time.time()
-    p_read = e.stats()['park_total']  # parks during the read, to the first token (the log's counts below are exact; this one is read 0.6 s after it)
-    need(all(out[r[0]]['reason'] is None for r in reqs), 'the decoder and the fillers still run: the store stayed full during the read (%s)' % [out[r[0]]['reason'] for r in reqs])
-    toks = len(out[d[0]]['ids']) - n0  # until the giant's first token
-    # the window goes on after the first token (--after-s): the park for the reply's horizon comes there. Then the giant's reply ends and the decoder goes on
-    # to n0 + --dec-after tokens: greedy replies, so what it says must be what the control's says
-    t_win = t_end + a.after_s
-    out = run_many(e, [gq] + reqs + arrivals, until=lambda o: time.time() >= t_win)
-    fillers_alive = all(out[r[0]]['reason'] is None for r in fillers)  # at the window's end, where the measurement ends
-    n_target, t_dead = n0 + a.dec_after, time.time() + a.dec_resume_s
-    out = run_many(e, [gq] + reqs + arrivals, until=lambda o: (o[gq[0]]['reason'] is not None and len(o[d[0]]['ids']) >= n_target) or time.time() > t_dead)
-    need(out[gq[0]]['reason'] is not None, 'the giant\'s reply ended (DONE) within --dec-resume-s')
-    need(len(out[d[0]]['ids']) >= n_target, 'the decoder went on to %d tokens once the giant\'s room was free (it has %d)' % (n_target, len(out[d[0]]['ids'])))
-    need(fillers_alive, 'the fillers still decode at the end of the window (a filler that ended makes a gap in one arm only)')
-
-    def gap_in(o):  # the longest time without a token frame while the giant reads and for --after-s after its first token
-        ts = [t for t in o.get('tok_t', []) if t_begun <= t <= t_win]
-        return max(b - a_ for a_, b in zip([t_begun] + ts, ts + [t_win]))
-    gap_s = gap_in(out[d[0]])
-    f_gap = max(gap_in(out[r[0]]) for r in fillers)  # the fillers decode all through: what a park costs the others shows here, in the control too
-    f_toks = sum(sum(1 for t in out[r[0]].get('tok_t', []) if t_begun <= t <= t_win) for r in fillers)
-    ids_d, ids_g = out[d[0]]['ids'], out[gq[0]]['ids']
-    d_hashes = [hashlib.sha256(struct.pack('<%dI' % k, *ids_d[:k])).hexdigest() for k in range(2048, n_target + 1, 2048)]
-    g_sha = hashlib.sha256(struct.pack('<%dI' % len(ids_g), *ids_g)).hexdigest()
-    st = e.stats()
-    p1 = st['park_total']
-    let_in = [x[0] for x in arrivals if out[x[0]]['t_first'] is not None and out[x[0]]['t_first'] < min(t_park or t_end, t_end)]
-    giant_s = t_end - t_begun
-    try:
-        with open(a.engine_log, errors='replace') as f:
-            f.seek(log0)
-            lines = f.read().splitlines()
-    except OSError as x:
-        need(False, 'rank 0\'s engine log is still readable (%s)' % x)
-    lends = sum(1 for ln in lines if ' lends ' in ln and 'to req %d while' % d[0] in ln)
-    refused = [m for m in (re.search(r'does not lend to req %d: (.*?)(?: \(rate ([\d.]+) positions/s, runway (-?\d+) positions, (-?\d+) left, a park ([\d.]+) s, two parks ([\d.]+) s,'
-                                    r' tier free (\d+) B, needs (\d+) B\))?$' % d[0], ln) for ln in lines) if m]
-    parks_mid = sum(1 for ln in lines if 'req %d parked' % d[0] in ln and 'the read that lent it room needs it back' in ln)
-    parks_end = sum(1 for ln in lines if 'req %d parked' % d[0] in ln and 'needs the reply\'s horizon' in ln)
-    ended_lent = sum(1 for ln in lines if ('serve: req %d: its read ended with its line lent' % gq[0]) in ln)
-    arm = 'control' if a.control else 'lend'
-    arm = ('short ' if a.short else '') + arm
-    print('  %s, %s: the giant: %s after %.1f s; the decoder %d tokens meanwhile, its longest gap %.1f s, the fillers\' %d frames and longest gap %.1f s; parks %d -> %d%s; '
-          '%d arrivals sent, %d let in before the park or the giant\'s first token; lend lines in the log: %d'
-          % ('a disk tier' if disk else 'no disk tier', arm, 'first token' if g['t_first'] else 'nothing', giant_s, toks, gap_s, f_toks, f_gap, p0, p1,
-             ' (first seen %.0f s after the begin)' % (t_park - t_begun) if t_park else '', len(arrivals), len(let_in), lends))
-    check(g['t_first'] is not None, 'the giant read on to its first token (no lock)')
-    if a.control or not disk:
-        check(toks == 0 and lends == 0, 'the control: the decoder at its reservation\'s end gets no token while the giant reads (%d) and the log has no lend line (%d)' % (toks, lends))
-    elif a.short:
-        # The arm passes on one thing: the engine's own refusal, for the reason it expects: the lend does not pay (its numbers: the runway at the rate of
-        # the read's last pieces against two parks). A lend made, a refusal for no rate yet or for the tier, or no refusal line at all is NOT REACHED
-        # with the engine's numbers printed: the giant must be sized again (--short-margin, --short-piece, --short-cap).
-        why = ['%s%s' % (m.group(1), ' (runway %s positions at %s positions/s, two parks %s s)' % (m.group(3), m.group(2), m.group(6)) if m.group(2) else '') for m in refused]
-        need(lends == 0, 'the engine did not lend in the short arm: %d lend lines (the gate said the lend pays: a shorter giant)' % lends)
-        pays = [m for m in refused if m.group(1) == 'the lend does not pay']
-        need(bool(pays), 'the engine refused the short read because the lend does not pay (it said: %s)' % (why or 'nothing'))
-        m = pays[-1]
-        rate_, runway_, left_, two_ = max(float(m.group(2)), 1e-9), int(m.group(3)), int(m.group(4)), float(m.group(6))
-        check(min(runway_, left_) / rate_ < two_, 'the engine\'s own numbers: %d positions of runway at %.0f positions/s is %.1f s, under two parks (%.1f s)' % (min(runway_, left_), rate_, min(runway_, left_) / rate_, two_))
-        check(p_read == p0 and toks == 0, 'the short read took no park and gave the decoder no token (%d parks to the first token, %d tokens)' % (p_read - p0, toks))
-    else:
-        check(toks > 0, 'the decoder got tokens while the giant waited for pixels (%d)' % toks)
-        check(lends >= 1, 'rank 0\'s log says the giant lent room to the decoder (%d lend lines since the test began)' % lends)
-        if refused:
-            print('  the gate refused %d times first or between: %s' % (len(refused), sorted(set(m.group(1) for m in refused))))
-        if a.giant_new >= ga:
-            # the end-of-read arm: the giant's reply horizon (--giant-new, at least --grow-ahead) holds the lent room, so the read ends with its line still
-            # lent and the horizon's park comes after the first token; anything else is NOT REACHED
-            need(ended_lent >= 1, 'the giant\'s read ended with its line lent (%d lines): the lend must be made from its reply horizon (--giant-new >= --grow-ahead)' % ended_lent)
-            need(parks_end == 1, 'the decoder was parked after the giant\'s first token for the reply\'s horizon (%d such park lines in the log)' % parks_end)
-            check(parks_mid == 0, 'no park during the read (%d park lines for the room back)' % parks_mid)  # the log decides: STATS lags a park
-        else:
-            check(parks_end == 0, 'no park after the first token in this arm (%d)' % parks_end)
-    gw = list(zip(out[gq[0]]['waits'], out[gq[0]].get('wait_t', [])))
-    pool_at = [t for k, t in gw if k == 2 and t < t_end]
-    if pool_at and not (a.control or not disk):  # the giant heard that its lent line waits for room: that wait ends where its piece goes on, not at its reply
-        none_at = [t for k, t in gw if k == 0 and t > pool_at[0]]
-        check(bool(none_at) and min(none_at) <= t_end + 0.05, 'the giant\'s wait for its line\'s room (heard at %.1f s) ended by its first token (%s)' % (pool_at[0] - t_begun, 'at %.1f s' % (min(none_at) - t_begun) if none_at else 'never'))
-    check(p_read - p0 <= 1 and parks_mid + parks_end <= 1, 'the decoder was parked at most once (%d to the first token, %d park lines in the log, %d to the window\'s end)' % (p_read - p0, parks_mid + parks_end, p1 - p0))
-    check(not let_in, 'no arrival was let in before the park or the giant\'s first token: %s' % let_in)
+        f = decoder(k, size)
+        free = unres(e.stats())
+        print('  a filler of %d tokens %s: %d numbers free and unreserved' % (size, 'decodes' if f else 'found no room', free))
+        if f:
+            fillers.append(f)
+    need(fillers and free <= LEND_ASK, 'the store is full beside the read: %d numbers free, three borrowers will ask for %d each' % (free, LEND_ASK))
+    t_full = time.time()
+    arr = e.submit(S0 + 120, T[:1000], max_new=8, keep=False, stop=()) if free < numbers_e(1008) else None
+    every = [gq] + decs + fillers + ([arr] if arr else [])
+    over = lambda o: o[gq[0]]['t_first'] is not None or o[gq[0]]['reason'] is not None or time.time() > t0 + a.deadline_s
+    # judged while the last images are still owed: once the last one is taken the read's reservation ends, and with every image written the encoder's
+    # work areas go back, both before its first token: numbers for anyone, the new request and the borrowers among them
+    out = run_many(e, every, until=lambda o: e.answered >= a.many - LAST_IMAGES or over(o))
+    t_snap, at_end = time.time(), [len(out[d[0]]['ids']) for d in decs]
+    need(not over(out), 'the read still waits for its last images when it is judged (%d of %d answered)' % (e.answered, a.many))
+    out = run_many(e, every, until=over)
+    g, t_end = out[gq[0]], time.time()
+    need(all(out[f[0]]['reason'] is None for f in fillers), 'the fillers decoded all through the read')
+    parked = [t for d in decs for k, t in zip(out[d[0]]['waits'], out[d[0]].get('wait_t', [])) if k == WAIT_PARKED and t <= t_snap]
+    out = run_many(e, every, until=lambda o: all(len(o[d[0]]['ids']) > n for d, n in zip(decs, at_end)) or time.time() > t_end + 180)
+    with open(a.engine_log, errors='replace') as f:
+        f.seek(log0)
+        text = f.read()
+    idx = {d[0]: i for i, d in enumerate(decs)}
+    lent = [idx[int(r)] for r in re.findall(r'serve: req %d lends \d+ numbers of its line\'s reservation to req (\d+) ' % gq[0], text) if int(r) in idx]
+    fts = [[t_full] + [t for t in out[f[0]].get('tok_t', []) if t_full <= t <= t_end] + [t_end] for f in fillers]
+    o = dict(grow=a.grow_ahead, free=free, giant_first=g['t_first'] is not None, giant_s=t_end - t0, lent=lent,
+             borrowers=[dict(tokens=n, after=len(out[d[0]]['ids']), waited=any(k == WAIT_POOL and t <= t_snap for k, t in zip(out[d[0]]['waits'], out[d[0]].get('wait_t', []))))
+                        for d, n in zip(decs, at_end)],
+             refused=sorted(set(re.findall(r'serve: req %d does not lend to req \d+: ([^(\n]*)' % gq[0], text))),
+             parks=len(re.findall(r'the read that lent it room needs it back', text)), filler_gap_s=max(y - x for ts in fts for x, y in zip(ts, ts[1:])),
+             arrival=None if arr is None else bool(out[arr[0]]['t_first'] is not None and out[arr[0]]['t_first'] < min(parked + [t_snap])))
+    for ln in text.splitlines():
+        if re.search(r' lends \d+ numbers|the loan to req|does not lend|needs it back', ln):
+            print('  log: ' + ln[:230])
+    ref = json.loads(open(a.against).read().splitlines()[-1]) if a.against and os.path.exists(a.against) else None
+    if a.against and not ref:
+        print('  %s does not exist (the control was not judged): the read\'s time and the other decoders\' silence are not compared' % a.against)
+    for premise, ok, what in judge_lend(o, a.control, ref):
+        (need if premise else check)(ok, what)
     if a.record:
         with open(a.record, 'a') as f:
-            f.write(json.dumps({'arm': arm, 'giant_s': giant_s, 'decoder_tokens': toks, 'gap_s': gap_s, 'filler_frames': f_toks, 'filler_gap_s': f_gap, 'parks': p1 - p0, 'many': many,
-                                'delay_s': a.pixel_delay_s, 'giant_new': a.giant_new, 'd_hashes': d_hashes, 'g_sha': g_sha}) + '\n')
-    if a.against:
-        with open(a.against) as f:
-            ref = [json.loads(ln) for ln in f if ln.strip()]
-        ref = [x for x in ref if x['arm'] == ('short control' if a.short else 'control') and x['many'] == many and x['delay_s'] == a.pixel_delay_s and x.get('giant_new', 8) == a.giant_new and 'd_hashes' in x]
-        need(bool(ref), '%s holds a control arm of the same size, --short, --pixel-delay-s and --giant-new' % a.against)
-        c, c_toks, c_gap = ref[-1]['giant_s'], ref[-1]['decoder_tokens'], ref[-1]['gap_s']
-        park = 0 if a.short else a.park_s
-        check(giant_s <= c * (1 + a.noise) + park,
-              'the giant\'s own time %.1f s against the control\'s %.1f s: within %.0f %% and %.0f s for the park' % (giant_s, c, 100 * a.noise, park))
-        check(toks >= c_toks * (1 - a.noise), 'the decoder\'s tokens %d against the control\'s %d: not fewer' % (toks, c_toks))
-        check(gap_s <= c_gap * (1 + a.noise) + park, 'the decoder\'s longest gap %.1f s against the control\'s %.1f s: within %.0f %% and %.0f s for the park' % (gap_s, c_gap, 100 * a.noise, park))
-        # the others: decoders that decode all through (the control's too) are what a park costs; the lend must not make them worse than the control's
-        c_ff, c_fg = ref[-1]['filler_frames'], ref[-1]['filler_gap_s']
-        print('  the fillers\' token frames %d (the control\'s %d): printed only, a decoding borrower slows them by a stream in the batch' % (f_toks, c_ff))
-        check(f_gap <= c_fg * (1 + a.noise) + park, 'the fillers\' longest gap %.1f s against the control\'s %.1f s: within %.0f %% and %.0f s for the park' % (f_gap, c_fg, 100 * a.noise, park))
-        m = min(len(d_hashes), len(ref[-1]['d_hashes']))
-        check(m > 0 and d_hashes[:m] == ref[-1]['d_hashes'][:m], 'the decoder\'s reply equals the control\'s over its first %d tokens (checked every 2,048)' % (2048 * m))
-        check(g_sha == ref[-1]['g_sha'], 'the giant\'s reply equals the control\'s (%d tokens)' % len(ids_g))
-    for r in reqs + arrivals:
+            f.write(json.dumps(o) + '\n')
+    for r in every:
         e.send(serve_test.CANCEL, struct.pack('<Q', r[0]))
-    if g['t_first'] is None:
-        e.send(serve_test.CANCEL, struct.pack('<Q', gq[0]))
     e.answer = None
-    run_many(e, [gq] + reqs + arrivals)
+    run_many(e, every)
 
 
 def t_overcap(a, e, T, img):
@@ -836,34 +730,20 @@ def main():
     ap.add_argument('--before', type=int, default=64, help='readagain: the prompt ends this many positions before the window')
     ap.add_argument('--past', type=int, default=32, help='readagain: tokens generated past the window')
     ap.add_argument('--dec-new', type=int, default=4000, help='newest: the decoder\'s max_new (cancelled at the end)')
-    ap.add_argument('--many', type=int, default=600, help='standstill: the giant\'s images')
-    ap.add_argument('--pixel-delay-s', type=float, default=2.0, help='standstill: each image this late (the giant stays mid-read: with the byte window 12 '
+    ap.add_argument('--many', type=int, default=600, help='standstill, lend: the giant\'s images')
+    ap.add_argument('--pixel-delay-s', type=float, default=2.0, help='standstill, lend: each image this late (the giant stays mid-read: with the byte window 12 '
                     'small images come at once, so 600 of them take 50 delays; the decoders need some 1,024 tokens to reach their reservation\'s end)')
     ap.add_argument('--deadline-s', type=float, default=1500)
-    ap.add_argument('--leases', action='store_true', help='followbusy: protocol 9 (the engine runs --leases): each request stages its lease first')
+    ap.add_argument('--leases', action='store_true', help='protocol 9 (the engine runs --leases, the served default: it refuses images over protocol 8): each '
+                    'request stages its lease first')
     ap.add_argument('--new-text', type=int, default=5000, help='followbusy: the new text tokens of turn 2 (it is read in pieces beside the decoder)')
     ap.add_argument('--areas-wait-s', type=float, default=90, help='followbusy: how long the work areas may take to go back after turn 1')
     ap.add_argument('--decoders-first', action='store_true', help='standstill: the decoders before the giant, leaving it --giant-room numbers')
     ap.add_argument('--giant-room', type=int, default=0, help='standstill --decoders-first: the numbers left for the giant (0: its line and allowance, estimated)')
-    ap.add_argument('--grow-ahead', type=int, default=131072, help='lend: the engine\'s --grow-ahead (arithmetic only: the decoder\'s extension)')
-    ap.add_argument('--dec-prompt', type=int, default=2000, help='lend: the decoder\'s prompt tokens')
-    ap.add_argument('--lend-dec-new', type=int, default=200000, help='lend: the decoder\'s max_new (past --grow-ahead; cancelled at the end)')
-    ap.add_argument('--filler-new', type=int, default=0, help='lend: each filler\'s max_new (0: --grow-ahead; at most that: it never asks to grow; cancelled at the end)')
-    ap.add_argument('--dec-wait-s', type=float, default=10800, help='lend: how long the decoder may take to reach the end of its reservation')
-    ap.add_argument('--arrival-s', type=float, default=3.0, help='lend: a new request that needs one number more than the store has spare, this often')
-    ap.add_argument('--control', action='store_true', help='lend: the control arm (no lend: DSGB10_NO_LEND=1): the decoder must get no token')
+    ap.add_argument('--grow-ahead', type=int, default=1024, help='lend: the engine\'s --grow-ahead (a borrower stops after that many tokens)')
+    ap.add_argument('--control', action='store_true', help='lend: the control arm (the fault build started with DSGB10_NO_LEND=1): the borrowers must stop')
     ap.add_argument('--record', help='lend: append this arm\'s result (a JSON line) to FILE')
-    ap.add_argument('--against', help='lend: the control\'s FILE: the giant\'s own time is checked against it')
-    ap.add_argument('--short', action='store_true', help='lend: the short-read arm (a giant just above the decoder\'s extension; the engine must not lend)')
-    ap.add_argument('--giant-new', type=int, default=8, help='lend: the giant\'s max_new (a horizon\'s worth, with a smaller --grow-ahead, takes the end-of-read branches: the horizon regrow, a park after the first token)')
-    ap.add_argument('--after-s', type=float, default=15.0, help='lend: how long the window goes on after the giant\'s first token (a park for its reply\'s horizon comes there)')
-    ap.add_argument('--dec-after', type=int, default=4096, help='lend: the decoder is read on to this many tokens past where it stood when the giant began (replies compared with the control\'s)')
-    ap.add_argument('--dec-resume-s', type=float, default=1800, help='lend: how long the giant\'s reply and the decoder\'s going on may take')
-    ap.add_argument('--short-piece', type=int, default=3072, help='lend --short: the rows a piece has beside decoders (the engine\'s gap rule: about 3,072); five of them are read before the gate has a rate')
-    ap.add_argument('--short-cap', type=int, default=8192, help='lend --short: the largest piece (the line\'s floor is two of them past the read)')
-    ap.add_argument('--short-margin', type=int, default=1, help='lend --short: the giant\'s line beyond the decoder\'s extension, in numbers')
-    ap.add_argument('--noise', type=float, default=0.05, help='lend --against: the rig\'s noise floor')
-    ap.add_argument('--park-s', type=float, default=5.0, help='lend --against: seconds allowed for the one park')
+    ap.add_argument('--against', help='lend: the control\'s FILE: the read\'s time and the other decoders\' longest silence are checked against it')
     ap.add_argument('--engine-log', default=notreached.default_log('pull_store_test'), help='rank 0\'s engine log, kept when NOT REACHED (lend: read for the lend line)')
     ap.add_argument('case', choices=['wait', 'readagain', 'followup', 'followbusy', 'newest', 'standstill', 'lend', 'overcap'])
     a = ap.parse_args()

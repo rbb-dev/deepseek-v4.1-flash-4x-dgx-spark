@@ -18,7 +18,8 @@
 //! engine will not run it, as rank 0 ends such a request before its prefill (`too_long`: its context, `memory`: its pool, `input`: a
 //! value out of range, `stopping`: the engine stops); `MOCK_STOP_AFTER <n>` (n >= 1): the engine's stop cuts the request after n ids
 //! (DONE `Cancelled` with its tail, as rank 0 ends a request that sent tokens; one that sent none is `MOCK_REFUSE stopping`);
-//! `MOCK_THINK_LOOP_REFUSED`: as `MOCK_THINK_LOOP`, and the follow-up that ends the reasoning is refused as past the context.
+//! `MOCK_THINK_LOOP_REFUSED`: as `MOCK_THINK_LOOP`, and the follow-up that ends the reasoning is refused as past the context;
+//! `MOCK_ALT_WORDS`: log-probability alternatives are common words (`ALT_WORDS`), not letters.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
 use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, VERSION, VERSION_LEASE, VERSION_NEWEST, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
@@ -795,6 +796,8 @@ async fn generate(
     if !script.endless {
         body.push(1);
     }
+    // LOGPROBS' alternatives (the same for every id): the alphabet, or with `MOCK_ALT_WORDS` common words
+    let alt: Vec<u32> = if s.flags & FLAG_LOGPROBS != 0 && s.n_top_logprobs > 1 { alternatives(&cfg.tok, script.alt_words) } else { Vec::new() };
     let mut generated: Vec<u32> = Vec::new();
     let mut i = 0;
     done.reason = loop {
@@ -821,7 +824,6 @@ async fn generate(
         // place is empty, as the engine leaves one it has no candidate for (id -1 at -infinity: sample.cu)
         let logprobs = (s.flags & FLAG_LOGPROBS != 0).then(|| vec![-0.5f32]);
         let n_top = if logprobs.is_some() { s.n_top_logprobs as usize } else { 0 };
-        let alt = if n_top > 1 { cfg.tok.encode("abcdefghijklmnopqrstuvwxyz") } else { Vec::new() };
         let top = (n_top > 0).then(|| {
             (0..n_top)
                 .map(|k| match k {
@@ -892,6 +894,23 @@ struct Script {
     refuse: Option<(DoneReason, String)>,
     /// `MOCK_STOP_AFTER <n>`: the engine's stop cuts the request after n ids (DONE `Cancelled`, with its tail)
     stop_after: Option<usize>,
+    /// `MOCK_ALT_WORDS`: log-probability alternatives are common words, not letters
+    alt_words: bool,
+}
+
+/// The words `MOCK_ALT_WORDS` offers as alternatives (each with its leading space): one id each where the tokenizer merges it,
+/// so their lengths follow the tokenizer's.
+pub const ALT_WORDS: [&str; 20] = [
+    " the", " and", " that", " with", " have", " this", " from", " they", " will", " would",
+    " there", " their", " what", " about", " which", " when", " make", " like", " time", " just",
+];
+
+/// The ids of the log-probability alternatives: the letters a to z, or the one-id words of `ALT_WORDS`.
+fn alternatives(tok: &Tokenizer, words: bool) -> Vec<u32> {
+    if !words {
+        return tok.encode("abcdefghijklmnopqrstuvwxyz");
+    }
+    ALT_WORDS.iter().filter_map(|w| Some(tok.encode(w)).filter(|ids| ids.len() == 1).map(|ids| ids[0])).collect()
 }
 
 fn snippet(s: &str, n: usize) -> String {
@@ -1003,7 +1022,8 @@ fn script(ids: &[u32], tok: &Tokenizer) -> Script {
     });
     let refuse = refuse.or_else(|| refuse_follow_up.then(|| (DoneReason::TooLong, format!("{n} tokens > {n} maximum", n = ids.len()))));
     let stop_after = last_user.find("MOCK_STOP_AFTER ").and_then(|p| last_user[p + "MOCK_STOP_AFTER ".len()..].split_whitespace().next()?.parse().ok()).filter(|&n: &usize| n >= 1);
-    Script { prefix, body: text, endless, forget, plain, fail_after, refuse, stop_after }
+    let alt_words = last_user.contains("MOCK_ALT_WORDS");
+    Script { prefix, body: text, endless, forget, plain, fail_after, refuse, stop_after, alt_words }
 }
 
 #[cfg(test)]

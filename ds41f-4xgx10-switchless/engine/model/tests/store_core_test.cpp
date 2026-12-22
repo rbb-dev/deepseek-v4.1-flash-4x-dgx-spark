@@ -6096,8 +6096,11 @@ int main(int argc, char** argv) {
       }
       check(tried == 3, f + ": three changed records must each be caught");
       {  // every rank is given the recording's entries: the save numbers are the same on each, at every record
-        bool kept_file = false;  // a start over a kept file reads this rank's file (its header names the rank): the recording is rank 0's alone
-        for (const st::Line& l : t.lines) kept_file = kept_file || (l.tag == 'E' && l.word == "kept_check");
+        bool kept_file = false;  // a start that reuses a kept file reads this rank's file (its header names the rank): the recording is rank 0's alone
+        for (const st::Line& l : t.lines) {  // (every start looks for one: kept_check alone says nothing)
+          const st::Field* reuse = l.tag == 'E' && l.word == "disk" ? t.find(l, "reuse") : nullptr;
+          kept_file = kept_file || (reuse && std::atoi(reuse->value.c_str()) != 0);
+        }
         if (r.ok && !r.diverged && !kept_file) {
           std::vector<uint64_t> base, other;
           g_save_log = &base;

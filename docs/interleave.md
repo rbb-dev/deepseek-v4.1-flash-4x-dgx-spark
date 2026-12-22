@@ -77,7 +77,8 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   bookmark: a few rows, unless that bookmark did not fit). Such a resume is judged as a prompt is, never as part of a burst: whole
   when the rules above allow, else in pieces like a new long prompt (a split conversation's join goes in units by its own rule).
   A crossing's rows pass 1,048,576, so with the default `--interleave-whole-rows` its resume is a long prompt; with
-  `--interleave-whole-rows` at or above them it is a brief reader. `resume_test.py` checks that resumes in turns are exact, and its
+  `--interleave-whole-rows` at or above them it is a brief reader. `resume_test.py` checks that resumes in turns are exact and,
+  with `--want-no-reads`, that none of them read a context again (each end line says `resumes 0.0 ms`); its
   crossing row (`--lead-ctx`, engine at `--max-ctx 2097152 --interleave-whole-rows 2097152`) drives a crossing beside other
   sessions and judges that its resume was read in pieces as a brief reader (rank 0's log: `resumes in pieces: R rows`).
 - **Images.** Each conversation's images (their spans and rows) are kept with its slot and switched in with it, so the

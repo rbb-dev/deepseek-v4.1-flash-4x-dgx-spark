@@ -11,12 +11,44 @@ instrument independent of the engine's own counters.
            requests fails it): the fall over --seconds against the start, per Spark
              engram_lend_test.py flat --socket S --tokens T.npy --hosts ... [--seconds 600] [--tol-mib 256]
   resize   CONFIG engram_mib through --sizes in turn; each change must land (STATS engram_cache_bytes, engram_groups, no pending
-           change, ok total up, failed total unchanged) with MemAvailable on every Spark moved by what the change's arithmetic
-           says, within the tolerance: the groups that left or came back to the pool (--group-mib each) minus the change in the
-           block's bytes (the slots above the display reservation, --display-mib, and the index); whole groups move, so the
-           cache's own change is not what MemAvailable shows. The time it took, and the STATS the engine reports (rank 0's log
-           carries the proof's lines: check-log)
-             engram_lend_test.py resize --socket S --hosts ... --sizes 2048,6912,4096 [--tol-mib 256] [--group-mib 178] [--display-mib 2032]
+           change, ok total up, failed total unchanged). MemAvailable and every other /proc/meminfo field on every Spark are read
+           (the Sparks at once) before and after each change; the change's arithmetic says what MemAvailable moves by: the groups
+           that left or came back to the pool (--group-mib each) minus the change in the block's bytes (the slots above the display
+           reservation, --display-mib, and the index). Whole groups move, so the cache's own change is not what MemAvailable shows.
+           The judge (judge_resize) has four rules, bands in MiB (LEG_BAND, FLAT_LEG_BAND, ROUND_BAND, CYCLE_FLAT: recorded drift,
+           with their sources in the comment above LEG_BAND):
+             leg    each change, each Spark: |moved - arithmetic| within --leg-band-mib; a change that moves no group (only the
+                    block changes) within --flat-leg-band-mib
+             round  the sizes listed, each Spark: the legs' differences added up, within --round-band-mib
+             trip   with --repeat N (off by default, and not in record.sh): N more round trips over the last two sizes; each
+                    trip's total difference within --cycle-flat-mib, all N together within --cycle-flat-mib x sqrt(N) (drift
+                    happens once and does not add up; a leak repeats and does)
+           With --log FILE (rank 0's engine log, being written while the arm runs; record.sh gives it) the arm also reads the engine's
+           own proof from the lines printed since it began. The engine counts a failed shrink proof (the block's pages or the pool's
+           handle count) and prints "did not add up (counted)" on rank 0, and the change stands: that line is the only place it
+           shows (it is not in STATS). The arm fails on it, on any hand-over line that says failed, and when the log does not hold a
+           line for each change it judged (a log that stopped following would pass for nothing).
+           Each change prints every meminfo field that moved, so a bad reading can be attributed (MemFree down with AnonPages,
+           Cached, Shmem and Slab flat would be memory the driver holds; AnonPages up, the engine's process; Cached or Shmem up, a
+           file), and the run ends with the worst value each rule saw.
+             engram_lend_test.py resize --socket S --hosts ... --sizes 2048,6912,4096 [--repeat 0] [--log rank0.log] [--group-mib 178]
+                 [--display-mib 2032] [--leg-band-mib 512] [--flat-leg-band-mib 110] [--round-band-mib 550] [--cycle-flat-mib 128] [--mem-settle-s 4]
+           What this check sees and what it cannot (largest fault that passes, measured on the judge with the recorded readings). It
+           sees a block not released or not committed and groups not given back or not taken, once one change is off by more than
+           about 160 to 510 MiB (1 to 3 groups: the leg band less the drift that run carries; 214 MiB at run B's drift, 156 at 
+           run A's drift, so one group (178) passes the first and fails the second); a fault under about 60 to 110 MiB on each of the
+           three changes passes. It sees a block-accounting fault of about 110 MiB on a change that moves no group, and with
+           --repeat N a leak per round trip above 128 MiB (N=1), 90 (N=2), 73 (N=3), 57 (N=5), 45 (N=8): CYCLE_FLAT / sqrt(N); the
+           recorded flat trips are positive, +15 MiB each on average, the opposite sign of a leak, so a leak is masked by that much.
+           Use N = 2 to 8 (N = 5 is the recalibration run): the total a leak may reach unseen grows as sqrt(N), 128, 180, 219, 285, 360
+           MiB in all at N = 1, 2, 3, 5, 8, and the band's footing is eight recorded totals (on their spread a clean build never
+           fails up to N = 8; at twice that spread 2 to 19 % of clean runs would, N = 1 to 8): the recalibration run settles it.
+           Without --repeat (record.sh) nothing repeats, and a leak under those sizes on a change is not seen. It is not the proof of a
+           shrink: the pool releases and re-creates 2 MiB VMM handles, which lands MemAvailable off the arithmetic by 115 to 366 MiB
+           over a round trip (one change by up to 355; recorded in runs B and A) when it is read at once. Most of that comes back within
+           seconds: read --mem-settle-s after each change, 16 round trips on four Sparks changed by -2 to +4 MiB each on average. The engine proves a shrink by the block's resident pages and the
+           pool's handle count (proof_shrink, model/lend.h), never by MemAvailable, and --log is how this arm reads that proof.
+           Recalibrate the bands on a build with the run in the comment above LEG_BAND.
   load     the same sizes while --sessions requests decode; the longest gap between a session's tokens in each change's window,
            against the longest gap of a window of the same length with no change (the control), and the first request's TTFT
            after each change; not above the control's longest gap (+ --gap-slack-ms)
@@ -73,7 +105,10 @@ instrument independent of the engine's own counters.
                  [--budget-ms 400] [--fillers N] [--fill-len 60000]
 """
 import argparse
+import collections
+import concurrent.futures
 import json
+import math
 import os
 import re
 import select
@@ -85,6 +120,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from serve_test import CANCEL, DONE, PROGRESS, TOKENS, Engine, load_npy_i32  # noqa: E402
 
+INF = float('inf')
 CONFIG, STATS_REQ, STATS = 0x06, 0x05, 0x85
 # STATS field indexes of the Engram fields (common/frontend_protocol.h, after `ranks`)
 F = dict(cache_bytes=35, groups=36, pending_mib=37, lookups=38, hits=39, ok=40, failed=41, owed=42, huge=43, evictions=44)
@@ -127,15 +163,50 @@ def stats(e):
             return {k: v[i] for k, i in F.items()}
 
 
-def meminfo(hosts):
-    """MemAvailable in MiB on each host (ssh; one number per host)"""
-    out = []
-    for h in hosts:
-        # 'local': this box's own /proc/meminfo (rank 0's Spark cannot ssh to itself)
-        r = subprocess.run(['awk', '/MemAvailable/ {print $2}', '/proc/meminfo'] if h == 'local' else
-                           ['ssh', '-o', 'BatchMode=yes', h, "awk '/MemAvailable/ {print $2}' /proc/meminfo"], capture_output=True, text=True, timeout=30)
-        out.append(int(r.stdout.split()[0]) / 1024.0)
+def parse_meminfo(text):
+    """/proc/meminfo as {name: value}: a field in kB in MiB, a count (HugePages_*) as it is; a line that is not a field is ignored"""
+    out = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(':')
+        v = rest.split()
+        try:
+            out[name] = int(v[0]) / 1024.0 if v[-1] == 'kB' else float(v[0])
+        except (IndexError, ValueError):
+            continue
     return out
+
+
+def _read_meminfo(h):
+    # 'local': this box's own /proc/meminfo (rank 0's Spark cannot ssh to itself)
+    r = subprocess.run(['cat', '/proc/meminfo'] if h == 'local' else ['ssh', '-o', 'BatchMode=yes', h, 'cat /proc/meminfo'],
+                       capture_output=True, text=True, timeout=30)
+    return h, parse_meminfo(r.stdout), r
+
+
+def meminfo_fields(hosts):
+    """every /proc/meminfo field on each host (MiB), read on all hosts at once so the readings are one instant (the instrument the
+    judge reads MemAvailable from)"""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(hosts))) as pool:
+        got = list(pool.map(_read_meminfo, hosts))
+    for h, f, r in got:
+        if 'MemAvailable' not in f:
+            raise SystemExit('%s: /proc/meminfo not read (exit %d): %s' % (h, r.returncode, r.stderr.strip()[:200]))
+    return [f for _, f, _ in got]
+
+
+def meminfo(hosts):
+    """MemAvailable in MiB on each host (one number per host)"""
+    return [f['MemAvailable'] for f in meminfo_fields(hosts)]
+
+
+def fields_change(before, after):
+    """[(field, change)] for every field that moved, the largest change first"""
+    ch = [(k, after[k] - before[k]) for k in before if k in after and after[k] != before[k]]
+    return sorted(ch, key=lambda kv: (-abs(kv[1]), kv[0]))
+
+
+def fmt_fields(ch):
+    return ', '.join('%s %+.1f%s' % (k, v, ' pages' if k.startswith('HugePages_') else '') for k, v in ch) or 'no field moved'
 
 
 def landed(s, before):
@@ -216,28 +287,162 @@ def block_mib(cache_bytes, display_mib):
     return max(0.0, cache_bytes / 1048576.0 - display_mib) + (slots * 9 + table * 4) / 1048576.0
 
 
+# The resize judge. MemAvailable does not follow the arithmetic of whole groups and the block to the MiB: the pool's 2 MiB VMM
+# handles are released (cuMemRelease) and re-created (cuMemCreate), and the first round trip of a start lands off its arithmetic by
+# 115 to 366 MiB, once (one change by up to 355); later round trips stayed flat in the one run that repeated them (model/lend.h:
+# kTolFloor "a release and re-create cycle lands this far off"). The bands (MiB) are that RECORDED drift with room, not derived and
+# not measured on this build; the rule is 1.5 x the worst value the rule saw, rounded up to 10, and at least 2 x the null's spread
+# (53.8 MiB, the null control of run A) for the two bands whose drift is small:
+#   LEG_BAND       one change on one Spark, |moved - arithmetic|. Recorded worst 355 (run A, the 6912 -> 4096 shrink of a
+#                  4096 -> 2048 -> 6912 -> 4096 run), 297 (run B, the same shrink). 512 is 1.44 x 355: kept under the rule's 533
+#                  because a 300 MiB leak a round trip reads -514 on the way back, and then this rule sees it too (a test fixture)
+#   FLAT_LEG_BAND  a change that moves no group (only the block's own bytes change: 2032 -> 2048 in run B read +0..+6 off), so
+#                  the VMM drift is absent and a block-accounting fault shows. 2 x the null's spread, 107.6, up to 110
+#   ROUND_BAND     the sizes listed, |sum of the legs' differences|: the net of the round trip. Recorded worst 366 (run A: the
+#                  net of 4096 -> 2048 -> 6912 -> 4096 was 276 to 366 MiB lower on all four Sparks, and its legs' wants add up to
+#                  0); 115..138 (run B). 1.5 x 366 = 549, up to 550
+#   CYCLE_FLAT     one repeated round trip. Recorded in run A: three round trips of 4096 <-> 6912: after the first none above 48,
+#                  two together none above 55. 128 is 2.4 x the null's spread. The sum of N trips is held to CYCLE_FLAT x sqrt(N):
+#                  trip totals that are independent grow as sqrt(N), a leak as N (the sum would false-fail a clean build as N grows)
+# Recalibrate on a build with one Spark run, a null: the engine started as record.sh's engram_lend recording starts it (4M window,
+# --disk-gib 48), on the kept test cache and without DSGB10_STORE_TRACE, users on another route, nothing else running (no builds,
+# no test beside it), P=~/dsgb10, from node1's engine/server/tests; STUB.py is record.sh's start_only stub (exits 0 once --socket exists):
+#   MAXCTX=4194304 bash engine-test.sh BIN "--disk-gib 48" STUB.py
+#   python3 engram_lend_test.py null --hosts local USER@W1 USER@W2 USER@W3 --rounds 12 --interval 10
+#   python3 engram_lend_test.py resize --socket $P/run/engine.sock --hosts local USER@W1 USER@W2 USER@W3 --sizes 2048,6912,4096 --repeat 5
+# (W1-W3: the workers' addresses.) Read the `worst:` line of the second and the spread of the first. Each band = 1.5 x the worst
+# value its rule saw (CYCLE_FLAT: and 1.5 x the worst total over sqrt(N)); CYCLE_FLAT and FLAT_LEG_BAND at least twice the null's
+# spread. The trips must be flat: a worst round trip above ~60 MiB, or a total that grows from trip to trip, is not drift and is a
+# finding, not a band. The 1.5 and 2 are a convention, not measured.
+LEG_BAND = 512.0
+FLAT_LEG_BAND = 110.0
+ROUND_BAND = 550.0
+CYCLE_FLAT = 128.0
+LOG_SETTLE_S = 10.0  # how long the arm waits for the engine log to show its last change (the log follows the engine a moment behind)
+CHANGE_LINE = re.compile(r'store: Engram cache \d+ -> \d+ MiB: -?\d+ groups')  # a hand-over that landed: grown (left the pool), shrunk (back in / owed)
+
+Check = collections.namedtuple('Check', 'ok rule host where got band')
+
+
+def judge_resize(legs, n_main, leg_band=LEG_BAND, round_band=ROUND_BAND, cycle_flat=CYCLE_FLAT, flat_leg_band=FLAT_LEG_BAND):
+    """legs: [(want, [moved on each Spark], groups moved)], MemAvailable in MiB and its arithmetic; the groups moved may be left out
+    (the leg band then holds); legs[:n_main] are the sizes listed in turn, legs[n_main:] are repeated round trips of two legs each (to
+    the second last size and back: the wants add up to 0).
+    Returns a Check for every rule, Spark and place: `leg` (where: the leg; got: moved - want; a change that moved no group is held
+    to flat_leg_band), `round` (the listed legs added up), `trip` (where: the round trip, from 1; its two legs added up), `trips` (all
+    the round trips added up, held to cycle_flat x sqrt(their number))."""
+    if (len(legs) - n_main) % 2:
+        raise ValueError('the repeated legs come in pairs (up, back): %d legs after %d' % (len(legs) - n_main, n_main))
+    hosts = range(len(legs[0][1]))
+    off = [[d - leg[0] for d in leg[1]] for leg in legs]
+    out = []
+    for i, row in enumerate(off):
+        band = flat_leg_band if len(legs[i]) > 2 and legs[i][2] == 0 else leg_band
+        out += [Check(abs(x) <= band, 'leg', h, i, x, band) for h, x in enumerate(row)]
+    for h in hosts:
+        x = sum(row[h] for row in off[:n_main])
+        out.append(Check(abs(x) <= round_band, 'round', h, None, x, round_band))
+    trips = [(off[k], off[k + 1]) for k in range(n_main, len(off), 2)]
+    total_band = cycle_flat * math.sqrt(len(trips))
+    for h in hosts:
+        tot = 0.0
+        for t, (up, back) in enumerate(trips, 1):
+            x = up[h] + back[h]
+            tot += x
+            out.append(Check(abs(x) <= cycle_flat, 'trip', h, t, x, cycle_flat))
+        if trips:
+            out.append(Check(abs(tot) <= total_band, 'trips', h, None, tot, total_band))
+    return out
+
+
+def worst_of(legs, n_main):
+    """the largest |value| each rule saw over the Sparks, for the recalibration: leg (changes that moved groups), flat_leg (that
+    moved none; None without one), round, trip and trips (None without repeats), and n_trips"""
+    w = {'leg': 0.0, 'flat_leg': None, 'round': 0.0, 'trip': None, 'trips': None, 'n_trips': (len(legs) - n_main) // 2}
+    for c in judge_resize(legs, n_main, INF, INF, INF, INF):
+        key = 'flat_leg' if c.rule == 'leg' and len(legs[c.where]) > 2 and legs[c.where][2] == 0 else c.rule
+        w[key] = max(abs(c.got), w[key] if w[key] is not None else 0.0)
+    return w
+
+
+def read_log(path, since):
+    """the lines of a log after its first `since`"""
+    with open(path, errors='replace') as f:
+        return f.read().splitlines()[since:]
+
+
 def cmd_resize(a):
+    sizes = [int(x) for x in a.sizes.split(',')]
+    if a.repeat and len(sizes) < 2:
+        raise SystemExit('--repeat N repeats a round trip over the last two sizes: --sizes needs two')
+    seq = sizes + [m for _ in range(a.repeat) for m in sizes[-2:]]
+    log_from = 0
+    if a.log:
+        if not os.path.exists(a.log):
+            raise SystemExit('--log %s: not there (the engine log of rank 0, being written)' % a.log)
+        log_from = len(read_log(a.log, 0))
     e = Engine(a.socket)
     s = stats(e)
     print('at start: %s' % s)
-    for mib in [int(x) for x in a.sizes.split(',')]:
-        before_mem = meminfo(a.hosts)
+    legs, commands = [], 0  # commands: the hand-overs that landed (STATS ok); a change over 16 groups is several (model/tenant.h kStepGroups)
+    for mib in seq:
+        before_mem = meminfo_fields(a.hosts)
         config_mib(e, mib)
         sec, s2 = wait_landed(e, s)
-        after_mem = meminfo(a.hosts)
+        time.sleep(a.mem_settle_s)  # the pages of released handles reach MemAvailable up to seconds after the change is Done
+        after_mem = meminfo_fields(a.hosts)
         got = s2['cache_bytes'] / 1048576.0
         print('-> %d MiB landed in %.1f s: cache %.0f MiB, %d groups, huge pages %d %%, ok %d failed %d owed %d' %
               (mib, sec, got, s2['groups'], s2['huge'], s2['ok'], s2['failed'], s2['owed']))
         check(s2['failed'] == s['failed'], '%d MiB: no change failed' % mib)
         check(abs(got - mib) <= 1.0 or got < mib, '%d MiB: the cache is %.0f MiB (a size the pool cannot lend is cut, never past the setting)' % (mib, got))
         # whole groups move: the groups that changed hands, less the change in the block's bytes
-        want = (s2['groups'] - s['groups']) * a.group_mib - (block_mib(s2['cache_bytes'], a.display_mib) - block_mib(s['cache_bytes'], a.display_mib))
+        moved = s2['groups'] - s['groups']
+        want = moved * a.group_mib - (block_mib(s2['cache_bytes'], a.display_mib) - block_mib(s['cache_bytes'], a.display_mib))
+        ds = []
         for k, h in enumerate(a.hosts):
-            d = after_mem[k] - before_mem[k]
-            check(abs(d - want) <= a.tol_mib, '%s: MemAvailable moved by %+.0f MiB, the arithmetic says %+.0f (%+d groups of %.0f MiB less the block) (within %.0f)' %
-                  (h, d, want, s2['groups'] - s['groups'], a.group_mib, a.tol_mib))
+            d = after_mem[k]['MemAvailable'] - before_mem[k]['MemAvailable']
+            ds.append(d)
+            print('  %s: MemAvailable moved by %+.0f MiB, the arithmetic says %+.0f (%+d groups of %.0f MiB less the block), %+.0f off' %
+                  (h, d, want, moved, a.group_mib, d - want))
+            print('    fields (MiB): %s' % fmt_fields(fields_change(before_mem[k], after_mem[k])))
+        legs.append((want, ds, moved))
+        commands += s2['ok'] - s['ok']
         check(s2['owed'] == 0, '%d MiB: no groups owed after it' % mib)
         s = s2
+    judged = judge_resize(legs, len(sizes), a.leg_band_mib, a.round_band_mib, a.cycle_flat_mib, a.flat_leg_band_mib)
+    for c in judged:
+        host = a.hosts[c.host]
+        if c.rule == 'leg':
+            check(c.ok, '%s: -> %d MiB: MemAvailable %+.0f MiB off the arithmetic (within %.0f%s)' %
+                  (host, seq[c.where], c.got, c.band, '; no group moved' if c.band == a.flat_leg_band_mib and legs[c.where][2] == 0 else ''))
+        elif c.rule == 'round':
+            check(c.ok, '%s: over %s MiB the legs are %+.0f MiB off in all (within %.0f)' % (host, ','.join(map(str, sizes)), c.got, c.band))
+        elif c.rule == 'trip':
+            check(c.ok, '%s: round trip %d (%d -> %d -> %d MiB) leaves MemAvailable %+.0f MiB off (within %.0f)' %
+                  (host, c.where, sizes[-1], sizes[-2], sizes[-1], c.got, c.band))
+        else:
+            check(c.ok, '%s: all %d round trips together leave MemAvailable %+.0f MiB off (within %.0f = CYCLE_FLAT x sqrt(%d); drift does not add up)' %
+                  (host, a.repeat, c.got, c.band, a.repeat))
+    if a.log:
+        # the engine prints one hand-over line for each command that lands (one `ok` each), and a change over 16 groups is several commands
+        end = time.time() + LOG_SETTLE_S
+        while True:
+            lines = read_log(a.log, log_from)
+            shown = [ln for ln in lines if CHANGE_LINE.search(ln)]
+            if len(shown) >= commands or time.time() >= end:
+                break
+            time.sleep(0.25)
+        check(len(shown) == commands, 'the log shows each of the %d hand-over commands (%d lines since the arm began; a change over 16 groups is several)' % (commands, len(shown)))
+        bad = [ln for ln in lines if 'did not add up' in ln]
+        check(not bad, "no shrink proof reported a mismatch in the log (a failed proof is counted and the change stands): %s" % ('; '.join(bad)[:200] or 'none'))
+        failed = [ln for ln in lines if re.search(r'store: Engram cache [^\n]*failed', ln)]
+        check(not failed, 'no hand-over is reported failed in the log: %s' % ('; '.join(failed)[:200] or 'none'))
+    w = worst_of(legs, len(sizes))
+    print('worst: leg %.0f (band %.0f), no-group leg %s (band %.0f), round %.0f (band %.0f)%s MiB' %
+          (w['leg'], a.leg_band_mib, '-' if w['flat_leg'] is None else '%.0f' % w['flat_leg'], a.flat_leg_band_mib, w['round'], a.round_band_mib,
+           '' if w['trip'] is None else ', round trip %.0f (band %.0f), all %d together %.0f (band %.0f)' %
+           (w['trip'], a.cycle_flat_mib, w['n_trips'], w['trips'], a.cycle_flat_mib * math.sqrt(w['n_trips']))))
     return 0
 
 
@@ -723,7 +928,7 @@ def cmd_landing(a):
     return 0
 
 
-def main():
+def make_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
 
@@ -745,7 +950,13 @@ def main():
     p = sub.add_parser('resize')
     common(p, hosts=True)
     p.add_argument('--sizes', default='2048,6912,4096')
-    p.add_argument('--tol-mib', type=float, default=256)
+    p.add_argument('--mem-settle-s', type=float, default=4.0, help='wait this long after a change landed before MemAvailable is read')
+    p.add_argument('--repeat', type=int, default=0, help='N more round trips over the last two sizes (record.sh does not: its trace holds the listed changes only)')
+    p.add_argument('--log', default='', help="rank 0's engine log, being written while this runs: the engine's shrink proof and failures are read from it")
+    p.add_argument('--leg-band-mib', type=float, default=LEG_BAND)
+    p.add_argument('--flat-leg-band-mib', type=float, default=FLAT_LEG_BAND)
+    p.add_argument('--round-band-mib', type=float, default=ROUND_BAND)
+    p.add_argument('--cycle-flat-mib', type=float, default=CYCLE_FLAT)
     p.add_argument('--group-mib', type=float, default=178.0)  # 64 numbers of the pool: what a group is worth in MemAvailable
     p.add_argument('--display-mib', type=float, default=2032)  # the cache's slots that sit in the display reservation, not the block
     p = sub.add_parser('load')
@@ -799,7 +1010,11 @@ def main():
     p.add_argument('--tokens', default='')
     p.add_argument('--fillers', type=int, default=0, help='the conversations fill_pool.py stored (its last line says): the first and the last answer their next turn')
     p.add_argument('--fill-len', type=int, default=60000, dest='fill_len')
-    a = ap.parse_args()
+    return ap
+
+
+def main():
+    a = make_parser().parse_args()
     rc = {'null': cmd_null, 'flat': cmd_flat, 'resize': cmd_resize, 'load': cmd_load, 'identity': cmd_identity,
           'check-log': cmd_check_log, 'fault': cmd_fault, 'timing': cmd_timing, 'move': cmd_move, 'window': cmd_window,
           'landing': cmd_landing}[a.cmd](a)

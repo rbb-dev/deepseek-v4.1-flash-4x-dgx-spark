@@ -295,20 +295,32 @@ t_cancel() {
   collect cancel
 }
 t_engram_lend() {  # resize, then identity, in one start at the 4M window (engine-test.sh cannot run a test whose subcommand comes first)
-  local w hosts=local
+  local w hosts=local f
   for w in $WORKERS; do hosts="$hosts $WUSER@$w"; done
   start_only engram_lend 4194304 "--disk-gib 48" ""
+  # rank 0's journal while resize runs (engine-test.sh's own follower ended with its stub test): resize reads the engine's shrink proof
+  # from it, which is counted and printed on rank 0 only and does not stop the change. `--since now` keeps nothing from before the follower
+  # is up, so it is given FOLLOW_SETTLE s (2) to be following and must still be running before the first change; the EXIT trap and `timeout`
+  # end it if this script stops first
+  timeout 1260 journalctl --user -u pico-engine.service -f -o cat --since now > "$OUT/engram_lend/rank0.log" 2> /dev/null &
+  f=$!
+  # shellcheck disable=SC2064  # the pid is known now
+  trap "kill $f 2> /dev/null" EXIT
+  sleep "${FOLLOW_SETTLE:-2}"
+  kill -0 "$f" 2> /dev/null || stop_here "engram_lend: the journal follower (journalctl --user -u pico-engine.service -f) is not running: resize could not read the engine's shrink proof"
   # shellcheck disable=SC2086  # the host list is words
-  direct engram_lend 1200 engram_lend_test.py resize --socket "$SOCK" --hosts $hosts --sizes 2048,6912,4096
+  direct engram_lend 1200 engram_lend_test.py resize --socket "$SOCK" --hosts $hosts --sizes 2048,6912,4096 --log "$OUT/engram_lend/rank0.log"
+  kill "$f" 2> /dev/null
+  trap - EXIT
   direct engram_lend 1500 engram_lend_test.py identity --socket "$SOCK" --tokens "$TOKENS" --out-dir "$OUT/engram_lend/identity"
   collect engram_lend
 }
-t_lazy_window() {  # a 4M start, the window of factor 32 opened by a long prompt; the engine's window-idle-s is off, so (d) and (e), which wait for the idle close, are not run
-  run lazy_window 4194304 "--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48 --window-idle-s 0" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c
+t_lazy_window() {  # detail log: the test reads 'serve: req N factor 32 (window ...)'. A 4M start, the window of factor 32 opened by a long prompt; the engine's window-idle-s is off, so (d) and (e), which wait for the idle close, are not run
+  run lazy_window 4194304 "--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48 --window-idle-s 0 --setenv DSGB10_LOG_DETAIL=1" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c
   collect lazy_window
 }
 t_lazy_window_idle() {  # the same with the engine's --window-idle-s 60 and the test's --idle-s 60: the close and the reopening are in the trace
-  run lazy_window_idle 4194304 "--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48 --window-idle-s 60" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c,d,e --idle-s 60
+  run lazy_window_idle 4194304 "--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48 --window-idle-s 60 --setenv DSGB10_LOG_DETAIL=1" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c,d,e --idle-s 60
   collect lazy_window_idle
 }
 link() {  # NAME: image_link_test.py on its header's settings (the test's header: --slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1, MAXCTX=200000)
@@ -327,8 +339,8 @@ t_disk() {  # (2,600 s: two fillers of 69,900 positions, about 21 s each, before
   fi
   collect disk
 }
-t_disk_full() {  # the tier of 1 GiB filled by 56 conversations of 60,000 positions (a quarter image is 25.5 MiB a rank: 41 fill the file)
-  run disk_full 100000 "--slots 2 --big-slots 0 --snap-every 4096 --pool-tokens 250000 --disk-gib 1" "" 2400 disk_full_test.py --log "$(elog disk_full_test.py)" --conversations 56
+t_disk_full() {  # the tier of 1 GiB filled by conversations of 60,000 positions: 15 to 26 MiB a rank each, so 80 pass it at the least (the test stops at the first drop)
+  run disk_full 100000 "--slots 2 --big-slots 0 --snap-every 4096 --pool-tokens 250000 --disk-gib 1" "" 2400 disk_full_test.py --log "$(elog disk_full_test.py)" --conversations 80
   collect disk_full
 }
 t_churn() {  # NAME EXTRA: an agent-like load through dsfront with images beside it: the store sized to 10M positions at a 1M window, 24 conversations of 150,000 positions
