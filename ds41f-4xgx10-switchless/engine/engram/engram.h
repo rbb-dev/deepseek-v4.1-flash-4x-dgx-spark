@@ -107,7 +107,8 @@ struct StoreConfig {
   size_t cache_max_bytes = 0;
   uint8_t* display_region = nullptr;     // the cache's first slots live here (display.h's mapping), the rest in
   size_t display_bytes = 0;              //   ordinary memory; the caller keeps it mapped until the store is gone
-  int queue_depth = 128;              // reads in flight
+  int queue_depth = 192;              // reads in flight: a new prompt waits for some 6 a token and layer. A GB10's drive: 549k
+                                      // reads a second at 128, 635k at 192, no more and longer tails from 256 on
   int spin_us = 1000000;              // the worker busy-polls this long after its last work before it
                                       // sleeps (-1: never sleeps); waking a sleeping worker costs the
                                       // CPU's idle-exit latency (up to ~430 us on GB10)
