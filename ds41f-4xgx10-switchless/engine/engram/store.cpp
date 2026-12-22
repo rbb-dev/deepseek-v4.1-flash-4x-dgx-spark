@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/check.h"
+#include "common/nap.h"
 #include "engram/cache.h"
 #include "engram/rowcache.h"
 #include "engram/engram.h"
@@ -244,6 +245,7 @@ struct Store::Impl {
     a.k = a.pending = 0;
     a.scanned = a.complete = false;
     q_tail.store(t + 1, std::memory_order_seq_cst);
+    if (nap::on()) nap::signal();  // the worker may be napping on the completion ring's tail
     if (sleeping.load(std::memory_order_seq_cst)) wake();
   }
   void wake() {
@@ -501,6 +503,7 @@ struct Store::Impl {
     }
     const uint64_t spin_ns = cfg.spin_us < 0 ? ~uint64_t(0) : uint64_t(cfg.spin_us) * 1000;
     const uint64_t ka_ns = uint64_t(cfg.keepalive_ms < 0 ? 0 : cfg.keepalive_ms) * 1000000;
+    const bool naps = nap::on();
     uint64_t last = now_ns();
     last_io = last;
     for (;;) {
@@ -528,7 +531,13 @@ struct Store::Impl {
         ring->submit();
         continue;
       }
-      if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
+      if (t - last < spin_ns) {  // spin: lowest latency for the next request or completion
+        if (naps) {
+          if (n_inflight_reads) ring->nap();
+          else nap::once(reinterpret_cast<const uint32_t*>(&q_tail), q_scan);
+        }
+        continue;
+      }
       if (n_inflight_reads) {
         ring->submit(1);  // block until a read completes
         continue;

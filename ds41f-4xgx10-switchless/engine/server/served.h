@@ -66,6 +66,8 @@ inline constexpr Env kEnv[] = {
     {"DSK_DOWN128", "7"},
     // the store: every pair a move copies is summed on the device; a pair that differs stops the rank (model/state.cu)
     {"DSGB10_MOVE_CHECK", "1"},
+    // the ring proxy, the Engram reader and the wait for a step stop their core's clock while they wait (common/nap.h)
+    {"DSGB10_SPIN_NAP", "1"},
     // batch draft passes: the 4-bit head read once for all sessions, and one attention split per row (only drafts change)
     {"DSGB10_DRAFT_HEAD4_BATCH", "160"}, {"DSGB10_DRAFT_SPLITS", "1"},
     // prompt passes of 1,024 rows or more: the FFN's all-gather overlaps the shared expert (the same bits)

@@ -199,7 +199,8 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
   --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_WIDE_EXACT_SH=1 \
   --setenv DSGB10_WIDE_EXACT_RS=1 --setenv DSK_MOE_DOWN=1 --setenv DSK_DOWN16=1 --setenv DSK_DOWN128=7 \
   --setenv DSGB10_MOVE_CHECK=1 --setenv DSGB10_PF_DP=1 --setenv DSGB10_DRAFT_HEAD4_BATCH=160 --setenv DSGB10_DRAFT_SPLITS=1 \
-  --setenv DSGB10_PF_OVL_FFN=1 --setenv DSGB10_PF_DEEPSELECT=1 --setenv DSGB10_PF_DOWN_CS=1
+  --setenv DSGB10_PF_OVL_FFN=1 --setenv DSGB10_PF_DEEPSELECT=1 --setenv DSGB10_PF_DOWN_CS=1 \
+  --setenv DSGB10_SPIN_NAP=1
 ```
 
 `--weights`, `--ablit`, `--vision-weights` and `DSGB10_CF_MLP` name files, so they have no default. Without `DSGB10_CF_MLP`
@@ -235,6 +236,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | | `--media-mib 2048`, `--media-idle-mib 128` | The image process's memory limit outside the store; with leases, the media worker holds 128 MiB between requests and each request's share is lent to it. |
 | | `--leases`, `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock` | Image memory lent per request, and each Spark's `pico-memlimit` helper that moves the media worker's memory limit with it. Images need both. |
 | | `DSGB10_MOVE_CHECK=1` | When the store moves chunks, each moved pair is summed on the device; a mismatch stops the rank. Costs time only inside a move. |
+| | `DSGB10_SPIN_NAP=1` | The three threads that wait for the GPU, the ring and the drive stop their core's clock while they wait: less heat for the same work. |
 | Cache | `--kv-split tiered` | The split cache's mode ([SSD tier](#the-ssd-tier-and-crash-recovery)). |
 | | `--pscan all` | The decode index scan split by positions over the four ranks, in every window. |
 | Drafting | `--draft-head4`, `--draft-markov8` | The drafter's head in 4-bit, its Markov head in FP8. |

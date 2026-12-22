@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "common/check.h"
+#include "common/nap.h"
 
 namespace engram {
 
@@ -114,6 +115,8 @@ class Uring {
   // Enters the kernel to run completion work without blocking.
   void poll() { syscall(__NR_io_uring_enter, fd_, 0, 0, IORING_ENTER_GETEVENTS, nullptr, 0); }
 
+  // A nap (common/nap.h) while no completion waits. A completion's task work interrupts the thread that queued the read, which ends it.
+  void nap() const { nap::once(static_cast<const unsigned*>(cq_tail_), *cq_head_); }
   unsigned cq_ready() const { return __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE) - *cq_head_; }
   const io_uring_cqe& cqe(unsigned i) const { return cqes_[(*cq_head_ + i) & cq_mask_]; }
   void cq_advance(unsigned n) { __atomic_store_n(cq_head_, *cq_head_ + n, __ATOMIC_RELEASE); }

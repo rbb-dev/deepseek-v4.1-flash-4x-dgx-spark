@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "attn/launch.h"
+#include "common/nap.h"
 #include "common/stream_prio.h"
 #include "common/alloc_seal.h"
 #include "model/exact_rule.h"
@@ -1621,10 +1622,12 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   if (n >= n_steps) die("model: wait for step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
+  const bool naps = nap::on();
   for (;;) {
     const uint32_t s = __atomic_load_n(&o.seq, __ATOMIC_ACQUIRE);
     if (s == want) break;
     if ((int32_t)(s - want) > 0) die("model: the sample of step %llu was overwritten", (unsigned long long)n);
+    if (naps) nap::once(&o.seq, s);
   }
   n_done = std::max(n_done, n + 1);
   last_n = n;

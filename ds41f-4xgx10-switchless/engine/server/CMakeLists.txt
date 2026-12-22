@@ -133,6 +133,9 @@ target_compile_definitions(served_test PRIVATE SERVED_ENGINE_DIR="${CMAKE_SOURCE
 # common/heap.h: giving the free pages of the heap back (host only)
 add_executable(heap_test tests/heap_test.cpp)
 
+# common/nap.h: a wait that stops the core's clock ends at a store, a signal and its deadline (host only; the naps need a CPU with WFET)
+add_executable(nap_test tests/nap_test.cpp)
+
 # img_hold.h: a flight's image rows in the store, taken once, held across resumes, freed at every end (host only)
 add_executable(img_hold_test tests/img_hold_test.cpp ../model/chunks.cpp)
 target_include_directories(img_hold_test PRIVATE ${CMAKE_SOURCE_DIR})

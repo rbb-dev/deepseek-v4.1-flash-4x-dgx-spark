@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "common/check.h"
+#include "common/nap.h"
 
 #define CU_CHECK(x)                                                         \
   do {                                                                      \
@@ -1312,7 +1313,10 @@ void Ring::Impl::proxy_loop() {
   uint64_t last_work = now_ns();
   unsigned rounds = 0;
   bool worked = false;
+  // relays, statistics and traces need the peers' flags too, which a nap on the doorbell does not watch
+  const bool naps = nap::on() && direct && !stats_s && tr.empty();
   while (!stop.load(std::memory_order_relaxed)) {
+    bool did = false, slept = false;
     if (!repair || rep.running()) {
       Flag* f = flag(next_post % kSlots, kPost);
       if (load_acquire(&f->seq) == next_post) {
@@ -1326,7 +1330,7 @@ void Ring::Impl::proxy_loop() {
         if (repair) rep.record_post(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op), *rh);
         post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));
         next_post++;
-        worked = true;
+        did = true;
       }
     }
     if (!direct) {
@@ -1337,7 +1341,7 @@ void Ring::Impl::proxy_loop() {
           post_relay(true, next_relay_prev, load_relaxed(&f->nbytes), load_relaxed(&f->op));
           if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
           next_relay_prev++;
-          worked = true;
+          did = true;
         } else if (held_prev != next_relay_prev) {
           held_prev = next_relay_prev;
           st.relay_waits++;
@@ -1352,7 +1356,7 @@ void Ring::Impl::proxy_loop() {
           post_relay(false, next_relay_next, load_relaxed(&f->nbytes), load_relaxed(&f->op));
           if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
           next_relay_next++;
-          worked = true;
+          did = true;
         } else if (held_next != next_relay_next) {
           held_next = next_relay_next;
           st.relay_waits++;
@@ -1360,15 +1364,16 @@ void Ring::Impl::proxy_loop() {
       }
     }
     for (int d = 0; d < kDomains; d++) {
-      if (poll(to_next[d])) worked = true;
-      if (poll(to_prev[d])) worked = true;
-      if (direct && poll(to_opp[d])) worked = true;
+      if (poll(to_next[d])) did = true;
+      if (poll(to_prev[d])) did = true;
+      if (direct && poll(to_opp[d])) did = true;
     }
     // the repair ring is read every 1024 rounds while the ring runs, every round otherwise
     if (repair && (qp_failed || replay_done || !rep.running() || ++repair_rounds >= 1024)) {
       repair_rounds = 0;
       repair_step();
     }
+    worked |= did;
     if (backoff_ns && ++rounds == 1024) {
       rounds = 0;
       const uint64_t t = now_ns();
@@ -1378,6 +1383,18 @@ void Ring::Impl::proxy_loop() {
       } else if (t - last_work > backoff_ns) {
         usleep(opt.idle_poll_us);
         rounds = 1023;  // backed off: check after every round
+        slept = true;
+      }
+    }
+    // nothing to do until the next doorbell: a completion (a queue pair's error, or its send queue's room, which post_chain also polls
+    // for) may wait a nap. A nap counts as 256 rounds, about the time it takes, so the clock and the repair are read as often as before
+    if (naps && !did && !slept && (!repair || rep.running())) {
+      const Flag* f = flag(next_post % kSlots, kPost);
+      const auto s = load_acquire(&f->seq);
+      if (s != next_post) {
+        nap::once(&f->seq, s);
+        rounds = std::min(rounds + 255, 1023u);
+        repair_rounds = std::min(repair_rounds + 255, decltype(repair_rounds)(1023));
       }
     }
     if (stats_s) stat_step();

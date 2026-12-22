@@ -47,6 +47,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `ctl_word_test` | Rank 0's 64-bit control word: an entry's cancel bit at 32 + k, the low half unchanged. |
 | `drift_test` | What keeps rank 0's host memory from growing with the conversations served under steady traffic. Controls: `-DPICO_OLD_DRIFT`, `-DPICO_OLD_ENDWORK`. |
 | `heap_test` | Free heap pages are given back. |
+| `nap_test` | A wait with the core's clock stopped (`DSGB10_SPIN_NAP`) ends at a store to its word, at a signal and at its deadline. |
 | `held_test` | The held sessions' list at connect and the HELD-follows flag. |
 | `img_hold_test` | A request's image rows: taken once, held across resumes, freed at every end. |
 | `interleave_test` | Interleaved prefill's decisions against a table of cases. |

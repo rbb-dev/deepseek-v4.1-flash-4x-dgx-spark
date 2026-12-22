@@ -269,6 +269,7 @@
 #include "model/start_cut.h"
 #include "model/start_rule.h"
 #include "common/last_words.h"
+#include "common/nap.h"
 #include "server/serve.h"
 #include "vision/vit_device.h"
 #include "weights/loader.h"
@@ -843,6 +844,10 @@ Args parse(int argc, char** argv) {
     std::printf("served: settings in force in mode %s: flags [%s]; environment [%s]\n", a.mode.c_str(), a.served_flags.c_str(),
                 served_env.c_str());
   g_log_detail = a.mode != "serve" || (getenv("DSGB10_LOG_DETAIL") && atoi(getenv("DSGB10_LOG_DETAIL")) > 0);
+  if (nap::asked(getenv("DSGB10_SPIN_NAP")))
+    std::printf("naps: DSGB10_SPIN_NAP: %s\n",
+                nap::on() ? "the ring proxy, the Engram reader and the wait for a step stop the core's clock while they wait"
+                          : "this CPU has no WFET: the waits read in a loop");
   if (a.spec_drafts < 0) a.spec_drafts = dspark::draft_rows();  // after every --setenv
   if (a.spec_drafts > model::ops::kDrafts) refuse_start("--spec-drafts must be 0..%d", model::ops::kDrafts);
   if (a.spec && (a.mode == "decode" || a.mode == "generate") && !a.big)
