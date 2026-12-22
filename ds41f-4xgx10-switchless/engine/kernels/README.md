@@ -27,8 +27,15 @@ PF_M="2048 4096" engine/build/kernels/bench_kernels prefill   # prefill GEMMs pe
 engine/build/kernels/bench_kernels                # all per-kernel benches; filters: fp8|<shape>|pair|moe|woa|gate|head|small
 SWEEP=1 engine/build/kernels/bench_kernels wq_b   # also sweep launch shapes
 STEP_FUSE="0 2" engine/build/kernels/bench_kernels step   # decode-step graph, fusion variants interleaved
-engine/build/kernels/test_pattn "" [attn|index|comp|mhc]  # prefill attention side, cases in ~/dsgb10-data/attntests
+engine/build/kernels/test_pattn "" [attn|index|comp|mhc|attnsmall]  # prefill attention side, cases in ~/dsgb10-data/attntests
+PATTN_REPEATS=20 engine/build/kernels/test_pattn "" attn   # the attn_p byte test launches each setting 20 times
+# the attn_p byte test's small shapes alone, for compute-sanitizer (racecheck and synccheck; the tool is hundreds of times slower)
+PATTN_REPEATS=3 compute-sanitizer --tool racecheck --print-limit 20 engine/build/kernels/test_pattn "" attnsmall  # attnsmall is for the race checker: it skips the kept helpers' hash guard (run "attn" for that), and the guard covers the helpers
+# the kept kernel compiles (pa_common.cuh, attn_common.cuh, rope_calc.cuh, attn.h), not prefill_attn.h's declarations or the host check.h
 OWNER=me engine/server/ring.sh engine/build/kernels/bench_pattn --ref 16384 65536 131072   # [--only attn|index|comp|mhc|dec]
+# with cmake -DDSK_PATTN_LATE=ON (off by default: prefill_attn.cu is then compiled a second time, with the early fp4 key load off,
+# into test_pattn and bench_pattn, which then run and time both settings)
+OWNER=me engine/server/ring.sh engine/build/kernels/bench_pattn --only attn --late 8192 131072
 ```
 
 Benchmarks rotate weight copies over more than 256 MB so nothing is reused from cache. They time
@@ -399,6 +406,9 @@ are its decode-shaped kernels redone for many rows, and the tests hold them agai
   - Against model.py's layers 0, 2, 3, 20, 21, 24 and 25, 90–95 % of the bf16 outputs are
     bit-exact; the mean relative difference is 1.6–2.6e-4.
   - A CED replay case covers the window truncated at the chunk start.
+  - `sparse_attn_p` equals the kept earlier kernel (`tests/pattn_legacy.cuh`) byte for byte on the shapes prefill runs, with
+    the early fp4 key load on and off (`kEarlyFp4`: with `-DDSK_PATTN_LATE=ON` the file is built a second time for the tests, `dsk_pattn_late`).
+    Instantiations of the kept kernel with a summation order changed must differ from it, or the test fails.
 - Indexer: scores are bit-identical to attn::index_score (67 M keys at 128k). The top-512 and
   layer 20's pool equal attn's and model.py's for every row.
 - Compressor:

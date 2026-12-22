@@ -34,6 +34,22 @@ using attn::kWindow;
 constexpr int kThreads = 256;
 constexpr int kBlk = 64;      // keys per block
 constexpr int kMaxK = 512;    // compressed entries per row
+// Whether fp4 blocks load their first key operands before the copy issue, as the fp8 blocks do (true), or at the point
+// of use (false: fewer registers live across the issue). This object's setting. CMakeLists.txt, with
+// -DDSK_PATTN_LATE=ON, builds the file a second time for test_pattn and bench_pattn with PATTN_EARLY_FP4=0, the entry
+// point sparse_attn_p_late, the kernel attn_p_kernel_late and a function reporting the setting (tests/pattn_late.h), so
+// one test run compares both settings byte for byte and one bench run times them. The engine's object keeps its entry
+// point sparse_attn_p and its kernel attn_p_kernel: the body is a template, the kernel a thin wrapper over it.
+#ifndef PATTN_EARLY_FP4
+#define PATTN_EARLY_FP4 1
+#endif
+#ifndef PATTN_ENTRY
+#define PATTN_ENTRY sparse_attn_p
+#endif
+#ifndef PATTN_KERNEL
+#define PATTN_KERNEL attn_p_kernel
+#endif
+constexpr bool kEarlyFp4 = PATTN_EARLY_FP4 != 0;
 constexpr float kLazy = 8.0f;  // P may reach e^8 before the reference max moves
 
 constexpr int kCodeB = kBlk * 512;  // a block's packed keys, 512 B (fp8) or 256 B (fp4) per key row
@@ -45,7 +61,9 @@ constexpr int kOffValid = kOffScl + 2 * kSclB;
 constexpr int kOffQ = kOffValid + 2 * kBlk;
 constexpr int kOffTk = kOffQ + kHeads * kHead * 2;
 constexpr int kOffSx = kOffTk + kMaxK * 4;
-constexpr int kOffRed = kOffSx + 8 * 32 * 8 * 4;
+constexpr int kSxB = 8 * 32 * 8 * 4;  // the pair exchange: 8 warps x 2 n-tiles x 32 lanes x one float4
+static_assert(kSxB == 16 * 32 * sizeof(float4), "the pair exchange fills its region exactly");
+constexpr int kOffRed = kOffSx + kSxB;
 constexpr int kOffP = kOffRed + 2 * 4 * kHeads * 4;
 constexpr int kOffTab = kOffP + kHeads * kPS * 2;  // RoPE cos/sin of dims 448..511 at a row's pos, 2 slots
 constexpr int kSmem = kOffTab + 2 * (kRope / 2) * 8;
@@ -74,38 +92,42 @@ struct PArgs {
 // block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from win_lo on), else topk
 // entries 64(b-2)+k.
 // Invalid keys are zero-filled (their scores are masked; zero codes keep P*V finite).
+// The chunk swizzle depends on the key only through its low three bits, which a thread's keys share, so it is
+// formed once per call; the valid bytes of the 64 keys are written by the first 64 threads.
 __device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, int b, int st) {
   const int tid = threadIdx.x;
   uint8_t* cod = sm + kOffCode + st * kCodeB;
   uint8_t* scl = sm + kOffScl + st * kSclB;
   uint8_t* val = sm + kOffValid + st * kBlk;
   if (b < 2) {
-    const int c = tid & 31;
+    const int c = tid & 31, k0 = tid >> 5;
+    const int first = p - (kWindow - 1) + kBlk * b;
+    uint8_t* dst = cod + k0 * 512 + swz(k0, c) * 16;
+    uint8_t* sdst = scl + k0 * 32;
+    if (tid < kBlk) val[tid] = first + tid >= a.win_lo;
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
-      const int k = (tid >> 5) + 8 * it, kp = p - (kWindow - 1) + kBlk * b + k;
+      const int kp = first + k0 + 8 * it;
       const bool ok = kp >= a.win_lo;
       const size_t slot = ok ? (size_t)((kp - a.win.base) & a.win.mask) : 0;
-      pa::cp16(cod + k * 512 + swz(k, c) * 16, a.win.kv + slot * kHead + c * 16, ok);
-      if (c == 0) {
-        pa::cp16(scl + k * 32, a.win.sc + slot * 16, ok);
-        val[k] = ok;
-      }
+      pa::cp16(dst + it * 4096, a.win.kv + slot * kHead + c * 16, ok);
+      if (c == 0) pa::cp16(sdst + it * 256, a.win.sc + slot * 16, ok);
     }
   } else {
     const int* tk = reinterpret_cast<const int*>(sm + kOffTk) + kBlk * (b - 2);
-    const int c = tid & 15;
+    const int c = tid & 15, k0 = tid >> 4;
+    uint8_t* dst = cod + k0 * 512 + swz(k0, c) * 16;
+    uint8_t* sdst = scl + k0 * 32 + c * 16;
+    if (tid < kBlk) val[tid] = tk[tid] >= 0;
     int kps[4];
 #pragma unroll
-    for (int it = 0; it < 4; ++it) kps[it] = tk[(tid >> 4) + 16 * it];
+    for (int it = 0; it < 4; ++it) kps[it] = tk[k0 + 16 * it];
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
-      const int k = (tid >> 4) + 16 * it, kp = kps[it];
-      const bool ok = kp >= 0;
-      const size_t e = ok ? (size_t)kp : 0;
-      pa::cp16(cod + k * 512 + swz(k, c) * 16, a.ckv.kv + e * (kHead / 2) + c * 16, ok);
-      if (c < 2) pa::cp16(scl + k * 32 + c * 16, a.ckv.sc + e * 32 + c * 16, ok);
-      if (c == 0) val[k] = ok;
+      const bool ok = kps[it] >= 0;
+      const size_t e = ok ? (size_t)kps[it] : 0;
+      pa::cp16(dst + it * 8192, a.ckv.kv + e * (kHead / 2) + c * 16, ok);
+      if (c < 2) pa::cp16(sdst + it * 512, a.ckv.sc + e * 32 + c * 16, ok);
     }
   }
 }
@@ -162,47 +184,66 @@ __device__ __forceinline__ void load_q(const uint8_t* sm, const float2* tb, int 
   }
 }
 
-// partial scores of keys 16kg..+15 (n-tiles j: keys 16kg + 8j + g) over dims 256dg..+255
+// the packed key operands one n-tile of qk_block reads: its key row's code chunks and its scale word(s). One
+// type for both key formats (fp4 keys use two chunks), so a block's operands live in one variable.
+struct QkOps {
+  uint4 c[4];
+  uint32_t sw;
+};
+// n-tile j of the block's keys 16kg..+15 (key 16kg + 8j + g), dims 256dg..+255
 template <bool FP8>
-__device__ __forceinline__ void qk_block(const uint8_t* cod, const uint8_t* scl, int kg, int dg,
-                                         const uint32_t (&qa)[16][4], float (&acc)[2][4]) {
+__device__ __forceinline__ void qk_load(QkOps& o, const uint8_t* cod, const uint8_t* scl, int kg, int dg, int j) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int k = 16 * kg + 8 * j + g;
+  const uint8_t* row = cod + k * 512;
+  if constexpr (FP8) {  // 64 bytes: dims 64t..+63 of the half; ue8m0 per 32
 #pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
-    const int k = 16 * kg + 8 * j + g;
-    const uint8_t* row = cod + k * 512;
-    if constexpr (FP8) {  // 64 bytes: dims 64t..+63 of the half; ue8m0 per 32
-      uint4 c[4];
+    for (int i = 0; i < 4; ++i) o.c[i] = *reinterpret_cast<const uint4*>(row + swz(k, 16 * dg + 4 * t + i) * 16);
+    o.sw = *reinterpret_cast<const uint16_t*>(scl + k * 32 + 8 * dg + 2 * t);
+  } else {  // 32 bytes: dims 64t..+63 of the half, low nibble first; e4m3 per 16
 #pragma unroll
-      for (int i = 0; i < 4; ++i) c[i] = *reinterpret_cast<const uint4*>(row + swz(k, 16 * dg + 4 * t + i) * 16);
-      const uint32_t e2 = *reinterpret_cast<const uint16_t*>(scl + k * 32 + 8 * dg + 2 * t);
-      uint32_t h0 = pa::ue8m0_h(e2 & 0xff), h1 = pa::ue8m0_h(e2 >> 8);
-      h0 |= h0 << 16;
-      h1 |= h1 << 16;
+    for (int i = 0; i < 2; ++i) o.c[i] = *reinterpret_cast<const uint4*>(row + swz(k, 8 * dg + 2 * t + i) * 16);
+    o.sw = *reinterpret_cast<const uint32_t*>(scl + k * 32 + 16 * dg + 4 * t);
+  }
+}
+// the scores of one n-tile from its loaded operands
+template <bool FP8>
+__device__ __forceinline__ void qk_tile(const QkOps& o, const uint32_t (&qa)[16][4], float (&acc)[4]) {
+  acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
+  if constexpr (FP8) {
+    const uint32_t e2 = o.sw;
+    uint32_t h0 = pa::ue8m0_h(e2 & 0xff), h1 = pa::ue8m0_h(e2 >> 8);
+    h0 |= h0 << 16;
+    h1 |= h1 << 16;
 #pragma unroll
-      for (int s = 0; s < 16; ++s) {
-        const uint32_t wd = pa::word_of(c[s >> 2], s & 3), hs = s < 8 ? h0 : h1;
-        pa::mma_f16(acc[j], qa[s], pa::hmul2(pa::e4m3x2_h2(wd), hs), pa::hmul2(pa::e4m3x2_h2(wd >> 16), hs));
-      }
-    } else {  // 32 bytes: dims 64t..+63 of the half, low nibble first; e4m3 per 16
-      uint4 c[2];
+    for (int s = 0; s < 16; ++s) {
+      const uint32_t wd = pa::word_of(o.c[s >> 2], s & 3), hs = s < 8 ? h0 : h1;
+      pa::mma_f16(acc, qa[s], pa::hmul2(pa::e4m3x2_h2(wd), hs), pa::hmul2(pa::e4m3x2_h2(wd >> 16), hs));
+    }
+  } else {
+    const uint32_t e4 = o.sw;
+    uint32_t hs[4];
 #pragma unroll
-      for (int i = 0; i < 2; ++i) c[i] = *reinterpret_cast<const uint4*>(row + swz(k, 8 * dg + 2 * t + i) * 16);
-      const uint32_t e4 = *reinterpret_cast<const uint32_t*>(scl + k * 32 + 16 * dg + 4 * t);
-      uint32_t hs[4];
+    for (int q = 0; q < 4; ++q) {
+      const uint32_t b = (e4 >> (8 * q)) & 0xff;
+      hs[q] = pa::e4m3x2_h2(b | (b << 8));
+    }
 #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const uint32_t b = (e4 >> (8 * q)) & 0xff;
-        hs[q] = pa::e4m3x2_h2(b | (b << 8));
-      }
-#pragma unroll
-      for (int s = 0; s < 16; ++s) {
-        const uint32_t wd = pa::word_of(c[s >> 3], (s & 7) >> 1) >> (16 * (s & 1));
-        pa::mma_f16(acc[j], qa[s], pa::hmul2(pa::e2m1x2_h2(wd), hs[s >> 2]), pa::hmul2(pa::e2m1x2_h2(wd >> 8), hs[s >> 2]));
-      }
+    for (int s = 0; s < 16; ++s) {
+      const uint32_t wd = pa::word_of(o.c[s >> 3], (s & 7) >> 1) >> (16 * (s & 1));
+      pa::mma_f16(acc, qa[s], pa::hmul2(pa::e2m1x2_h2(wd), hs[s >> 2]), pa::hmul2(pa::e2m1x2_h2(wd >> 8), hs[s >> 2]));
     }
   }
+}
+// partial scores of keys 16kg..+15 (n-tiles j: keys 16kg + 8j + g) over dims 256dg..+255; n-tile 0's operands
+// come loaded (before the next block's copies are issued)
+template <bool FP8>
+__device__ __forceinline__ void qk_block(const QkOps& op0, const uint8_t* cod, const uint8_t* scl, int kg, int dg,
+                                         const uint32_t (&qa)[16][4], float (&acc)[2][4]) {
+  qk_tile<FP8>(op0, qa, acc[0]);
+  QkOps op1;
+  qk_load<FP8>(op1, cod, scl, kg, dg, 1);
+  qk_tile<FP8>(op1, qa, acc[1]);
 }
 
 // O[16 heads][dims 64w..+63] += P[16][64] V[64][...]: n-tile n, column c <-> dim 64w + 8c + n
@@ -239,7 +280,9 @@ __device__ __forceinline__ void pv_block(const uint8_t* cod, const uint8_t* scl,
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         v[i] = *reinterpret_cast<const uint32_t*>(cod + ks[i] * 512 + swz(ks[i], c) * 16 + off);
-        sb[i] = scl[ks[i] * 32 + 4 * w + (g >> 1)];
+        // the scale byte 4w + (g >> 1) of the key: one aligned word (the lanes of a key share it), then the byte
+        const uint32_t sw = *reinterpret_cast<const uint32_t*>(scl + ks[i] * 32 + 4 * w);
+        sb[i] = __byte_perm(sw, 0u, (g >> 1) | 0x4440);
       }
       const uint32_t s01 = pa::e4m3x2_h2(sb[0] | sb[1] << 8), s23 = pa::e4m3x2_h2(sb[2] | sb[3] << 8);
       // byte i of e: (nibble 2i of key a, nibble 2i of key b); of od: nibbles 2i+1
@@ -270,7 +313,8 @@ __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const
   return pack_bf16(x0, x1);
 }
 
-__global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
+template <bool kEarly>
+__device__ __forceinline__ void attn_p_body(const PArgs& a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, kg = w >> 1, dg = w & 1, g = lane >> 2, t = lane & 3;
   float* sx = reinterpret_cast<float*>(sm + kOffSx);
@@ -279,11 +323,13 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   uint16_t* ps = reinterpret_cast<uint16_t*>(sm + kOffP);
   const int G = gridDim.x;
   const int nrows = a.rows > (int)blockIdx.x ? (a.rows - 1 - (int)blockIdx.x) / G + 1 : 0;
-  const int nitems = nrows * a.nb;
+  const int nb = a.nb, kmax = a.kmax;  // kept in registers, not re-read from the arguments each item
+  const int nitems = nrows * nb;
   if (nitems == 0) return;
   // positions of this row and the next (read a row ahead: the window loads and the q / table prefetch
   // need them before their row starts)
   int p_cur = __ldg(a.pos + blockIdx.x), p_nxt = (int)blockIdx.x + G < a.rows ? __ldg(a.pos + blockIdx.x + G) : 0;
+  int p_nn = (int)blockIdx.x + 2 * G < a.rows ? __ldg(a.pos + blockIdx.x + 2 * G) : 0;  // the row after the next
   issue_q(a, sm, blockIdx.x, p_cur, 0);
   issue_block(a, sm, p_cur, 0, 0);
   pa::cp_commit();
@@ -291,12 +337,17 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   uint32_t qa[16][4];
   float o[8][4];
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;  // heads g, g+8 (every warp keeps the same copy)
+  float sk0 = 0.f, sk1 = 0.f;                          // their sink values
+  // the row index ri and the block b of the item `it`, carried from item to item (the quotient it / nb advances
+  // by one every nb items)
+  int ri = 0, b = 0;
   for (int it = 0; it < nitems; ++it) {
-    const int ri = it / a.nb, b = it - ri * a.nb, r = blockIdx.x + ri * G, st = it & 1;
+    const int r = blockIdx.x + ri * G, st = it & 1;
     const float2* tb = reinterpret_cast<const float2*>(sm + kOffTab + (ri & 1) * kRope * 4);
     if (b == 0 && ri > 0) {
       p_cur = p_nxt;
-      p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
+      p_nxt = p_nn;  // loaded a whole row ago
+      p_nn = r + 2 * G < a.rows ? __ldg(a.pos + r + 2 * G) : 0;
     }
     pa::cp_wait_all();
     __syncthreads();
@@ -306,29 +357,42 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       for (int n = 0; n < 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
       m0 = m1 = -1e30f;
       l0 = l1 = 0.f;
+      sk0 = __ldg(a.sink + g);  // read here, used when the row finishes
+      sk1 = __ldg(a.sink + g + 8);
     }
-    // prefetch the next block; with block 0 this row's topk (first read by block 1's prefetch), with
-    // block 1 the next row's q (this row's was read at block 0)
-    if (it + 1 < nitems) issue_block(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1);
-    if (b == 0 && a.kmax > 0) issue_tk(a, sm, r);
-    if (b == 1 && r + G < a.rows) issue_q(a, sm, r + G, p_nxt, (ri + 1) & 1);
-    pa::cp_commit();
-
     const uint8_t* cod = sm + kOffCode + st * kCodeB;
     const uint8_t* scl = sm + kOffScl + st * kSclB;
     const uint8_t* val = sm + kOffValid + st * kBlk;
+    // the first n-tile's key operands, read before the copies of the next block are issued (the commit below
+    // is a memory barrier for the compiler, so they could not move up past it; the copies write the other stage)
+    // (fp4 blocks: kEarly = false loads theirs at the point of use instead, as the fp8 path did before)
+    QkOps op;
+    if (b < 2) {
+      qk_load<true>(op, cod, scl, kg, dg, 0);
+    } else {
+      if constexpr (kEarly) qk_load<false>(op, cod, scl, kg, dg, 0);  // sets chunks 0..1 only: 2..3 are not read
+    }
+    // prefetch the next block; with block 0 this row's topk (first read by block 1's prefetch), with
+    // block 1 the next row's q (this row's was read at block 0)
+    if (it + 1 < nitems) issue_block(a, sm, b + 1 < nb ? p_cur : p_nxt, b + 1 < nb ? b + 1 : 0, st ^ 1);
+    if (b == 0 && kmax > 0) issue_tk(a, sm, r);
+    if (b == 1 && r + G < a.rows) issue_q(a, sm, r + G, p_nxt, (ri + 1) & 1);
+    pa::cp_commit();
+
     float s[2][4];
     if (b < 2)
-      qk_block<true>(cod, scl, kg, dg, qa, s);
-    else
-      qk_block<false>(cod, scl, kg, dg, qa, s);
+      qk_block<true>(op, cod, scl, kg, dg, qa, s);
+    else {
+      if constexpr (!kEarly) qk_load<false>(op, cod, scl, kg, dg, 0);
+      qk_block<false>(op, cod, scl, kg, dg, qa, s);
+    }
     {  // the two dim halves of a key group add their partial scores
-      float* mine = sx + (w * 32 + lane) * 8;
-      *reinterpret_cast<float4*>(mine) = make_float4(s[0][0], s[0][1], s[0][2], s[0][3]);
-      *reinterpret_cast<float4*>(mine + 4) = make_float4(s[1][0], s[1][1], s[1][2], s[1][3]);
+      // one float4 a lane and half, lane-contiguous: a warp's 512 bytes per instruction, no bank conflict
+      float4* sx4 = reinterpret_cast<float4*>(sx);
+      sx4[(w * 2) * 32 + lane] = make_float4(s[0][0], s[0][1], s[0][2], s[0][3]);
+      sx4[(w * 2 + 1) * 32 + lane] = make_float4(s[1][0], s[1][1], s[1][2], s[1][3]);
       pa::bar_sync(1 + kg, 64);
-      const float* oth = sx + ((w ^ 1) * 32 + lane) * 8;
-      const float4 o0 = *reinterpret_cast<const float4*>(oth), o1 = *reinterpret_cast<const float4*>(oth + 4);
+      const float4 o0 = sx4[((w ^ 1) * 2) * 32 + lane], o1 = sx4[((w ^ 1) * 2 + 1) * 32 + lane];
       s[0][0] = __fadd_rn(s[0][0], o0.x);
       s[0][1] = __fadd_rn(s[0][1], o0.y);
       s[0][2] = __fadd_rn(s[0][2], o0.z);
@@ -417,9 +481,9 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
     else
       pv_block<false>(cod, scl, ps, w, o);
 
-    if (b == a.nb - 1) {  // finish the row: sink, normalise, bf16, inverse RoPE
-      const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(a.sink + g), m0)));
-      const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + g + 8), m1)));
+    if (b == nb - 1) {  // finish the row: sink, normalise, bf16, inverse RoPE
+      const float d0 = __fadd_rn(l0, expf(__fsub_rn(sk0, m0)));
+      const float d1 = __fadd_rn(l1, expf(__fsub_rn(sk1, m1)));
       const int dbase = 64 * w + 16 * t;
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
@@ -431,24 +495,40 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
           wv[4 + i] = finish_pair(__fdiv_rn(o[2 * i][2 * hh + 1], dd), __fdiv_rn(o[2 * i + 1][2 * hh + 1], dd),
                                   dbase + 8 + 2 * i, tb);
         }
-        uint4* dst = reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
-        dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-        dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
+        // A lane owns 32 contiguous bytes (dims dbase..+15), written as two 16-byte halves; stored as they are, each
+        // store instruction would touch half of every 32-byte sector. The lane pair (t even, t odd) trades halves so
+        // that in the first store the two lanes fill the even lane's 32 bytes and in the second the odd lane's.
+        const bool odd = t & 1;
+        uint32_t send[4], got[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) send[i] = odd ? wv[i] : wv[4 + i];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) got[i] = __shfl_xor_sync(0xffffffffu, send[i], 1);
+        uint4* row =
+            reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + g + 8 * hh) * kHead + 64 * w + 16 * (t & 2));
+        row[odd] = odd ? make_uint4(got[0], got[1], got[2], got[3]) : make_uint4(wv[0], wv[1], wv[2], wv[3]);
+        row[2 + odd] = odd ? make_uint4(wv[4], wv[5], wv[6], wv[7]) : make_uint4(got[0], got[1], got[2], got[3]);
       }
+    }
+    if (++b == nb) {
+      b = 0;
+      ++ri;
     }
   }
 }
 
+__global__ void __launch_bounds__(kThreads, 1) PATTN_KERNEL(PArgs a) { attn_p_body<kEarlyFp4>(a); }
+
 }  // namespace
 
-void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, attn::Rope table, attn::Window win,
-                   attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                   int win_lo) {
+void PATTN_ENTRY(const uint16_t* q_pre, const int* pos, int rows, attn::Rope table, attn::Window win,
+                 attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
+                 int win_lo) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
     CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_p_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(PATTN_KERNEL, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
     return n;
   }();
   if (kmax % kBlk || kmax > kMaxK || (kmax > 0 && !topk) || win_lo < 0) die("sparse_attn_p: kmax %d", kmax);
@@ -467,8 +547,12 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, attn::Rope t
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
-  attn_p_kernel<<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
+  PATTN_KERNEL<<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
+
+#ifdef PATTN_SETTING
+bool PATTN_SETTING() { return kEarlyFp4; }  // the test asserts the second object is the one with the load off
+#endif
 
 }  // namespace dsk

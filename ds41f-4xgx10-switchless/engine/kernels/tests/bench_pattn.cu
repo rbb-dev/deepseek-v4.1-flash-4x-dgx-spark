@@ -2,8 +2,11 @@
 // decode-shaped kernels, on synthetic state: a chunk of R rows ending at a context of ctx tokens, 16 heads
 // (TP=4). Every timed replay is a CUDA graph launched after an L2 flush (median of N), as attn's bench.
 //   bench_pattn [--rows R] [--iters N] [--only attn|index|comp|mhc|mhcr|mhcs|dec|layer] [--ref] [--kmax 0,512]
-//               [--batch 64,128] [--gemm-ms G] [--deepselect] ctx...
+//               [--batch 64,128] [--gemm-ms G] [--deepselect] [--late] ctx...
 // --deepselect also times the Full layer's top-512 with DeepSelect (index_deepselect(2): at any length) beside each batch's time.
+// --late (needs cmake -DDSK_PATTN_LATE=ON) also times sparse_attn_p with the early fp4 key load off (kEarlyFp4 = false,
+// pattn_late.h) beside each sparse_attn_p time, alternately: sparse_attn_p, off, sparse_attn_p, off (four medians), so
+// neither is favoured by the clock state.
 // --ref also times engine/attn's kernels on the same state. Without --only (or with layer) it ends with the
 // per-layer sums by layer type for each context and the chunk's projected prefill rate with G ms of GEMMs
 // per layer (default 15.22, kernels/README.md at M = 4096), then CED's decoder replay (docs/ced.md: the
@@ -22,6 +25,7 @@
 #include "common/check.h"
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
+#include "kernels/tests/pattn_late.h"
 
 using namespace attn_test;
 
@@ -113,7 +117,7 @@ struct Timer {
 };
 
 // ---- sparse attention -------------------------------------------------------------------------------
-void bench_attn(Timer& T, int R, int ctx, bool ref, const std::vector<int>& kmaxs) {
+void bench_attn(Timer& T, int R, int ctx, bool ref, const std::vector<int>& kmaxs, bool late) {
   const int cap = ctx / 2 + 64;
   std::vector<int> ph(R);
   for (int r = 0; r < R; ++r) ph[r] = ctx - R + r;
@@ -137,7 +141,17 @@ void bench_attn(Timer& T, int R, int ctx, bool ref, const std::vector<int>& kmax
     CUDA_CHECK(cudaDeviceSynchronize());
     for (int kmax : kmaxs) {
       if (kmax != 512 && share) continue;
-      float t = T.us([&] { dsk::sparse_attn_p(q.p, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, out.p, T.s); });
+      auto early_fn = [&] { dsk::sparse_attn_p(q.p, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, out.p, T.s); };
+      auto late_fn = [&] {
+        dsk::sparse_attn_p_late(q.p, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, out.p, T.s, 0);
+      };
+      float t = T.us(early_fn);
+      float tl = 0.f, t2 = 0.f, tl2 = 0.f;
+      if (late) {
+        tl = T.us(late_fn);
+        t2 = T.us(early_fn);
+        tl2 = T.us(late_fn);
+      }
       float tr = !ref ? 0.f : T.us([&] {
         attn::sparse_attn(q.p, pos.p, {}, R, tab.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, out.p, 1,
                           attn::AttnScratch{nullptr, nullptr, 0}, T.s);
@@ -147,6 +161,9 @@ void bench_attn(Timer& T, int R, int ctx, bool ref, const std::vector<int>& kmax
       std::printf("attn  ctx %6d rows %5d %-10s %-12s %8.1f us  %6.1f TFLOPS", ctx, R, ("window+" + std::to_string(kmax)).c_str(),
                   kmax ? (share ? "topk shared/8" : "topk own") : "", t, gflop / t * 1e3);
       if (ref) std::printf("  | attn::sparse_attn %8.1f us (x%.1f)", tr, tr / t);
+      if (late)
+        std::printf("  | early fp4 load %.1f, %.1f us; off %.1f, %.1f us (off/early %.3f)", t, t2, tl, tl2,
+                    (tl + tl2) / (t + t2));
       std::printf("\n");
     }
   }
@@ -568,7 +585,7 @@ void layer_table(int R, const std::vector<int>& ctxs, double gemm_ms) {
 int main(int argc, char** argv) {
   int rows = 4096, iters = 20;
   double gemm_ms = 15.22;
-  bool ref = false;
+  bool ref = false, late = false;
   std::string only;
   std::vector<int> ctxs, kmaxs = {0, 512}, batches = {64, 128, 256};
   for (int i = 1; i < argc; ++i) {
@@ -577,6 +594,10 @@ int main(int argc, char** argv) {
     else if (a == "--iters") iters = std::atoi(argv[++i]);
     else if (a == "--only") only = argv[++i];
     else if (a == "--ref") ref = true;
+    else if (a == "--late") {
+      if (!dsk::kPattnLate) die("--late: this bench was built without -DDSK_PATTN_LATE=ON");
+      late = true;
+    }
     else if (a == "--deepselect") g_ds = true;
     else if (a == "--gemm-ms") gemm_ms = std::atof(argv[++i]);
     else if (a == "--batch") {
@@ -597,7 +618,7 @@ int main(int argc, char** argv) {
   const bool layer = only.empty() || only == "layer";
   if (layer) kmaxs = {0, 512};
   for (int ctx : ctxs) {
-    if (layer || only == "attn") bench_attn(T, rows, ctx, ref, kmaxs);
+    if (layer || only == "attn") bench_attn(T, rows, ctx, ref, kmaxs, late);
     if (layer || only == "index") bench_index(T, rows, ctx, ref, batches);
   }
   if (layer || only == "comp") bench_comp(T, rows, ref);

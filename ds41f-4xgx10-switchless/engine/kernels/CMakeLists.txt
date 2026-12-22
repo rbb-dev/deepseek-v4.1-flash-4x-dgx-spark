@@ -55,10 +55,26 @@ target_link_libraries(mma_pad_probe dsk_kernels)
 add_executable(bench_feed EXCLUDE_FROM_ALL tests/bench_feed.cu)
 
 # the prefill attention side (M5, part 2), checked against engine/attn's kernels and reference cases
-add_executable(test_pattn tests/test_pattn.cu)
+# -DDSK_PATTN_LATE=ON: prefill_attn.cu a second time (an OBJECT library, the pattern of dsk_moe_down), with the early fp4 key load
+# off (kEarlyFp4 = false) under the entry point sparse_attn_p_late and the kernel attn_p_kernel_late (tests/pattn_late.h), linked
+# into test_pattn and bench_pattn only: the test byte-tests both settings against the kept kernel and the bench times both. Off by
+# default, so a default build compiles prefill_attn.cu once; the engine's code path is the same either way (the object
+# is the same build of the same source; its bytes are not compared here).
+option(DSK_PATTN_LATE "test_pattn and bench_pattn also hold prefill_attn.cu with the early fp4 key load off" OFF)
+if(DSK_PATTN_LATE)
+  add_library(dsk_pattn_late OBJECT prefill_attn.cu)
+  target_compile_definitions(dsk_pattn_late PRIVATE PATTN_EARLY_FP4=0 PATTN_ENTRY=sparse_attn_p_late
+                             PATTN_KERNEL=attn_p_kernel_late PATTN_SETTING=sparse_attn_p_late_setting)
+  set(PATTN_LATE_OBJECTS $<TARGET_OBJECTS:dsk_pattn_late>)
+endif()
+add_executable(test_pattn tests/test_pattn.cu ${PATTN_LATE_OBJECTS})
 target_link_libraries(test_pattn dsk_kernels dsattn)
-add_executable(bench_pattn tests/bench_pattn.cu)
+add_executable(bench_pattn tests/bench_pattn.cu ${PATTN_LATE_OBJECTS})
 target_link_libraries(bench_pattn dsk_kernels dsattn)
+if(DSK_PATTN_LATE)
+  target_compile_definitions(test_pattn PRIVATE DSK_PATTN_LATE=1)
+  target_compile_definitions(bench_pattn PRIVATE DSK_PATTN_LATE=1)
+endif()
 add_executable(probe_ctx tests/probe_ctx.cu)
 target_link_libraries(probe_ctx cuda)
 add_executable(bench_chain tests/bench_chain.cu)

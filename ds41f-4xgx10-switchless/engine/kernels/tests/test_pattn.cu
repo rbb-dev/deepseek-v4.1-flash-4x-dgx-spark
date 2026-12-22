@@ -1,9 +1,11 @@
 // Checks the prefill attention-side kernels (prefill_attn/index/comp/mhc.cu) against engine/attn's kernels
 // on synthetic long-context state, and against the reference cases of engine/attn/tests (gen_attn.py,
 // gen_mhc.py) like attn_tests does.
-// usage: test_pattn [case root, default ~/dsgb10-data/attntests ("" for it)] [only: attn|index|comp|mhc]
+// usage: test_pattn [case root, default ~/dsgb10-data/attntests ("" for it)] [only: attn|index|comp|mhc|attnsmall]
+// environment PATTN_REPEATS=N: the byte test of attn_p launches each setting N times in all and compares every one
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +20,8 @@
 #include "attn/tests/testutil.h"
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
+#include "kernels/tests/pattn_late.h"
+#include "kernels/tests/pattn_legacy.cuh"
 
 using namespace attn_test;
 
@@ -179,7 +183,7 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
     int n = (ph[r] + 1) / 2, k = std::min(kmax, n);
     if (r % 97 == 5) k = std::min(k, 37);  // a few short lists
     std::vector<int> pick;
-    std::uniform_int_distribution<int> u(0, n - 1);
+    std::uniform_int_distribution<int> u(0, std::max(n - 1, 0));  // n is 0 at position 0
     std::vector<uint8_t> used(n, 0);
     while ((int)pick.size() < k) {
       int x = u(rng);
@@ -225,6 +229,256 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   }
   tr.report(name, "attn");
 }
+
+// ---- sparse attention, bit for bit against the kept earlier kernel --------------------------------------
+// The engine's replies are bit-for-bit, so a change to attn_p_kernel may move data, addresses and barriers but
+// not one bit of the output. The same inputs go through sparse_attn_p (the early fp4 key load on, as the engine runs it),
+// through sparse_attn_p_late (that load off, kEarlyFp4 = false, the fallback for register pressure) and through
+// pattn_legacy (the kernel as it was, kept in pattn_legacy.cuh); the bytes must all be equal, and again on every repeat
+// (environment PATTN_REPEATS = N launches both N times in all, each into outputs first set to 0xFF, so that a race
+// or a missed write shows). Control instantiations of the kept kernel must give other bytes, or the comparison could not
+// tell a change of summation order: 1 adds the denominator's four partial sums in the opposite order, 2 swaps two
+// k-steps of the value accumulation, 3 swaps the first two k-steps of the score accumulation, 4 reverses the 16 k-steps
+// of the fp4 score accumulation, 5 swaps two middle ones (7 and 8); 4 and 5 change the fp4 blocks only. A changed order
+// flips an output bit only about once in 1e5 elements on random data, so controls 1-3 are required over the 4,096-row
+// shapes together; every count is printed. `hot` makes the scores spread over tens, so the reference max moves inside
+// rows and P is far from flat.
+// `sens` is the data for controls 4 and 5. On random data the fp4 dot products are small, likely exact in fp32, and the
+// fp8 window keys dominate the softmax: reversing the fp4 k-steps flipped 66 elements in 1.7e8, and swapping the first
+// two none. Here, in each of the eight 64-dim blocks of a key, the second half repeats the first, four dims at a time
+// in reverse order (scale bytes too), and q's second half is the first negated with a small random factor: k-step s
+// cancels k-step 15 - s up to that factor, so partial sums are large and every rounding of one shows in the small
+// score. Not in the last block, dims 448..511 of q: load_q rotates those by RoPE at the row's position after the
+// kernel reads q, so the pairs would not cancel and one eighth of the dims would make the score large and the softmax
+// one-hot; q is zero there. The window's scales are 8 binades lower, so that the fp4 keys carry weight in the softmax.
+// Controls 4 and 5 are required on these shapes (kmax > 0, 4,096 rows): kMinFire4 and kMinFire5 in all of them, at
+// least one in each.
+__global__ void mirror_keys(uint8_t* ckv, uint8_t* csc, size_t n) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n * 8; i += (size_t)gridDim.x * blockDim.x) {
+    uint8_t* k = ckv + (i >> 3) * 256 + (i & 7) * 32;  // one 64-dim block of entry i >> 3: 32 bytes, two dims a byte
+    uint8_t* sc = csc + (i >> 3) * 32 + (i & 7) * 4;   // its four scale bytes (16 dims each)
+    for (int j = 0; j < 32; ++j) {
+      const int jm = 4 * (15 - (j >> 2)) + (j & 3);  // dim j's mirror, in 32..63, of the same parity
+      const uint32_t nib = (j & 1) ? (uint32_t)k[j >> 1] >> 4 : (uint32_t)k[j >> 1] & 15;
+      const uint32_t old = k[jm >> 1];
+      k[jm >> 1] = (uint8_t)((jm & 1) ? (old & 0x0F) | (nib << 4) : (old & 0xF0) | nib);
+    }
+    sc[3] = sc[0];
+    sc[2] = sc[1];
+  }
+}
+// q[rh][64b + jm] = -q[rh][64b + j] (1 + e), e in [-eta, eta), rounded to bf16, for the j and jm of mirror_keys; the
+// last block (dims 448..511, which load_q rotates) is zero
+__global__ void mirror_q(uint16_t* q, size_t rh_count, float eta, uint32_t seed) {
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < rh_count * 256; i += stride) {
+    uint16_t* blk = q + (i >> 8) * 512 + ((i >> 5) & 7) * 64;
+    const int j = i & 31, jm = 4 * (15 - (j >> 2)) + (j & 3);
+    if (((i >> 5) & 7) == 7) {
+      blk[j] = 0;
+      blk[jm] = 0;
+      continue;
+    }
+    const float e = ((hash32(i, seed) & 0xFFFF) * (1.0f / 32768.0f) - 1.0f) * eta;
+    const uint32_t u = __float_as_uint(-__uint_as_float((uint32_t)blk[j] << 16) * (1.0f + e));
+    blk[jm] = (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+  }
+}
+__global__ void count_diff(const uint16_t* a, const uint16_t* b, size_t n, unsigned long long* cnt) {
+  unsigned long long c = 0;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += stride) c += a[i] != b[i];
+  if (c) atomicAdd(cnt, c);
+}
+size_t g_ctl1 = 0, g_ctl2 = 0, g_ctl3 = 0;  // over the 4,096-row shapes
+size_t g_ctl4 = 0, g_ctl5 = 0;              // over the sens shapes with kmax > 0 and 4,096 rows
+size_t g_min4 = (size_t)-1, g_min5 = (size_t)-1;  // the least of one of those shapes
+int g_sens_shapes = 0;
+int g_repeats = 1;
+constexpr size_t kMinFire4 = 1000, kMinFire5 = 100;  // the first, unstructured data gave 66 for control 4
+void test_attn_bits(int R, int ctx, int kmax, int win_lo, bool hot, bool sens = false) {
+  char name[112];
+  std::snprintf(name, sizeof name, "attn bits R=%d ctx=%d kmax=%d%s%s%s", R, ctx, kmax, win_lo ? " win_lo" : "",
+                hot ? " hot" : "", sens ? " sens" : "");
+  const int p0 = ctx - R, maxpos = ctx + 16, ncap = ctx / 2 + 1;
+  Dev<float2> table((size_t)maxpos * 32);
+  attn::rope_table_build(table.p, maxpos, true, 0);
+  std::vector<int> ph(R);
+  for (int r = 0; r < R; ++r) ph[r] = p0 + r;
+  Dev<int> pos(ph.data(), R);
+  const size_t on = (size_t)R * 16 * 512;
+  Dev<uint16_t> q(on), out_new(on), out_late(on), out_old(on), out_c1(on), out_c2(on), out_c3(on), out_c4(on), out_c5(on);
+  rnd_bf16(q, sens ? 1.0f : hot ? 3.0f : 0.3f);
+  if (sens) mirror_q<<<512, 256>>>(q.p, (size_t)R * 16, 0.03f, g_seed++);
+  const int slots = R + 127;
+  Dev<uint8_t> wkv((size_t)slots * 512), wsc((size_t)slots * 16), ckv((size_t)ncap * 256), csc((size_t)ncap * 32);
+  rnd_u8(wkv, 0x77, 0);
+  rnd_u8(wsc, 7, sens ? 112 : 120);
+  rnd_u8(ckv, 0xFF, 0);
+  rnd_u8(csc, hot || sens ? 0x3F : 0x1F, sens ? 0x30 : 0x10);
+  if (sens) mirror_keys<<<512, 256>>>(ckv.p, csc.p, (size_t)ncap);
+  Dev<float> sink(16);
+  rnd_f32(sink, 2.0f);
+  std::vector<int> th((size_t)R * std::max(kmax, 1), -1);
+  std::mt19937 rng(4321 + R);
+  for (int r = 0; r < R && kmax > 0; ++r) {
+    int n = (ph[r] + 1) / 2, k = std::min(kmax, n);
+    if (r % 97 == 5) k = std::min(k, 37);   // short lists: the -1 tail
+    if (r % 211 == 7) k = std::min(k, 130);  // a list ending inside a block
+    std::vector<int> pick;
+    std::uniform_int_distribution<int> u(0, std::max(n - 1, 0));  // n is 0 at position 0
+    std::vector<uint8_t> used(n, 0);
+    while ((int)pick.size() < k) {
+      int x = u(rng);
+      if (!used[x]) used[x] = 1, pick.push_back(x);
+    }
+    std::sort(pick.begin(), pick.end());
+    for (int i = 0; i < k; ++i) th[(size_t)r * kmax + i] = pick[i];
+  }
+  Dev<int> topk(th.data(), th.size());
+  attn::Window win{wkv.p, wsc.p, -1, p0 - 127};
+  const attn::Compressed cc = listed(attn::Compressed{ckv.p, csc.p, ncap}, ncap);
+  const int* tk = kmax ? topk.p : nullptr;
+  const size_t ob = on * sizeof(uint16_t);
+  CUDA_CHECK(cudaMemset(out_new.p, 0xFF, ob));
+  CUDA_CHECK(cudaMemset(out_late.p, 0xFF, ob));
+  dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_new.p, 0, win_lo);
+  if (dsk::kPattnLate) dsk::sparse_attn_p_late(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_late.p, 0, win_lo);
+  dsk::pattn_legacy::sparse_attn_p<0>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_old.p, 0, win_lo);
+  dsk::pattn_legacy::sparse_attn_p<1>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c1.p, 0, win_lo);
+  dsk::pattn_legacy::sparse_attn_p<2>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c2.p, 0, win_lo);
+  dsk::pattn_legacy::sparse_attn_p<3>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c3.p, 0, win_lo);
+  dsk::pattn_legacy::sparse_attn_p<4>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c4.p, 0, win_lo);
+  dsk::pattn_legacy::sparse_attn_p<5>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c5.p, 0, win_lo);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  auto hn = out_new.host(), hl = out_late.host(), ho = out_old.host(), h1 = out_c1.host(), h2 = out_c2.host(),
+       h3 = out_c3.host(), h4 = out_c4.host(), h5 = out_c5.host();
+  size_t bad_new = 0, bad_late = 0, bad_c1 = 0, bad_c2 = 0, bad_c3 = 0, bad_c4 = 0, bad_c5 = 0, first = (size_t)-1;
+  for (size_t i = 0; i < hn.size(); ++i) {
+    if (hn[i] != ho[i]) {
+      if (first == (size_t)-1) first = i;
+      ++bad_new;
+    }
+    if (dsk::kPattnLate && hl[i] != ho[i]) ++bad_late;
+    if (h1[i] != ho[i]) ++bad_c1;
+    if (h2[i] != ho[i]) ++bad_c2;
+    if (h3[i] != ho[i]) ++bad_c3;
+    if (h4[i] != ho[i]) ++bad_c4;
+    if (h5[i] != ho[i]) ++bad_c5;
+  }
+  if (R >= 4096) {
+    g_ctl1 += bad_c1;
+    g_ctl2 += bad_c2;
+    g_ctl3 += bad_c3;
+    if (sens && kmax > 0) {  // fp4 blocks exist only with a topk list
+      g_ctl4 += bad_c4;
+      g_ctl5 += bad_c5;
+      g_min4 = std::min(g_min4, bad_c4);
+      g_min5 = std::min(g_min5, bad_c5);
+      ++g_sens_shapes;
+    }
+  }
+  // the repeats: both launches again into outputs set to 0xFF, counted on the device against the kept kernel's bytes
+  size_t bad_rep = 0;
+  if (g_repeats > 1) {
+    Dev<unsigned long long> cnt(1);
+    for (int rep = 1; rep < g_repeats; ++rep) {
+      CUDA_CHECK(cudaMemset(out_new.p, 0xFF, ob));
+      CUDA_CHECK(cudaMemset(out_late.p, 0xFF, ob));
+      dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_new.p, 0, win_lo);
+      count_diff<<<512, 256>>>(out_new.p, out_old.p, on, cnt.p);
+      if (!dsk::kPattnLate) continue;
+      dsk::sparse_attn_p_late(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_late.p, 0, win_lo);
+      count_diff<<<512, 256>>>(out_late.p, out_old.p, on, cnt.p);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    bad_rep = (size_t)cnt.host()[0];
+  }
+  if (bad_new || bad_late || bad_rep) ++g_failures;
+  char late[48];  // the second object's count, or that it was not built (never a 0 for an arm that did not run)
+  if (dsk::kPattnLate) std::snprintf(late, sizeof late, "%zu", bad_late);
+  else std::snprintf(late, sizeof late, "not built");
+  std::printf("%-48s bytes differing from the kept kernel: %zu, early fp4 load off: %s | controls: denominator order %zu, "
+              "value k-steps %zu, score k-steps %zu, fp4 score k-steps reversed %zu, two swapped %zu  %s\n",
+              name, bad_new, late, bad_c1, bad_c2, bad_c3, bad_c4, bad_c5, bad_new || bad_late ? "FAIL" : "ok");
+  if (bad_new) std::printf("  first differing element %zu\n", first);
+  if (g_repeats > 1)
+    std::printf("  %d launches of each setting: %zu differing elements in the %d repeats  %s\n", g_repeats, bad_rep,
+                g_repeats - 1, bad_rep ? "FAIL" : "ok");
+}
+// after all shapes: the controls must have been seen
+void check_bits_controls() {
+  const bool ok123 = g_ctl1 > 0 && g_ctl2 > 0 && g_ctl3 > 0;
+  const bool ok45 = g_sens_shapes > 0 && g_ctl4 >= kMinFire4 && g_ctl5 >= kMinFire5 && g_min4 > 0 && g_min5 > 0;
+  if (!ok123 || !ok45) ++g_failures;
+  std::printf("attn bits controls over the 4,096-row shapes: denominator order %zu, value k-steps %zu, score k-steps %zu "
+              "differing elements  %s\n",
+              g_ctl1, g_ctl2, g_ctl3, ok123 ? "ok" : "FAIL (the comparison could not see an order change)");
+  std::printf("attn bits fp4 controls over the %d sens shapes with kmax > 0: reversed %zu (least of a shape %zu, needs %zu in "
+              "all), two swapped %zu (least %zu, needs %zu)  %s\n",
+              g_sens_shapes, g_ctl4, g_sens_shapes ? g_min4 : 0, kMinFire4, g_ctl5, g_sens_shapes ? g_min5 : 0, kMinFire5,
+              ok45 ? "ok" : "FAIL (the comparison could not see an order change of the fp4 scores)");
+}
+
+// The kept kernel is valid only with the helpers it includes as they were when it was copied (pattn_legacy.cuh). Their
+// hashes (FNV-1a 64 of the bytes without CRs) are those of the kept kernel's commit: pa_common.cuh and attn_common.cuh,
+// and what attn_common.cuh includes that holds device code, rope_calc.cuh and attn.h (common/check.h is host code only).
+// A difference fails the test, and so does a file that is not found (the guard did not run); read
+// `git diff <kept commit>..HEAD -- kernels/pa_common.cuh attn/attn_common.cuh attn/rope_calc.cuh attn/attn.h` and, if the
+// change does not touch this kernel, put the new hashes here. The files are read from the source tree this file was
+// compiled from (__FILE__): run the test on the tree it was built from.
+uint64_t file_hash(const std::string& path, bool& found) {
+  std::ifstream f(path, std::ios::binary);
+  found = f.good();
+  uint64_t h = 0xcbf29ce484222325ull;
+  char c;
+  while (f.get(c))
+    if (c != '\r') h = (h ^ (uint8_t)c) * 0x100000001b3ull;
+  return h;
+}
+void check_kept_helpers() {
+  const std::string self = __FILE__;
+  const std::string dir = self.substr(0, self.rfind('/') + 1);
+  const struct {
+    const char* rel;
+    uint64_t hash;
+  } files[] = {{"../pa_common.cuh", 0x3dabb7f3c0626397ull},
+               {"../../attn/attn_common.cuh", 0x7648e61c0843c8deull},
+               {"../../attn/rope_calc.cuh", 0x3d51a1d07f055029ull},
+               {"../../attn/attn.h", 0xd04b812645170236ull}};
+  for (const auto& f : files) {
+    bool found = false;
+    const uint64_t h = file_hash(dir + f.rel, found);
+    if (!found) {
+      ++g_failures;
+      std::printf("kept kernel's helper %-28s NOT FOUND at %s%s: FAIL (the guard did not run; run on the tree this "
+                  "was built from)\n", f.rel, dir.c_str(), f.rel);
+      continue;
+    }
+    const bool ok = h == f.hash;
+    if (!ok) ++g_failures;
+    std::printf("kept kernel's helper %-28s %016llx  %s\n", f.rel, (unsigned long long)h,
+                ok ? "unchanged since the kept kernel" : "CHANGED since the kept kernel: FAIL (see check_kept_helpers)");
+  }
+}
+// the second object (-DDSK_PATTN_LATE=ON): said once, and asserted to be the one with the early fp4 load off
+void check_late_object() {
+  if (!dsk::kPattnLate) {
+    std::printf("attn bits: early fp4 load off: NOT built (configure with -DDSK_PATTN_LATE=ON); that arm did not run\n");
+    return;
+  }
+  const bool early = dsk::sparse_attn_p_late_setting();
+  if (early) ++g_failures;
+  std::printf("attn bits: early fp4 load off: compiled in, its object's kEarlyFp4 is %s  %s\n", early ? "true" : "false",
+              early ? "FAIL (the second object is not the one with the load off)" : "ok");
+}
+// The shapes added after the first ones draw from their own seed stream: g_seed is put back afterwards, so the tests that
+// follow draw the data they drew before these shapes existed.
+struct SeedStream {
+  uint32_t saved;
+  explicit SeedStream(uint32_t base) : saved(g_seed) { g_seed = base; }
+  ~SeedStream() { g_seed = saved; }
+};
 
 // ---- reference cases (gen_attn.py) -------------------------------------------------------------------
 struct Case {
@@ -1010,12 +1264,53 @@ int main(int argc, char** argv) {
   g_root = argc > 1 && argv[1][0] ? argv[1] : std::string(getenv("HOME")) + "/dsgb10-data/attntests";
   std::string only = argc > 2 ? argv[2] : "";
   auto want = [&](const char* s) { return only.empty() || only == s; };
+  if (const char* r = getenv("PATTN_REPEATS")) g_repeats = std::max(1, std::atoi(r));
+  // the small shapes of the attn_p byte test alone, for compute-sanitizer (racecheck, synccheck): the tool runs the kernels
+  // hundreds of times slower, and a missed barrier shows on one row a CTA as on many
+  if (only == "attnsmall") {
+    check_late_object();
+    test_attn_bits(37, 200, 512, 0, false, true);
+    test_attn_bits(300, 300, 512, 0, true);
+    test_attn_bits(300, 8192, 512, 0, true);
+    test_attn_bits(300, 131072, 64, 0, false, true);
+  }
   if (want("attn")) {
+    check_kept_helpers();
+    check_late_object();
+    if (g_repeats > 1) std::printf("attn bits: every launch repeated, %d in all (PATTN_REPEATS)\n", g_repeats);
     test_attn_synth(300, 4096, 512, 112);
     test_attn_synth(1024, 65536, 512, 116);
     test_attn_synth(700, 20000, 0, 118);
     test_attn_synth(200, 200, 512, 112);  // the start of a sequence: short windows and lists
     test_attn_synth(128, 65536, 512, 114, 65536 - 128);  // CED's decoder replay: the window inside the chunk
+    // bit for bit against the kept earlier kernel, at the shapes prefill runs (4,096-row chunks, 2 fp8 window blocks
+    // then 0 / 1 / 8 fp4 blocks, a window cut at win_lo, short and ragged lists)
+    test_attn_bits(4096, 8192, 512, 0, true);
+    test_attn_bits(4096, 8192, 512, 0, false);
+    test_attn_bits(4096, 8192, 0, 0, true);
+    test_attn_bits(4096, 8192, 64, 0, true);
+    test_attn_bits(4096, 8192, 512, 8192 - 4096, true);
+    test_attn_bits(4096, 131072, 512, 0, true);
+    test_attn_bits(37, 200, 512, 0, true);
+    {  // the shapes below draw from their own seed stream: the tests after them see the data they saw before them
+      SeedStream own_seeds(1u << 20);
+      // the data of controls 4 and 5 (sens), where the fp4 keys carry weight and their score order shows in the bytes
+      test_attn_bits(4096, 8192, 512, 0, false, true);
+      test_attn_bits(4096, 8192, 64, 0, false, true);
+      test_attn_bits(4096, 8192, 512, 8192 - 4096, false, true);
+      test_attn_bits(4096, 131072, 512, 0, false, true);
+      test_attn_bits(37, 200, 512, 0, false, true);
+      // a flat softmax over the window alone: its control 2 count (the fp8 value k-steps without fp4 blocks) is
+      // printed, not required: the sums above do not fail on this shape alone
+      test_attn_bits(4096, 8192, 0, 0, false);
+      // the engine's first chunk of a sequence (ctx == R: positions below 127, the window partly before the first key,
+      // short lists) and its last, short chunks (a few hundred rows over 48 CTAs: a handful of rows each)
+      test_attn_bits(300, 300, 512, 0, true);
+      test_attn_bits(1000, 1000, 64, 0, false);
+      test_attn_bits(300, 8192, 512, 0, true);
+      test_attn_bits(300, 131072, 64, 0, false, true);
+    }
+    check_bits_controls();
     for (const char* c : {"l0", "l2", "l20"})
       if (npy_exists(g_root + "/" + c + "/manifest.json")) test_attn_case(g_root + "/" + c);
   }
