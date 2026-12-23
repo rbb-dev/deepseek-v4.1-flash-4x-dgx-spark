@@ -84,7 +84,8 @@ pub struct ReqLive {
     decoding: AtomicBool,
     /// set once the request has been counted into the CACHE series
     counted: AtomicBool,
-    /// the last token frame's time and the longest gap between two token frames (microseconds since submit)
+    /// the first and the last token frame's time and the longest gap between two token frames (microseconds since submit; 0: none yet)
+    first_token_us: AtomicU64,
     last_token_us: AtomicU64,
     longest_pause_us: AtomicU64,
     /// what the engine says the request waits for (WAIT frames): kind, reason and when the wait began; none while it does not wait
@@ -112,6 +113,7 @@ impl ReqLive {
             progressed: AtomicBool::new(false),
             decoding: AtomicBool::new(false),
             counted: AtomicBool::new(false),
+            first_token_us: AtomicU64::new(0),
             last_token_us: AtomicU64::new(0),
             longest_pause_us: AtomicU64::new(0),
             wait: Mutex::new(None),
@@ -150,6 +152,11 @@ impl ReqLive {
         } else {
             None
         }
+    }
+
+    /// How long the request waited for its first token, in seconds; none while it waits
+    fn first_token_s(&self) -> Option<f64> {
+        Some(self.first_token_us.load(Ordering::Relaxed)).filter(|&us| us > 0).map(|us| us as f64 / 1e6)
     }
 
     /// The KV positions the request holds as far as the front-end can tell: its prompt and output while
@@ -380,6 +387,9 @@ impl Telemetry {
         // the longest gap between two token frames of this reply; the first frame only sets the mark
         let now = live.t_submit.elapsed().as_micros() as u64 + 1;
         let last = live.last_token_us.swap(now, Ordering::Relaxed);
+        if last == 0 {
+            live.first_token_us.store(now, Ordering::Relaxed);
+        }
         if last != 0 && now.saturating_sub(last) > live.longest_pause_us.load(Ordering::Relaxed) {
             live.longest_pause_us.store(now - last, Ordering::Relaxed);
         }
@@ -925,7 +935,7 @@ pub fn requests_json(t: &Telemetry) -> Value {
         .map(|l| {
             json!({"id": l.id, "state": l.state(), "prompt_tokens": l.meta.prompt_tokens,
                    "generated_tokens": l.generated.load(Ordering::Relaxed), "key_label": l.meta.key_label,
-                   "age_s": now.duration_since(l.t_submit).as_secs_f64(), "kv_tokens": l.kv_tokens(),
+                   "age_s": now.duration_since(l.t_submit).as_secs_f64(), "first_token_s": l.first_token_s(), "kv_tokens": l.kv_tokens(),
                    "computed": l.computed.load(Ordering::Relaxed), "to_compute": l.total.load(Ordering::Relaxed),
                    "cached_tokens": l.cached_tokens(),
                    "endpoint": l.meta.endpoint, "priority": l.meta.priority, "ablit": l.meta.ablit,
@@ -2265,7 +2275,8 @@ mod tests {
         has("requests waited ${whole.format(Number(w.wait_ns) / 1e6)} ms in all");
         has("split-cache quarters and bookmarks of any size");
         has("receive errors and transmit discards since the driver loaded");
-        has("(m.waitS == null ? '-' : `~${one.format(m.waitS)} s`)");
+        has("dec ? (none(x.first_token_s) ? '-' : `${secFmt(x.first_token_s)} s`) :");
+        gone("waitS");
         // a setting started off its list prints as its list does
         has("FMT_OF[key] ? FMT_OF[key](Number(v)) : v");
         // an Engram cache that is off says off when the engine reports its other figures
@@ -2450,7 +2461,7 @@ mod tests {
     }
 
     // The Lines columns hold the longest values they print (the page's monospace fonts advance 0.6 em a character; the widest
-    // font size a row has is the light look's 11.5 px): PROMPT, OUTPUT and CACHED "4,194,304", WAIT "~1,234.5 s", with no clipping.
+    // font size a row has is the light look's 11.5 px): PROMPT, OUTPUT and CACHED "4,194,304", WAIT "1,234.5 s", with no clipping.
     fn lines_columns(page: &str, rule_start: &str) -> Vec<f64> {
         let at = page.find(rule_start).expect("the Lines grid rule");
         let from = at + page[at..].find("grid-template-columns:").expect("its columns") + "grid-template-columns:".len();
@@ -2483,7 +2494,7 @@ mod tests {
         for (i, name) in [(3, "PROMPT"), (4, "OUTPUT"), (6, "CACHED")] {
             assert!(wide[i] >= 9.0 * ch, "{name} holds \"4,194,304\": {} px against {} px", wide[i], 9.0 * ch);
         }
-        assert!(wide[8] >= 10.0 * ch, "WAIT holds \"~1,234.5 s\": {} px against {} px", wide[8], 10.0 * ch);
+        assert!(wide[8] >= 10.0 * ch, "WAIT holds \"1,234.5 s\": {} px against {} px", wide[8], 10.0 * ch);
         // the narrow page: the same two columns, and the whole row inside a 390 px screen less the page's 16 px sides
         let narrow = lines_columns(page, "@media (max-width: 720px) { .lrow {");
         assert_eq!(narrow.len(), 6, "six columns on the narrow page");
@@ -3276,6 +3287,23 @@ mod tests {
         assert_eq!(v["slow"], json!(["12.3", "s", "median 12.3 s"]));
         for e in v["empty"].as_array().unwrap() { assert_eq!(e, &json!(["-", "", ""])); }
         for t in ["hour", "out", "pause"] { let q = v[t][2].as_str().unwrap(); assert!(!q.contains("min") && !q.contains(" h") && !q.contains("since"), "no period on a tile: {q}"); }
+    }
+
+    #[test]
+    fn a_row_carries_the_time_to_its_first_token_and_keeps_it() {
+        let t = Telemetry::new();
+        let a = t.register(1, ReqMeta { key_label: "api".into(), ablit: false, prompt_tokens: 100, endpoint: "/v1/chat/completions", priority: "normal" });
+        let row = || requests_json(&t)["in_flight"][0].clone();
+        t.progress(&a, 50, 100);
+        assert!(row()["first_token_s"].is_null(), "no token yet: {}", row());
+        std::thread::sleep(Duration::from_millis(60));
+        t.tokens(&a, 1);
+        let first = row()["first_token_s"].as_f64().expect("the first token came");
+        std::thread::sleep(Duration::from_millis(40));
+        t.tokens(&a, 3);
+        let r = row();
+        assert!(first >= 0.06 && first <= r["age_s"].as_f64().unwrap() - 0.04, "the wait ends at the first token: {first}, {r}");
+        assert_eq!(r["first_token_s"].as_f64(), Some(first), "later tokens leave it");
     }
 
     #[test]

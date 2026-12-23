@@ -156,7 +156,7 @@ nav.sections button[aria-current="page"] { background: transparent; color: var(-
    line-height 1.1, no padding, 2 px apart */
 .lgrid { display: flex; flex-direction: column; gap: 2px; }
 /* each column as wide as its longest value at 11 px (JetBrains Mono, 6.6 px a character): PROMPT and CACHED 4,194,304,
-   OUTPUT the same, TOK/S 12,345, WAIT ~1,234.5 s, TOTAL 1:02:03; WHO takes up to 24 characters before the bar, at least 12 */
+   OUTPUT the same, TOK/S 12,345, WAIT 1,234.5 s, TOTAL 1:02:03; WHO takes up to 24 characters before the bar, at least 12 */
 .lrow { display: grid; grid-template-columns: 22px 52px minmax(40px, 1fr) 10ch 10ch minmax(84px, 160px) 10ch 42px 11ch 48px; gap: 0 10px; align-items: center; font-family: var(--mono); font-size: 11px; color: var(--t2); line-height: 1.1; padding: 0; border-bottom: 1px solid #14181a; font-variant-numeric: tabular-nums; }
 .lrow > span { white-space: nowrap; overflow: hidden; }
 .lrow > span:nth-child(6) { text-overflow: ellipsis; }
@@ -1027,7 +1027,7 @@ function linesBox() {
   const COLS = [['#', 'Requests in flight, oldest first: the number is the request\'s place in that order (the engine does not report which line serves it).'], ['PHASE', 'DECODE: generating its output. PREFILL: its prompt is being processed (the engine has reported progress on it; two long prompts can be processed at once). QUEUED: submitted, no progress reported yet.'],
     ['STAGE', 'The request\'s context: the purple part is its prompt, the white part the output so far. A prefilling request shows how much of the prompt it has to compute is done.'], ['PROMPT', 'Prompt tokens of the request.'], ['OUTPUT', 'Output tokens so far.'],
     ['WHO', 'The user field of the request, or api when it has none. A name longer than the column ends in …; the row\'s tip has the whole name.'], ['CACHED', 'Prompt tokens reused from a session or restored from the disk: the prompt less what the engine reports it has to compute (all of it when nothing is computed); - until the engine reports.'],
-    ['TOK/S', 'Output tokens a second for this request, from the change in its token count between two readings (smoothed). For a prefilling request, its prompt tokens computed a second, measured the same way.'], ['WAIT', 'About how long it waited before its first token (read once per second, so ±1 s; - for a request this page first saw already generating). A queued or prefilling request shows how long it has waited so far.'], ['TOTAL', 'How long the request has been in the engine.']];
+    ['TOK/S', 'Output tokens a second for this request, from the change in its token count between two readings (smoothed). For a prefilling request, its prompt tokens computed a second, measured the same way.'], ['WAIT', 'How long it waited before its first token, as the server measured it. A queued or prefilling request shows how long it has waited so far.'], ['TOTAL', 'How long the request has been in the engine.']];
   const grid = h('div', { class: 'lgrid' });
   const headRow = h('div', { class: 'lrow lhead' }, COLS.map(([c, tip]) => h('span', { text: c, title: tip })));
   const b = box('lines', 'LINES', 'Every line the engine has, always shown: what each one is doing, its stage, its speed and its tokens. A request still queued has no line yet and is counted as waiting.', headRow, grid);
@@ -1076,7 +1076,7 @@ function linesBox() {
         setText(c[5], x.key_label);
         setText(c[6], none(x.cached_tokens) ? '-' : whole.format(x.cached_tokens));
         setText(c[7], dec ? one.format(m.tps == null ? 0 : m.tps) : whole.format(filling && m.ptps != null ? m.ptps : 0));
-        setText(c[8], waits ? `${whole.format(x.wait.seconds)} s` : dec ? (m.waitS == null ? '-' : `~${one.format(m.waitS)} s`) : `${one.format(x.age_s)} s`);
+        setText(c[8], waits ? `${whole.format(x.wait.seconds)} s` : dec ? (none(x.first_token_s) ? '-' : `${secFmt(x.first_token_s)} s`) : `${one.format(x.age_s)} s`);
         setText(c[9], clockText(x.age_s));
         setTip(r.el, waits ? `WAITING for memory: ${x.wait.reason}, ${whole.format(x.wait.seconds)} s (it waits for the ${x.wait.kind}; the engine ends no request for waiting). Request ${i + 1} in order: user ${x.key_label}.`
           : `Request ${i + 1} in order: user ${x.key_label}; holds ${whole.format(x.kv_tokens)} tokens of context.`);
@@ -1533,7 +1533,7 @@ function overview() {
     health.el,
     reading.el,
     fans.el));
-  const seen = new Map(); // request id -> { gen, at, tps, waitS }
+  const seen = new Map(); // request id -> { gen, at, tps }
   let inflight = [], recent = [], ledger = null, alive = true;
   const track = (body, at) => {
     inflight = body.in_flight.slice().sort((a, b) => b.age_s - a.age_s);
@@ -1541,14 +1541,13 @@ function overview() {
     const ids = new Set(inflight.map((x) => x.id));
     for (const id of [...seen.keys()]) if (!ids.has(id)) seen.delete(id);
     for (const x of inflight) {
-      const m = seen.get(x.id) || { gen: Number(x.generated_tokens), at, tps: null, waitS: null, early: Number(x.generated_tokens) === 0 };
+      const m = seen.get(x.id) || { gen: Number(x.generated_tokens), at, tps: null };
       const dt = (at - m.at) / 1000;
       if (dt >= 0.5 && Number(x.generated_tokens) >= m.gen) {
         const inst = (Number(x.generated_tokens) - m.gen) / dt;
         m.tps = m.tps == null ? inst : 0.6 * m.tps + 0.4 * inst;
         m.gen = Number(x.generated_tokens); m.at = at;
       }
-      if (m.early && m.waitS == null && Number(x.generated_tokens) > 0) m.waitS = Number(x.age_s);
       // a prefilling request's own rate: the change in its computed prompt tokens between two readings (smoothed)
       if (x.state === 'prefill') {
         if (m.pc == null) { m.pc = Number(x.computed); m.pat = at; }

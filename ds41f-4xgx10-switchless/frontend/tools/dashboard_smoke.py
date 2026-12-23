@@ -454,7 +454,7 @@ def main():
     check(all(k in f0 for k in ("ttft_s", "prompt_tokens", "cached_tokens", "ablit")) and f0["ablit"] is True and f0["ttft_s"] > 0.5, f"recent[0]: {f0}")
     ix = rq["in_flight"]
     check(ix == [], "nothing in flight after the stream ended")
-    k = {"id", "state", "prompt_tokens", "generated_tokens", "key_label", "age_s", "kv_tokens", "endpoint", "priority", "ablit"}
+    k = {"id", "state", "prompt_tokens", "generated_tokens", "key_label", "age_s", "first_token_s", "kv_tokens", "endpoint", "priority", "ablit"}
     check(k <= set(last), "in_flight keys")
     check(chat(NAME, "no user field")[0] == 200 and get_json("/dashboard/api/v1/requests")[1]["recent"][0]["ablit"] is False, "a request without user is labelled api and not ablit")
 
