@@ -42,7 +42,7 @@ two without the draft module's windows) for the end bookmark, whose slice runs o
 
 ## Modes
 
-`--kv-split off|tiered|max` (default `off`; `cache` is a name for `max`). Every mode writes the quarter images whenever there
+`--kv-split off|tiered|max` (default `off`, `tiered` as served; `cache` is a name for `max`). Every mode writes the quarter images whenever there
 is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in marking.
 
 | | images | marks |
@@ -54,7 +54,7 @@ is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in 
 ## How the imager runs
 
 - **At a request's end.** The conversation has come to rest: the pause that end makes carries one more command that images what the
-  conversation has no copy of, at most 32 units (a chunk's quarter or a window bookmark's slice is one, an end bookmark's two), and
+  conversation has no copy of, at most 32 units (a chunk's quarter or a window bookmark's slice is one, an end bookmark's three), and
   every Spark waits for its own image stream before the command ends. What the conversation did not need of the 32 goes to the
   conversation that has waited longest. Beside the image encoder (images queued or running on it, or a reader waiting for one or for an output slot) the copy takes the units
   the last copy beside it allowed, as the copy between two decoding runs does: halved over 2.5 ms (never under 4), doubled under 1.5 ms
@@ -76,7 +76,7 @@ is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in 
 - **The streams.** Images are made on a second stream and never waited for by a decode step, a prefill chunk or an admission.
   An image command's first call makes the second stream wait for the first stream's queued
   steps, one way.
-- **The budget is agreed.** It is counted in units of 786,432 B (the end bookmark's image is two units) and every Spark queues
+- **The budget is agreed.** It is counted in units of 786,432 B (the end bookmark's image is three units, two without the draft module's windows) and every Spark queues
   exactly the same images. An idle command settles up to the smallest reading of the four image streams, so nothing is marked
   early anywhere; a command at a request's end or for a short consumer waits for its own stream on every Spark and settles there.
   With requests in flight a piece that several conversations share is left clean and unmarked; an idle command marks it.
@@ -102,7 +102,7 @@ the request's begin, back to back.
 
 | Option | Default | |
 |---|---|---|
-| `--kv-split off\|tiered\|max` | off | the mode |
+| `--kv-split off\|tiered\|max` | off; `tiered` as served | the mode |
 | `--kv-split-after-s S` | 0 | idle age before the idle engine images a conversation |
 | `--kv-split-high N` | the larger of 256 MiB and 1/16 of the store, in chunks | without the SSD tier: the spare chunks at and above which `tiered` splits nothing; with the tier it sets nothing |
 | `--kv-split-low N` | half of high | without the SSD tier: the spare chunks under which split conversations are given back first; with the tier it sets nothing |
@@ -110,7 +110,7 @@ the request's begin, back to back.
 | `--kv-split-pass-ms N` | 50 | the longest one pass of split commands runs with requests in flight at full pressure (down to a fifth of it as the pressure falls; 250 ms with none in flight) |
 | `--kv-join-pieces N` | 64 | pieces one return command brings back |
 | `--kv-join-whole-ms N` | 250 | a return estimated at most this long (or with nobody decoding) goes back to back; above it, in units |
-| `--disk-gib G` | 32 | the tier's maximum size; 0 turns the tier and the imager off |
+| `--disk-gib G` | 32; 512 as served | the tier's maximum size; 0 turns the tier and the imager off |
 | `--ssd-flush-s S` | 30 | while nothing runs and the store's images changed, the conversations on idle lines are saved to the store at most this often, and so written to the SSD |
 
 
@@ -161,7 +161,7 @@ position. A conversation evicted and read back is bit-equal at its restart point
 ## Tests
 
 `engine/model/tests/store_core_test.cpp` (the core: imaging, settling, marking, the cut on take and on write, the return, each
-rule with a control that fails without it), `engine/server/tests/split_pace_test.cpp`, `join_wait_test.cpp` (a return into a short pool beside decoders), `mem_watch_test.cpp`,
+rule with a control that fails without it), `engine/model/tests/quarter_test.cu` (a quarter made on a second
+stream beside a busy one is byte-equal to the as-built image), `engine/server/tests/split_pace_test.cpp`, `join_wait_test.cpp` (a return into a short pool beside decoders), `mem_watch_test.cpp`,
 `split_return_selftest.py` and `split_wait_selftest.py` (source checks that the request paths reach no ride, mark or join),
-`split_test.py` (GPU cases: the imager, the return, the wait, the reader), `quarter_test.cu` (a quarter made on a second
-stream beside a busy one is byte-equal to the as-built image), `disk_test.py`, `fork_test.py`, `squeeze_test.py`.
+`split_test.py` (GPU cases: the imager, the return, the wait, the reader), `disk_test.py`, `fork_test.py`, `squeeze_test.py`.

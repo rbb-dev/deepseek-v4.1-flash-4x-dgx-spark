@@ -23,9 +23,11 @@ next end id (1). `--spans last` (the default) scores only the last output of eac
 with its reasoning in place; `--spans all` scores every output (the template drops earlier outputs' reasoning, so earlier
 turns are not exactly what was decoded). `--ids BOS,ASSISTANT,EOS` changes the ids.
 
-The exact ids of a conversation are the engine's own: the files in `<disk dir>/ids/` hold the ids of the conversations
-written to disk, each after a 24-byte header (an 8-byte magic, the count, a checksum); `tail -c +25 FILE > conv.i32` makes one
-a stream file. Ids rebuilt from a request log are exact only where the log keeps the whole text.
+The engine writes no id files: a conversation's ids are in rank 0's memory and, once on disk, inside the SSD cache
+pieces. Make stream files from your own records; ids rebuilt from a request log are exact only where the log keeps the
+whole text. At a serve start rank 0 deletes the `*.ids` files in `<disk dir>/ids<.tag>/` (`ids.service/` on the
+serving tag), so copy any you want to keep before starting the engine (`tail -c +25 FILE > conv.i32` turns such a file
+into a stream file).
 
 Conversations are users' data: keep the files out of the repository and print aggregates only.
 

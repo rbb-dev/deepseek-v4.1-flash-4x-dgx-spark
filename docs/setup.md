@@ -5,9 +5,10 @@ dashboard and sign-in, images and clips, the abliterated model name, kept sessio
 run as the same login on all four Sparks, from this repository's `ds41f-4xgx10-switchless` folder on rank 0 unless a step says
 otherwise (`../deploy` and `../tools/bench` are the repository root's). [operations.md](operations.md) says how to run it afterwards.
 
-**`deploy/setup.sh` does every section below, in order**, from the facts in `deploy/setup.conf` ([README, Install](../README.md#install));
-the only thing done before it is the checkpoint's download. This page explains what each step does and why, for reading or for
-doing one step by hand; `deploy/setup.sh STEP` runs one step again. **setup.sh runs only with the engine and the front-end stopped**
+**`deploy/setup.sh` does the work of sections 2 (the Sparks' side), 4 to 8 and 10**, from the facts in `deploy/setup.conf`
+([README, Install](../README.md#install)). Before it you need the software and ssh keys of section 1, the switch set up (or the
+ring cabled), the sudo rights of sections 1 and 7, the checkpoint's download and, if wanted, the fan tool of section 9. This page explains
+what each step does and why, for reading or for doing one step by hand; `deploy/setup.sh STEP` runs one step again. **setup.sh runs only with the engine and the front-end stopped**
 (on an installed system it replaces the binaries and restarts the services, which ends the requests in flight, so it refuses and
 names the command: `systemctl --user stop pico-front pico-engine`); an upgrade with the engine serving is
 [operations.md, Upgrade](operations.md#upgrade).
@@ -21,14 +22,16 @@ Contents: [1 What you need](#1-what-you-need), [2 The network](#2-the-network), 
 The folder layout is the same on every Spark except where `bin/` says otherwise (`~` is the login's home; the examples call the login `<user>`):
 
 ```
-~/dsgb10/bin/        every Spark: dsgb10_rank, fleet.conf, cfmlp_cml.bin; rank 0 also fleet.sh, evict_cache.py, pico-ctl.sh, gpu-clock, dsfront
+~/dsgb10/bin/        every Spark: dsgb10_rank, fleet.conf, cfmlp_cml.bin, pico_memlimit.py, dsw_load; rank 0 also fleet.sh, evict_cache.py, pico-ctl.sh, gpu-clock, wait-addr, dsfront
+~/dsgb10/run/        every Spark: the memory-limit helper's socket and the GPU clock's record; rank 0 also the engine's and the front-end's sockets and the front-end's session table
 ~/dsgb10/weights/    rank<r>.dsw            this Spark's weight file (one file a Spark)
 ~/dsgb10/vision/     vision.rank<r>.dsw     this Spark's quarter of the image encoder
 ~/dsgb10/engram/     engram-l1-r<r>of4.bin, engram-l14-r<r>of4.bin, engram_hashmap.bin
 ~/dsgb10/spill/      the SSD cache file (the engine fills it)
 ~/dsgb10/logs/       rank.<r>.log on each worker
 ~/dsgb10/ablit/      one abliteration file per variant, <suffix>.bin (built by setup on rank 0; the start helper copies them to the workers)
-rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session table), model/ (the checkpoint)
+every Spark:  ~/dsgb10/media.env, pico-memlimit.json; each worker also media-model/ (the checkpoint's inference/config.json)
+rank 0 only:  ~/dsgb10/pico.env, api-key, model/ (the checkpoint)
 ```
 
 ## 1. What you need
@@ -41,17 +44,21 @@ rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session
   SSD tier (`--disk-gib`, 512 in the served line; the engine offers at most the Spark's free space minus 32 GiB). **On rank 0 also:** the
   checkpoint (about 510 GB) and room to cut all four ranks' files (four of about 71.4 GiB) before they are copied out.
 - **Software on every Spark:** NVIDIA driver 580 and CUDA 13.0 (`/usr/local/cuda-13.0`), `rdma-core` with `libibverbs-dev`, Python 3.12,
-  `openssl`, `rsync`, `curl`. **On rank 0 also:** CMake 3.28 or later, g++ 13.3 (C++20), the Rust toolchain (`cargo`), Docker (run by the login without sudo: membership of the `docker` group), the
+  `openssl`, `rsync`, `curl`, and Docker, run by the login without sudo (membership of the `docker` group), for the media worker.
+  **On rank 0 also:** CMake 3.28 or later, g++ 13.3 (C++20), the Rust toolchain (`cargo`), the
   Hugging Face command line (`hf`: `python3 -m venv ~/hf-cli && ~/hf-cli/bin/pip install -U huggingface_hub`, then `~/hf-cli/bin/hf`;
-  DGX OS 7 (Ubuntu 24.04) refuses `pip install` outside a venv, and its `python3-venv` is installed), the Python package `numpy` (the setup builds the abliteration files with `make_ablit.py`), and for the tools outside the setup only (not needed by `deploy/setup.sh`,
-  which checks an image with the standard library), the Python package `Pillow` (the image tests). The measured machines ran DGX OS 7.6 (kernel 7.0, driver
+  DGX OS 7 (Ubuntu 24.04) refuses `pip install` outside a venv, and its `python3-venv` is installed), access to PyPI (the setup installs
+  `numpy` into a venv of its own, `~/dsgb10/ablit/python`, to build the abliteration files), and for the tools outside the setup only
+  (not needed by `deploy/setup.sh`, which checks an image with the standard library), the Python packages `numpy` and `Pillow` (the
+  image tests; building an abliteration file by hand needs `numpy` too). The measured machines ran DGX OS 7.6 (kernel 7.0, driver
   580.178.04); [NETWORK.md](../NETWORK.md#3-the-mikrotik-crs812-measured-here-from-its-factory-state) lists them.
 - **The kernel setting `kho=off`.** On kernel 7.0.0-1019-nvidia the RDMA memory registration (`ibv_reg_mr`) fails without it
   ([findings.md](../ds41f-4xgx10-switchless/docs/findings.md#hardware-measured-here)). Check it with
   `grep -o kho=off /proc/cmdline`; if it is not set and the engine's start fails in `ibv_reg_mr`, add it (`kho=off` on
   `GRUB_CMDLINE_LINUX_DEFAULT` in a file in `/etc/default/grub.d/`, `sudo update-grub`, reboot).
-- **Passwordless sudo** for two commands on every Spark ([section 7](#7-sudo-the-services-and-the-ring-check)), and user services that start
-  at boot: `sudo loginctl enable-linger <user>`.
+- **Passwordless sudo** on every Spark. The two commands of [section 7](#7-sudo-the-services-and-the-ring-check) are enough to run the
+  engine; the network step of `deploy/setup.sh` needs it for any command, also when the network is already set up.
+- **User services that start at boot:** `sudo loginctl enable-linger <user>`.
 - **For `--engram-vram on`** (in the served line): the login owns `/dev/dri/card0` on every Spark and no screen is connected. Add the
   login to the group that owns the card (`ls -l /dev/dri/card0`, usually `video`) and log in again. A Spark that cannot open it keeps the Engram cache in ordinary memory and
   prints one start line saying why (`--engram-vram off` says it on purpose).
@@ -96,8 +103,8 @@ output stays the model's own but the speed gain can differ. Download it on rank 
 ```
 
 It prints the folder it saved to (in the Hugging Face cache); that folder is `CHECKPOINT` in `deploy/setup.conf`, and setup.sh makes
-`~/dsgb10/model` a link to it. A checkpoint downloaded into `~/dsgb10/model` itself (`--local-dir ~/dsgb10/model`) works too, with
-`CHECKPOINT` set to that folder. (This repository does not run `hf`; check `hf download --help` on your install.) The front-end reads `~/dsgb10/model/tokenizer.json`, the media worker
+`~/dsgb10/model` a link to it (by hand: `mkdir -p ~/dsgb10 && ln -sfn <checkpoint folder> ~/dsgb10/model`).
+A checkpoint downloaded into `~/dsgb10/model` itself (`--local-dir ~/dsgb10/model`) works too, with `CHECKPOINT` set to that folder. (This repository does not run `hf`; check `hf download --help` on your install.) The front-end reads `~/dsgb10/model/tokenizer.json`, the media worker
 `~/dsgb10/model/inference/config.json`, and the converters the safetensors shards. The engine never reads the checkpoint; it reads the
 files of [section 5](#5-the-files-each-spark-needs).
 
@@ -183,7 +190,8 @@ map's constants at its start and names a bad file ([engram.md](../ds41f-4xgx10-s
 
 **5.4 The abliteration files** (`~/dsgb10/ablit/<suffix>.bin`, serve the `-ablit` and `-derisked` model names; [ablit.md](ablit.md)). `deploy/setup.sh settings` builds them
 on rank 0: it downloads each publisher's file at its pinned revision (mrfakename's edit and Blackfrost's direction bank, under 1 MB each), checks its sha256, builds the
-variant from the checkpoint with `tools/ablit/make_ablit.py`, checks the built file's sha256 and writes the `--ablit` and `--ablit-alias` arguments into `pico.env`. Nothing is
+variant from the checkpoint with `tools/ablit/make_ablit.py` and checks the built file's sha256. The step then writes `pico.env` anew from `pico.env.example`,
+with the `--ablit` and `--ablit-alias` arguments (a previous file that differs is kept as `pico.env.before-setup`), and each Spark's `media.env`. Nothing is
 to be copied by hand; to see the result:
 
 ```bash
@@ -232,7 +240,7 @@ engine once with `--cache-wipe` added to `ENGINE_ARGS` (and remove it afterwards
 
 Copy [`deploy/pico.env.example`](../deploy/pico.env.example) to `~/dsgb10/pico.env` on rank 0 and replace every `<...>`. The file is read by
 systemd's rules (`KEY=value`, no quotes, no `~` expansion except in the engine's own `--weights`) and by `pico-ctl.sh` the same way. The
-engine line is the one the speed numbers in the README were measured with; the README's [The served defaults](../README.md#the-served-defaults) says what each part
+speed numbers in the README were measured with this engine line plus `--pool-free-gib 3`; the README's [The served defaults](../README.md#the-served-defaults) says what each part
 does. The ones you will most likely change:
 
 | Setting | Meaning | Leave out or change when |
@@ -244,11 +252,11 @@ does. The ones you will most likely change:
 | `--ablit` (one per variant), `--vision-weights` | the abliterated names; images and clips | leave out to serve without them |
 | `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | `0` on a cabled ring (left out, the engine uses 2) |
 | `--prefill-rows-max 16384` | long prompts are processed 16,384 rows per pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows per pass only |
-| `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down,sf` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
+| `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down,sf` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | for the plain prefill and reduce-scatter, add `--setenv DSGB10_RING_RSBAL=0 --setenv DSGB10_PF_TUNE=` (empty value) to `ENGINE_ARGS` |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
 | `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
 
-`--front-mib` must have the same number in `ENGINE_ARGS` and `FRONT_ARGS` (a start with `--pool-free-gib` is refused without it).
+`--front-mib` is 840 on both sides by default; if you change it, give `ENGINE_ARGS` and `FRONT_ARGS` the same number (the engine refuses 0 with `--pool-free-gib`).
 Images need the memory lease and each Spark's memory-limit helper: `--leases` and `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock`
 are defaults of `--mode serve`, and a start with `--vision-weights` and either turned off (`--no-leases`, `--memlimit-socket off`) is
 refused. So every Spark runs `pico-media.service` and `pico-memlimit.service` (`deploy/`; `deploy/setup.sh` installs and enables both;
@@ -280,7 +288,12 @@ DSGB10_RING_DIRECT=2 FLEET=~/dsgb10/fleet.conf engine/server/ring.sh engine/comm
 
 On a cabled ring run only the first. `DSGB10_RING_DIRECT` is read by `ring_test` itself (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged).
 
-**The units**: the media worker and the memory-limit helper on every Spark, the engine and the front-end on rank 0:
+**The units**: the media worker and the memory-limit helper on every Spark, the engine and the front-end on rank 0. `pico-ctl.sh install`
+puts their files on rank 0 only. By hand, each worker also needs `pico_memlimit.py` in `~/dsgb10/bin/`; `pico-media.service` and
+`pico-memlimit.service` in `~/.config/systemd/user/`; `deploy/pico-memlimit.json.example` as `~/dsgb10/pico-memlimit.json`, with
+`<home>` replaced; the checkpoint's `inference/config.json` in `~/dsgb10/media-model/inference/`; and a `~/dsgb10/media.env` with
+`MEDIA_HOST`, `MEDIA_ALLOW` ([section 8](#8-the-media-worker)), `MEDIA_IMAGE` (as in `pico.env`) and
+`MODEL_SNAPSHOT=/home/<user>/dsgb10/media-model`.
 
 ```bash
 systemctl --user daemon-reload
@@ -314,7 +327,7 @@ takes another release's tag:
 
 **The clock.** The measurements ran with the GPU limited to 2,200 MHz on all four Sparks. `pico-ctl.sh prepare` sets `GPU_CLOCK` on all four
 at every start through `tools/gpu-clock` (in this folder; `GPU_CLOCK_TOOL` in `pico.env`): `gpu-clock LIMIT [ssh-target ...]` locks this Spark and each
-target to 2,400, 2,200, 2,000 or 1,800 MHz (`unlocked` releases the lock), asks a target still booting again for up to 60 s, prints one line
+target to 2,400, 2,200, 2,000 or 1,800 MHz (`unlocked` releases the lock; it also needs sudo for `nvidia-smi -rgc`, which the lines in [section 7](#7-sudo-the-services-and-the-ring-check) do not allow), asks a target still booting again for up to 60 s, prints one line
 per Spark, and every Spark records its own `{"limit","at","ok","error"}` in the file named by `GPU_CLOCK_STATE` (the same path on each). Without `GPU_CLOCK_TOOL` the helper calls `sudo -n nvidia-smi -lgc 0,LIMIT` itself and nothing is
 recorded. A lock lasts until the Spark reboots. Check on every Spark under load with `nvidia-smi --query-gpu=clocks.sm --format=csv`.
 
@@ -323,12 +336,14 @@ installation guide (a kernel module signed with a key you enrol, which needs the
 
 ```bash
 sudo install -m 0755 tools/dgx-fan-fleet /usr/local/bin/dgx-fan-fleet      # from that project's checkout
+export DGX_FAN_NODES="<rank1-lan-address> <rank2-lan-address> <rank3-lan-address>"   # without it: this Spark only
 dgx-fan-fleet status                                                         # every Spark answers
 ```
 
 The box needs `--fan-tool /usr/local/bin/dgx-fan-fleet` in `FRONT_ARGS` and, in `pico.env`, `DGX_FAN_NODES` (the other Sparks as ssh
 targets), `DGX_FAN_CLOCK_TOOL` (the same `gpu-clock`) and `DGX_FAN_CLOCK_STATE` (the same state file). Without them the box is absent and
-the fans stay under each Spark's own controller. Profiles and commands: [operations.md](operations.md#fans-and-the-gpu-clock).
+the fans stay under each Spark's own controller. `deploy/setup.sh` leaves those settings out when the tool is not installed: install it
+before the setup, or run `deploy/setup.sh settings` again afterwards (engine and front-end stopped). Profiles and commands: [operations.md](operations.md#fans-and-the-gpu-clock).
 
 ## 10. First start and checks
 
@@ -342,12 +357,12 @@ journalctl --user -u pico-engine -f          # the start; ready within a few min
 ```
 
 A good start shows, in order: `pico-ctl: ranks 1-3 started`; on every rank `the store's kernels ran once`; the start tables (the memory
-lines and `chunk pool:`, [store.md](store.md)); `vision work area: ... the engine encodes images` on every rank; the Engram cache line;
+lines and `chunk pool:`, [store.md](store.md)); `rank N: vision work area: ... MiB, taken when a read reaches an image (--leases)` on every rank; the Engram cache line;
 `ready after N s` (19 s on the measured machines after a restart); and `serve: listening on ...`. Then:
 
 ```bash
 K=$(cat ~/dsgb10/api-key)
-curl -s http://127.0.0.1:8000/health                                       # {"status": "ok"} without the key, whole with it
+curl -s http://127.0.0.1:8000/health                                       # ok (no key needed); 503 while the engine is not connected
 curl -s -H "Authorization: Bearer $K" http://127.0.0.1:8000/v1/models      # the served name and one name per abliteration variant
 curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say pong"}],"max_tokens":2000}'
@@ -357,7 +372,7 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
   outside users of memory are not at their caps then ([store.md](store.md#what-stays-free)).
 - **The `-ablit` and `-derisked` names** answer with `"model":"deepseek-v4.1-flash-1214-ablit"` and `"model":"deepseek-v4.1-flash-1214-derisked"`; a name whose file the engine did not load is refused (404), never answered by the plain model.
   A client that still sends the names of the 1017 engine, `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit`, is answered as
-  it was: the plain one on the plain path and the `-ablit` one with the edit, each under the name it sent; `/v1/models` lists the 1214 pair only.
+  it was: the plain one on the plain path and the `-ablit` one with the edit, each under the name it sent; `/v1/models` lists the 1214 names only.
 - **Images:** `KEYFILE=~/dsgb10/api-key MODEL=deepseek-v4.1-flash-1214 python3 tools/vision/imgtest.py http://127.0.0.1:8000/v1/chat/completions IMGDIR OUT.json`
   (the images and `cases.json` come from `python3 tools/vision/make_test_images.py IMGDIR`; it also fetches one public image by URL);
   clips: `tools/vision/smoke_video.py` ([media.md](media.md#tests)).
@@ -370,12 +385,13 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
   1-2K tokens; with several users the TG line counts only the tokens generated while every user generates). The README's
   one-user figures are medians of 27 requests of each kind after a clean boot of all four Sparks; 9 is a quicker check. With
   `BENCH_SEED=N` set every run sends the same prompts (`BENCH_DUMP=FILE` records each reply's hash, to show two builds decoding the
-  same texts); the README's figures run each test once to warm, then measure it. `tools/bench/readme-bench.sh OUT_DIR` takes the
+  same texts); the README's figures run each test once to warm, then measure it. `../tools/bench/readme-bench.sh OUT_DIR` takes the
   README's measured-results table that way, but for its exact-replies row (about 3 hours); its long-context test needs the Python package `tokenizers` (`pip install tokenizers`; 0.x, tested on 0.23.3, or 1.x, tested on 1.0.0, which needs Python 3.11) and the
   model's tokenizer file, and the script checks before the first test that the package imports, the file loads, encodes and cuts a text at a token, and every
   `LONGCTX_TOKENS` size fits the served window (the models route's `max_model_len`).
 - **Correctness:** `python3 engine/server/tests/serve_test.py --ced --socket ~/dsgb10/run/engine.sock --tokens <tokens.npy>` against the running
-  engine, with `<tokens.npy>` made as [`golden/README.md`](../ds41f-4xgx10-switchless/golden/README.md) describes. The reference hashes (`golden/refhash.sh`, engine
+  engine with the front-end stopped (`systemctl --user stop pico-front`, and start it again after): the engine takes one front-end
+  connection, and a new one cancels the old one's requests. `<tokens.npy>` is made as [`golden/README.md`](../ds41f-4xgx10-switchless/golden/README.md) describes. The reference hashes (`golden/refhash.sh`, engine
   stopped) need the golden data of that page, which the repository does not ship. The reference hashes in pico-dgx-ds4's engine README
   belong to another checkpoint revision; `golden/README.md` says which apply to the served one.
 - **A planned stop keeps sessions:** `systemctl --user restart pico-engine`, then a second turn of a long conversation answers from the cache
@@ -386,13 +402,13 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
 | Symptom | Cause and fix |
 |---|---|
 | `pico-ctl: MemFree under 100 GiB ... on <spark>` | another model, a leftover rank or cached files; `pgrep -x dsgb10_rank`, stop what holds memory, retry. Do not lower `MIN_AVAIL_GIB` below what a rank needs (about 90 GiB). |
-| `pico-ctl: the GPU clock was not set on <spark>` | the sudoers lines of [section 7](#7-sudo-the-services-and-the-ring-check) are missing on that Spark. |
+| `pico-ctl: the GPU clock (2200) was not set on every Spark` | the line `<spark>: FAILED: ...` above it names the Spark; usually the sudoers lines of [section 7](#7-sudo-the-services-and-the-ring-check) are missing there. |
 | the start stops with `comm: ... GID ... but the fleet file ... has ...` | `GID_INDEX` or an address in the fleet file does not match the rail's IPv4 address ([section 2](#2-the-network)). |
 | `comm: this host, X, is no RANK<r>_HOSTNAME` | `hostname` on that Spark differs from the fleet file's. |
 | `ibv_reg_mr` fails | the kernel lacks `kho=off` ([section 1](#1-what-you-need)). |
 | a rank stops at its start naming a file | that Spark lacks its rank file, vision file, shard, hash map, an abliteration file of `~/dsgb10/ablit/`, `cfmlp_cml.bin` or a copy table at the path in `pico.env` or the fleet file. |
 | `the start is refused: the store ... cannot hold one conversation of --max-ctx` | lower `--max-ctx`, `--slots` or `--engram-cache-mib`, or free memory ([README, memory store](../README.md#the-memory-store)). |
-| image requests answer "this engine has no image encoder" | the engine started without `--vision-weights`, or the start line `vision work area ... the engine has no image encoder` is there. |
+| image requests answer "this engine has no image encoder" | the engine started without `--vision-weights`. |
 | image requests are refused by the front-end | no `--media-addr` in `FRONT_ARGS`, or `pico-media` is not running (`docker logs pico-media`). |
 | `the start is refused: images need --leases, the memory helper ...` | `--no-leases` or `--memlimit-socket off` with `--vision-weights`: images need both; or leave out `--vision-weights` to serve text only. |
 | requests answer 401 | the key sent is not the key file's content. |

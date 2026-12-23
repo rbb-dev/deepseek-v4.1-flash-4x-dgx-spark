@@ -1,5 +1,10 @@
 # Vision input (image_url / image parts)
 
+> This is pico-dgx-ds4's page, with sections added here. Its Design, Running it, Video input and Not done parts describe the container
+> encoder (`--vision container`, 100 images per request). In this repository the engine encodes images by default (600
+> images per request); with either encoder the body limit is 48 MiB, `input_image` is accepted and image turns reuse their
+> cached prefix: [this repository's vision.md](../../docs/vision.md).
+
 DeepSeek-V4.1-Flash (1017, 1214) ships a vision tower (`vision.*`, `aligner.*`, `image_start/newline/end`, 259 tensors,
 ~0.4B parameters) and per-layer image routing biases (`ffn.gate.bias_vl`). This build serves it with no change to
 the text path: text requests run the same code, the same kernels and the same memory as before.

@@ -26,7 +26,7 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   first token at about 4.7 s instead of 2.5 s, the sessions' longest wait about 0.6 s instead of 2.4 s (estimated from the
   cost line; measured processed whole: 2.56 s and 2.43 s). Before this rule a text prompt of up to 32,768 rows was
   processed whole beside decoders, about 3 s of silence for them.
-- **A burst is read whole.** Prompts arriving together (another request waiting to be admitted, or a brief reader already
+- **With `DSGB10_BURST_GAP=0`, a burst is read whole.** Prompts arriving together (another request waiting to be admitted, or a brief reader already
   waiting unbegun) are processed whole by the rows rule, and brief readers waiting unbegun are then
   processed whole too: they join the batch together and the wide steps form. Only a lone prompt beside decoding sessions is
   cut. In a burst the decoders wait for each whole read, up to about 3 s for a prompt of `--interleave-whole-rows` rows, as before
@@ -69,8 +69,9 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   memory; the front one begins when a slot can take it. A cancel ends a queued prompt at once.
 - **A second reader.** A queued prompt with at most `--interleave-push-rows` (131,072) rows to compute starts beside
   the one being processed and processes its pieces first, so a 60K prompt does not wait behind a 1M one.
-  So at most two long prompts are read at once. The GPU runs one pass at a time and a pass keeps it busy, so a third reader
-  would not read faster, only delay every prompt in flight, and each reader holds a line while it is read.
+  So at most two long prompts are read at once; a brief reader may start beside them as a third. The GPU runs one pass at a time
+  and a pass keeps it busy, so a third long prompt would not be read faster, only delay every prompt in flight, and each reader
+  holds a line while it is read.
 - **Resumes.** A paused request keeps its line (a newcomer never takes it, and the store never evicts a conversation a line
   holds), so a resume in turns goes on from its line and reads nothing again. A context is read again only when the request's
   reply crosses its window (the whole conversation, at the next factor) or it comes back from a park on the SSD (from its end
@@ -90,8 +91,8 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
 
 - **The piece size follows the gap.** A piece of R rows takes k x (76 ms + 0.092 ms x R) on the device (measured,
   with k a running correction from the pieces the engine times). The piece is the largest multiple of 1,024 rows
-  whose time plus one decode step fits `--interleave-gap-ms` (600): 5,120 rows with one session decoding, 4,096 with
-  16. The decode step is measured: the last run's step time, carried to the number of decoding sessions along the medians
+  whose time plus the run's edge (at least one decode step) fits `--interleave-gap-ms` (600): about 5,120 rows with one
+  session decoding, 4,096 with 16. The decode step is measured: the last run's step time, carried to the number of decoding sessions along the medians
   measured at 2 to 32 users (`turns::decoders_step_ms`; 143 ms at 16 decoders and 153.2 at 32 until a run is measured; 25.77 ms
   for one). `--interleave-rows N` fixes it instead. When not even 1,024 rows fit (slow decode steps: the decoders' wait beyond the
   piece past about 430 ms), no piece keeps the gap: the engine logs "no piece of a long prompt keeps the gap" when that begins and

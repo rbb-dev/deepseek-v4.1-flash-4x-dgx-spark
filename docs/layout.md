@@ -39,7 +39,7 @@ The model's vision tower is not in the rank file: each rank's quarter of it is a
 ## Where the files live
 
 Every Spark keeps its own files under `~/dsgb10/`: `weights/rank<r>.dsw`, `vision/vision.rank<r>.dsw` and the Engram shards in
-`engram/`. All are cut on rank 0 from its one copy of the checkpoint and copied out; each Spark checks what arrived with
+`engram/`. All are cut on rank 0 from its one copy of the checkpoint and copied out; each Spark checks its weight file with
 `dsw_load FILE --verify-crc --rank <r>` ([setup.md, section 5](setup.md#5-the-files-each-spark-needs)).
 
 ## The checkpoint

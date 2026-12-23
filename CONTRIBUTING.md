@@ -12,7 +12,7 @@ the replies stay exact, and nothing gets slower.
 
 - One change per pull request, with a message that says what it does.
 - **A test that fails without the change and passes with it.** Host tests live in `engine/*/tests/*.cpp`, GPU tests in
-  `engine/*/tests/*.cu`, end-to-end tests through rank 0's socket in `engine/server/tests/*.py` (README, "Tests and tools").
+  `engine/*/tests/*.cu`, end-to-end tests through rank 0's socket in `engine/server/tests/*.py` (README, "Tests").
 - **Exact replies.** A request's tokens must not depend on what else is in its step. If your change touches the decode or
   prefill path, show the replies unchanged (`engine/server/tests/bit_probe.py`, or the area's own test), or explain why
   they change.

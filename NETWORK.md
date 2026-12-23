@@ -65,7 +65,7 @@ These are example addresses; use your own subnets, one per rail. Other addresses
 `ds41f-4xgx10-switchless/fleet/homelab.conf`). Use one subnet per rail, so that every RoCE path has one route and no two interfaces of a
 host share a subnet; shared subnets cause ARP flux, which drops RDMA packets.
 
-Log in over ssh (`ssh admin@<switch>`) and save a restore point (`/export file=before-fabric`). With no traffic on the
+Log in over ssh (`ssh admin@<switch>`) and save a restore point (`/export show-sensitive file=before-fabric`). With no traffic on the
 fabric, run the commands in [`network/crs812-fabric.rsc`](network/crs812-fabric.rsc) in order, either pasted or with
 `/import crs812-fabric.rsc` after uploading the file. The parts:
 
@@ -187,6 +187,9 @@ and `ethtool -S enp1s0f0np0` (`rx_prio3_pause`, `tx_prio3_pause`, `rx_discards_p
 - **Switch:** `/interface ethernet switch qos port set node1,node2,node3,node4 trust-l3=ignore pfc=disabled`,
   `/interface ethernet switch qos map ip remove [find dscp=0]`, `/interface ethernet switch qos settings set
   lossless-traffic-class=auto`; then remove the profiles `roce` and `cnp` and the PFC profile `pfc-tc3`, reset `egress-rate-queue3` on the four
-  ports and the tx-manager queue schedules of classes 1, 3 and 6. Or import your restore point, which undoes all of it.
+  ports and the tx-manager queue schedules of classes 1, 3 and 6. Importing your restore point over the running configuration does not
+  undo these changes: `/import` only runs the file's commands and removes or resets nothing. To return to the restore point whole, reset the switch without defaults and run it,
+  with a serial console or MAC access at hand in case the script stops partway:
+  `/system reset-configuration no-defaults=yes keep-users=yes run-after-reset=before-fabric.rsc`.
 - **Sparks:** `sudo systemctl disable --now roce-pfc.service`, then on each rail `sudo dcb pfc set dev <rail>
   prio-pfc 3:off` and `sudo dcb app del dev <rail> dscp-prio 0:3 26:3`; or disable the unit and reboot.

@@ -40,7 +40,7 @@ The memory a rank holds beside the weights, as served:
 |---|---|---|
 | the chunk pool (the store) | chosen at start ([store.md](store.md)) | every conversation's compressed caches and index keys, 2,916,352 B per chunk, the same count on every rank |
 | the Engram row cache | `--engram-cache-mib` (2,032 as served) | host memory lent by the store; its first slots, up to 2,032 MiB, in the display reservation with `--engram-vram on` ([below](#the-engram-row-cache-in-the-display-reservation)) |
-| the image encoder's weights and work area | a quarter of the tower; two groups of the store | [vision.md](vision.md), [media.md](media.md) |
+| the image encoder's weights and work area | a quarter of the tower; a work area of 472 MiB, three groups of the store, while a read needs it | [vision.md](vision.md), [media.md](media.md) |
 | the lines | 5.8 MiB per line | [below](#lines) |
 
 ## Sessions and the store
@@ -67,9 +67,8 @@ drafter's windows and Engram's history (5.8 MiB per line: rings 40 layers x (131
 drafter's windows 0.39 MiB; Engram's history is host memory, 4 B per position). A line holds one conversation at a time and no
 cache memory of its own. A request takes its conversation's line; else a free one; else the least recently used one whose
 conversation no request uses; else, with turns, the line of the request whose turn comes last. A batch step takes 32
-conversations (`ops::kMaxSess`), so with the 32 served lines every live request rides the step; beyond that, or when requests of
-different window factors decode, the others take turns by the turn rule of `--wait-bound-ms` ([batching.md](batching.md#turns); `--slice`
-is a test control). The dashboard shows one row per line. A prompt with more rows to compute than `--interleave-whole-rows` is processed in
+conversations (`ops::kMaxSess`), so with the 32 served lines every live request rides the step; beyond that the others take turns
+by the turn rule of `--wait-bound-ms` ([batching.md](batching.md#turns); `--slice` is a test control). The dashboard shows one row per line. A prompt with more rows to compute than `--interleave-whole-rows` is processed in
 pieces between the decoding sessions' steps ([interleave.md](interleave.md)).
 
 ### The chunk pool
@@ -173,8 +172,8 @@ is freed on a timer; memory goes back when a consumer asks.
   for an extension` and, once the standstill has lasted 2 seconds, parks the waiting request whose conversation holds the most chunks
   (`StoreCore::park`, one command on every rank: its turn saved, its pieces imaged, its end bookmark taken, its line let go, its
   conversation on the SSD); it comes back, oldest first, when no request on a line waited to grow in the last pass and the pool holds
-  its whole need. A single waiting request is never parked, and with no SSD tier nothing is (README,
-  [Requests that wait for memory](../README.md#requests-that-wait-for-memory)).
+  its whole need. A single waiting request is parked only when a prompt's read waits for room for its images, and with no SSD tier
+  nothing is (README, [Requests that wait for memory](../README.md#requests-that-wait-for-memory)).
 - A client that left: the front-end cancels the request, every queue is swept (waiting for a line, held for its session, let go
   to run) and admission looks first, so a cancelled request makes no window and takes no line.
 - `DSGB10_STORE_CHECK=1` prints the store's digest after each window, state and reservation command; the four ranks' lines
@@ -187,12 +186,13 @@ file (unless `--disk-gib 0`). Each rank writes its own to its own disk: `rank<r>
 file's `RANK<r>_SPILL`. The file's mechanism (one file per rank, `O_DIRECT`, pinned staging and a writer thread, kept when the engine
 stops) is pico-dgx-ds4's; what changed is what it stores and when:
 
-- **An image is written once while its content holds.** A turn's save writes every full entry (a chunk whose 8,192 entries
-  are all written) and the window bookmarks below it that have none; a conversation on an idle line is saved to the store at most every
-  `--ssd-flush-s` (30 s) while nothing runs, which gets the rest written: its tail entry and its end bookmark. Eviction writes a piece only when it has no image. A read-back keeps the
-  image, so a conversation squeezed out again writes nothing it wrote before. The holders of a shared chunk share its image. An
-  image goes stale only where the conversation writes again: a cut, a drop and a cold start clear the images from the cut on,
-  a turn's save clears the image of an entry it wrote into, and a bookmark taken again drops its image.
+- **An image is written once while its content holds.** When a request ends, its end bookmark is taken and every piece of its
+  conversation without an image (the tail entry too) is queued for writing; what does not fit that pause follows later
+  ([split.md](split.md#how-the-imager-runs)). At most every `--ssd-flush-s` (30 s) while nothing runs, the conversations on idle
+  lines are saved again. An eviction writes nothing. A read-back keeps the image, so a conversation squeezed out again writes
+  nothing it wrote before. The holders of a shared chunk share its image. An image goes stale only where the conversation writes
+  again: a cut, a drop and a cold start clear the images from the cut on, a turn's save clears the image of an entry it wrote
+  into, and a bookmark taken again drops its image.
 - **Eviction, the last piece first.** The least recently used conversation that no line holds and the command does not use
   gives up one piece at a time: its end bookmark, then window bookmarks from the latest, then cache entries from the latest
   position down. A piece with an image gives its chunk back at once. With no room on the disk the piece is dropped and the
@@ -204,7 +204,7 @@ stops) is pico-dgx-ds4's; what changed is what it stores and when:
   pool has room (a conversation is cut to below the first piece that finds none), each image checked against its checksum (a
   piece that comes back different cuts the conversation to below it).
 - **Its room** is a row of blocks of 786,432 B (a quarter image's size; a file's last, shorter part is not used); an image is one block,
-  or a few that need not lie side by side (the end bookmark's two). The free blocks are a queue: the one freed longest ago is taken first, so a block
+  or a few that need not lie side by side (the end bookmark's three; two without the draft module's windows). The free blocks are a queue: the one freed longest ago is taken first, so a block
   just freed is the last to be written over. Every rank runs the same operations on it, so every image lands at the same offsets. The tier keeps 5 % of its blocks free (`--ssd-reserve-pct`; at least 2,048 blocks, at most a quarter of the file): a take that would leave fewer first gives up the least recently used conversation, except while a decoding run is going, which takes from the reserve instead. When it is full, the least recently used conversations give up their images first (one that needs them is dropped:
   `state: session … dropped from the disk tier`; a conversation that stays in memory only loses its copies); a piece is cut only when
   no conversation can give file space up. Every cut, every conversation freed and every copy given up is counted in STATS
@@ -214,10 +214,10 @@ stops) is pico-dgx-ds4's; what changed is what it stores and when:
 - **The cache file stays.** It is synced by a thread of its own, never by the engine's: every `--ssd-sync-ms` (5,000) when anything was written, or sooner past
   `--ssd-sync-mib` (1,024) MiB. `serve: SSD syncs: …` says once a minute how many were made, how long they took, how long the oldest write not yet synced has
   waited and how long the oldest finished conversation waited for its copy; `serve: SSD reserve: …` says how often the reserve gave up a conversation early.
-- **Size and expiry while serving.** The dashboard's SSD CACHE SIZE (`CONFIG` `ssd_gib`) makes the limit smaller inside the
-  file made at start, or back up to it, applied when no request is in flight or paused: a smaller one gives up the images past
-  the new end, every rank alike. A conversation unused for `--keep-days` (30; FORGET UNUSED AFTER, `CONFIG` `keep_days`) is
-  dropped while nothing runs.
+- **Size and expiry while serving.** The dashboard's SSD CACHE SIZE (`CONFIG` `ssd_gib`) grows or shrinks the tier, applied when
+  no request is in flight or paused. It grows at most by the free space less 32 GiB on the fullest Spark; a smaller size gives up
+  the images past the new end and cuts the file, every rank alike. A conversation unused for `--keep-days` (30; FORGET UNUSED
+  AFTER, `CONFIG` `keep_days`) is dropped while nothing runs.
 
 ### The split cache
 
@@ -272,9 +272,8 @@ internal keys.
 
 **What it costs.** A crossing costs one read of the whole conversation at the new factor, once per boundary: 115 s for
 1,056,768 tokens at factor 32 and 255.8 s for 2,105,344 at factor 64 (four Sparks, one conversation, the exact path of
-`needles_boundary.py`, measured on an earlier build that processed prompts 8,192 rows per pass). Cold prompts on the served build,
-through the front-end with the dashboard open: 999,999 tokens in 97.3 s, 2,050,000 in 225.0 s and 4,149,999 in 552.6 s, then
-105.5, 105.0 and 95.8 t/s of decode (README, [Context to 4M](../README.md#context-to-4m)).
+`needles_boundary.py`, measured on an earlier build that processed prompts 8,192 rows per pass). For cold prompts on the current
+build, see the long-context table in [Measured results](../README.md#measured-results).
 
 **Batching and graphs.** A step holds rows of any factors: each slot carries its factor (the state operation `kStFactor`), the host
 writes each row's factor into the step's input (`StepIn::fac`) and every row rotates by its own. The captured graphs are keyed by
@@ -380,8 +379,9 @@ keeps a share of the blocks free, so what a conversation held stays readable as 
 **What drops conversations.** One of the file's three version numbers (`engine/model/cache_versions.h`) raised: the cache format or the model-results
 number makes new files; the image encoder's drops the conversations that hold images and keeps the text ones. `--cache-wipe`, for one start. A conversation
 unused for `--keep-days`. A full file: the oldest first. A file whose header is damaged, or whose file set differs between the ranks. A file
-larger than this start's `--disk-gib` or free space allows is cut to the offer, which drops only the conversations with a piece past the cut; files of different sizes are cut to the shortest. Nothing looks at the engine binary, the weights or the other options: after another checkpoint
-or abliteration file start once with `--cache-wipe`.
+larger than this start's `--disk-gib` or free space allows is cut to the offer, which drops only the conversations with a piece past the cut; files of different sizes are cut to the shortest. The engine binary and the weights are not looked at, and most options are not; switching the drafts on or off
+(`--no-spec`) starts new files, and `--disk-gib 0` deletes them. After another checkpoint, start once with `--cache-wipe`; a changed
+abliteration file needs none ([ablit.md](ablit.md#when-a-variant-changes)).
 
 **The front-end's table.** dsfront saves its session table while serving and at its own stop (`--table-file`;
 `run/front.table` under the units): each session's cut points, with no text and no ids
@@ -394,7 +394,7 @@ or not at all (a temporary file, synced, renamed over it, the directory synced),
 | File | Format | Another version |
 |---|---|---|
 | each rank's cache file (the disk tier) | block 0 is the file's header (two copies, generation and check, the block sizes, the file set, the rank, three version numbers); every other block is a data area and a zone of 14 pages, the first of them the block's head ([split.md](split.md#formats)) | a header with no good copy, other sizes, another rank, or another cache-format or model-results number: all four ranks make new files; another image-encoder number: the conversations that hold images go |
-| the front-end's session table | `DSFT0004`: per session its cuts (bytes of text, ids, hash), its index keys, the engine's epoch and history size, a factor word; no text and no ids | `DSFT0003`, `DSFT0002` and `DSFT0001` are read once and become cuts, with no epoch (the first request carries its whole prompt); a factor other than 16, 32 or 64 refuses the load |
+| the front-end's session table | `DSFT0005`: per session its cuts (bytes of text, ids, hash), its index keys, its images, the engine's epoch and history size, a factor word; no text and no ids | a table of an earlier layout (`DSFT0001` to `DSFT0004`) is not loaded: the table starts empty and the log says so; a factor other than 16, 32 or 64 refuses the load |
 
 Images of the disk tier carry no factor: they are named by their session. `HELLO`'s `max_context` is the engine's `--max-ctx`,
 which the front-end reads for `/v1/models` and the output-room clamp.

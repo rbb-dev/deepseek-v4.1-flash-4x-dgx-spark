@@ -5,8 +5,8 @@ S decoders start (the bench's coding prompts, a random prefix each, greedy, thin
 after --lead-s the long prompt arrives (a cold document of --long-k thousand tokens, nominal: it is cut to 3.6 characters a token and
 the tokens are not counted, from ds41f-4xgx10-switchless/bench/bench.py's make_doc, its own random prefix, 32 output tokens),
 and from then on a short prompt every --short-every-s seconds
-until the long prompt's first token. Reports, per long prompt: its time to first token; the decoders' tokens/s over
-the long prompt's read (its arrival to its first token) and their longest silence in that span; every short prompt's
+until the long prompt's first token. Reports, per long prompt: its time to first token; the decoders' content chunks/s over
+the long prompt's read (its arrival to its first token; a chunk may hold several tokens) and their longest silence in that span; every short prompt's
 time to first token (median, slowest).
 
   interleave_bench.py --url http://HOST:8000/v1 --key-file F --model M --bench-dir DIR [--long-k 200,1000] [--out J]

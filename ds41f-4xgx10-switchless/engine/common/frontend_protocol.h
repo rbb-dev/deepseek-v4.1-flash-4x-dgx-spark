@@ -465,7 +465,7 @@ struct StatsFrame {
   uint64_t copy_rows_accepted_total;
   uint64_t copy_chance_pm[4];
   uint64_t copy_failing_requests_total;  // requests that ended with 16 or more proposals scored and the first token right in under half of them
-  // the expert re-route (CONFIG lossy): what is in force, and what was asked for (they differ while it waits for no request in flight)
+  // the expert re-route (CONFIG lossy): what is in force, and what was asked for (they differ until the step that runs has ended)
   uint64_t lossy;       // 1 on, 0 off
   uint64_t lossy_want;  // 1 on, 0 off
   // a tenant's change that has not landed (the Engram cache's size, a window, the prefill loan): how long, and why

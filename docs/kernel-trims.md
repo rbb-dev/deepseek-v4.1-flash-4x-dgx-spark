@@ -276,7 +276,7 @@ Exactness (all bit for bit):
     engine/build/kernels/test_kernels                       # all
     engine/build/kernels/test_kernels "" p_moe              # the prefill MoE variants against the reference, bit for bit (section 1)
     engine/build/kernels/test_kernels "" prefill            # p_fp8, p_16, p_moe
-    engine/build/kernels/test_kernels "" moe                # decode MoE (a control: no section changes it)
+    engine/build/kernels/test_kernels "" moe                # decode MoE (section 7)
     engine/build/kernels/test_kernels "" rows16moe          # the _r16 builds against 8-row calls
     engine/build/kernels/test_kernels "" mcode              # coded against raw scales
     engine/build-attn/attn/slot_tests                       # sparse_attn, several sessions in shuffled slots, vs each alone
@@ -296,7 +296,7 @@ in these comments are another run's than the tables above):
     # sections 1 and 3: prefill MoE down and up at 8192 rows (reference: up 7.38 ms standalone, down 6.61; each run
     # measures its own reference, which moves between runs: 7.20 to 7.38 ms for up)
     PF_M="8192" PF_ROUNDS=11 engine/build/kernels/bench_kernels prefill
-    # a control: decode MoE kernel GB/s (up 215 GB/s, down 224-228) and the scale code
+    # decode MoE kernel GB/s (section 7; reference: up 215 GB/s, down 224-228) and the scale code
     engine/build/kernels/bench_kernels moe
     engine/build/kernels/bench_kernels mscale
     # decode step at one and six rows (reference: 18.96 ms at one row; 36-37 ms at six)

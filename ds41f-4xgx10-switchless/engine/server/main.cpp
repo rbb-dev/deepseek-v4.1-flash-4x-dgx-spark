@@ -52,7 +52,7 @@
 //                worker, --media-mib 2048, on every rank: each Spark runs one; with --leases and --memlimit-socket only its idle line
 //                --media-idle-mib, the rest lent with the leases), the output queue, request frames --frame-stage-mib (400: a larger
 //                frame is answered DONE too-large and not read; and the pulled images' slots), the server's token ids --ids-host-mib (1024: past it
-//                idle conversations' ids go to <disk-dir>/ids), kernel drift --pool-slack-gib (0.75)), so that G GiB stay
+//                the ids of idle conversations that the disk tier holds are freed and read back from it), kernel drift --pool-slack-gib (0.75)), so that G GiB stay
 //                free; --front-now-mib and --encoder-now-mib are what the two processes hold at the read (default 0: the
 //                whole cap comes off the store). The store is a whole number of groups of 64 numbers; the start is refused
 // when it cannot hold a conversation of --max-ctx, the Engram cache's groups, the largest window
@@ -160,7 +160,7 @@
 //     through the prefill path and its seeding of the windows; --draft-fp8: the drafter's head GEMV on an
 //     FP8 copy of the vocab head, 0.75 ms less per step (the drafts' arithmetic changes, never the tokens;
 //     serve's default, --draft-bf16 opts out); --draft-head4: that head as MXFP4 instead (made from the FP8
-//     copy, which goes), --draft-markov8: the Markov head as FP8 (docs/engine.md, "The draft pass's
+//     copy, which goes unless DSGB10_HEAD4_C1=1), --draft-markov8: the Markov head as FP8 (docs/engine.md, "The draft pass's
 //     approximations": bundle B's formats, the study's simulated drafts bit for bit; off by default)
 //   --node-stats-port N (serve; 9760): the dashboard's node sampler (server/node_stats.h) on this rank's first link
 //     address (the fleet's NEXT_IP0): asleep until rank 0's front-end asks; 0: none
@@ -477,7 +477,7 @@ struct Args {
   int frame_stage_mib = 400;    // serve, rank 0: a frame larger than this is not read (DONE too-large); the request frames line is twice this (payload and the request's rows)
   int64_t max_image_rows = fe::kMaxTotalImageRows;
   double pull_timeout_s = 120;  // serve: a pulling request whose asked image has not come for this long ends in an error (a hung front-end holds no room)
-  int ids_host_mib = 1024;      // serve, rank 0: the server's token ids in memory; past it idle conversations' ids go to files under the disk directory
+  int ids_host_mib = 1024;      // serve, rank 0: the server's token ids in memory; past it the ids of idle conversations the disk tier holds are freed and read back from it
   int64_t pool_tokens = -1;      // serve: the chunk pool holds this many positions of conversation (< 0: not given)
   std::string pool_pick = "smaller";  // serve: with both, the smaller pool or the larger
   double disk_gib = 32;  // serve: the store's disk tier (0: none)

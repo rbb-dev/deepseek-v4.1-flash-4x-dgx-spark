@@ -2,7 +2,9 @@
 
 This repository builds on [pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4) by Pico (Patrick Moorhead), from its
 commit `7c123ad`, which builds on [dsgx10](https://github.com/blaesus/dsgx10) by Andy Shu. This file lists what this repository
-adds to it. pico-dgx-ds4's own change list is [`CHANGES-pico.md`](CHANGES-pico.md).
+adds to it. [`CHANGES-pico.md`](CHANGES-pico.md) is pico-dgx-ds4's change list as of `7c123ad`. Its later work, up to `922dddb`,
+is ported one change at a time or left out (two further L2 prefetch plans and the `prediction` request field). Ending a reply as soon
+as it is complete, its `DSGB10_END_EARLY`, is always on here.
 
 The code is in `ds41f-4xgx10-switchless/`. [`docs/`](docs/README.md) explains how each change works, and the
 [README](README.md) has the current speeds and how they are measured.
@@ -46,7 +48,7 @@ line can grow to the whole context.
 
 **Memory checked at every start.** The engine counts every other user of memory at its limit, sizes the store from the rest and prints
 the account. It refuses to start when one conversation of the full window would not fit.
-- Settings: `--front-mib` (840), `--media-mib` (512), `--frame-stage-mib` (400).
+- Settings: `--front-mib` (840), `--media-mib` (2,048), `--frame-stage-mib` (400).
 
 **The front-end keeps its memory when the engine stops.** Its limit is no longer set below what it holds, which throttled it while the
 engine was down.
@@ -60,7 +62,7 @@ costs the store one 178 MiB group.
 - Setting: `--engram-vram on` (refused when a screen is connected).
 
 **Token ids kept once, in the engine.** The front-end sends only the new part of a prompt and keeps a small table of where earlier
-prompts ended, with no text and no ids. Ids past a cap are moved to files.
+prompts ended, with no text and no ids. Ids past a cap leave memory and are read back from the SSD cache.
 - Setting: front-end `--no-prefix` turns it off.
 - Measured: the saved index of 97 conversations of 200K tokens is 10 KB; it was 77.6 MB.
 
@@ -117,9 +119,11 @@ minute, and shown on the dashboard's SSD CACHE tile.
 **Crash checkpoints.** An idle engine saves its idle conversations, so a crash comes back to the last checkpoint.
 - Setting: `--ssd-flush-s` (30; the least time between two checkpoints).
 
-**Conversations kept across a planned restart.** This is on in the served settings. Conversations saved with another engine binary, other
-weights or another image encoder start cold.
-- Setting: none. `--keep-gib` is accepted and ignored; the cache file is always kept whole.
+**Conversations kept across a planned restart.** This is on in the served settings. A restart, a crash and a new build keep them. The cache
+does not look at the weights: after another checkpoint, start once with `--cache-wipe`. A changed abliteration variant file is noticed by
+itself, and only the variant conversations are forgotten. A build that raises one of the cache's version numbers drops what that number
+covers (for the image encoder, the conversations with images).
+- Setting: `--cache-wipe`. `--keep-gib` is accepted and ignored; the cache file is always kept whole.
 - Measured: the next turn of a 64K-token conversation after a restart, first token in 0.23 s; 6.55 s cold.
 
 **The front-end is told which conversations the engine drops.** The engine sends a `DROPPED` frame (protocol 9) when it evicts a
@@ -346,7 +350,7 @@ more attends in one split per row. The kernels are bonellisystems' (shan-krish/p
 [`docs/vision.md`](docs/vision.md), [`docs/media.md`](docs/media.md)
 
 **The image encoder inside the engine, split four ways.** Each Spark holds a quarter of the vision tower and encodes its share of every
-image between the users' steps. pico-dgx-ds4's separate encoder container is no longer started; `--vision container` still selects it.
+image. pico-dgx-ds4's separate encoder container is not started; `--vision container` still selects it.
 - Setting: `--vision-weights` (made by `dsw_convert --vision`).
 
 | With 8 users decoding | Separate encoder | Inside the engine |
@@ -362,10 +366,14 @@ at a lower priority than the users' steps.
 
 **Images decoded by a media worker.** A small worker without a model or a GPU fetches and decodes images and clips. The front-end sends the
 pixels to the engine, which checks them.
-- Settings: front-end `--media-addr`, engine `--media-mib` (512), worker `--linger-bytes` and `--linger-s`.
+- Settings: front-end `--media-addr`, engine `--media-mib` (2,048), worker `--linger-bytes` and `--linger-s`.
 
 **Image conversations reuse their cache.** Images are matched by content and position, so a later turn processes only its new tokens.
 - Measured: the second turn answered in 0.25 s, the first in 1.40 s.
+
+**Encoded images are kept on the SSD.** An image seen before, in any conversation and after a restart, is read back from the SSD cache
+instead of being encoded again.
+- Setting: `DSGB10_IMAGE_RESULTS=0` turns it off.
 
 **Worker memory matched to what decoding takes.** A WebP reserves 16 bytes per pixel and twice its file size, because Pillow keeps two canvases
 and two copies of the file. A one-image request reserves for one image. Two large images that do not fit together are checked in turn.
@@ -407,7 +415,7 @@ the requests. LONGEST PAUSE shows the longest time between two tokens of one rep
 
 **Sign-in.** Every data route needs the front-end's API key.
 
-**COOLING AND CLOCK.** One fan profile for all Sparks, and each Spark's GPU clock limit. It needs the external tool `dgx-fan-fleet`
+**COOLING AND CLOCK.** One fan profile and one GPU clock limit for all Sparks. It needs the external tool `dgx-fan-fleet`
 (`--fan-tool`).
 
 **A warning for a degraded PCIe link.** A network link running with fewer lanes or a lower speed than it supports shows a red banner. One link
@@ -438,6 +446,9 @@ is the request's. Values out of range are refused with a 400.
 [DeepSeek's thinking mode guide](https://api-docs.deepseek.com/guides/thinking_mode), [README](README.md#the-front-end)
 - Settings: `--temperature`, `--top-p` (1.0).
 
+**Log-probabilities.** `/v1/chat/completions` and `/v1/responses` return log-probabilities when a request asks for them. The values are
+the model's own, at temperature 1, whatever temperature the request names. [README](README.md#the-front-end)
+
 **Loop Repair.** When the reasoning falls into a repetition loop, the engine ends the reasoning and writes the answer instead of ending the reply.
 The idea is xCreate's (Inferencer's "Thinking Detection"). [README](README.md#loop-repair)
 - Setting: front-end `--loop-repair on|off` (on), also on the dashboard.
@@ -462,7 +473,8 @@ dashboard's SERVED AS tile lists every variant by its slot, `1: ablit  2: derisk
 remove its direction from each layer's whole expert output, routed and shared experts summed (format v2 bit 2), the
 form edits such as SEAL's less-thinking direction are made in; `make_ablit.py --direction` writes such a file from one direction
 (an edit that also changes the embeddings or Engram's value rows is reproduced only in wo_b's and the experts' outputs). The
-multi-variant engine and its file format are by Christopher A. Williamson (GitHub PR #4). [`docs/ablit.md`](docs/ablit.md)
+multi-variant engine and its file format are by Christopher A. Williamson
+([PR #4](https://github.com/rbb-dev/deepseek-v4.1-flash-4x-dgx-spark/pull/4) of this repository). [`docs/ablit.md`](docs/ablit.md)
 - Settings: engine `--ablit FILE` once per variant; front-end `--ablit-alias SUFFIX` in the same order.
 - Measured: the stock outputs are bit-equal with one or two variants loaded, beside variant requests in the same steps, and stock
   decode is within the noise (16 streams 114.2 against 111.5 ms a step, 32 streams 158.1 against 159.2).
@@ -513,7 +525,7 @@ Fixes to code this repository builds on.
 | Sampling without top-k and top-p picked an arbitrary token in about 0.8 % of places, because the noise could round to 1.0. Found by ofan ([PR #3](https://github.com/Picom-code/pico-dgx-ds4/pull/3), whose fix is used) and ajclark ([PR #40](https://github.com/Picom-code/pico-dgx-ds4/pull/40)) | The noise stays below 1; all other values are unchanged |
 | A rank refused to start when the kernel numbered its RoCE v2 entry differently. Found by SvangenStudios ([PR #10](https://github.com/Picom-code/pico-dgx-ds4/pull/10)) | The entry is found by its address |
 | A conversation could be released while a fork still needed it, and the fork read its whole prompt again. Found by sayyidfareed ([PR #29](https://github.com/Picom-code/pico-dgx-ds4/pull/29)) | It is kept until the fork's request ends |
-| A repeated prompt of even length was read again from the start | It restarts 128 positions before its end |
+| A repeated prompt of even length was read again from the start | It restarts at most 128 positions before its end |
 | After a planned restart, an image conversation was reused only up to its first image | It is reused past its images |
 | A turn whose conversation the engine had lost was read cold, though another conversation held most of it | It continues from the other one |
 | Of two settings sent at once, the first was lost | Both are applied |
@@ -521,7 +533,7 @@ Fixes to code this repository builds on.
 | Requests the engine can never run were answered 500, which clients retry | 400 on every route, and 503 with `Retry-After` while the engine stops ([protocol.md](docs/protocol.md#a-request-the-engine-will-not-run)) |
 | A fork from an older end bookmark restored the wrong state. Found by ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | It restores that bookmark's state, bit-equal |
 | An Engram read could wait forever when io_uring returned EAGAIN or EBUSY. Found by ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | Entries left in the ring are submitted again |
-| In relay mode, a proxy could read a size before it had arrived. Found by Rikka-Sei ([`df76db3`](https://github.com/Rikka-Sei/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) | It waits for a check word written after the size |
-| A temperature near zero gave arbitrary tokens and NaN log-probabilities. Found by Rikka-Sei ([`df76db3`](https://github.com/Rikka-Sei/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) and ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | Temperatures above 0 sample at 1e-5 or more, as in [DeepSeek's reference sampler](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/inference/model.py) |
-| A row without a finite logit sent a meaningless token. Found by Rikka-Sei ([`df76db3`](https://github.com/Rikka-Sei/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) and ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | The request ends with an error |
+| In relay mode, a proxy could read a size before it had arrived. Found by Rikka-Sei ([`df76db3`](https://github.com/Picom-code/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) | It waits for a check word written after the size |
+| A temperature near zero gave arbitrary tokens and NaN log-probabilities. Found by Rikka-Sei ([`df76db3`](https://github.com/Picom-code/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) and ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | Temperatures above 0 sample at 1e-5 or more, as in [DeepSeek's reference sampler](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/inference/model.py) |
+| A row without a finite logit sent a meaningless token. Found by Rikka-Sei ([`df76db3`](https://github.com/Picom-code/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) and ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) | The request ends with an error |
 | One infinite or NaN value in image rows spoiled the rest of the conversation | The request is refused with a 400 |

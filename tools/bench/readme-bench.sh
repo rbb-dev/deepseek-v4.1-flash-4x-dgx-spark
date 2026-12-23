@@ -5,7 +5,7 @@
 #   tools/bench/readme-bench.sh OUT_DIR
 #
 # Run it on rank 0 after a clean boot of all four Sparks, with nothing else using the engine (the README's numbers: a boot of
-# all four, the GPU clock at 2,200 MHz, the served settings). Each test runs once to warm (into OUT_DIR/warm: the Engram cache,
+# all four, the GPU clock at 2,200 MHz, the served settings with --pool-free-gib 3). Each test runs once to warm (into OUT_DIR/warm: the Engram cache,
 # the copy learner and the step graphs fill), then is measured: three times for the tests with several users, once for the
 # others. Every test sends the same seeded prompts as the README's run (its seed comes from its name), so another engine
 # decodes the same texts on the same host; the long cold prompts are cut from the Python files installed on the host, so another

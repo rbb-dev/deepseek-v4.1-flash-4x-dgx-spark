@@ -2,7 +2,8 @@
 # deploy/setup.sh: deepseek-v4.1-flash-4x-dgx-spark, from the downloaded checkpoint to a served and checked engine.
 #
 # Run it on rank 0, from a clone of this repository, after copying deploy/setup.conf.example to deploy/setup.conf and
-# filling it in. The only thing done before is the checkpoint's download (setup.conf says how).
+# filling it in. Before it: the software, ssh keys and sudo rights, the switch or the ring's cables, and the checkpoint's
+# download (docs/setup.md, setup.conf).
 #
 #   deploy/setup.sh               every step, in order
 #   deploy/setup.sh STEP ...      only those steps

@@ -2,7 +2,9 @@
 
 pico-dgx-ds4's [ring.md](../ds41f-4xgx10-switchless/docs/ring.md) describes the collectives of the engine this repository builds on:
 the all-reduce, all-gather and reduce-scatter over ibverbs between the four Sparks, their settings and their measurements. This
-page describes what the served settings switch on there and what this repository added.
+page describes what the served settings switch on there and what this repository added: ring
+repair after a queue pair fails (`DSGB10_RING_REPAIR`), the acknowledgement timeout (`DSGB10_RING_ACK_TIMEOUT`), the RoCE
+traffic class (`DSGB10_RDMA_TC`) and the ring proxy's nap while it waits (`DSGB10_SPIN_NAP`, served on): [options.md](options.md).
 
 ## pico-dgx-ds4's ring settings in the served settings
 

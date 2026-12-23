@@ -159,8 +159,8 @@ Serve results, 16 slots (4 at 1M), BUDGET=1, OEA=4,12,9, DRAFT1=6, WIDE=64, WIDE
 
 ## The 96-row build (steps of 65 to 96 rows)
 
-`DSK_WIDE_ROWS` (the engine's top CMakeLists.txt; 96 by default, `-DDSK_WIDE_ROWS=64` builds the 64-row limit in its own build
-directory) makes `model::kMaxRows` and the kernels' widest row-group call 96 rows: two more wide bodies (80 and 96 rows) join the list of `model/spec_batch.h`, and `DSGB10_WIDE` may be set up to 96.
+`DSK_WIDE_ROWS=96` (a setting of the engine's top CMakeLists.txt, whose default is 128, next section; `-DDSK_WIDE_ROWS=96` or `=64`
+builds that limit in its own build directory) makes `model::kMaxRows` and the kernels' widest row-group call 96 rows: two more wide bodies (80 and 96 rows) join the list of `model/spec_batch.h`, and `DSGB10_WIDE` may be set up to 96.
 A start with `DSGB10_WIDE=64` on a 96 build runs the same bodies as the 64 build, the steps of 17 to 64 rows on the same sampler and collective instances
 (`ops::row_budget`: 8, 16, 64, else 96); a value above the build's limit is clamped and the start says so. The draft tap's piece in a prompt's
 path stays 64 rows (`kFeatPiece`, `model/prefill.cu`). The start line "spec: batch step graphs: ..." ends with the row limit in force, the

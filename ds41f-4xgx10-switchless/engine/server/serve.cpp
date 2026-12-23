@@ -1520,8 +1520,8 @@ class Server {
         }
     if (!v.empty()) state(v);  // a live session's slot memory goes back with it
   }
-  // ---- the server's token ids past their cap (ids_file.h; --ids-host-mib, --disk-dir) ----
-  // The bytes of the ids of every conversation in memory (the rest are in the ids files): what their buffers hold (idsmem::held_bytes).
+  // ---- the server's token ids past their cap (ids_mem.h; --ids-host-mib) ----
+  // The bytes of the ids of every conversation in memory (the rest are only in the disk tier's pieces): what their buffers hold (idsmem::held_bytes).
   uint64_t ids_bytes() const {
     uint64_t b = 0;
     for (const auto& [id, s] : sess_) b += idsmem::held_bytes(s.hist);

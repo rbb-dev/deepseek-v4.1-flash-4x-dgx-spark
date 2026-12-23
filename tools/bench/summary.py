@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The README's table from tools/bench/readme-bench.sh runs: one column a run folder, one row a measurement (the median of the
 measured runs; the warm runs are not counted: RUN_DIR/warm is never read, the edit sessions' records of the measured pass are
-RUN_DIR/edit, the warm pass's are RUN_DIR/warm/edit). Writes SUMMARY.md beside the first folder's parent and prints it. The long
+RUN_DIR/edit, the warm pass's are RUN_DIR/warm/edit). Writes SUMMARY.md in the first folder's parent and prints it. The long
 prompts beside decoders are named by the size the bench asked for (nominal: 3.6 characters a token, the tokens are not counted).
 The long-context test's rows (readme-bench.sh's longctx) come from RUN_DIR/longctx.json, or for an earlier run from the text
 RUN_DIR/longctx.txt (the cold read and TG lines of longctx_tg.py); with the json they say how much of the cold prompt the engine had cached.

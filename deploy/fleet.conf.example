@@ -1,5 +1,7 @@
 # ~/dsgb10/fleet.conf: the four Sparks on one switch (setup.sh fills it in and copies it to bin/; pico-ctl.sh install only checks bin/fleet.conf is there). Read by the engine and the scripts.
 # KEY=value, no spaces or quotes; ~/ is the home on the box using it; {rank} is the rank. An unknown or repeated key stops the start.
+# pico.env's --weights wins over RANK<r>_WEIGHTS (keep the two the same: pico-ctl.sh drops the page cache of the files named here),
+# and the systemd units and pico-ctl.sh use ~/dsgb10/bin and ~/dsgb10/logs whatever BIN_DIR and LOG_DIR say.
 
 # One 200G port a Spark, two RDMA devices (rails A and B): next and previous are the same devices. GID index 3 must be RoCE v2.
 NEXT_DEV0=mlx5_0

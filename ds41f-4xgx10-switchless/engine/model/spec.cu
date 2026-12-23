@@ -995,8 +995,8 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
         std::printf("draft head as MXFP4: %ld of %d groups under a scale above sim_fp4's (its e4m3 rounding)\n",
                     moved, dspark::kVocabRank * kDim / 32);
       dw.head4 = q4, dw.head4_s = s4;
-      // stack4: DSGB10_HEAD4_C1=1 keeps the FP8 copy for the batch passes (dspark.cu draft_batch_head): the MXFP4 head
-      // then serves one-session drafts only, and steps of several sessions draft as without --draft-head4
+      // stack4: DSGB10_HEAD4_C1=1 keeps the FP8 copy beside the MXFP4 head: the certified head needs it, and batch passes
+      // read it where DSGB10_DRAFT_HEAD4_BATCH does not give them the MXFP4 head (dspark.cu draft_batch_head)
       static const bool keep8 = getenv("DSGB10_HEAD4_C1") && atoi(getenv("DSGB10_HEAD4_C1")) != 0;
       if (keep8) {
         sp.whole.push_back(q), sp.whole.push_back(s);

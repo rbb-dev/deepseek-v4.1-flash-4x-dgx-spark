@@ -5,7 +5,7 @@
 //   - a change is wanted and the server would begin it now (the same test lend_tick uses: not backed off, not waiting out a busy answer),
 //   - a change is in flight and its next poll is due,
 //   - a settle of owed groups is due (otherwise owed groups wait for the run's end).
-// The memory watch is not a reason: it rides the run (mem_watch.h), read by every rank between two steps.
+// The memory watch is not a reason: it is read between runs, on a prompt's chunk or while idle (mem_watch.h).
 // A pause is what a new request already causes: the flights go on at once, no decode step computes anything differently, except after a setting
 // that changes what a step computes (the expert re-route), which is applied in that pause, between two commands (setting_now).
 // STATS is published from the run loops at its 0.5 s limit, and at once when a change lands or fails: so a long response does not freeze it.

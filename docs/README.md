@@ -32,8 +32,8 @@ built into the engine ([`engine/server/served.h`](../ds41f-4xgx10-switchless/eng
 - [batching.md](batching.md): a request that ends inside a batch, the draft count for several sessions, copy drafting, the
   wide-step switches, steps of up to 128 rows (and of up to 96), every session in the step, the turn rule, long copy steps, the exact shared steps
   (a request's bits are the same alone and beside others) and the measured settings.
-- [kernel-trims.md](kernel-trims.md): seven kernel changes, each bit for bit the reference kernel's, with their measurements
-  and the commands to check them.
+- [kernel-trims.md](kernel-trims.md): seven kernel changes, bit for bit the reference kernel's (the certified head keeps every
+  token, not every logit), with their measurements and the commands to check them.
 - [layout.md](layout.md): the rank files' version 3 (the embedding cut by vocabulary), the vision files, the served checkpoint.
 - [ring.md](ring.md): pico-dgx-ds4's ring settings that the served settings switch on, and the prefill's join clock.
 - [protocol.md](protocol.md): the frames and fields added between the front-end and rank 0: the dashboard's, the ablit flag,

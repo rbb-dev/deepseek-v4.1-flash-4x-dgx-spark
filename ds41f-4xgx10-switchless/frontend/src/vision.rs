@@ -2165,7 +2165,7 @@ impl PulledImages {
     }
 
     /// The URL images' fetched bytes, and the most the pixel calls of the request take at once on one worker: the engine's pull
-    /// window is two images, so the two largest pixel charges together (the lease's final F and W parts).
+    /// window is the pixel bytes of two of the largest images, so the two largest pixel charges together (the lease's final F and W parts).
     pub fn planned_sizes(&self) -> (u64, u64) {
         let h = &self.held;
         let mut c: Vec<u64> = h.planned.iter().map(|p| p.pixel_charge).collect();

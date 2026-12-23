@@ -39,6 +39,11 @@ needs one id). In the `DoneHeader`, `reason` adds 5 TOO_LARGE, 6 PREFIX_GONE and
 (with PREFIX, `n_prefix + n_prompt`); `queue_us` includes a long prompt's wait in the queue, and `prefill_us` a long prompt's
 pieces and the decode windows between them ([interleave.md](interleave.md)).
 
+Bits 16..19 of `flags` hold the abliteration slot ([below](#the-ablit-flag)). On a connection of version 10, `flags` may also
+carry 256 IMAGE_KEYS beside PIXELS_PULL: one 40-byte key per image then follows the grids (`u8 sha256[32]` of the image's bytes,
+or at `detail: low` of the bytes and the detail's mark; `u32 low`, 1 for `detail: low`; `u32 0`), and the engine reads the rows
+it holds under a key from the SSD cache in place of pulling that image's pixels.
+
 ## Requests that end before they run
 
 - A `SUBMIT` frame larger than the engine's `--frame-stage-mib` is not read into memory: its bytes are skipped, the connection
@@ -53,14 +58,14 @@ pieces and the decode windows between them ([interleave.md](interleave.md)).
 ## The dashboard's frames
 
 Protocol version 4. These are for the dashboard (`/dashboard`, [dashboard.md](dashboard.md)) and cost the
-engine nothing while nobody watches.
+engine next to nothing while nobody watches.
 
 - `PROGRESS` goes out after each prefill chunk of a request, the last chunk included. `total` is the
   number of prompt tokens this request has to compute (the prompt without the positions reused from a
   session or restored from the disk tier), `computed` how many of them are done. The front-end takes the
   change in `computed` as the prefill rate. A request that reuses the whole prompt sends none.
 - `STATS_REQ` asks for one `STATS`. The front-end sends it once a second while the dashboard has been requested in
-  the last 10 s, and never otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (140), then `n_fields` u64 in this
+  the last 10 s, and every 10 s otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (141), then `n_fields` u64 in this
   order. The chunk pool ([engine.md](engine.md#the-chunk-pool); rank 0's counts, every rank's being the same):
   `pool_numbers`, `pool_free`, `pool_held` (named by a conversation's caches or bookmarks), `pool_shared` (named by
   more than one: shared beginnings), `pool_reserved` (kept for the running responses' horizons, not yet held),
@@ -84,21 +89,21 @@ engine nothing while nobody watches.
   `mem_avail_min_bytes` (the smallest of the four ranks' MemAvailable at the watch's last reading, every 10 s; 0 when none yet),
   `mem_avail_low_count` (new lows under the memory `--pool-free-gib` leaves to the host, reported since the start),
   `ids_host_bytes` (the server's token ids held in memory) and `ids_file_sessions` (conversations whose ids are only in the
-  disk tier's pieces now); then `mem_avail_bytes[4]` (each rank's MemAvailable at that watch reading, rank order); then the tenants' groups (`tenant_groups[0..7]`, `tenant_models_groups`: [store.md](store.md)), then the split cache and the imager: `kv_split`, `conv_split`, `quarter_slots`, `quarter_numbers`, `ghost_numbers`, `split_pieces_total`, `split_deferred_total`, `revives_total`, `joins_total`, `join_bytes_total`, `join_ns_total`, `join_max_ns`, `lend_busy_total`, `join_short_total`, `split_level`, `split_pressure_pm`, `split_age_now_s`, `split_demote_pps`, `l2_numbers`, `l2_dropped_total`, `clean_numbers`, `image_pending`, `split_rides_total`, `returns_read_total`, `image_waits_total` and `split_reader_waits_total`, then copy drafting's learning (`DSGB10_COPY_ADAPT`; rank 0's counts, every Spark learns the same): `copy_adapt` (1 when the engine learns, else 0 and the rest are 0), `copy_proposals_total`, `copy_scored_total`, `copy_first_right_total`, `copy_rows_verified_total`, `copy_rows_accepted_total`, `copy_chance_pm[4]` (the chance a copied token is right after a match of 8 to 15, 16 to 31, 32 to 63 and 64 or more tokens, in thousandths) and `copy_failing_requests_total` (requests that ended with 16 or more proposals scored and the first copied token right in under half of them), then the lossy MoE re-route (`CONFIG` `lossy`; not recommended): `lossy` (1 on, 0 off: what is in force) and `lossy_want` (what was asked for; the two differ while the change waits for no request in flight), then a tenant's change that has not landed: `change_wait_ms` (milliseconds since a wanted change was first not under way or landed; 0 when none is wanted), `change_wait_why` (low byte: 1 under way, 2 no room now, 3 refused or failed and asked again after 300 s, 4 answered busy; next byte: the tenant's id) and `moved_numbers_total` (numbers the pool has moved below a cut since the start), then the pool's held numbers by kind (rank 0's;
+  disk tier's pieces now); then `mem_avail_bytes[4]` (each rank's MemAvailable at that watch reading, rank order); then the tenants' groups (`tenant_groups[0..7]`, `tenant_models_groups`: [store.md](store.md)), then the split cache and the imager: `kv_split`, `conv_split`, `quarter_slots`, `quarter_numbers`, `ghost_numbers`, `split_pieces_total`, `split_deferred_total`, `revives_total`, `joins_total`, `join_bytes_total`, `join_ns_total`, `join_max_ns`, `lend_busy_total`, `join_short_total`, `split_level`, `split_pressure_pm`, `split_age_now_s`, `split_demote_pps`, `l2_numbers`, `l2_dropped_total`, `clean_numbers`, `image_pending`, `split_rides_total`, `returns_read_total`, `image_waits_total` and `split_reader_waits_total`, then copy drafting's learning (`DSGB10_COPY_ADAPT`; rank 0's counts, every Spark learns the same): `copy_adapt` (1 when the engine learns, else 0 and the rest are 0), `copy_proposals_total`, `copy_scored_total`, `copy_first_right_total`, `copy_rows_verified_total`, `copy_rows_accepted_total`, `copy_chance_pm[4]` (the chance a copied token is right after a match of 8 to 15, 16 to 31, 32 to 63 and 64 or more tokens, in thousandths) and `copy_failing_requests_total` (requests that ended with 16 or more proposals scored and the first copied token right in under half of them), then the lossy MoE re-route (`CONFIG` `lossy`; not recommended): `lossy` (1 on, 0 off: what is in force) and `lossy_want` (what was asked for; the two differ until the step that is running has ended), then a tenant's change that has not landed: `change_wait_ms` (milliseconds since a wanted change was first not under way or landed; 0 when none is wanted), `change_wait_why` (low byte: 1 under way, 2 no room now, 3 refused or failed and asked again after 300 s, 4 answered busy; next byte: the tenant's id) and `moved_numbers_total` (numbers the pool has moved below a cut since the start), then the pool's held numbers by kind (rank 0's;
   each held number in one kind, and with the numbers nothing names they add up to `pool_held`): `held_running` (on the lines of requests
   in flight), `held_idle` (on idle lines), `held_with_image` (of stored conversations, with an image on the SSD), `held_without_image`,
   `held_unwritten` (mapped ahead of a line's saved end, no request in flight on it), `held_bookmarks`, `held_image_rows` and `held_shared`
   (named more than once, by conversations, bookmarks or image rows), then the standstill's parks: `park_total` (requests parked on the
-  SSD since the start) and `park_return_total` (parked requests that went on), `ids_held_bytes` (the buffers of the server's token ids in memory: their capacity, the figure `--ids-host-mib` caps; `ids_host_bytes` stays the positions held x 4), then the image encoder's: `encode_us_total` (rank 0's encode commands' own time since the start, microseconds: each block range's run, never a wait for pixels) and `encode_images_total` (images finished), `encode_gap_max_us` (the most encoder time between two decode steps), `encode_beside_us_total` (the encoder's own time beside decode) and `encode_equiv_us_total` (that work's in-place time by the encoder's cost model), then the memory lend's: `leases_open`, `lease_bytes` (the open leases' F + E + W granted), `lease_asks_waiting` and `lease_groups` (the store's groups lent for images) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. Then the SSD copies made in pauses that already existed, since the start: `rest_copies_total` (pauses at a request's end or between two decoding runs that wrote something), `rest_copy_units_total` (the units they wrote: a cache piece's quarter or a window bookmark's slice is one, an end bookmark's two), `rest_copy_us_total` and `rest_copy_max_us` (the time those pauses gained in all, and the longest one, microseconds), and the same four for a consumer that was short and found only cache with no copy on the SSD: `take_copies_total`, `take_copy_units_total`, `take_copy_us_total`, `take_copy_max_us`. Then the conversations by their SSD copies, wherever they are (on a line, in memory, on the SSD): `conv_written` (every piece has its copy) and `conv_partly_written` (some pieces have one; a piece being written counts as without). Nothing is written during a decoding run. Then what the disk tier's lack cost since the start (rank 0's; every rank counts the same events): `tier_cut_pieces_total` (cache entries cut off a conversation for want of file space: it keeps what lies below the cut), `tier_cut_bookmarks_total` (window and end bookmarks dropped for the same lack), `tier_freed_total` (conversations freed whole from a full tier to make room, the oldest first), `tier_copies_given_total` (conversations that gave their SSD copies up for room and stayed in memory) and `tier_none_freed_total` (conversations freed with no disk tier to go to). A front-end
+  SSD since the start) and `park_return_total` (parked requests that went on), `ids_held_bytes` (the buffers of the server's token ids in memory: their capacity, the figure `--ids-host-mib` caps; `ids_host_bytes` stays the positions held x 4), then the image encoder's: `encode_us_total` (rank 0's encode commands' own time since the start, microseconds: each block range's run, never a wait for pixels) and `encode_images_total` (images finished), `encode_gap_max_us` (the most encoder time between two decode steps), `encode_beside_us_total` (the encoder's own time beside decode) and `encode_equiv_us_total` (that work's in-place time by the encoder's cost model), then the memory lend's: `leases_open`, `lease_bytes` (the open leases' F + E + W granted), `lease_asks_waiting` and `lease_groups` (the store's groups lent for images) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. Then the SSD copies made in pauses that already existed, since the start: `rest_copies_total` (pauses at a request's end or between two decoding runs that wrote something), `rest_copy_units_total` (the units they wrote: a cache piece's quarter or a window bookmark's slice is one, an end bookmark's three, or two without the draft module's windows), `rest_copy_us_total` and `rest_copy_max_us` (the time those pauses gained in all, and the longest one, microseconds), and the same four for a consumer that was short and found only cache with no copy on the SSD: `take_copies_total`, `take_copy_units_total`, `take_copy_us_total`, `take_copy_max_us`. Then the conversations by their SSD copies, wherever they are (on a line, in memory, on the SSD): `conv_written` (every piece has its copy) and `conv_partly_written` (some pieces have one; a piece being written counts as without). Nothing is written during a decoding run. Then what the disk tier's lack cost since the start (rank 0's; every rank counts the same events): `tier_cut_pieces_total` (cache entries cut off a conversation for want of file space: it keeps what lies below the cut), `tier_cut_bookmarks_total` (window and end bookmarks dropped for the same lack), `tier_freed_total` (conversations freed whole from a full tier to make room, the oldest first), `tier_copies_given_total` (conversations that gave their SSD copies up for room and stayed in memory) and `tier_none_freed_total` (conversations freed with no disk tier to go to). Last, `image_results_loaded_total` (images read back from the SSD cache instead of encoded, since the start). A front-end
   reads as many fields as it knows and takes missing ones as 0; within a version fields are only ever appended, and a
   front-end reads only its own version. An `il_share` of 0 means an engine without interleaved prefill.
 - `HELLO`'s `keep_positions` (version 4) is what the engine can keep of conversations: its pool and its disk tier, 5
   numbers every 16,384 positions. The front-end's session table keeps conversations up to that many positions (at
   least 16M ids and 256 sessions), so a conversation is matched for as long as the engine holds its state.
 - `CONFIG` changes interleaved prefill's settings and the disk tier's while the engine serves: `u32 version` (3),
-  `u32 n_fields` (10), then `n_fields` i64 in this order: `on` (0 or 1), `whole_rows`, `push_rows`, `gap_ms`, `share`,
-  `burst_max_ms`, `ssd_gib` (the disk tier's size, at most the file made at the engine's start, applied when no
-  request is in flight: smaller drops the images past the new end, every rank alike), `keep_days` (a conversation
+  `u32 n_fields` (16), then `n_fields` i64; the first ten are, in this order: `on` (0 or 1), `whole_rows`, `push_rows`, `gap_ms`, `share`,
+  `burst_max_ms`, `ssd_gib` (the disk tier's size; it can grow past the size at the start as far as every Spark's free
+  space less 32 GiB allows; applied when no request is in flight: smaller drops the images past the new end, every rank alike), `keep_days` (a conversation
   unused this long is dropped), `extend` (0 or 1: whether a conversation may grow past 1,048,576 positions, see
   "Context past 1M"), `engram_mib` (the Engram row cache's size in MiB, the display reservation's included; groups of
   the pool are handed to it or taken back at a run boundary, and a size larger than the pool can lend is cut). A frame
@@ -106,7 +111,7 @@ engine nothing while nobody watches.
   for a per-Spark Engram size (not read), one read only by fault builds, `lossy` (the 16th: 0 or 1, the batch-aware lossy MoE
   re-route, not recommended: applied after the step that is running, one command to every rank, the kernels reading it when a
   step runs, so no step graph changes; [batching.md](batching.md#the-lossy-moe-re-route)) and `test_loan_gate` (the 17th, read only by
-  fault builds); the front-end sends 16, fields 10 to 14 as -1. A field below 0, or one not sent, keeps its
+  fault builds); the front-end sends 16, fields 11 to 15 as -1. A field below 0, or one not sent, keeps its
   value; the engine checks each against its flag's range and ignores one outside it, applies the rest before its next
   scheduling decision, and the next `STATS` shows what it runs. The settings last until the engine restarts. The
   front-end sends it only for a signed-in dashboard's change ([dashboard.md](dashboard.md)); an engine without it
@@ -114,12 +119,13 @@ engine nothing while nobody watches.
 
 ## The ablit flag
 
-`SubmitHeader.flags & ABLIT` asks for the abliterated weights path for this request; without it the request
-runs the plain path. The flag is the request's, not the connection's: both kinds of request share one
-connection and one batch. A session belongs to one flag: the front-end names a session in a `SUBMIT`
-(`session_id`, `base_session_id`) only for requests of the flag the session was created with, so rank 0
-never has to continue or fork across the two (a prompt whose text matches a session of the other flag
-starts a new session, cold). `DONE` and the rest of the protocol do not change with the flag.
+`SubmitHeader.flags & ABLIT` asks for an abliteration variant for this request; bits 16..19 give its slot
+(1 to 15; 0 with `ABLIT` set means slot 1, [ablit.md](ablit.md)). With neither, the request runs the plain
+path. The flag and the slot are the request's, not the connection's: requests of every slot share one
+connection and one batch. A session belongs to one slot: the front-end names a session in a `SUBMIT`
+(`session_id`, `base_session_id`) only for requests of the slot the session was created with, so rank 0
+never has to continue or fork across slots (a prompt whose text matches a session of another slot
+starts a new session, cold). `DONE` and the rest of the protocol do not change with the slot.
 
 ## Context past 1M
 
@@ -128,14 +134,14 @@ A request runs at the YaRN factor its prompt needs (16, 32 or 64;
 `--extend on|off`, on by default) a conversation grows past 1,048,576 positions up to `--max-ctx`, and at 1,048,576
 and 2,097,152 it is processed again at the next factor, the prompt's turn or the response that reached the window alike;
 the front-end's frames are the same at every factor. With `extend` 0 the window is 1,048,576: a longer prompt gets
-`DONE` with an error (`a prompt of N tokens does not fit the context of 1048576`) and no prefill, and a response that
+`DONE` with reason `TOO_LONG` (`N tokens > 1048576 maximum`) and no prefill, and a response that
 reaches the window ends with reason `context`. The setting is read when a request is admitted. `HELLO`'s
 `max_context` is the engine's `--max-ctx`, up to 4,194,304, whatever `extend` is.
 
 ## A request with only its suffix
 
-This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4 to 9. The engine's own
-`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5 to 9 it sends a second `HELLO` answering that version. A
+This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4 to 10. The engine's own
+`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5 to 10 it sends a second `HELLO` answering that version. A
 connection of version 6 or 7 gets everything one of version 5 gets. On a connection of
 version 4 nothing changes: `DONE` is the 56 bytes and the error text, and a `SUBMIT` with `PREFIX` is a malformed frame (the engine closes
 the connection, as it does for any malformed frame). On a connection of version 5 every `DONE` of a request that ran carries the 16-byte
@@ -189,8 +195,8 @@ memory gets a `WAIT` when its wait begins, again when the reason changes (a reas
 every 30 s while it lasts; `kind` is 1 window (the memory of a longer window cannot be made yet), 2 pool (the pool has no chunks for its
 start, its reservation's growth or its return), 3 slot (no line to be had) or 4 parked (it went to the SSD in a standstill, so that
 others can finish); `seconds` is how long it has waited and the text says why. When it goes on, a `WAIT` of kind 0 and no text ends the
-wait. The engine ends no request for waiting. The front-end says version 9 first, then 8, 7, 6, 5 and 4 when an engine closes the connection
-at the version it says.
+wait. The engine ends no request for waiting. The front-end says version 10 first, then 9, 8, 7, 6, 5 and 4 when an engine closes the
+connection at the version it says.
 
 ## A request the engine will not run
 
@@ -202,7 +208,7 @@ it, and its `DONE` has no `DoneTail`. On a connection of version 4, 5 or 6 each 
 | Reason | When (rank 0) | Front-end's answer |
 |---|---|---|
 | 7 `REFUSED` | a value no request may have (sampling out of range, `max_new_tokens` 0, more stop ids than it takes, an id past the vocabulary, an image span not on its placeholders); a pixel request it cannot encode (a grid past the encoder's limits, no encoder) | 400 `invalid_request_error` |
-| 8 `TOO_LONG` | the prompt does not fit the context the engine allows now (`a prompt of N tokens does not fit the context of M`: with `extend` 0 below `HELLO`'s `max_context`); the pool cannot hold the request in an idle engine; the pool cannot hold one conversation of the longer window it needs | 400 `invalid_request_error`, the text after `prompt is too long: `, code `context_length_exceeded` on the OpenAI routes |
+| 8 `TOO_LONG` | the prompt does not fit the context the engine allows now (`N tokens > M maximum`: with `extend` 0, M can be below `HELLO`'s `max_context`); the pool cannot hold the request in an idle engine; the pool cannot hold one conversation of the longer window it needs | 400 `invalid_request_error`, the text after `prompt is too long: `, code `context_length_exceeded` on the OpenAI routes |
 | 9 `UNAVAILABLE` | the engine is stopping; the ranks failed three times in a row to make a longer window for want of device memory; a pixel request while the image encoder has no work area (it could not be taken at the start) | 503 with `Retry-After` (Anthropic's `overloaded_error`) |
 | 4 `ERROR` | a failure (the image encoder's ranks disagree, a window that is not open) | 500 |
 | 5 `TOO_LARGE` | a frame over `--frame-stage-mib` | 413 (Anthropic's `request_too_large`) |
@@ -224,8 +230,9 @@ so the front-end falls back and sends whole frames under the old limits.
   u16 n_w`, the array padded to 8 bytes), and no pixels. `PIXELS_PULL` without `PIXELS`, or on a connection older than version 8, is
   malformed (the connection closes). A whole frame (rows, or `PIXELS` with its bytes) carries at most 100 images on every version, so
   the frame's bound (`kMaxFrame`) is unchanged. A request whose spans take more rows than `max_image_rows` ends `REFUSED`.
-- The engine asks for an image with `PULL` when its read is about to need it: the next two images not yet encoded whose spans end after
-  the read's current position, asked again as each is encoded (an image wholly before the restart point is never asked for; a read again
+- The engine asks for an image with `PULL` when its read is about to need it: the next images not yet encoded whose spans end after
+  the read's current position, as many as fit in the pixel bytes of two of the largest images (16 at most, the first one always), asked
+  again as each is encoded (an image wholly before the restart point is never asked for; a read again
   from position 0 asks again for what it needs). The front-end answers each with `PIXELS`: the image's bytes exactly as its grid makes
   them, `588 x n_h x n_w`, no padding. A `PIXELS` frame for a request that ended, for an image not asked for, or one already received is
   read and dropped; one whose length is not its grid's ends that request with `DONE{reason = ERROR}` (the connection lives). An image the
@@ -249,10 +256,11 @@ so the front-end falls back and sends whole frames under the old limits.
 
 ## A request under a memory lease
 
-This belongs to protocol version 9 (`kVersionLease`); a connection of version 9 gets everything one of version 8 gets. An image request's
+This belongs to protocol version 9 (`kVersionLease`); a connection of version 9 gets everything one of version 8 gets, and one of version 10
+(`kVersionKeys`) everything one of version 9 gets. An image request's
 memory is lent by the engine's store for that request alone, and given back when it ends, so nothing is reserved for images while none is
 in flight ([media.md](media.md#the-memory-lend)). The engine leases only when its `CAPS` name `lease_max_bytes > 0`: an engine run
-without `--leases` says version 9 with `lease_max_bytes` 0, the front-end stages nothing there (and such an engine answers any `STAGE`
+without `--leases` answers that version with `lease_max_bytes` 0, the front-end stages nothing there (and such an engine answers any `STAGE`
 granted as asked). An engine that lends refuses the images of a request from an older connection, and rows sent as rows (`FLAG_IMAGES`)
 from any connection, version 9 included: no lease accounts for them. Rows sent as rows are served by an engine run without
 `--vision-weights` (the container encoder's path), which lends nothing.
@@ -286,7 +294,7 @@ from any connection, version 9 included: no lease accounts for them. Rows sent a
   a restart included. `CAPS` says it follows (`flags` bit 0). The engine sends it only once its kept sessions are loaded; an engine that
   stops before then sends none and closes the connection, so a front-end never forgets its sessions for a start that stopped. The
   front-end plans no request before it has come, and
-  forgets the sessions of its table the list leaves out (a start that kept none: a new binary, other settings), so a repeated prompt is
+  forgets the sessions of its table the list leaves out (a start that kept none: a raised cache-format or model-results version number, DSpark drafts switched on or off (`--no-spec`), no disk tier, `--cache-wipe`, unusable cache files), so a repeated prompt is
   never sent as the continuation of a conversation the engine does not have. Two kinds it keeps until their request ends: a session a
   request in flight is using, and the base a running fork reads from. When `CAPS` says `HELD` follows, the front-end waits for it however
   long the engine's start takes (600 s at most, then it logs that and serves with its table as it is); requests wait for the connection

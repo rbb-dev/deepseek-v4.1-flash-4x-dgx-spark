@@ -25,7 +25,7 @@ depths 3-5: on 5,151 batch entries of 2-5 coding sessions it predicted 0.817 / 0
 landed. The MLP's log-loss is lower at every depth, on every prompt set and at every session count
 (each prompt set held out in turn).
 
-Three switches, each off unless set:
+Three switches, each off unless set (served: the first two on, with `DSGB10_BATCH_TRIM_COST=19,2.9`):
 
 | switch | what it does |
 |---|---|
@@ -33,12 +33,12 @@ Three switches, each off unless set:
 | `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=a,b` | the tokens-per-ms trim of the wide steps also within 16 rows, with a step costing a + b x rows ms (19, 2.9 measured for batch steps) |
 | `DSGB10_BATCH_CAL=a1,b1,..,a5,b5` | each depth's chance given the one before through sigmoid(a x logit + b) |
 
-`tools/gate/bench_seeded.py` runs the sessions; `tools/gate/compare_dumps.py` compares two runs' response hashes.
+`ds41f-4xgx10-switchless/tools/gate/bench_seeded.py` runs the sessions; `compare_dumps.py` beside it compares two runs' response hashes.
 
 **Measured** on an earlier build of this engine (four Sparks, each setting from a clean boot of
 all four, GPU clock 2,200 MHz, the dashboard open; that build's served settings, with a copy table fitted from real traffic,
 with the MLP survival and the trim at 19, 2.9 against the same build with both switches off;
-`tools/gate/bench_seeded.py distinct N`, 2-5 sessions on three sets of coding prompts, temperature 1.0, 3 runs for each set and session count,
+`bench_seeded.py distinct N`, 2-5 sessions on three sets of coding prompts, temperature 1.0, 3 runs for each set and session count,
 2 for 2 sessions on set 0 with the switches on, where a third run overlapped another request and is left out; the runs for
 each set and session count agree within 2 %, except 4 sessions on set 3: 3.4 % and 5.2 %). Total t/s, off -> on:
 
@@ -120,8 +120,9 @@ the 8 tokens at the candidate** (a collision or a stale entry is a missed copy, 
 backward by up to 64 tokens for its length, and proposes the tokens after the source: at most 7 drafts in all, never
 past the known history, ending at a token that is not an id (an image position holds -1). Every input is an integer every
 rank already holds (sampled tokens, the chain's draft ids, the prompt's broadcast), visited in a fixed order, so the
-four ranks choose the same rows with no traffic added. Copy drafting asks the front-end for the whole prompt on every
-request (the history before the cached prefix may belong to another conversation).
+four ranks choose the same rows with no traffic added. Under copy drafting rank 0 sends the whole prompt's tokens to the
+other ranks on every request (the history before the cached prefix may belong to another conversation); with
+`DSGB10_COPY_DELTA=1` it sends them only from the first position a rank's mirror may not hold.
 
 **How many copy rows are kept.** Copy rows go after the chain's, never instead of it: on recorded agent transcripts replayed offline, copy
 rows alone, or either source alone, verified fewer tokens a step than both together. Row j after the chain's k kept drafts
@@ -160,7 +161,7 @@ sessions 116.5 against 116.0 (thinking high) and 120.4 against 121.3 (thinking o
 | switch | what it does |
 |---|---|
 | `DSGB10_COPY=1` | copy rows on, chosen by the survival rule above |
-| `DSGB10_COPY_ADAPT=0` | the survival rule reads the table alone; without it (the default) it reads chances learned from the traffic, the table being their starting values (above), whenever `DSGB10_COPY` is on; a relaxed accept (`DSGB10_RELAX`, `DSGB10_RELAX_P`) keeps the learner off unless it is set to `1` |
+| `DSGB10_COPY_ADAPT=0` | the survival rule reads the table alone; without it (the default) it reads chances learned from the traffic, the table being their starting values (above), whenever `DSGB10_COPY` is on; a relaxed accept (`DSGB10_RELAX`, `DSGB10_RELAX_P`) keeps the learner off, and with `DSGB10_COPY_ADAPT=1` the start is refused |
 | `DSGB10_COPY_MIN=N` | the shortest match a proposal needs (8 to 72; default 8) |
 | `DSGB10_COPY_TABLE=FILE` | T: 4 lines (match buckets) of 7 numbers in (0, 1]; when unset, the built-in table |
 | `--copy-mib N` | the arena per rank for the histories and tables (default 512): 4 bytes per position for the mirror and a table of 4 entries per position at most; past the arena the tables shrink (older entries are displaced: a missed copy), then the mirrors, then a unit gets none. Never a failure. A mirror is a ring: a conversation longer than it keeps copy drafting from its latest positions (with 32 slots at `--max-ctx 4194304`, its last 2,097,152); a source older than that is not found |
@@ -229,13 +230,13 @@ with 133 steps of 97 to 128 rows; against steps of 96 rows code at 32 users +6.3
 form ([`docs/interleave.md`](interleave.md)): read in pieces, 32 texts sent at once never passed 39 rows per step. The 128-row limit
 takes 128 more chunks (0.35 GiB, 0.5M positions) of every Spark's store: 10,304 chunks as served.
 
-## Steps of up to 96 rows
+## The 96-row limit
 
-`DSK_WIDE_ROWS=96` (the build's default; 64 builds the older limit) makes `model::kMaxRows` and the kernels' widest row-group call 96
+`DSK_WIDE_ROWS=96` (not the default) makes `model::kMaxRows` and the kernels' widest row-group call 96
 rows: the exact kernels have bodies of 80 and 96 rows beside those of 64 and fewer, the engine's row tiers are 8, 16, 64 and 96
 (`ops::row_budget`: the sampler and the mix all-reduce have a 96-row instance, and the 64-row one is kept), and
-`DSGB10_WIDE` may be set up to 96 (served: 96; a value above the build's limit is clamped and the start says so). The start line
-"row limit 96 (DSGB10_WIDE)" says which is in force. The limit costs 64 pool chunks (0.17 GiB) on every rank.
+`DSGB10_WIDE` may then be set up to 96 (a value above the build's limit is clamped and the start says so). The start line
+"row limit 96 (DSGB10_WIDE)" says which is in force. Over a 64-row build the limit costs 64 pool chunks (0.17 GiB) on every rank.
 
 Measured: the kernel gate 0.38 ms per row, 1,868 bit rows ok (`test_kernels rg` and `headrg` at 65, 80, 81 and 96 rows); a step's body
 takes 139.5 / 165.1 / 185.8 ms at 64 / 80 / 96 rows; 16 / 32 users 377.3 / 443.7 t/s against 371.4 / 378.1 t/s with steps of 64
@@ -256,12 +257,11 @@ every caller of `engram_rows` and `engram_prepare` names the rows of the body it
 Measured (seeded, warm, three runs, medians): 16 / 24 / 32 users 371.1 / 386.9 / 382.0 t/s against 371.4 / 378.8 / 378.1 t/s with
 16 entries; texts equal alone and together at 17, 21, 24 and 32 sessions, replies identical to those of 16 entries (216 of 216).
 
-Tests: `ctl_word_test`, `spec_batch_test`, `sessions_gpu.sh`, `batch_matrix.py` at 17, 21, 24 and 32 sessions.
+Tests: `ctl_word_test`, `spec_batch_test`, `sessions_gpu.sh`, `batch_matrix.py` (not part of this repository) at 17, 21, 24 and 32 sessions.
 
 ## Turns
 
-When more requests decode than a step holds, or requests of different window factors decode (a factor's rows cannot share a step),
-the decoders take turns by one rule (`server/turns.h`):
+When more requests decode than a step holds, the decoders take turns by one rule (`server/turns.h`):
 
 - **Order.** The request longest without a token decodes first; of equals, the one that waited more recently goes first, then the
   lower request id. A request just prefilled goes by the same order, so in a burst the earliest arrivals decode first.
@@ -299,7 +299,7 @@ The served defaults of the settings above, each with its measurement (seeded, wa
 | `DSK_DOWN128` | 7 | the down kernel past 96 rows in 7 warps per block: 25 % faster at 112 / 128 rows |
 | `--spec-cost` | 16.06,2.77,2.73 | the one-user gate's prices from the measured step: code -0.47 % decode time, chat equal |
 
-Together on the served build 16 / 24 / 32 users generate 418.7 / 494.7 / 528.3 t/s of code (TG: the tokens generated while every user generates, replies of 1-2K tokens). Tests: `served_test` (33 served variables).
+Together, on an earlier build (checkpoint 1017), 16 / 24 / 32 users generated 418.7 / 494.7 / 528.3 t/s of code (TG: the tokens generated while every user generates, replies of 1-2K tokens; current figures: [Measured results](../README.md#measured-results)). Tests: `served_test` (41 served variables).
 
 ## Long copy steps
 
@@ -326,8 +326,8 @@ run by another graph (the unit rode a batch step) does not match, and the cursor
 Long steps run for a request that decodes alone; in shared steps copy rows are at most 7 as before. The host's bounds
 (`verify_reach`) widen to 63 rows, and the draft rate and the step-cost model are not fed by long steps.
 
-Settings (on every Spark; a value outside its range stops the start): `DSGB10_COPY_ROWS` 8 (no long steps), 32 or 64 (the default; 32: the 32-row body,
-31 drafts; 64: both bodies, 63 drafts), `DSGB10_COPY_ENTER` 8 to 72, default 32. Memory: one more body each (a graph of the one-session
+Settings (on every Spark; a value outside its range stops the start): `DSGB10_COPY_ROWS` 8 (no long steps; the engine's own default),
+32 or 64 (served: 64; 32: the 32-row body, 31 drafts; 64: both bodies, 63 drafts), `DSGB10_COPY_ENTER` 8 to 72, default 32. Memory: one more body each (a graph of the one-session
 step is about 33 MiB per body, the start prints the figure) and 0.75 MiB of saved projections. Test-only: `DSGB10_TF_SOLO=1` with
 `DSGB10_TF_SESSROWS=1` runs the tool's teacher-forced given steps of more than 16 rows as an exact body. Based on pico-dgx-ds4's
 `0580fe6` by Pico.
@@ -338,8 +338,8 @@ Sparks and pass. Speed: rewrites of 1K, 4K and 8K tokens 47 %, 41 % and 37 % sho
 
 ## Exact shared steps
 
-A request alone steps 1 to 8 rows at a time. Beside others it rides steps of 9 to 96 rows, where a row's values are added in
-other orders (the RMSNorm launches' thread count, the 16-row kernels, and for 17 to 96 rows the prefill GEMMs and `moe_prefill`),
+A request alone steps 1 to 8 rows at a time. Beside others it rides steps of 9 to 128 rows, where a row's values are added in
+other orders (the RMSNorm launches' thread count, the 16-row kernels, and for 17 to 128 rows the prefill GEMMs and `moe_prefill`),
 so a greedy or seeded request got other bits than it gets alone. Six settings (and `DSK_MOE_UPF`, the operand form of the exact
 MoE's up kernel) make a row of a shared step compute with the arithmetic of the 1 to 8-row kernels. The engine's own default for
 each is the behaviour without it (the step graphs are then the same ones, node for node: every branch is guarded by the setting
@@ -350,10 +350,10 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico, which 
 request alone (`DSGB10_EXACT_SOLO`).
 
 - `DSGB10_NORM_EXACT=1`: the three separate RMSNorm launches of a layer (attention input, query, FFN input) of a step of 9 to 16
-  rows, and of 17 to 96 rows when `DSGB10_WIDE_EXACT` is set, use the thread count of the fused kernels of a step of at most 8
+  rows, and of 17 to 128 rows when `DSGB10_WIDE_EXACT` is set, use the thread count of the fused kernels of a step of at most 8
   rows (`32 * wn * wk` of their `GemvCfg`) in place of D / 8. A row's squares then add in the same order. With a `DSGB10_OEA`
   set, a step of one session's rows is not re-routed whenever any exact setting is on.
-- `DSGB10_WIDE_EXACT=bits` (0 to 95, bit 32 unused): the families of a 17 to 96-row step that run through the decode kernels'
+- `DSGB10_WIDE_EXACT=bits` (0 to 95, bit 32 unused): the families of a 17 to 128-row step that run through the decode kernels'
   sums: 1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the router gate, 8 the MoE, 16 the Engram's GEMV. Without bit 64 each family runs
   the decode kernel in groups of 16 rows (the weights are read once per group). With bit 64 the row-group kernels
   (`gemv_fp8_rows`, `gemv_woa_rows`, `gemv_bf16_rows`, `moe_rows`) read each weight once for all the rows and give each row the
@@ -408,7 +408,7 @@ bit, at 9, 16, 17, 32, 48 and 64 rows, the slice-serial one at 17 to 64; its con
 `model/tests/exact_rule_test` (host: the ranges and the refusals); `tools/sass_pdl_check.py` on the built kernels (target
 `sass_pdl_check`, needs cuobjdump: no PDL kernel reads its predecessor's output before its wait) and its host test on SASS excerpts
 (`sass_pdl_check_test`). Through the service, the proof is 16 sessions: 16 texts each alone, then all 16 together, the
-log-probabilities' bits compared, three repeats (the cluster's `batch_matrix.py`). A check of one request beside two others runs
+log-probabilities' bits compared, three repeats (`batch_matrix.py`, not part of this repository). A check of one request beside two others runs
 only steps of 3 to 8 rows and cannot see the wide steps.
 
 Speed, 16 users: the exact set alone (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`,
@@ -444,10 +444,10 @@ while they differ.
 
 Measured on four GB10, the same binary as served, each from a clean boot, on the build with steps of 64 rows (16 users of
 different prompts and 32 users, the median of 3 runs; 16 users with copies of 3 prompts): 16 users 370.9 t/s exact, 420.0
-re-routed (+13.2 %); copies 420.2, 493.9 (+17.5 %); 32 users 347.0, 401.0 (+15.6 %). On the build documented here (TG: the tokens generated while every user
-generates, replies of 1-2K tokens, a different code prompt each): 16 users 418.7 exact, 494.2 re-routed; copies 460.2, 552.9;
-32 users 528.3, 611.5; copies at 32 users 573.6, 668.0; chat at 16 / 32 users 276.4 / 365.9 exact, 319.4 / 419.3 re-routed. pico-dgx-ds4 measured its quality
-eval at 71/72 with it against 71/73 of 75.
+re-routed (+13.2 %); copies 420.2, 493.9 (+17.5 %); 32 users 347.0, 401.0 (+15.6 %). On checkpoint 1214 (TG: the tokens generated while every user
+generates, replies of 1-2K tokens, a different code prompt each; README, [Measured results](../README.md#measured-results)): 16 users 438.8 exact,
+511.1 re-routed; copies 477.8, 562.5; 32 users 539.3, 623.6; copies at 32 users 592.8, 675.5; chat at 16 / 32 users 281.2 / 367.3 exact,
+322.5 / 421.7 re-routed. pico-dgx-ds4 measured its quality eval at 71/72 with it against 71/73 of 75.
 
 Tests: `test_kernels "" oea` (one captured graph of `router_topk_oea` at 17, 32 and 64 rows: off gives `router_topk`'s picks and
 weights bit for bit, on re-routes a step of two sessions (a control: it must differ) and leaves a step of one session as it was,

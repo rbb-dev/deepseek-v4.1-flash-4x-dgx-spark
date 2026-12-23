@@ -13,19 +13,24 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 - **A named setting wins.** A flag on the command line, or a variable in the start's environment or given with `--setenv`, keeps
   its own value. A served default never repeats a flag the start names.
 - **Off values.** A served switch turns off with its off form: `--no-draft-head4`, `--no-draft-markov8`, `--no-leases`,
-  `--memlimit-socket off`, `--kv-split off`, `--pscan off`, `--engram-vram off`, or `0` for a variable.
+  `--memlimit-socket off`, `--kv-split off`, `--pscan off`, `--engram-vram off`, or `0` for a variable (an empty
+  value for `DSGB10_PF_TUNE`: `0` stops the start).
 - **Exceptions to the served flags.** `--pool-free-gib` is not added when the start names `--pool-tokens`; `--prefill-rows-max`
   is not added when it names `--prefill-rows`; `--draft-head4` is not added beside `--draft-bf16`.
 - **Test modes.** The golden checks and benchmarks take none of the served values unless the start says `--served`. Then they
   take every served variable and the flags that change the step graphs: `--engram-vram`, `--engram-cache-mib`, `--pscan`,
   `--draft-head4`, `--draft-markov8`. Rank 0's start line lists what `--served` added.
-- **Bad values stop the start.** A value outside its range is refused with a line naming the option and the range; a mistyped
-  value never runs as another one.
+- **Bad values.** Many settings are range-checked and stop the start with a line naming the option, but not all. A numeric engine
+  flag is read only up to the first character that does not belong to a number (`x` reads as 0, `16k` as 16; `dsfront` refuses
+  such a value); `--disk-gib` read as 0
+  deletes the tag's cache files. Some values are clamped (`--ssd-reserve-pct` to 0..25) or fall back to the default with a line
+  (`DSGB10_BURST_GAP`).
 - **Settings that must match.** Every rank reads its own environment. The engine compares the settings that decide a step's rows,
   drafts and exchanges across the four ranks at start and stops, naming each rank's value, when they differ
-  (`model/exact_rule.h` `kAgreeEnv`, and the copy, wide-step, sampling and ring checks). The tables mark them **every rank**.
-- **File paths.** In `--weights`, `--vision-weights`, `--fleet`, `--memlimit-socket` and the fleet file's paths, a leading `~/` is
-  the home directory and `{rank}` is the rank, so one argument names each rank's own file.
+  (`engine/model/exact_rule.h` `kAgreeEnv`, and the copy, wide-step, sampling and ring checks). The tables mark them **every rank**.
+- **File paths.** In `--weights`, `--vision-weights`, `--draft-weights`, `--hashmap`, `--shard1`, `--shard14`, `--disk-dir` and
+  the fleet file's paths, a leading `~/` is the home directory and `{rank}` is the rank, so one argument names each rank's own
+  file. `--fleet` and `--memlimit-socket` expand only `~/`.
 
 ## Engine: serving options
 
@@ -74,7 +79,7 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 | `--media-idle-mib N` | 128 | 128 | With `--leases` and the helper: the media worker's line between image requests; each request's share is lent. |
 | `--encoder-mib N` | 1260 | 1260 | The encoder container's line outside the store (the container encoder only). |
 | `--encoder-now-mib N` | 0 | 0 | What the encoder container holds at the read. |
-| `--frame-stage-mib N` | 400 | 400 | The largest request frame. A larger frame is answered `too-large` unread. The line is twice this. |
+| `--frame-stage-mib N` | 400 | 400 | The largest request frame. A larger frame is answered `too-large` unread. The reserved line is twice the largest text frame (4 bytes a position of `--max-ctx`, plus 64 KiB) with `--leases` and the image encoder, else twice this plus the pulled images' slots. |
 | `--ids-host-mib N` | 1024 | 1024 | Token ids kept in memory on rank 0. Past it, the ids of idle conversations that are on the SSD leave memory; they are read back from the SSD pieces, each checked, before the conversation is used. |
 | `--grow-ahead N` | 131072 | 131072 | Positions of output a request reserves past where it is (at least 64; at most its `max_tokens`). |
 | `--copy-mib N` | 512 | 512 | Copy drafting's memory on every rank, counted by the store's sizing. |
@@ -89,7 +94,7 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 | `--lease-max-mib N` | 1434 | 1434 | The largest lease. A request that needs more is answered 413. |
 | `--max-image-rows N` | 614400 | 614400 | The image rows of one request (600 images of 1,024 rows). |
 | `--pull-timeout-s S` | 120 | 120 | A request whose asked image has not arrived for this long ends with an error. |
-| `--vit-beside-sms N` | 8 | 8 | The encoder's SMs beside decode (the driver's granule is 8). 0 encodes in place, which a start with images refuses. |
+| `--vit-beside-sms N` | 8 | 8 | The SMs of the encoder's green context beside decode (the driver's granule is 8): its gathers, and its compute too with `DSGB10_VIT_COMPUTE=green`. 0 encodes in place, which a start with images refuses. |
 
 A serve start with `--vision-weights` is refused (exit 78) without `--leases`, without the helper, with `--vit-beside-sms 0` or a
 value that leaves decode too few SMs, with `--kv-split off` or `max`, with `--exact`, with `DSGB10_WIDE` other than 128, or on a
@@ -108,7 +113,7 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 | `--ssd-sync-ms N` | 5000 | 5000 | The cache file is synced by a thread of its own every N ms when anything was written since the last sync. 0 means the file is never synced by this thread (a planned stop still syncs it), and `--ssd-sync-mib` does nothing. What was written and synced survives a crash. |
 | `--ssd-sync-mib N` | 1024 | 1024 | The file is also synced as soon as N MiB were written since the last sync; at most half the free-block reserve, so a small file syncs more often. 0 means no bound by size. |
 | `--ssd-reserve-pct P` | 5 | 5 | The tier keeps P percent (0 to 25) of its blocks free (at least 2,048 blocks, at most a quarter of the file): a take that would leave fewer first drops the least recently used conversation, so a freed block is written over only after a reserve of newer writes. Rank 0's value is every rank's. 0 means none. |
-| `--cache-wipe` | off | off | One start with a new, empty cache file on all four ranks (a new file set); the start says so in one line. Remove it after that start, or every start empties the cache. Needed once after another checkpoint or abliteration file: the cache does not look at them. |
+| `--cache-wipe` | off | off | One start with a new, empty cache file on all four ranks (a new file set); the start says so in one line. Remove it after that start, or every start empties the cache. Needed once after another checkpoint: the cache does not look at the weights. A changed abliteration file needs none ([ablit.md](ablit.md#when-a-variant-changes)). |
 | `--kv-split off\|tiered\|max` | tiered | off | `tiered` and `max` mark a conversation that is on no line and has no request in flight, so its pieces already on the SSD become free chunks with intact bytes. `off` marks nothing. `cache` is read as `max`. |
 | `--kv-split-budget P` | 16 | 16 | Blocks one idle imaging command writes (at least 3: the end marker of a conversation is 3 blocks of the disk tier, 2 without the draft module's windows; a lower value is raised and the start says so). |
 | `--kv-split-after-s S` | 0 | 0 | The idle age before the idle engine images a conversation. |
@@ -135,7 +140,7 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 | `--exact` | off | off | Every prompt processed whole and in place, for bit-level checks. Not with images. |
 | `--ced` | on unless `--exact` (serve does not read the flag) | off | CED prefill for turns of at least 128 new positions. |
 
-The interleave settings change live from the dashboard.
+The switch, the share, the gap and the two row limits change live from the dashboard; `--interleave-rows` is set at the start.
 
 ### Drafting
 
@@ -212,8 +217,8 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_DRAFT1` | 4 | off | A batch step of this many sessions or more makes all their drafts in one pass. Every rank. |
 | `DSGB10_DRAFT_MAX` | 7 | 5 | Block rows of a one-session draft pass (5 to 7). Every rank. |
 | `DSGB10_DRAFT_DYN` | 4 | off | With `DRAFT_MAX` above 5: the long block runs only after a step that accepted at least this many drafts. Every rank. |
-| `DSGB10_HEAD4_C1` | 1 | off | The 4-bit draft head serves one-user drafts only; batches use the FP8 copy. Every rank. |
-| `DSGB10_CF_MLP` | a file | none | The confidence network (`tools/stack4/cfmlp_cml.bin`). A start whose file is missing or of the wrong size stops. Compared by content across ranks. |
+| `DSGB10_HEAD4_C1` | 1 | off | Keeps the FP8 copy of the draft head beside the 4-bit one; the certified head needs it. Every rank. |
+| `DSGB10_CF_MLP` | none (`pico.env` names the file) | none | The confidence network (`tools/stack4/cfmlp_cml.bin`). Without it the batch confidence setting does nothing. A start whose file is missing or of the wrong size stops. Compared by content across ranks. |
 | `DSGB10_CF_ALPHA` | 1.0 | 1.0 | Scales the one-session gate's threshold. Every rank. |
 | `DSGB10_BATCH_CF` | 1 | off | The confidence network's survival in batch steps. Every rank. |
 | `DSGB10_BATCH_TRIM`, `DSGB10_BATCH_TRIM_COST` | 1; 19,2.9 | off; 24,2.2 | Trim batch drafts within 16 rows by expected tokens per ms, at a step cost of a + b x rows ms. |
@@ -224,8 +229,8 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_WIDE_SH` | 1 | off | Wide steps run the shared expert on the side stream. Same bits. |
 | `DSGB10_WIDE_AR` | 2 | 0 | Wide steps all-reduce as reduce-scatter + all-gather; 2 gathers the FFN's sums in bf16. Same bits. Every rank. |
 | `DSGB10_HEADG` | 2 | 1 | 1: a wide step's head in one read of its weights; 2: on rows normalised once; 0: 16-row groups. Same bits. |
-| `DSGB10_NORM_EXACT` | 1 | 0 | A row's RMSNorm sums in the fused kernels' order in steps of 9 rows or more. Every rank. |
-| `DSGB10_WIDE_EXACT` | 95 | 0 | Bit set of the families of a wide step computed with the 1-8-row arithmetic: 1 wq_a, wkv and wq_b; 2 wo_a and wo_b; 4 the gate; 8 the MoE; 16 the Engram GEMV; 64 through the row-group kernels. Every rank. |
+| `DSGB10_NORM_EXACT` | 1 | 0 | A row's RMSNorm sums in the fused kernels' order in steps of 9 rows or more. Set it on every rank; the start does not compare it. |
+| `DSGB10_WIDE_EXACT` | 95 | 0 | Bit set of the families of a wide step computed with the 1-8-row arithmetic: 1 wq_a, wkv and wq_b; 2 wo_a and wo_b; 4 the gate; 8 the MoE; 16 the Engram GEMV; 64 through the row-group kernels. Set it on every rank; the start does not compare it. |
 | `DSGB10_WIDE_EXACT_MT` | 2 | 1 | wo_b's row-group kernel: tiles of 8 weight rows per warp. Same bits. |
 | `DSGB10_WIDE_EXACT_SH` | 1 | follows `DSGB10_WIDE_SH` | With bits 8 and 64: the shared expert on the side stream. Same bits. |
 | `DSGB10_WIDE_EXACT_RS` | 1 | 0 | With bit 64: the exact FP8 GEMVs on an activation tile with the slice-serial kernel. `2` chooses per site and step size. Same bits. |
@@ -254,7 +259,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 |---|---|---|
 | `DSGB10_OEA=K0,KP,MINROWS` | off | The lossy MoE re-route (`4,12,9`): in a step of MINROWS rows or more holding two or more requests, each row keeps its top K0 experts and takes the rest from those the step already reads among its top KP. Replies then depend on who shares a step. The dashboard's SPEED PROFILE switch turns it on and off between two steps. |
 | `DSGB10_WIDE_OEA=K0,KP` | `DSGB10_OEA`'s | The re-route's pair for wide steps. |
-| `DSGB10_RELAX=G`, `DSGB10_RELAX_P=P`, `DSGB10_RELAX_THRESH=T` | off | Lossy relaxed accepts for greedy one-session steps (a logit gap, a probability floor, a fixed survival threshold). Either of the first two turns the copy learner off. Every rank. |
+| `DSGB10_RELAX=G`, `DSGB10_RELAX_P=P`, `DSGB10_RELAX_THRESH=T` | off | Lossy relaxed accepts for greedy one-session steps (a logit gap, a probability floor, a fixed survival threshold). Either of the first two turns the copy learner off and needs `DSGB10_CERT=0`: with the served certified head the start stops. Every rank. |
 | `DSGB10_GSAMPLE=0\|1\|2`, `DSGB10_GCOUPLE=Td,...`, `DSGB10_GCOUPLE_CF=A,B` | off | Sampled requests without a seed draw through the Gumbel-max sampler, and the drafter picks drafts with the request's own noise ([batching.md](batching.md#sampled-requests-the-gumbel-path-and-coupled-drafts)). Every rank. |
 | `DSGB10_COPY_ADAPT=0\|1` | on with copy drafting | The copy learner. 0 means the table alone decides. With a relaxed accept it is off; naming 1 beside one stops the start. |
 | `DSGB10_COPY_TABLE=FILE` | the built-in table | A copy survival table: 4 lines of 7 numbers in (0, 1]. The same path on every rank. |
@@ -321,12 +326,15 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_WIDE_EXACT_GQ=0\|2\|4 (+16)` | The exact row-group MoE's groups of 16 row slots per pass; +16 reads the raw scales. |
 | `DSGB10_TF_SOLO=1`, `DSGB10_TF_SESSROWS` | Teacher-forced batch-mode controls. Never set in serve. |
 | `DSGB10_PF_STALL=1` | The prefill's join clock ([ring.md](ring.md)). |
+| `DSGB10_VIT_GATHER=today` | The image encoder's gathers as one chunk with the ring's own piece. Every rank (a difference is refused at the start). |
+| `DSGB10_VIT_COMPUTE=green` | The image encoder's compute beside decode runs in its green context. The default, `primary`, runs it on every SM. |
 
 ### Diagnostics and dumps
 
 `DSGB10_COMM_STATS=S` (ring statistics every S seconds while there is traffic), `DSGB10_STORE_TRACE=DIR` (a trace of every store
 operation, replayable on any machine), `DSGB10_ROUTE_DUMP`, `DSGB10_FEAT_DUMP=DIR` with `DSGB10_FEAT_RANK`, `DSGB10_TF_DUMP=FILE`,
-`DSGB10_CF_DBG`.
+`DSGB10_CF_DBG`, `DSGB10_HEAP_CAP_MIB=N` (the process heap's cap in MiB, 1,024 by default, for a run under
+compute-sanitizer or nsys).
 
 ### Development builds only (`-DDSGB10_DEV=ON`)
 
@@ -341,7 +349,7 @@ carries none of their code.
 `DSGB10_JOIN_SHORT`, `DSGB10_JOIN_SHORT_MS`, `DSGB10_ALLOC_TOP`, `DSGB10_ALLOC_OUTSIDE`, `DSGB10_VACATE_BUSY`, `DSGB10_MOVE_FAULT`,
 `DSGB10_ENGRAM_BREAK`, `DSGB10_IMAGES_ANY_MODE`, `DSGB10_NO_LEND`. Each is read only by the tests that use it. `DSGB10_LEND_FAIL=rank:R,step:B|C|back|win
 [,skip:N][,tenant:T][,count:C]` fails that rank's step of tenant T's changes at its occurrences N+1 to N+C (once by default;
-`engine/model/lend_fault.h`). `DSGB10_NO_LEND=1` (rank 0) stops an image read that waits for pixels from lending its line (docs/vision.md "The known limit"): the
+`engine/model/lend_fault.h`). `DSGB10_NO_LEND=1` (rank 0) stops an image read that waits for pixels from lending its line (ds41f-4xgx10-switchless/docs/vision.md "The known limit"): the
 control arm of `pull_store_test.py lend`.
 
 ## Build options
@@ -387,7 +395,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--media-addr ADDR:PORT,...` | none | The media workers, rank 0's first. Without it image requests are refused. |
 | `--vision engine\|container` | engine | Where images are encoded; `container` with `--vision-addr` is the older container encoder. |
 | `--vision-addr ADDR:PORT` | none | The container encoder. |
-| `--max-image-rows N` | 40000 | Image rows of one request sent whole to an engine of protocol version 7. |
+| `--max-image-rows N` | 40000 | Image rows of one request sent whole (an engine of protocol version 7, or `--vision container`). |
 | `--max-image-rows-in-flight N` | 80000 | Those whole requests together (at least `--max-image-rows`). |
 | `--max-body-mb N` | 48 | The body limit (1 to 4096). A declared length over it is answered 413 before it is read. |
 | `--body-idle-s N` | 30 | A request head that is not whole within this long closes the connection, and so does an idle keep-alive connection that long after its last answer (clients' own pools expire earlier, such as httpx's 5 s, and open a new connection); a request body that sends nothing this long ends the request (408 on the generation routes, 400 where the body is read before the handler runs). |
@@ -396,6 +404,9 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--node-stats ADDR:PORT,...` | none | Each rank's node sampler, for the dashboard's node health table. |
 | `--dashboard-host NAME` | none | A host name the dashboard answers to, besides its own addresses and localhost. Repeat for more. |
 | `--fan-tool PATH` | none | The tool behind the COOLING AND CLOCK box (`dgx-fan-fleet`). Without it the box is absent. |
+
+The front-end serves at most its open-file limit less 512 client connections at once (at least 64); further clients wait to be
+accepted.
 
 `--effort` and `--encoding` are retired: given, they are ignored with a warning line, so an older settings file still starts.
 
@@ -406,6 +417,10 @@ it speaks, by default the front-end's newest, `VERSION_NEWEST` in `frontend/src/
 
 ## Deployment settings
 
+`deploy/setup.conf` (`CHECKPOINT`, `CABLING`, `SPARK0` to `SPARK3`, `RING_NET`, `NETWORK`, `GPU_CLOCK`, `EXTRA_LISTEN`,
+`BUILD_JOBS`) is described in `deploy/setup.conf.example`. The fleet file starts from `deploy/fleet.conf.example`; its keys are
+described in the engine README's [fleet file step](../ds41f-4xgx10-switchless/README.md#how-to-use).
+
 ### `~/dsgb10/pico.env` (from `deploy/pico.env.example`)
 
 | Key | Example | What it does |
@@ -415,6 +430,7 @@ it speaks, by default the front-end's newest, `VERSION_NEWEST` in `frontend/src/
 | `GPU_CLOCK` | 2200 | GPU clock limit set at every start: 2400, 2200, 2000 or 1800. |
 | `PORT`, `LAN_ADDR` | 8000 | The front-end listens on loopback and `LAN_ADDR`, both on `PORT`. |
 | `HOLD_S` | 900 | The front-end's `--hold-s`. |
+| `SSH_WAIT_S` | 600 | How long, in seconds, a start waits for all the workers together to answer ssh before it stops. Unset: 600. |
 | `FRONT_ARGS` | tokenizer, node stats, media workers, fan tool | More front-end arguments. |
 | `MODEL_SNAPSHOT` | `~/dsgb10/model` | The checkpoint folder; the media worker mounts its `inference/config.json`. |
 | `MEDIA_IMAGE` | `pico-media:<12 hex>` | The media worker's image. `setup.sh` tags it with its files' hash. |
@@ -422,7 +438,8 @@ it speaks, by default the front-end's newest, `VERSION_NEWEST` in `frontend/src/
 | `GPU_CLOCK_TOOL`, `GPU_CLOCK_STATE` | `~/dsgb10/bin/gpu-clock`, `~/dsgb10/run/gpu-clock-state` | The clock tool and its state file. Without the tool the start helper calls `nvidia-smi -lgc` itself and records nothing. |
 | `DGX_FAN_NODES`, `DGX_FAN_CLOCK_TOOL`, `DGX_FAN_CLOCK_STATE` | the other Sparks; the same tool and file | The fan tool's targets and clock settings. |
 
-Each Spark's `~/dsgb10/media.env` holds `MEDIA_HOST` and `MEDIA_ALLOW` (where its worker listens and whom it answers).
+Each Spark's `~/dsgb10/media.env` holds `MEDIA_HOST` and `MEDIA_ALLOW` (where its worker listens and whom it answers); on ranks
+1-3, which have no `pico.env`, also `MEDIA_IMAGE` and `MODEL_SNAPSHOT`.
 
 ### `engine/server/service.sh`
 
@@ -430,13 +447,13 @@ Each Spark's `~/dsgb10/media.env` holds `MEDIA_HOST` and `MEDIA_ALLOW` (where it
 |---|---|---|
 | `DSGB10_ENGINE_ARGS` | none | The engine's arguments after `--mode serve --socket ...`. None runs the served configuration. |
 | `DSGB10_FRONT_ARGS` | none | More front-end arguments. |
-| `DSGB10_KEY_FILE` | | The API key file. |
+| `DSGB10_KEY_FILE` | `~/dsgb10-data/dev-api-key` | The API key file (mode 600). The start fails without it. |
 | `DSGB10_ADDR`, `DSGB10_PORT` | 127.0.0.1, 18893 | The front-end's addresses (never 0.0.0.0) and port. |
-| `DSGB10_IMAGE_RESULTS` | on | `0` means no image's rows are stored in the SSD cache or read back from it, nothing is opened or started for them and a start recovers none (rank 0's value is every rank's; a test control; docs/vision.md "Stored image results"). |
+| `DSGB10_IMAGE_RESULTS` | on | `0` means no image's rows are stored in the SSD cache or read back from it, nothing is opened or started for them and a start recovers none (rank 0's value is every rank's; a test control; ds41f-4xgx10-switchless/docs/vision.md "Stored image results"). |
 | `DSGB10_HOLD_S` | 600 | The front-end's `--hold-s`. |
 | `DSGB10_YIELD_IDLE_S` | 600 | Lend the ring to a waiting test job after this long without a request. |
-| `MIN_AVAIL_GIB` | 100 | As in `pico.env`. |
+| `MIN_AVAIL_GIB` | 100 | MemAvailable each Spark needs after the cache drop, or the start stops. |
 | `DSGB10_BIN`, `DSGB10_FRONT_BIN` | the build's binaries | Copied at start, so a later build does not change a running service. |
-| `FLEET` | | The fleet file. |
+| `FLEET` | `fleet/homelab.conf` | The fleet file. |
 
 The script's header lists every setting.

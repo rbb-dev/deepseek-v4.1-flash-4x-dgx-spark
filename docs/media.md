@@ -11,7 +11,7 @@ client --image_url / base64 / file_data / video_url--> dsfront --STAGE: the requ
 dsfront --PLAN, one call an image, under the lease, spread over the media workers (one a Spark)-->
                                                         <-- rows, hash, grid, size (the file checked) --
 dsfront --final STAGE, then one request frame: prompt ids, spans, grids (flags 32 + 128) carrying the lease's id--> rank 0
-rank 0 --PULL image k (the next two its read needs)--> dsfront --PIXELS call--> a media worker --padded pixels--> dsfront
+rank 0 --PULL image k (asked ahead: at most 16 images, within two of the largest image's pixel bytes)--> dsfront --PIXELS call--> a media worker --padded pixels--> dsfront
 dsfront --PIXELS image k--> rank 0 --> ranks 1-3
 (an engine of version 7: one request frame with every image's pixels, flag 32, at most 100 images)
 engine: encode (tower split over the ring) --> the image's rows written into the request's store chunks
@@ -143,23 +143,24 @@ from its length to the end of its response.
 | `--video-timeout-s S` | 60 | the frame process's time |
 
 Public http(s) addresses only (no fetch into the local network); nested media protocols are disabled. Clips are sampled to
-up to 32 frames (`max_frames` 1 to 100 in the part), uniformly from the start through the end, each frame at most 768x768
+up to `max_frames` frames (1 to 100 in the part, 32 by default), uniformly from the start through the end, each frame at most 768x768
 with its timestamp and the clip's duration, in a separate process. A request's clips give at most 100 frames; frames and stills
 share the limit of 600 per request (100 with an engine of version 7, so 80 images leave a clip 20 frames) and the engine's row cap. Audio is ignored.
 
 ## The front-end
 
-`dsfront serve --media-addr HOST:PORT[,HOST:PORT...]` (`--vision engine` is the default): with an engine of protocol version 9 that
-leases (its `CAPS` name a largest lease) each image request runs under its memory lease ([the memory lend](#the-memory-lend)); with one
-of version 8 or 9 each image is PLANned on the least busy worker and the engine pulls its pixels as it reaches it ([protocol.md](protocol.md#a-request-whose-images-are-pulled));
+`dsfront serve --media-addr HOST:PORT[,HOST:PORT...]` (`--vision engine` is the default): with an engine of protocol version 9 or
+later that leases (its `CAPS` name a largest lease) each image request runs under its memory lease ([the memory lend](#the-memory-lend));
+with one of version 8 or later each image is PLANned on the least busy worker and the engine pulls its pixels as it reaches it ([protocol.md](protocol.md#a-request-whose-images-are-pulled));
 a worker that cannot be connected to, or answers nothing to anyone for 10 s and then no ping, is hung: the call goes to the next worker
 and the hung one is skipped and tried last for 10 s (its first call after that is a probe); one that answers others, or the ping, is alive
 and its call waits its whole time, never sent again (a 60 s download, a clip); an answer is final. A worker whose connection ended before
 it answered (it died, or closed the connection) is not a slow one: it gets no call until it answers a ping (sent every 0.5 s), and the call
 goes to one other worker at most, and the calls cut short by a worker's end are retried one at a time (so an image that only shared a worker with a bad one is served). When that one ends too, the image is what ends workers: the request is answered 400 naming it ("cannot
 read image 2: it ended two media workers while they read it, so it is refused for 10 minutes"), and the image (by its content: the SHA-256
-of its text or of the bytes that were fetched) is refused with the same answer, without a call, for 10 minutes; the list keeps 1,024
-images, the refusal that runs out first leaving when it is full. A call that ran out of time, a worker that hung, and an error a worker
+of its text or of the bytes that were fetched) is refused with the same answer, without a call, for 10 minutes. A call with video clips
+that ends two workers is refused the same way, identified by its clips. The list keeps 1,024
+entries, the refusal that runs out first leaving when it is full. A call that ran out of time, a worker that hung, and an error a worker
 answered are none of this. For each URL image it has read the front-end also keeps what the origin said (the content's SHA-256, ETag and
 Last-Modified) and the plan it made, without the bytes, at most 4,096 images and 16 MiB of their text, the least recently used going
 first: the next turn's call asks the origin again with them ([the worker's protocol](#the-media-worker)), and an "unchanged" answer, or an
@@ -224,7 +225,7 @@ while its lease stays to its end; a request whose lease came while the areas wer
   (Pillow's WebP plugin holds a second copy of it). F grows by 32 MiB for a URL image's download, then to what came. Asks made at once by one request's calls are computed
   and sent under one lock.
 - **The final size**, right before the `SUBMIT`: F its records, its URL images' bytes and two pixel answers on their way, E the engine's
-  pull window, W the two largest pixel charges (the engine pulls two images at once). A clip's call grows W to a clip's charge and F to
+  pull window, W the two largest pixel charges (at most two calls of a request run on a worker at once). A clip's call grows W to a clip's charge and F to
   its answer's size.
 - **The worker** charges every call against its lease's W and its container's limit minus its idle line, before it decodes anything; a
   call that does not fit is answered `over_lease` at once with its charge. The one wait: a call that would fit once the calls that are
@@ -273,9 +274,9 @@ match their grid). The layout and its checks are in `engine/server/pixels.h`.
 - **Weights.** `--vision-weights FILE` names each rank's own quarter of the tower (a quarter of every large matrix, 232.80 MiB a
   rank), cut by `dsw_convert --vision`; the ranks check that the four files are one set. They load before the store is sized
   and are counted among the lines outside the store.
-- **The tower.** 32 blocks run split four ways over the ring, 131 in-place gathers per image: a bf16 tensor-core GEMM with fp32
-  accumulation and one rounding, dense attention with an fp32 online softmax, 2-D rotary, rmsnorm, swiglu and gelu
-  (`engine/vision`). Each rank writes the image's span rows straight into the request's chunks, so no row crosses the fabric.
+- **The tower.** 32 blocks run split four ways over the ring, 131 in-place gathers per image (a lone image of 1,024 patches or more
+  runs in two row chunks, with twice the gathers per block): a bf16 tensor-core GEMM with fp32 accumulation and one rounding, dense
+  attention with an fp32 online softmax, 2-D rotary, rmsnorm, swiglu and gelu (`engine/vision`). Each rank writes the image's span rows straight into the request's chunks, so no row crosses the fabric.
   Rank 0 copies the image's pixels through a pinned staging buffer (6 MiB) and a gather brings the image to every rank.
 - **The work area** is a tenant of the store ([store.md](store.md)): device memory, 472 MiB per rank (two image areas and the 16
   output slots). It is taken when a read reaches an image and given back as soon as the last image of every request is encoded, not when a reply ends; a request parked on the SSD holds none, and a read that encodes again takes it again and waits for it first (`--leases`, on in `--mode serve`;
@@ -285,13 +286,12 @@ match their grid). The layout and its checks are in `engine/server/pixels.h`.
 - **Two images at once.** Each image area is one image's from its first block to its last; a third image, of this request or
   another, waits for one of them to end, never for another request's
   whole Prompt Processing pass; a text request is never held.
-- **Paced beside the decoders.** An encode unit is the longest run of whole images whose time fits the interleave gap
-  (`--interleave-gap-ms`, 600) minus one decode step while sessions decode, at least one image; an image longer than that goes in
-  ranges of blocks. With nobody decoding every image is encoded back to back. The image rows' processing is paced the same way
-  ([interleave.md](interleave.md)).
+- **Beside the decoders.** While sessions decode, images are encoded beside them (compute at the least priority, gathers in a green
+  context of 8 SMs, `--vit-beside-sms`) and the decoding users do not stop for the encoder. With nobody decoding every image is encoded
+  back to back. The image rows are processed in pieces beside decoders, as text is ([interleave.md](interleave.md)).
 - **Which images, and when.** An image is encoded before the first row piece that reaches its span, in position order. Images
   whose spans end before the first position being processed are not encoded, and a resume whose restart moved back encodes what it now
-  needs. A request's rows stay in the store until it ends.
+  needs. A request's rows go back to the store behind its read, and at the latest when the read ends.
 - **The vote.** At an image's last block each rank sums its span's bytes and the four sums are compared in one host all-gather; a
   difference ends the request with an error and frees its rows.
 

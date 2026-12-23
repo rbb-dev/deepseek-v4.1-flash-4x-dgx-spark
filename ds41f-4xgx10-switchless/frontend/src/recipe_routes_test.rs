@@ -8,7 +8,7 @@
 use super::*;
 use deepseek_recipe_core::conversation::ReasoningEffort;
 
-/// The served front-end's settings (recipe renders the served 1017 format), thinking off unless a request asks.
+/// The served front-end's settings (recipe renders the served checkpoint's format), thinking off unless a request asks.
 fn cfg() -> ServerConfig {
     super::super::tests::cfg()
 }

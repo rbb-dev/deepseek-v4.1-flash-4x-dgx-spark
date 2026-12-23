@@ -191,7 +191,7 @@ def bits(name, a, b):
 
 def close(name, a, b, tol=2e-3):
     """A restart that reruns prefilled positions through the step path (a regenerate reruns the prompt's
-    last positions, a remainder of at most --small-rows) matches the prefill path to numerics, not bits:
+    last positions, a remainder of at most --small-rows; not with DSGB10_REUSE_EXACT=1, as served) matches the prefill path to numerics, not bits:
     the same first token, its logprob within tol. The tokens after it may part where the top two are
     close, so their agreement is information only."""
     same = 0

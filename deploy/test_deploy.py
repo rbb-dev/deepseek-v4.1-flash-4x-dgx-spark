@@ -101,7 +101,7 @@ class SetupTests(unittest.TestCase):
         with open(os.path.join(repo, "deploy", "setup.conf"), "w") as f:
             f.write("CHECKPOINT=%s\n" % ckpt)
             for r in range(4):
-                f.write('SPARK%d="spark%d %s 10.255.0.%d 10.255.1.%d"\n' % (r, r, "rank0" if r == 0 else "w%d" % r, 33 + r, 33 + r))
+                f.write('SPARK%d="spark%d %s 10.255.0.%d 10.255.1.%d"\n' % (r, r, "rank0" if r == 0 else "w%d" % r, 1 + r, 1 + r))
             f.write("NETWORK=no\nGPU_CLOCK=2200\nEXTRA_LISTEN=\n")
         fake = os.path.join(self.root, "fakebin")
         os.makedirs(fake)
@@ -147,7 +147,7 @@ class SetupTests(unittest.TestCase):
         self.run_steps("settings")
         self.assertEqual(set(self.env_file(0, "media.env")), {"MEDIA_HOST", "MEDIA_ALLOW"})
         w = self.env_file(1, "media.env")
-        self.assertEqual((w["MEDIA_HOST"], w["MEDIA_ALLOW"]), ("10.255.0.34", "10.255.0.33,10.255.1.33"))
+        self.assertEqual((w["MEDIA_HOST"], w["MEDIA_ALLOW"]), ("10.255.0.2", "10.255.0.1,10.255.1.1"))
         self.assertEqual(w["MEDIA_IMAGE"], self.env_file(0, "pico.env")["MEDIA_IMAGE"])
 
     def test_pico_env_offers_no_setting_that_media_env_overrides(self):
@@ -390,7 +390,7 @@ class SetupTests(unittest.TestCase):
             etc = os.path.join(self.home[r], "etc")
             os.makedirs(os.path.join(etc, "netplan"))
             os.makedirs(os.path.join(etc, "systemd", "system"))
-            plan = template.replace("10.255.0.N/", "10.255.0.%d/" % (33 + r)).replace("10.255.1.N/", "10.255.1.%d/" % (33 + r))
+            plan = template.replace("10.255.0.N/", "10.255.0.%d/" % (1 + r)).replace("10.255.1.N/", "10.255.1.%d/" % (1 + r))
             open(os.path.join(etc, "netplan", "51-cx7-roce-static.yaml"), "w").write("# an older comment\n" + plan)
             open(os.path.join(etc, "systemd", "system", "roce-pfc.service"), "w").write(
                 "# the release before reworded this\n# and this\n" + "\n".join(l for l in unit.splitlines() if not l.lstrip().startswith("#")) + "\n")

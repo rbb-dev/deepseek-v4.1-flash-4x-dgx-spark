@@ -32,8 +32,10 @@ the official checkpoint ([docs/review/kit.md](docs/review/kit.md), [docs/review/
 
 "From scratch" means C++/CUDA (runtime API + inline PTX), ibverbs, and plain Linux I/O for the engine,
 with a Rust front-end for HTTP, tokenisation and chat encoding. It does not build on vLLM, SGLang,
-llama.cpp, NCCL, CUTLASS or FlashInfer. Python appears only in offline tooling: the golden-data
-reference and the benchmark client.
+llama.cpp, NCCL, CUTLASS or FlashInfer. In serving, Python runs only side helpers: the media worker
+(images and clips), the memory-limit helper, the page-cache drop and GPU clock steps at a start and, if
+chosen, the container image encoder. Its other use is offline, such as the golden-data reference and the
+benchmark client.
 
 **Terms used below.** The four boxes are *ranks 0–3*: two ASUS Ascent GX10 (ranks 0 and 1) and two NVIDIA
 DGX Spark (ranks 2 and 3), each a GB10 with 128 GB; rank 0 runs the scripts and the front-end. *The ring* is their ConnectX-7 cabling, which one
@@ -138,8 +140,9 @@ directory, unless a step says otherwise; the times are this project's. Each comm
   in a file in `/etc/default/grub.d/`, `sudo update-grub`, a reboot).
 - To build, on rank 0: CUDA 13.0 in `/usr/local/cuda-13.0`, `libibverbs-dev`, CMake 3.28 or later,
   g++ 13.3 (C++20), the Rust toolchain (cargo 1.97) and Python 3.12.
-- Disk, best NVMe: on each box its weight file (77.7 GB), its Engram shards (50.7 GB) and 64 GiB to spill
-  to; on rank 0 also the checkpoint (510 GB) and room to make one rank's files. A rank takes ~90 GiB of memory.
+- Disk, best NVMe: on each box its weight file (about 76.7 GB), its Engram shards (50.7 GB) and up to 512 GiB
+  to spill to (`--disk-gib`); on rank 0 also the checkpoint (510 GB) and room to make one rank's files. A rank
+  takes ~90 GiB of memory.
 - The checkpoint, [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
   at revision `fb2764a5`: measurements from 2026-10-13 on use it, and step 8's hashes are its. The
   engine converts its FP8 and FP4 weights to its own layout and re-quantises nothing.
@@ -180,7 +183,7 @@ collectives (52 s; each rank prints `passed`).
 
 ```bash
 B=engine/build/weights CKPT=~/DeepSeek-V4.1-Flash OUT=~/rankfiles && mkdir -p $OUT
-$B/dsw_convert --ckpt $CKPT --rank 0 --plan                     # the headers alone: 1,609 tensors, 72.38 GiB a rank
+$B/dsw_convert --ckpt $CKPT --rank 0 --plan                     # the headers alone: 1,609 tensors, about 71.4 GiB a rank
 r=1                                                             # then 2, 3 and 0
 $B/dsw_convert --ckpt $CKPT --rank $r --out $OUT/rank$r.dsw     # 23 s from NVMe, 128-150 s from USB4; 1.2 GB of GPU
 $B/dsw_verify --ckpt $CKPT --file $OUT/rank$r.dsw --threads 4   # every byte un-tiled and compared: 39 s; 200-399 s
@@ -208,7 +211,8 @@ with. At its start the engine checks each shard's header and the map's constants
 
 ```bash
 (umask 077; openssl rand -hex 24 > ~/api-key)
-DSGB10_KEY_FILE=~/api-key DSGB10_FRONT_ARGS="--tokenizer $HOME/DeepSeek-V4.1-Flash/tokenizer.json --model-name deepseek-v4.1-flash" \
+DSGB10_KEY_FILE=~/api-key DSGB10_ENGINE_ARGS="--setenv DSGB10_RING_DIRECT=0" \
+    DSGB10_FRONT_ARGS="--tokenizer $HOME/DeepSeek-V4.1-Flash/tokenizer.json --model-name deepseek-v4.1-flash" \
     engine/server/service.sh start      # returns once it serves: ~47 s
 engine/server/service.sh status        # exit 0: serving
 ```
@@ -216,12 +220,12 @@ engine/server/service.sh status        # exit 0: serving
 `start` takes the ring lock, copies the engine, dsfront (`DSGB10_BIN`, `DSGB10_FRONT_BIN`; step 2's by
 default) and `fleet.conf` to every box, drops the model files' page cache, wants 100 GiB available on each
 box, starts the ranks and dsfront on `DSGB10_ADDR`:`DSGB10_PORT` (127.0.0.1:18893; never 0.0.0.0) and
-restarts what fails. `DSGB10_ENGINE_ARGS` (`--max-ctx 262144`) takes engine flags such as `--weights`
-([all settings](docs/engine.md#as-a-service-servicesh)). For several agents at once, add `--slots 4` to it
-(`DSGB10_ENGINE_ARGS="--max-ctx 262144 --slots 4"`): up to four sessions keep their state live and decode
-together, each with its own drafts, ~240 MB a slot ([Where it stands](#where-it-stands-2026-10-13),
-[batching.md](docs/batching.md#b3-the-build-2026-10-13)); with one slot (the default, as production runs)
-requests take turns of 64 tokens. To check it (these ran against a test port):
+restarts what fails. `DSGB10_ENGINE_ARGS` (empty by default: the served configuration) takes engine flags
+such as `--weights` ([all settings](docs/engine.md#as-a-service-servicesh)). The command
+sets `DSGB10_RING_DIRECT=0` for the cabled ring, as the `run4.sh --mode serve` of step 8 must too: a serve start
+sets 2 by default, which needs a switch. A serve start has 32 slots by default (`--slots N` changes it): the
+decoding sessions share a step, each with its own drafts
+([batching.md](docs/batching.md#b3-the-build-2026-10-13)). To check it (these ran against a test port):
 
 ```bash
 (umask 077; { printf 'Authorization: Bearer '; cat ~/api-key; } > ~/api-key.header)
@@ -240,8 +244,9 @@ them). A job through ring.sh or run4.sh borrows the ring once the service has ha
 
 **7. Use it.** dsfront serves OpenAI's chat completions (`POST /v1/chat/completions`) and Responses
 (`POST /v1/responses`), Anthropic's Messages (`POST /v1/messages`, with `/v1/messages/count_tokens`), `GET /v1/models` and
-`GET /health`, under the name `--model-name` gives (`deepseek-v4.1-flash-1214` by default) and under that name with `-ablit`
-added, which runs the request on the abliterated weights path (`--no-ablit-alias` serves the plain name only). All three
+`GET /health`, under the name `--model-name` gives (`deepseek-v4.1-flash-1214` by default) and, when the engine loaded an
+abliteration file (`--ablit FILE`), under that name with `-ablit` added, which runs the request on the abliterated weights
+path (`--no-ablit-alias` serves the plain name only). All three
 routes render the prompt and read the reply with DeepSeek's own
 [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0, vendored with the fixes listed in
 `frontend/vendor/deepseek-recipe/PATCHES.md` and `frontend/vendor/deepseek-recipe-encoding/PATCHES.md`; so a request means what it means on DeepSeek's API, and text a client sends
@@ -347,7 +352,7 @@ The current figures are those of "Where it stands" above.
 | A small agentic turn's time to first token, by part, against its floors; then a split mHC boundary and small-M tiles for the dense prefill GEMMs | studied → [docs/engine.md](docs/engine.md#a-small-turns-time-to-first-token-2026-10-12): no lever alone reaches 2 % end to end. Both prototypes missed their targets (the boundary 223 → 88 µs at 32 rows against 60; the tiles' bundle 1.11–1.61 %, under the bar) and are merged, off by default (c7c1192, 4cb4209) |
 | B′: a paced L2 prefetch of the next weights while the decode step's collectives and attention leave DRAM idle (one warp on a side stream) | **adopted** (ae57e04, 2026-10-12; `--no-l2pf` turns it off) → [docs/engine.md](docs/engine.md#a-paced-l2-prefetch-in-the-steps-windows-2026-10-12): it writes nothing the model reads, so the bits stay; −3.95 % end to end over the bar's 36 cases, every case faster, and 3.0 % on the sampled edit bench with drafts. A time cap on each launch and W3's budget from 0 to 300 % were measured and dropped (c4ac842) |
 | The pipelined reduce-scatters' send-buffer race, seen once as a wrong first-token logprob in a cold prefill (release candidate 4's first validation run) | **fixed** → [docs/ring.md](docs/ring.md#the-pipelined-reduce-scatters-send-buffer-race-2026-10-13): a write-after-read race in the three pipelined reduce-scatters, at 4 or more pieces with a short last one (prefill chunks of 2,433 rows or more); forced, 42 of 42 wrong unfixed and 0 of 176 fixed. The fix (1128401) is in release candidate 5; `ring_test race` forces the window as a regression test, an audit found no other kernel with the hazard (0b0604f), and release candidate 5 gave 0 faults in 1,370 repeats |
-| Context past 1M, to 4M: a YaRN factor per request (16 to 1,048,576 tokens, 32 to 2,097,152, 64 to 4,194,304 with `--max-ctx 4194304`), on or off while serving (`--extend`, the dashboard's "Extend context") | built → [this repository's docs/engine.md](../docs/engine.md#context-past-1m-a-yarn-factor-per-request): a conversation or a response that passes 1M or 2M is processed again once at the next factor, equal to a cold start bit for bit; the served figures are in the [front README](../README.md#context-to-4m) |
+| Context past 1M, to 4M: a YaRN factor per request (16 to 1,048,576 tokens, 32 to 2,097,152, 64 to 4,194,304 with `--max-ctx 4194304`), on or off while serving (`--extend`, the dashboard's "Allow 4M context") | built → [this repository's docs/engine.md](../docs/engine.md#context-past-1m-a-yarn-factor-per-request): a conversation or a response that passes 1M or 2M is processed again once at the next factor, equal to a cold start bit for bit; the served figures are in the [front README](../README.md#context-to-4m) |
 
 dsgb10 serves dealignai's variant on rank 0:8888 (since 2026-10-12 06:39; on release candidate 5 since
 2026-10-13 04:13); how it runs there: [docs/operations.md](docs/operations.md).
@@ -410,7 +415,7 @@ header gives the commands) checks it end to end against `dsfront mock-engine`, w
 `deepseek-ai/DeepSeek-V4.1-Flash` at `fb2764a5`, has the same 96,085 tensors and gives the same conversion
 plan for every rank (`dsw_convert --plan`, 2026-10-13). Each box needs:
 
-- its rank's weight file, 72.4 GiB, made by `dsw_convert`, which needs the GPU
+- its rank's weight file, about 71.4 GiB, made by `dsw_convert`, which needs the GPU
   ([docs/layout.md](docs/layout.md#tools));
 - its rank's two Engram shards, `engram-l1-r<r>of4.bin` and `engram-l14-r<r>of4.bin`, 23.6 GiB each, made
   from the checkpoint by `engram_pack` (engine/engram/tools/pack.cpp): byte for byte the shards of the
@@ -437,13 +442,11 @@ engine/comm/run4.sh (`FLEET=FILE`, by default this one). Other boxes need only a
 this project's own in the code and the scripts. An engine binary needs the scripts of its own commit,
 which install `fleet.conf` beside it.
 
-**The front-end** reads the tokenizer from `/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json`
-unless given `--tokenizer PATH` (through service.sh: `DSGB10_FRONT_ARGS="--tokenizer PATH"`); the
-original's tokenizer.json is the same file. It serves `GET /v1/models`, `POST /v1/chat/completions`
-(OpenAI's API, with the key as a bearer token) and `GET /health`, and names the model
-`deepseek-v4.1-flash-uncensored` (`--model-name`). A greedy answer depends on the session state its
-request resumes from: sent twice, the same request can differ after its first tokens, because a
-regenerate reruns its last positions through the decode step ([engine § Serving](docs/engine.md#serving)).
+**The front-end** reads the tokenizer from `~/dsgb10/model/tokenizer.json` unless given `--tokenizer PATH`
+(through service.sh: `DSGB10_FRONT_ARGS="--tokenizer PATH"`). It serves the routes of step 7 (all but `GET /health` with the key
+as a bearer token) and names the model `deepseek-v4.1-flash-1214` (`--model-name`). As served
+(`DSGB10_REUSE_EXACT=1`), a greedy request sent again gives the same answer bit for bit
+([engine § Serving](docs/engine.md#serving)).
 
 Large data never goes in the repo. It lives on each box: on rank 0 under `/data/dsgb10/`,
 on the other boxes under `~/dsgb10/` (`bin/`, `weights/`, `logs/`),
@@ -453,8 +456,8 @@ and scratch outputs under `~/dsgb10-data/`.
 
 ```bash
 # bench.py against any OpenAI-compatible endpoint (--url, default http://127.0.0.1:8888/v1): dsfront
-# serves the model as deepseek-v4.1-flash-uncensored unless its --model-name says otherwise (the SGLang
-# kit used the same name); the API key is read from a file, never from the command line
+# serves the model as deepseek-v4.1-flash-1214 unless its --model-name says otherwise, and another name
+# in `model` runs it too; the API key is read from a file, never from the command line
 python3 bench/bench.py --key-file <file with the API key> \
     --model deepseek-v4.1-flash-uncensored --modes decode,prefill,agentic
 

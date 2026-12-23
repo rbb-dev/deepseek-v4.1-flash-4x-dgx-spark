@@ -667,7 +667,7 @@ class Model {
   // Session h's pieces in the pool that have no image on the disk tier get one (an idle conversation: its tail chunk and
   // bookmarks; the full chunks were written at their save). Nothing without a disk tier.
   void state_flush(int h);
-  // The disk tier's size while serving, at most the file made at the start (every rank alike; state.cu): false when
+  // The disk tier's size while serving, at most what every rank's free space less its margin allows (state.cu): false when
   // nothing changed.
   bool state_disk_resize(size_t bytes);
   // The sessions state_disk_resize(bytes) would drop, by handle (nothing is changed): the start plans its cut first and compares the plans across the ranks.

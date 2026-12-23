@@ -1,19 +1,19 @@
 # Tests
 
-Every test in the repository: what it proves and how to run it. Paths are relative to `ds41f-4xgx10-switchless/` unless they start
+Every test of this engine: what it proves and how to run it (`altar1-4xgx10-switchless/` keeps its own). Paths are relative to `ds41f-4xgx10-switchless/` unless they start
 with `deploy/` or `tools/bench/`. Each test's own header says more, including its arguments.
 
 ## How to run them
 
 | Kind | Needs | How |
 |---|---|---|
-| **Host** | any Linux machine, no GPU | Built with the engine (`cmake -S engine -B engine/build && cmake --build engine/build -j4`); run `engine/build/<directory>/<name>`. Exit 0 on pass. |
+| **Host** | an ARM64 Linux machine with the CUDA 13 toolkit and libibverbs (a Spark, or one like it); no GPU | Built with the engine (`cmake -S engine -B engine/build && cmake --build engine/build -j4`); run `engine/build/<directory>/<name>`. Exit 0 on pass. |
 | **One GPU** | one GB10 | Built the same way. "Engine stopped" means the test needs the GPU's memory: stop `pico-engine` first. "Beside an engine" tests use small allocations only. |
 | **On request** | as stated | Not built by default: `cmake --build engine/build --target NAME`. |
 | **Four Sparks, engine stopped** | all four Sparks, the engine stopped | Run through `engine/comm/run4.sh` (every rank runs the same command) or as the test's header says. |
 | **Engine socket** | the four Sparks with the engine running | `engine/server/tests/engine-test.sh BIN "ENGINE ARGS" NAME.py [args]` starts the installed units with a test binary and settings on the one kept test cache (the script adds `--disk-tag test --disk-gib 48` after the test's own arguments, so every test reuses the same files; a test's own `--disk-tag`, another size than the cache's, `NOABLIT=1` and arguments that change the weights or abliteration files are refused, and so is the serving tag), stops the front-end (the engine serves one front-end connection at a time), runs the test against rank 0's socket and restores nothing; its header says how to serve again. **A test that needs a cold cache** (prompt-processing speed, other abliteration files or weights the cache would replay, another tier size (its own `--disk-gib`, or `TEST_DISK_GIB=N`), or no tier (`0`), which deletes its tag's files) runs with `COLD_CACHE=1` and a temporary `--disk-tag NAME` in its arguments (or `TEST_DISK_TAG`); the script refuses it when the tag already has files on any Spark (a cold run must be new: `pico-ctl.sh tag-files`), when this Spark cannot hold its size beside the engine's 32 GiB margin or when the installed `pico-ctl.sh` has no `drop-tag` or `tag-files`, and prints the command that removes that tag's files on all four Sparks (`~/dsgb10/bin/pico-ctl.sh drop-tag NAME`): **run it at once when the test has ended** and the engine is stopped, so no full-size cache file stays beside the serving tag's. Or by hand: `python3 engine/server/tests/NAME.py --socket <rank 0's socket> --tokens <tokens.npy>`. The tests' token file is `~/dsgb10/testdata/tokens.npy` by default, made as [`golden/README.md`](../ds41f-4xgx10-switchless/golden/README.md) describes. |
 | **Front-end HTTP** | a running front-end | Against `dsfront serve` with the engine, or with `dsfront mock-engine` where the test says so. |
-| **Source scans** | Python, no GPU | `engine/server/tests/selftests.sh`: the nine scans and self-tests below, seconds; exit 0 all pass. |
+| **Source scans** | Python, no GPU | `engine/server/tests/selftests.sh`: the fourteen scans and self-tests below, seconds; exit 0 all pass. |
 | **CPU unit tests** | Python, no GPU | `python3 -m unittest discover -s tools/vision -p 'test_*.py' -v` (some need Pillow, PyAV, numpy or torch on the CPU, as each header says). |
 | **Front-end unit tests** | Rust toolchain and Node.js | `(cd frontend && cargo test --release)`. The dashboard's JavaScript checks run the page's functions in `node`: on a host without it they fail, naming the missing program. `DSFRONT_SKIP_NODE_TESTS=1` skips them (each prints a skip line) on a host that has no Node. |
 
@@ -93,6 +93,8 @@ The source-reading rows of `preload_test` and `wiring_test` are held by `preload
 Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, seconds): `hot_path_selftest.py` (what stands on a request's
 path in `serve.cpp`, `cmd.cpp`, `cmd.h`: nothing but the turn rule's clock reads in a step's callbacks, one `step()` as the last statement
 of each loop's turn, no ride between two steps; an image read that lent room reserves its line by its current reservation, never by `f.upto`), `lease_pump_selftest.py`, `lease_stage_selftest.py`, `pull_conn_selftest.py`,
+`pull_room_selftest.py` (`pull_store_test`'s lend case: its sizes, its verdict and the whole case against a model of rank 0),
+`resume_test_selftest.py` (`resume_test`'s reader row against a fake rank 0),
 `s2t_selftest.py` (the engram hand-over test's and the image store test's checks against simulated engines, the number of rows a store number
 holds read from `model/img_rows.h`), `split_return_selftest.py` (the split test's judgement of a return from the SSD, and the source rows of the
 writer's rules: quiet passes, no ride between a prompt's chunks, the stall, the parked requests), `split_wait_selftest.py`,
@@ -172,6 +174,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `alloc_audit` (target), `alloc_audit_test` | Every allocation site in the sources against `engine/alloc_sites.txt`; the build target fails when they differ. |
 | `sass_pdl_check` (target), `sass_pdl_check_test` | No kernel reads its PDL predecessor's output before its wait. The target checks the built kernels (needs `cuobjdump`); the test runs the checker on SASS excerpts. |
 | `store_trace_check_test` | The trace checker's `same` on a real failed give-back. |
+| `copy_replay` (`engine/build/copy_replay` with no arguments) | The copy-drafting replay tool's self-test: planted repeats with known answers, a stream without repeats, the span finder, the matcher against a plain reference. |
 
 ## Engine: one GPU
 
@@ -191,6 +194,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `kernels/test_moedown` | The exact down kernel's forms: bits, controls that must differ, timing. | On request |
 | `kernels/test_kernels_red`, `test_kernels_red128` | The red runs of the 96- and 128-row gates (the kernels refuse rows past their build). | On request, in the 64- and 96-row build directories |
 | `kernels/mma_pad_probe` | Which padding bits of the e2m1 byte the MMA reads (bits 1:0 change the product, 7:6 do not). | Not run by the build |
+| `kernels/probe_ctx` | Two context probes: an event orders the kernels of a green-context stream and a primary-context stream both ways, and a kernel launched on a green stream stays on its SMs. | |
 | `model/ablit_test` | The runtime abliteration's kernels against a host reference. | |
 | `model/copy_kernel_test` | Copy drafting on the device against the host reference, bit for bit. | Beside an engine |
 | `model/copy_gate_test` | The copy learner inside the two gate kernels against the host reference, and its cost. | Not run by the build |
@@ -313,7 +317,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `vit_engine_test.py` | The encoder in the engine: rows read back from every rank, the scheduler's units beside decoding sessions, the work area. |
 | `image_store_test.py` | A request's image rows are store chunks: taken once, read by every later piece, given back at every end. |
 | `image_park_test.py` | An image conversation parked on the SSD in the middle of its reply comes back and ends with the reply it gives alone, log-probabilities included. |
-| `pull_store_test.py` | A pulling request's image rows in the store; `followbusy` (`--leases`): a follow-up turn read in pieces beside a decoder, the work areas given back before it, ends with no error and takes none of them; `lend`: a read that waits for pixels lends its line to the one request that waits to grow, against a control arm; `--short`: a short read beside the same decoder is refused, and the engine's refusal line (the lend does not pay, with its numbers) is what the arm reads; the decoders that decode all through are no worse off than in the control; `--giant-new`: the read's end as in service, the log's lines for it required. |
+| `pull_store_test.py` | A pulling request's image rows in the store; `followbusy` (`--leases`): a follow-up turn read in pieces beside a decoder, the work areas given back before it, ends with no error and takes none of them; `lend`: a read that waits for pixels lends its line's unused room to the decoders that wait to grow, against a control arm (`--control`; `--record`, `--against`); the decoders that decode all through are no worse off than in the control. |
 | `pull_serve_test.py` | Pulled images: bit equality beside decoders, a frozen encoder that must not stall the decoders, the 600-image reference, a decoder cancelled mid-read. |
 | `lease_serve_test.py` | Image memory lent per request on an engine with `--leases`; the `areas` arm shows the work areas back before the request's DONE, with its lease open. |
 | `recall_test.py` | An image conversation's next turn reuses its cache, for 1, 10 and 600 images. |
@@ -342,11 +346,13 @@ Shared helpers, not tests: `lease_client.py`, `pixel_client.py`, `move_lib.py`, 
 | `cargo test` | The front-end's unit and integration tests: the session table, prefix reuse, the chat encoding against goldens, the deepseek-recipe routes (`messages_render_as_chat_does`), tool streams, cancels, pixels, Loop Repair. | Rust |
 | `frontend/tools/smoke_test.py` | The OpenAI surface against `dsfront mock-engine`: models, auth, streaming, reasoning, tool calls, prefix reuse. | Mock engine |
 | `frontend/tools/dashboard_smoke.py` | The dashboard's routes and the `-ablit` name, with four mock node samplers and `fake_fan_tool.py` (each clock limit set and read back; refusals never reach the tool). The mock speaks the newest protocol version and `serve.log` must say so; STATS are asked from the start (a status read 2.5 s after the connection); the prefill prompt is sized in the given tokenizer's tokens to span several mock chunks. | Mock engine |
+| `frontend/tools/tile_total_check.mjs` (`node tools/tile_total_check.mjs` in `frontend/`) | The CONTEXT CACHE tile's total is the whole store and does not move when a tenant takes or returns memory. | Node.js |
 | `frontend/tools/lossy_live_check.py` | The SPEED PROFILE switch while requests run. | Running engine, no users |
 | `frontend/tools/fe_bench.py` | Front-end overhead: streamed throughput and time to first event, cold and warm. | Mock engine |
 
 `ref/encoding-1017/test_encoding.py` (`python3 -m pytest ref/encoding-1017/test_encoding.py`): the reference encoder of the 1017 chat template, kept
-beside the goldens it generated, against its own cases.
+beside the goldens it generated, against its own cases. `ref/encoding/test_encoding.py` does the same for the first V4.1 chat
+template.
 
 Generators of the front-end's reference data: `gen_encoding_cases.py`, `gen_tokenizer_cases.py`, `gen_unicode_tables.py`,
 `make_test_tokenizer.py`, `check_against_sglang.py`.
@@ -382,6 +388,10 @@ units, the memory-limit helper and the media worker on every Spark, the network 
 `pico-ctl.sh cache` lists of each Spark's SSD cache files by tag and what `drop-tag` removes and refuses,
 and that the settings and docs agree with the code (the served defaults, the flags, the units, this index). No systemd, docker or
 Spark is touched.
+
+`tools/test-gpu-clock.sh`, `tools/test-unit-limits.sh` and `tools/test-wait-addr.sh` (`bash tools/<name>`, host only): the clock tool
+with ssh, sudo and nvidia-smi stood in, the open-file limit of the engine's and the front-end's units, and the front-end's wait for
+its listen addresses.
 
 `deploy/pico-memlimit/test_pico_memlimit.py` (`python3 -m unittest test_pico_memlimit -v` in `deploy/pico-memlimit/`): the memory-limit helper
 against a fake Docker Engine API, cgroup folder and systemctl.

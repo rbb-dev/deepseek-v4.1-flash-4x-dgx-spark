@@ -4,7 +4,7 @@
 //! protocol's events or whole response. Everything between is the chat route's: the session table and its prefix reuse,
 //! the gate, the engine, stop strings, the loop guard, images through the media worker, the dashboard.
 //!
-//! recipe renders DeepSeek-V4.1-Flash-1017's format (`--encoding 1017`, the served one): on every request shape our clients
+//! recipe renders the served checkpoint's format (DeepSeek-V4.1-Flash-1214): on every request shape our clients
 //! send, its prompt is byte for byte the chat route's for the same conversation, so a conversation is the same prompt and
 //! finds the same cached prefix whichever route it comes by.
 //!

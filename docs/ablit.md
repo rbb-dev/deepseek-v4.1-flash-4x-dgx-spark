@@ -77,13 +77,14 @@ an edit it was not made with.
 2. Choose its kind. An edit needs `Q` and `scales` arrays as in mrfakename's file; a bank needs `direction__boundary__ffn_input` (`[40][5120]`, one direction per layer; the tool normalises each) and, optionally,
    the matching `valid_mask__...`. A direction is one `[5120]` vector (SEAL's `direction_r.npy`, for one) applied to every writer
    of the chosen layers, and makes a bit-2 file; setup's `deploy/ablit.conf` builds edits and banks only, so a direction's file is
-   built by hand (below) and installed beside the others. `.npz` and `.safetensors` files are read, and `.npy` for a direction;
-   an `.npz` or `.npy` is never unpickled.
+   built by hand (below) and installed beside the others. An edit is read from `.npz` only; a bank from `.npz` or `.safetensors`;
+   a direction from `.npy`, `.npz` or `.safetensors`; an `.npz` or `.npy` is never unpickled.
 3. Build it once by hand (below), and note the built file's sha256. A bank's build reads `wo_b` of the edited layers from the checkpoint: from the Hub it is about 1 GB, over one connection.
 4. Add the line to `deploy/ablit.conf`, after the existing ones (the slot order is the file's order, and an existing alias keeps its slot only if the lines before it do not change).
 5. Tell `docs/setup.md` and this page the new file's sha256: `deploy/test_deploy.py` checks that both name it.
 
-To build a file by hand, outside setup:
+To build a file by hand, outside setup, run in `ds41f-4xgx10-switchless/` with a Python that has numpy (setup's is
+`~/dsgb10/ablit/python/bin/python`):
 
 ```bash
 python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz --ckpt ~/dsgb10/model --out ablit.bin

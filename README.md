@@ -40,8 +40,8 @@ deploy all three. The engine builds on [pico-dgx-ds4](https://github.com/Picom-c
   from the SSDs, after a restart, or after growing into a larger window.
 - **Speculative decoding.** The model's draft heads, a copy drafter for text the conversation already contains, and a learned
   network that decides how many drafts each step verifies. Every draft is verified, so output is the model's own.
-- **Runtime abliteration.** A second model name with the `-ablit` suffix, served from the same weights. The abliteration edit
-  is applied only to requests that ask for that name.
+- **Runtime abliteration.** Two more model names, with the `-ablit` and `-derisked` suffixes, served from the same weights. Each
+  edit is applied only to requests that ask for its name.
 - **Loop Repair.** A reply whose reasoning loops is ended cleanly and answered instead of cut off.
 - **Dashboard.** Live speeds, cache charts, every line, each Spark's health, live engine settings, fan profiles and GPU clock
   limit.
@@ -50,14 +50,16 @@ deploy all three. The engine builds on [pico-dgx-ds4](https://github.com/Picom-c
 
 ![The dashboard during real use: coding agents (Claude Code, and a Kilo Code turn on a 950K-token conversation found in the cache), a note-taking agent and a monitoring agent sharing the lines; the decode and prefill rates, the engine tiles, every line with its phase and progress, the decode, prefill and cache charts, node health and the live settings](assets/dashboard.gif)
 
+The recording is from an earlier build, which served DeepSeek-V4.1-Flash-1017.
+
 ## Measured results
 
 Four Dell Pro Max GB10 systems on one switch, GPU clock limited to 2,200 MHz, DeepSeek-V4.1-Flash-1214, the served settings with
 `--pool-free-gib 3`, each column after a clean boot of all four. Client: [`tools/bench/bench.py`](tools/bench/bench.py) with `BENCH_SEED`, so every run and build
-sends the same prompts, each with its own prefix, so no cache helps. Each test is warmed once by itself, then the median of 3
-measured runs is reported (one user: the median of 27 chat and 27 code requests). Replies are 1-2K tokens. With several users, TG
-counts the tokens generated while every user is generating. PP is a cold prompt processed alone. "Copies" is 3 code prompts
-repeated across users.
+sends the same prompts, each with its own prefix, so no cache helps. Each test is warmed once by itself. The several-user TG tests
+and the 170K prompt beside 16 decoders report the median of 3 measured runs; one user, the median of 27 chat and 27 code
+requests; the other rows are one measured run. Replies are 1-2K tokens. With several users, TG counts the tokens generated while
+every user is generating. PP is a cold prompt processed alone. "Copies" is 3 code prompts repeated across users.
 
 **Exact** is the engine as served: every reply is bit-identical alone and beside others. **Lossy** is the same binary with the
 optional MoE re-route on (`DSGB10_OEA=4,12,9`, [below](#exact-replies)). It is faster, but a reply then depends on who shares
@@ -94,7 +96,9 @@ and code prompts above sent as follow-ups (TG: the median of 9 replies of each k
 Capacity as served (`--pool-free-gib 3`): 32 lines, each able to grow to the whole context; a store of 10,304 chunks of 2.78 MiB
 (27.99 GiB) on each Spark, holding 33.8M positions of KV cache. With the default, `--pool-free-gib 6.3`, it holds 29.8M.
 
-The run's files and its whole table are in [`tools/bench/readme-run`](tools/bench/readme-run/SUMMARY.md).
+The first run's files and its table, the source of the several-user TG rows, are in
+[`tools/bench/readme-run`](tools/bench/readme-run/SUMMARY.md). It covers an earlier build; its edit rows count the warm pass too, and
+its 200K and 900K prompts are nominal sizes (about 170K and 785K tokens).
 The long-context test of [`tools/bench/readme-bench.sh`](tools/bench/readme-bench.sh) needs the Python package `tokenizers` and the model's tokenizer
 file (`PICO_TOKENIZER`).
 `tools/bench/summary.py RUN/exact RUN/lossy-moe-reroute` rebuilds a run's table from its outputs, and
@@ -115,10 +119,12 @@ under [`docs/`](docs/README.md).
 - **The checkpoint**: [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at
   revision `1589ebaad349c28fa53ee02584ff0b48c1728522` (about 510 GB, rank 0 only). The setup cuts it into per-rank files.
 - **Software**: DGX OS or Ubuntu 24.04 with NVIDIA driver 580 and CUDA 13.0, g++ 13.3 (C++20), CMake 3.28 or later, a Rust
-  toolchain (the setup installs one if missing), Python 3.12, and Docker for the media worker. The measured Sparks ran DGX OS 7.6,
-  kernel 7.0, driver 580.178.04. The full list is in [setup, section 1](docs/setup.md#1-what-you-need).
-- **Passwordless sudo** on every Spark for two commands: the GPU clock lock and the page-cache drop
-  ([setup, section 7](docs/setup.md#7-sudo-the-services-and-the-ring-check)).
+  toolchain (the setup installs one if missing), Python 3.12, and Docker on every Spark for the media worker, run by the login
+  without sudo (the `docker` group). The measured Sparks ran DGX OS 7.6, kernel 7.0, driver 580.178.04. The full list is in
+  [setup, section 1](docs/setup.md#1-what-you-need).
+- **Passwordless sudo** on every Spark for two commands at run time: the GPU clock lock and the page-cache drop
+  ([setup, section 7](docs/setup.md#7-sudo-the-services-and-the-ring-check)). The `network` step of `deploy/setup.sh` needs full
+  passwordless sudo; without it, set the network up by [`NETWORK.md`](NETWORK.md) and run the other steps by name.
 
 ## Install
 
@@ -148,12 +154,13 @@ With the switch set up by [`NETWORK.md`](NETWORK.md), rank 0 reaching ranks 1-3 
    ```
 
 The setup runs ten steps in order: `check network build install weights settings ring media units start`. It checks all four
-Sparks; sets up and checks the rails (asking first); builds the engine and the front-end; cuts each Spark's weight file,
-image-encoder quarter and Engram shards from the checkpoint and verifies them against it; sends them to the workers over RDMA on
-both rails ([`deploy/fabric-xfer`](deploy/fabric-xfer/)); writes the settings; runs the engine's ring check; builds the media
+Sparks; sets up and checks the rails (asking first); builds the engine and the front-end; cuts each Spark's weight file and
+image-encoder quarter from the checkpoint and verifies them against it, and packs its Engram shards; sends them to the workers
+over RDMA on both rails ([`deploy/fabric-xfer`](deploy/fabric-xfer/)); builds the abliteration files (it downloads each
+publisher's file from Hugging Face, and numpy from PyPI) and writes the settings; runs the engine's ring check; builds the media
 worker; enables the four services (the engine and the front-end on rank 0, the media worker and the memory-limit helper on every
-Spark); then starts them, restarting a media worker that already runs so it serves the new image, and checks a first answer, the
-`-ablit` name and an image. The build takes every core. Each step prints what it does and how long it takes. When something is
+Spark); then starts them, restarting a media worker that already runs so it serves the new image, and checks a first answer, every
+abliteration name and an image. The build takes every core. Each step prints what it does and how long it takes. When something is
 missing it stops with a sentence naming the fix; a second run keeps the finished work. `deploy/setup.sh STEP` runs one step.
 [`docs/setup.md`](docs/setup.md) explains every step and how to do it by hand.
 
@@ -177,7 +184,7 @@ machine: file paths and addresses. Every rank gets the same `ENGINE_ARGS`.
 
 - A setting the start names keeps its own value. `--setenv NAME=VALUE` sets an engine environment variable on every rank.
 - A setting turns off with its off value: `--no-draft-head4`, `--no-draft-markov8`, `--kv-split off`, `--pscan off`,
-  `--engram-vram off`, or `0` for a variable.
+  `--engram-vram off`, or `0` for a variable (an empty value for `DSGB10_PF_TUNE`).
 - Other modes (golden checks, benchmarks) take none of the serve defaults unless the start says `--served`. Then they take every
   variable, and the flags that change the step graphs (`--engram-vram`, `--engram-cache-mib`, `--pscan`, `--draft-head4`,
   `--draft-markov8`).
@@ -226,7 +233,7 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 | `--prefill-rows-max N` | 16384 | Long prompts are processed 16,384 rows per pass on a second set of buffers lent by the store. 0 means 8,192 rows only. |
 | `--ablit FILE`, `--vision-weights FILE` | files | The abliteration variants' files (one `--ablit` per variant, slots 1 to 4 in order) and the image encoder's file. Leave them out to serve without those features. |
 | `DSGB10_RING_DIRECT=2` | 2 | On one switch every rank writes to every other directly. Set it to 0 on a cabled ring. |
-| `GPU_CLOCK` (`pico.env`) | 2200 | GPU clock limit in MHz, set at every start: 2400, 2200, 2000 or 1800. Never unlocked. |
+| `GPU_CLOCK` (`pico.env`) | 2200 | GPU clock limit in MHz, set at every start: 2400, 2200, 2000 or 1800. Give it one of these four values. |
 | `--thinking` / `--no-thinking` (front-end) | on | Thinking for a request that does not say. The default effort is `high`. |
 | `--max-tokens N` (front-end) | 1048576 | The output limit of a request that names none, and the most any request gets. |
 | `--temperature T`, `--top-p P` (front-end) | 1.0, 1.0 | Sampling defaults, subject to DeepSeek's rules ([API](#api)). |
@@ -250,7 +257,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | | `DSGB10_DRAFT1=4` | A step of 4 or more sessions makes all their drafts in one pass. |
 | | `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=4` | A request decoding alone verifies up to 7 draft-head drafts a step; the long block runs only after a step that accepted at least 4. |
 | | `DSGB10_DRAFT_HEAD4_BATCH=160`, `DSGB10_DRAFT_SPLITS=1` | A batch draft pass of up to 160 rows reads the 4-bit head once for all its sessions; from 48 rows its attention runs in one split per row. Only drafts change, never a reply. |
-| | `DSGB10_HEAD4_C1=1` | The 4-bit draft head serves one-user drafts only; batches use the FP8 copy. |
+| | `DSGB10_HEAD4_C1=1` | Keeps the FP8 copy of the draft head beside the 4-bit one; the certified head needs it. |
 | | `DSGB10_CF_ALPHA=1.0`, `DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=19,2.9` | The confidence network's threshold, and the draft count for several sessions with its step cost (19 + 2.9 ms per row). |
 | | `DSGB10_COPY_ROWS=64` | A request decoding alone that repeats text may verify up to 63 copy drafts in one exact step. Every Spark. |
 | Batching | `DSGB10_WIDE=128`, `DSGB10_WIDE_S=3`, `DSGB10_WIDE_COST=15.5,3.33,57,1.1` | Steps of 17 to 128 rows run through the prefill GEMMs, from 3 sessions up, when the cost model says the drafts pay for it. Every Spark. |
@@ -299,8 +306,8 @@ The front-end serves three APIs on one port and key, as `Authorization: Bearer K
 | `/v1/chat/completions` | OpenAI Chat Completions, streamed or whole: reasoning, tool calls, images, log-probabilities. |
 | `/v1/responses` | OpenAI Responses, streamed or whole: reasoning items, function calls, images. Stateless: each request carries the whole conversation; `previous_response_id` is ignored. |
 | `/v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages, streamed or whole: thinking blocks, tool use and results, Claude Code's deferred tools and tool references, images. |
-| `/v1/models` | The served name and its `-ablit` variant. |
-| `/health` | `{"status": "ok"}` without the key; the full status with it. |
+| `/v1/models` | The served name and one name per loaded abliteration variant (served: `-ablit`, `-derisked`). |
+| `/health` | Plain text, no key: `ok`, or 503 while the engine is not connected or the ring is lent. |
 | `/dashboard` | The dashboard ([Dashboard](#dashboard)). |
 
 All three are converted and rendered by DeepSeek's [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0, which also
@@ -347,9 +354,9 @@ it unchanged:
 | Status | When |
 |---|---|
 | 400 "prompt is too long: N tokens > M maximum" (`context_length_exceeded` on the OpenAI routes) | Past the allowed context, or more than the store can hold. |
-| 400 `invalid_request_error` | A value out of range, or an image the encoder cannot take. |
+| 400 `invalid_request_error` | A value out of range, or an image the encoder cannot take. A forced tool choice (`required` or a named tool; Anthropic's `any` is served as `auto`) while thinking is on, the default: turn thinking off for that request (`thinking: {"type": "disabled"}`; on `/v1/responses`, `reasoning: {"effort": "none"}`). `json_object` on the OpenAI routes when no message mentions JSON. |
 | 401 | No key, or the wrong key. |
-| 408 | An image upload that stalls for `--body-idle-s` (30) or runs under `--body-min-kib-s` (16 KiB/s). |
+| 408 | A request body that sends nothing for `--body-idle-s` (30), or comes slower than `--body-min-kib-s` (16 KiB/s) over that time. |
 | 413 | A body over `--max-body-mb`, or a request whose images need more than the largest lease (`--lease-max-mib`, 1,434). |
 | 503 with `Retry-After` | The engine is stopping or restarting past `--hold-s`, has no room for a larger window, or cannot lend image memory. |
 
@@ -440,13 +447,17 @@ The COOLING AND CLOCK box runs an external tool, `dgx-fan-fleet` from
 - **Fans.** One profile for all four Sparks: Stock (the machine's own controller), Medium, Performance (the page's default), Max,
   or a held floor of 4,500, 6,300 or 9,000 RPM that rises with heat. No profile cools less than Stock. Each Spark's fan daemon
   applies the profile. A failure of the front-end, the tool or ssh leaves every fan as it was.
-- **GPU clock.** 2,400, 2,200, 2,000 or 1,800 MHz on every Spark. Never unlocked: the page, the route and the helper all refuse
-  it. The limit is set through [`ds41f-4xgx10-switchless/tools/gpu-clock`](ds41f-4xgx10-switchless/tools/gpu-clock) and lasts
-  until the Spark reboots. `pico-ctl.sh` sets `GPU_CLOCK` at every start; `service.sh` sets none.
+- **GPU clock.** 2,400, 2,200, 2,000 or 1,800 MHz on every Spark. Never unlocked from the dashboard: the page, the route and
+  `dgx-fan-fleet` all refuse it. The limit is set through
+  [`ds41f-4xgx10-switchless/tools/gpu-clock`](ds41f-4xgx10-switchless/tools/gpu-clock) (run by hand, it also takes `unlocked`,
+  which releases the lock) and lasts until the Spark reboots. `pico-ctl.sh` sets `GPU_CLOCK` at every start (give it one of the
+  four limits); `service.sh` sets none.
 
 Neither changes the engine's settings. Commands and profiles: [`docs/operations.md`](docs/operations.md#fans-and-the-gpu-clock).
 
 ## How it works
+
+Some speeds in this section come from earlier builds; [Measured results](#measured-results) has the latest ones.
 
 Terms used below: a **line** is one session slot (`--slots`), holding a conversation's per-line state on the GPU between turns.
 The **store** is the memory the engine takes at start for conversations: one pool of equal **chunks** (the engine's log calls
@@ -488,9 +499,9 @@ Reference: [`docs/store.md`](docs/store.md) (the sizing rule and its table of ca
 A request is **running** while it is in flight and not paused between turns; a queued long prompt is running from its
 admission. Everything else in the store is cache.
 
-- **Nothing running is taken from.** A request that needs memory only running requests hold waits. The log says so when the wait
-  begins, when its reason changes and every 30 seconds; the dashboard shows WAITING with the reason. No wait has a limit, and
-  waiting never ends a request.
+- **Nothing running is taken from**, apart from the room a waiting image read lends (below). A request that needs memory only
+  running requests hold waits. The log says so when the wait begins, when its reason changes and every 30 seconds; the dashboard
+  shows WAITING with the reason. No wait has a limit, and waiting never ends a request.
 - **Cache gives way in one order:** free chunks; stored conversations, least recently used first (a piece already on the SSDs
   frees its chunk at once); conversations on idle or paused lines; then, for a request's growth, a copy or a window, a window no
   request needs.
@@ -499,7 +510,12 @@ admission. Everything else in the store is cache.
 - **Standstills.** When every request holding memory waits to grow and nothing can be freed for 2 seconds, the engine parks the
   waiting request whose conversation holds the most chunks on the SSD, and the others go on. The parked request comes back, oldest
   first, when no request on a line waits to grow and the store holds its whole need; its output is the same as if it had never been
-  parked. A single waiting request is never parked, and without an SSD tier requests wait.
+  parked. A single waiting request is parked only when an image read waits for its room back (next point). Without an SSD tier
+  requests wait.
+- **A read that waits for pixels can lend its room.** With an SSD tier, an image prompt waiting for its next image lends part of
+  the room reserved for the positions it has not read yet to a request waiting to grow, when that pays. If the read needs the room
+  back and the store has none, that request is parked on the SSD, even when it is the only one, and goes on later. The log says
+  `serve: req N lends ...` or `serve: req N does not lend ...`.
 - **A client that leaves** ends its request wherever it waits.
 
 Measured with a store too small for four conversations of about 355K tokens to grow together (second turns reusing their first,
@@ -537,7 +553,8 @@ piece past the cut are dropped, on every Spark alike; it never starts new files 
 each file and undone by a later start with room; an offer under 1 GiB is no tier for that start and leaves fit files alone.
 
 - **Written in the background.** Quarter images are written on a second CUDA stream, never during a decoding run or between a
-  prompt's pieces: at a request's end, at an admission, when idle, and for a request that lacks chunks. Each has a checksum.
+  prompt's pieces: at a request's end, between two decoding runs, when idle, and for a request that lacks chunks. Each has a
+  checksum.
 - **The split cache** (`--kv-split tiered`, served). A conversation on no line and with no request in flight is marked: its
   pieces that are already on the SSD become ghosts, free chunks whose bytes are still intact. A ghost nobody took comes back with
   no read. A ghost something took is read back, each Spark reading its quarter and exchanging it (64 pieces in 28.7 to 29.4 ms on
@@ -555,8 +572,9 @@ each file and undone by a later start with room; an offer under 1 GiB is no tier
   conversation restarts at the latest position that was.
 - **What drops conversations.** A raised version number in the file's header (cache format or model results: all; image encoder:
   those holding images), `--cache-wipe` for one start, `--keep-days` (30), and a full file, oldest first (5 % is kept free,
-  `--ssd-reserve-pct`). The weights are not looked at: after another checkpoint or abliteration file, start once with
-  `--cache-wipe`. The size changes live from the dashboard.
+  `--ssd-reserve-pct`). The weights are not looked at: after another checkpoint, start once with `--cache-wipe`.
+  A changed abliteration file needs none ([docs/ablit.md](docs/ablit.md#when-a-variant-changes)). The size changes live from the
+  dashboard.
 
 Reference: [`docs/split.md`](docs/split.md), [`docs/engine.md`](docs/engine.md#the-disk-tier-piece-by-piece).
 
@@ -566,15 +584,16 @@ Reference: [`docs/split.md`](docs/split.md), [`docs/engine.md`](docs/engine.md#t
 client --image_url / base64 / file_data / video_url--> dsfront --lease (kStage)--> engine rank 0 --> ranks 1-3
 dsfront <--grant (kStaged)-- engine          media worker (every Spark, container, no model, no GPU)
 engine --asks each image as its Prompt Processing nears it--> dsfront --> media worker --pixels--> engine
-engine: encoder beside the decoders (8 of 48 SMs, lowest priority) --> rows, a quarter in each Spark's store
+engine: encoder beside the decoders (every SM, lowest priority) --> rows, a quarter in each Spark's store
 ```
 
 - **The media worker** on every Spark opens images and clips and turns them into pixels. It holds no model and uses no GPU, so
   image decoders and the video demuxer stay out of the engine's process. It runs in a container
   (`tools/vision/Dockerfile.media-worker`: Python, Pillow, numpy and PyAV pinned by hash, an unprivileged user).
-- **The encoder** runs inside the engine, split over the four Sparks like the rest of the model, on a green context of 8 SMs
-  (`--vit-beside-sms`) at the lowest priority. The other 40 SMs keep decoding, and the main path never waits on the encoder. With
-  nobody decoding, images encode on every SM. Each Spark keeps a quarter (1,280 of 5,120 columns) of every image row.
+- **The encoder** runs inside the engine, split over the four Sparks like the rest of the model, beside decoding at the lowest
+  priority: its compute on every SM, its gathers in a green context of 8 SMs (`--vit-beside-sms`). The main path never waits on
+  the encoder. With nobody decoding, images encode on every SM. Each Spark keeps a quarter (1,280 of 5,120 columns) of every image
+  row.
 - **Memory lent per request.** Before an image request is read, the front-end states what it needs and the engine lends it from
   the store, oldest request first. The request is admitted only on memory already held, so PP never waits for memory. The lease
   is given back when the request ends, however it ends. Each Spark's `pico-memlimit` helper raises its media worker's memory limit
@@ -612,8 +631,8 @@ Reference: [`docs/vision.md`](docs/vision.md), [`docs/media.md`](docs/media.md),
 **Interleaved prefill.** Processing a prompt in one piece stops every decoding session for its whole duration: about 20 s for a
 cold 200K-token prompt. Instead, a long prompt is processed in pieces between the decoders' steps:
 
-- A piece is the largest multiple of 1,024 rows whose time plus one decode step fits `--interleave-gap-ms` (600): 5,120 rows
-  beside one decoder, 4,096 beside 16. The decoders' step time is measured from the last run.
+- A piece is the largest multiple of 1,024 rows whose time plus at least one decode step fits `--interleave-gap-ms` (600): about
+  5,120 rows beside one decoder, 4,096 beside 16. The decoders' step time is measured from the last run.
 - After a piece of T ms the decoders get T x share / (100 - share) ms of decoding (`--interleave-share` 40), at most
   `--interleave-burst-max-ms` (1,000).
 - Long prompts wait in a first-come queue holding no line and no memory. A queued prompt of at most `--interleave-push-rows`
@@ -625,7 +644,7 @@ cold 200K-token prompt. Instead, a long prompt is processed in pieces between th
   Prompts that arrive together share one budget between the decoders' steps: one that fits what is left is processed whole, one that
   does not as far as a piece fits, the fewest rows first. So the decoders' longest wait stays within the gap in a burst too, and a newcomer's
   reply is not paused for the others' prompts.
-- All settings change live from the dashboard. `--no-interleave` turns it off.
+- The on/off switch, the share, the gap and the two row limits change live from the dashboard. `--no-interleave` turns it off.
 
 Beside 16 decoders, a prompt of 200K tokens (nominal: see [docs/interleave.md](docs/interleave.md)) got its first token 8.8 % sooner with the piece size following the measured step
 (94.2 to 85.9 s), the decoders generated 4.9 % faster, and their longest silence was 0.54 to 0.57 s. Through the front-end with
@@ -657,7 +676,7 @@ it, one run each from a clean boot:
 
 **Every user in the step.** A step holds up to 32 sessions and up to 128 rows (one row per session plus the drafts it verifies),
 so with 32 lines every decoding request rides every step. Steps of 17 to 128 rows run through the prefill GEMMs when the cost
-model says the drafts pay for it. When more requests decode than a step holds, or they differ in window, the request longest
+model says the drafts pay for it. When more requests decode than a step holds, the request longest
 without a token goes first and a turn ends on the clock, so no request goes longer than `--wait-bound-ms` (2,000) without a
 token. With every session in the step the steady-state longest gap is 0.14 s at 24 users and 0.26 s at 32. Measurements of each
 step size: [`docs/batching.md`](docs/batching.md#every-session-in-the-step).
@@ -671,7 +690,9 @@ step size: [`docs/batching.md`](docs/batching.md#every-session-in-the-step).
   sessions (4.68M output tokens; not shipped), 31.1 % of output tokens sat in runs of 8 or more that a copy of the conversation
   predicts. When the last 8 tokens appeared earlier, the tokens that followed are offered as up to 7 extra drafts. How many are
   checked starts from a built-in table of acceptance rates and then follows the engine's own counts, with a quick correction per
-  conversation. The matcher runs on the GPU inside the step. `--copy-mib` (512) is its memory per rank.
+  conversation. The matcher runs on the GPU inside the step. A request decoding alone that keeps matching (32 tokens or more,
+  every draft accepted) climbs to 31 and then 63 drafts in one step (`DSGB10_COPY_ROWS`, 64); in shared steps the limit stays 7.
+  `--copy-mib` (512) is copy drafting's memory per rank.
 - **Several users at once.** Drafts are added in order of expected accepted tokens per millisecond of added step time, and the rest
   are dropped.
 
@@ -686,7 +707,7 @@ the seed and the position. The checks below are greedy, with every token's log-p
 | Case | How | Check |
 |---|---|---|
 | Beside other requests | Every row of a shared step of up to 128 rows is computed with the arithmetic of the 1-8-row kernels (the exactness settings above). Faster forms of the shared expert, the FP8 GEMVs and the MoE down projection make the exact step as fast as the plain one. | 17, 24 and 32 sessions alone, then together: every text equal, 0 differing positions; 16 sessions, three repeats: 48 of 48. On the build with steps of 64 rows, a 64-row step took 144.84 / 145.46 ms against the plain body's 148.50 / 148.86. |
-| A kernel reading too early | A GEMV launched with programmatic dependent launch could read its predecessor's scales before the dependency wait. It reads with `ld.global.ca`, and `engine/tools/sass_pdl_check.py` fails any build where a kernel reads before its wait. | Runs on every build (target `sass_pdl_check`). |
+| A kernel reading too early | A GEMV launched with programmatic dependent launch could read its predecessor's scales before the dependency wait. It reads with `ld.global.ca`; `engine/tools/sass_pdl_check.py` finds a kernel that reads before its wait. | Run on request, not by the normal build: `cmake --build engine/build --target sass_pdl_check` (needs `cuobjdump`). |
 | The same request sent again | `DSGB10_REUSE_EXACT=1`. | `serve_test.py --reuse-exact`. |
 | A long prompt beside decoders | Processed in pieces between steps. | Tokens and log-probabilities equal its run alone, with cancels and image prompts. |
 | Outgrowing a window | Processed again at the next factor, never re-rotated. | `factor_test.py`: equal to a cold start. |
@@ -702,9 +723,9 @@ went the other way (log-probabilities differed by up to 0.36 before that).
 **The lossy MoE re-route** (`DSGB10_OEA=4,12,9`, off as served, not recommended): in a step of 9 or more rows holding two or more
 requests, each row keeps its top 4 experts and takes its other 2 from those the step already reads (among its top 12). Shared steps
 read fewer weights, and a reply then depends on who shares its steps. A request alone is never re-routed. The dashboard's SPEED
-PROFILE switch turns it on or off while serving, between two steps. Measured on the served build: 16 users +13.2 %, copies
-+17.5 %, 32 users +15.6 % ([Measured results](#measured-results);
-[`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route)).
+PROFILE switch turns it on or off while serving, between two steps. In [Measured results](#measured-results) it adds 15 to 18 %
+at 16 users and 14 to 16 % at 32 (chat, code and copies). Details:
+[`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route).
 
 ### Token ids kept once
 
@@ -781,7 +802,7 @@ the checkpoint's; a request for the plain name gets exactly the checkpoint's out
 | `network/`, `NETWORK.md` | The switch and Spark network configuration. |
 | `tools/bench/` | The benchmark client and the runs behind [Measured results](#measured-results). |
 | `assets/` | The README's header, charts and dashboard recording. |
-| `altar1-4xgx10-switchless/` | Not part of this engine: the upstream's separate engine for AikidoSec/altar-1 (a pruned GLM-5.3), kept as the upstream left it. Nothing here builds, installs or serves it, and its links to `glm53-4xgx10-switchless` point to a tree this repository does not hold. |
+| `altar1-4xgx10-switchless/` | Not part of this engine: the upstream's separate engine for AikidoSec/altar-1 (a pruned GLM-5.3), kept as the upstream left it apart from a note in its README and tokenizers 1.x support in its scripts. Nothing here builds, installs or serves it, and its links to `glm53-4xgx10-switchless` point to a tree this repository does not hold. |
 
 The folder name `ds41f-4xgx10-switchless` is the upstream's; "switchless" is its cabled-ring configuration, and the same engine runs
 on a switch with `DSGB10_RING_DIRECT=2`, as served here. Engine and front-end paths in this README are relative to that folder;
@@ -792,9 +813,10 @@ README describes this repository. [`README-pico.md`](README-pico.md) is pico-dgx
 ## Tests
 
 Engine tests are in `engine/server/tests/` (GPU tests in Python, host tests in C++), `engine/model/tests/`,
-`engine/kernels/tests/`, `engine/comm/tests/` and `engine/vision/tests/`; the front-end's run with `cargo test`; the media worker's
-are in `tools/vision/`. `engine/server/tests/bit_probe.py` compares two builds or settings bit for bit on the decode path.
-`docs/setup.md` has the post-install checks, and [`docs/tests.md`](docs/tests.md) lists every test and what it proves.
+`engine/kernels/tests/`, `engine/attn/tests/`, `engine/dspark/tests/`, `engine/comm/tests/`, `engine/vision/tests/`,
+`engine/weights/tests/`, and as `*_test.cpp` in `engine/engram/tools/` and `engine/tools/`; the front-end's run with `cargo test`; the media worker's are
+in `tools/vision/`. `engine/server/tests/bit_probe.py` compares two builds or settings bit for bit on the decode path.
+`docs/setup.md` has the post-install checks, and [`docs/tests.md`](docs/tests.md) describes the tests and what they prove.
 
 ## Credits
 
@@ -808,8 +830,11 @@ are in `tools/vision/`. `engine/server/tests/bit_probe.py` compares two builds o
 - **Pull requests #4 to #6 to pico-dgx-ds4 by [MiaAI-Lab](https://github.com/MiaAI-Lab)** (merged upstream): thinking options
   (`reasoning_effort` validated, `thinking: {"type": ...}` read, `--thinking` for a default of on), up to 100 images in one chat
   request, and video input through timestamped frame sampling.
-- **bonellisystems**: the design of the prompt attention split by tokens (`DSGB10_PF_DP`) and the idea behind the L2 prefetch
-  control (`DSGB10_L2PF_SKIP`).
+- **bonellisystems**: the MXFP4 kernels of the head, the draft model and the shared expert, and the draft pass's split rule (all
+  from shan-krish/pico-dgx-ds4); the design of the prompt attention split by tokens (`DSGB10_PF_DP`) and the idea behind the L2
+  prefetch control (`DSGB10_L2PF_SKIP`).
+- **[tu95-dgx-ds4.1](https://github.com/tu95/tu95-dgx-ds4.1)** (MIT): the DeepSelect kernels, the all-gather under the shared
+  expert and other kernel forms; [`NOTICE`](NOTICE) lists each.
 - **xCreate**: the idea behind Loop Repair, from the Inferencer app's "Thinking Detection", "to stop thinking loops and gracefully
   continue the response" (Inferencer 2.2.2).
 - **The coding agent pi** (MIT): its system prompt, tool definitions and tool texts in the agentic edit bench; `NOTICE` lists

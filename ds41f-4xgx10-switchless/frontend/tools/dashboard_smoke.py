@@ -484,7 +484,7 @@ def main():
 
     fan_checks()
 
-    # ---- STATS only while watched: after the watch lapses a finished request does not reach the dashboard's numbers
+    # ---- STATS only every 10 s while nobody watches: after the watch lapses a finished request does not reach the dashboard's numbers
     time.sleep(11.5)
     before = get_json("/dashboard/api/v1/status")[1]["health"]["prompt_cache"]["spill"][0]["writes_committed"]
     time.sleep(0.2)

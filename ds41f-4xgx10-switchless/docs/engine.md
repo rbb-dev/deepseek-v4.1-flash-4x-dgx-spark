@@ -1,11 +1,18 @@
 # The TP=4 engine (engine/model, engine/server)
 
+> This is pico-dgx-ds4's engine page (by Pico), kept as it is there except for what this repository changed or added. Its
+> dates and production statements, and the figures not added here, describe pico-dgx-ds4's own fleet. The session store,
+> long prompts and served defaults changed here ([this repository's engine.md](../../docs/engine.md)), and the service runs
+> under systemd ([operations.md](../../docs/operations.md)). Where they differ from this page, those pages are right.
+
 `dsgb10_rank` runs DeepSeek-V4.1-Flash on the four boxes of the ring: one process per box, each
 holding a quarter of every layer ([layout.md](layout.md)), all four running the same steps in the
 same order. This page covers how the processes run, what each rank holds, what a step does, how to
-start and stop it, and how it is checked against the reference. Every measurement on it ran the
-weights production serves, dealignai's variant of the checkpoint ([README](../README.md)); deepseek-ai's
-official weights have not been run through the engine.
+start and stop it, and how it is checked against the reference. pico-dgx-ds4's measurements on this
+page ran dealignai's variant of the checkpoint ([README](../README.md)), which its production served
+then, unless they name another, such as the
+[official checkpoint](#where-it-stands-on-the-official-checkpoint-2026-10-13). This repository serves
+DeepSeek-V4.1-Flash-1214.
 
 The current figures are in [Where it stands on release candidate 5](#where-it-stands-on-release-candidate-5-2026-10-13)
 (2026-10-13); the status below is as of 2026-10-12.
@@ -45,26 +52,27 @@ read batch. Startup ([main.cpp](../engine/server/main.cpp)), in order:
    `Model::bind` then re-lays anything the file holds untiled, all-gathers the router gate (every
    rank keeps all 384 rows) and the mHC projections, and multiplies Engram's q and k weights.
 4. The Engram store ([engram.md](engram.md)): the hash map, this rank's shards of both tables on its
-   SSD, an io_uring thread pinned to CPU 9, a row cache of `--engram-cache-mib` (default 4096).
+   SSD, an io_uring thread pinned to CPU 9, a row cache of `--engram-cache-mib` (default 4096; 2,032 as
+   served, in the display reservation).
 5. The prefill's buffers and gathered weights (serve, `--big`); rank 0 prints every rank's free
    device memory after them.
 6. Serve only: the spec step's graph, one for every context ([Drafts](#drafts-dspark)), then the
-   session store's pool ([Serving](#serving)). Each rank offers its free device memory less
-   `--session-margin-gib` (default 2) and its MemAvailable less the margin and the Engram row cache
-   still to grow; one all-gather, and every rank reserves the smallest offer, at most `--session-gib`
-   (default 12). Rank 0 logs the size and every rank's offer. Then the store's disk tier: each rank
-   offers its spill directory's free space less 32 GiB (its own cache file counted as free), at most
-   `--disk-gib` (default 32), and every rank makes a file of the smallest offer; with kept files it
-   reuses them (see [The start](#kept-sessions)).
+   store's disk tier: each rank offers its spill directory's free space less 32 GiB (its own cache file
+   counted as free), at most `--disk-gib` (default 32; 512 as served), and every rank makes a file of
+   the smallest offer; with kept files it reuses them (see [The start](#kept-sessions)). Then the
+   session store ([Serving](#serving)), a [chunk pool](../../docs/engine.md#the-chunk-pool): each rank
+   offers a count of chunks from `--pool-free-gib` (served 6.3) and/or `--pool-tokens`, and every rank
+   takes the smallest. Rank 0 logs the size. A start that names `--session-gib` or
+   `--session-margin-gib` is refused.
 7. A barrier, then the main thread pins itself to CPU 15, and each rank logs its free device memory,
    MemAvailable and resident size (again at `done` / `stopped`). A watchdog thread kills the process
    when one step runs longer than `--step-timeout` seconds (a collective whose peer died spins
    forever).
 
-All four are ready about 43 s after start with the full model. A server at its defaults then has
-18.7–20.2 GiB of device memory free per rank (2026-10-12, after the model files' cache was dropped),
-and nothing takes device memory after startup: free memory at ready and at stop differs by less than
-0.05 GiB on every rank.
+All four are ready about 43 s after start with the full model. With a 12 GiB session store a server then
+had 18.7–20.2 GiB of device memory free per rank (2026-10-12, after the model files' cache was dropped);
+the chunk pool leaves what `--pool-free-gib` says. Nothing takes device memory after startup: free memory
+at ready and at stop differs by less than 0.05 GiB on every rank.
 
 **Who decides.** Rank 0 decides, by commands ([cmd.h](../engine/server/cmd.h)): a `Cmd` of ~470
 bytes goes to all ranks through `Ring::allgather_host` on the bootstrap TCP sockets, and ranks 1–3
@@ -101,12 +109,12 @@ GB10's 128 GB of LPDDR5X is shared by CPU and GPU (121 GiB visible). With `--max
 | window rings | 5.4 MB | 40 layers × 256 slots × (512 + 16) B, FP8 |
 | RoPE tables | 514 MiB | plain and YaRN at factor 16, each min(max_ctx + margin, 1M + 4096) × 32 × float2 (257 MiB); factors 32 and 64 computed |
 | step buffers | ~12 MB | R ≤ 8: activations, split-K partials, gathered logits (4.1 MB) |
-| Engram row cache | 4 GiB (1 GiB in the runs below) | host memory, plus pinned staging |
+| Engram row cache | 4 GiB by default, 2,032 MiB as served (1 GiB in the runs below) | host memory (as served, the display reservation), plus pinned staging |
 | prefill buffers and gathered weights | 3.76 GiB (4096-row chunks), 4.89 GiB (8192) | made at startup (serve, `--big`); wo_b's slices are 1.68 GB of it. The dense index scans' key scratch is one batch of rows since 2026-10-12, not every row: about 0.2 GiB less at 65536; at 266240 (8192) 4.69 GiB, from 5.77 |
 | ring region | 48 MiB | pinned host memory, 12 × `--ring-cap` (default 4 MiB) |
 | DSpark blocks `mtp.*` | 2.0 GB | with drafts (serve's default; [Drafts](#drafts-dspark)); plus 16 MB for their mHC projections and router rows whole, and 165 MB for the FP8 copy of the head (serve's default) |
 | spec step graph | 0.24 GiB | one for every context (index_dense reads the scan's length from the positions), captured at startup: its conditional bodies (8 row counts) live in device memory. It was one per 4096-position context bucket, ~210 MiB each: 3.33 GiB at 65536, about 13 GiB at 262144 |
-| session store | 12 GiB | serve: one pool reserved at startup, the same size on every rank (`--session-gib`, [Serving](#serving)) |
+| session store | set by `--pool-free-gib` | serve: a chunk pool made at startup, the same size on every rank (or by `--pool-tokens`; [Serving](#serving)) |
 | the store's disk tier | 528 MiB | serve: pinned host memory, 512 MiB of staging for spills in flight and two 8 MiB read buffers |
 
 Each process holds 71.1 GiB of GPU memory once its graphs exist (`nvidia-smi`: 72,830 MiB). Context
@@ -118,7 +126,11 @@ count). Context length is bounded by the indexer's scan time instead: a one-row 
 ## The step
 
 A step is R ≤ 8 consecutive positions of one sequence: a decode step (R = 1), a verify step (R ≤ 6)
-or a short stretch of a prompt (long prompts take the [prefill path](#prefill)). On every rank:
+or a short stretch of a prompt (long prompts take the [prefill path](#prefill)). As served a step can
+be larger than the 8 rows described here: a batch step reaches 128 rows (`DSGB10_WIDE`) and a lone
+request's long copy step 64 (`DSGB10_COPY_ROWS`). A lone request's draft pass makes 7 drafts instead
+of 5 after a step that accepted 4 or more with no copy run going, so its verify step can have 8 rows
+([batching.md](../../docs/batching.md)). On every rank:
 
 **Host** (`Model::launch`, then `Model::wait`). Append the rows' token ids to the history, hash their
 n-grams and submit both Engram layers' row requests to the store (the GPU waits for them only when it
@@ -300,10 +312,11 @@ anchor + 1..5) are reported as `DecodeEnd::written`, for the restart rule below.
 ([README](../engine/dspark/README.md#the-confidence-head-for-the-verify-length-policy-design-decision-7)).
 - λ is the tokens per ms so far: an EMA (1/16) of each step's emitted tokens over its modelled time
   C1 + (R - 1)·ΔC + C_draft.
-- `--spec-cost C1,dC,Cdraft` sets the three costs. The default is 19.4, 3.6 and 3.3 ms, measured
-  before the decode fusion and the draft-pass cut. The costs measured now (18.6, 3.7 and 2.5)
-  decode up to 1.6 % slower ([Step cost by rows](#drafts-dspark-measured)). Served here: 16.06, 2.77 and 2.73 ms, priced from
-  the measured step (code at one user -0.47 % decode time).
+- `--spec-cost C1,dC,Cdraft` sets the three costs. The default is 16.06, 2.77 and 2.73 ms, priced
+  from the measured step (code at one user -0.47 % decode time). The
+  [step cost by rows](#drafts-dspark-measured) record compares 19.4, 3.6 and 3.3 ms, measured before
+  the decode fusion and the draft-pass cut, with 18.6, 3.7 and 2.5 ms, measured after them, which
+  decode up to 1.6 % slower.
 - `--spec-thresh` fixes the threshold instead, and `--spec-drafts` caps k.
 - `--spec-gate ratio` or `marginal` prices each row count instead (`--spec-row-ms`: the ms of a step
   verifying 0..5 drafts). Neither beat the default ([the A/B](#drafts-dspark-measured), "Gates by a
@@ -484,13 +497,13 @@ were only in commit messages:
 SUBMIT, CANCEL, RELEASE in; HELLO, TOKENS, DONE out. A reader thread takes frames (a new front-end
 connection replaces the old one, whose requests then count as cancelled), a writer thread sends them,
 so the engine never blocks on the socket; both run on CPU 12. One thread runs the requests: a new one is
-prefilled while the others pause, and up to `--slots` of them decode together, taking turns when there
-are more ([Scheduling](#scheduling-time-slicing-and-batching)).
+prefilled whole or in pieces between the others' decode steps
+([interleave.md](../../docs/interleave.md)), and up to `--slots` of them decode together, taking turns
+when there are more ([Scheduling](#scheduling-time-slicing-and-batching)).
 
 Prefill chunks are 8192 rows with CED (`--prefill-rows`; 4096 with `--exact`): 13 % less time per
-token than 4096, at 0.85 s per chunk. A new request's prefill runs whole while the requests decoding
-wait (prefill first). Were their decode steps to run between its chunks (not built), each of them would
-wait for a whole chunk, and 4096 rows (0.49 s) might then be the better trade.
+token than 4096, at 0.85 s per chunk. With nobody decoding, a long prompt takes 16,384 rows per pass
+as served (`--prefill-rows-max`, while the pool lends the second set of row buffers).
 
 **A request.** Validate (prompt within `--max-ctx`, sampling parameters, ≤ 32 stop ids); find the
 session or its base; take a slot ([Scheduling](#scheduling-time-slicing-and-batching)), moving the
@@ -516,47 +529,38 @@ its own restart point (so a prompt that edits that turn's new text restarts ther
 one at n − 2 ([resend.h](../engine/server/resend.h)); and an end snapshot (every layer's whole ring and the carries, with the drafter's windows:
 6.1 MB). A 57k-token session holds ~110 MiB (~210 MiB with every snapshot).
 
-**The store's memory** is one pool reserved at startup (step 6 of [Process model](#process-model):
-the smallest rank's free memory less a margin, at most `--session-gib`, default 12 GiB), so a page
-cache that grows during serving cannot fail a session's allocation. Blocks are 64 KiB multiples,
-handed out best fit with coalescing, and every rank runs the same operations in the same order, so
-the ranks hold the same blocks. Between requests the server keeps at most the pool less room for one
-long request (max(256 MiB, 1/16 of it)), evicting least recently used sessions. Inside a request, an
-allocation that finds the pool full evicts the least recently used session that the current command
-does not use (the sessions its state operations name, its own and the slots' are pinned), the same one on every
-rank; rank 0's server then forgets it (`serve: session … evicted to make room`). What still does not
-fit is skipped, never a failure: a snapshot not taken, pages saved only as far as they go (the
-session then restarts at most there), no end snapshot. Checked with a 25 MiB store (`--session-gib
-0.025`, a session of 3k positions holds ~19 MiB): `serve_test.py --ced` ran with 13 evictions inside
-requests and one snapshot skipped, every comparison but one equal, and the two failing checks are the
-short fork's, whose base had been evicted, so it ran cold (same tokens, `cached` 0, a cold CED
-prefill's log-probability); at the defaults it passes 17 of 17, and `--exact` 9 of 9.
+**The store's memory** is a chunk pool made at startup (step 6 of [Process model](#process-model);
+[The chunk pool](../../docs/engine.md#the-chunk-pool)), so a page cache that grows during serving cannot
+fail a session's allocation. Every rank runs the same operations in the same order, so the ranks hold the
+same chunks. A conversation unused for `--keep-days` (30) is dropped while nothing runs. Otherwise memory goes
+back only on demand: when a request needs chunks, the cache gives way, stored
+conversations first, least recently used first, and running requests are never taken from
+([Admission and memory given back on demand](../../docs/engine.md#admission-and-memory-given-back-on-demand)).
 
 **The disk tier.** A session that leaves the store is spilled to disk rather than freed (unless
 `--disk-gib 0`). Each rank writes its own slice to its own disk: `rank<r>.spill` in `--disk-dir`,
 by default the fleet file's `RANK<r>_SPILL`: `/data/dsgb10/spill` on rank 0 (its USB4 SSD) and `~/dsgb10/spill` on the others (NVMe).
 - At startup each rank offers its free space (its own cache file counted as free) less 32 GiB, at most
-  `--disk-gib` (default 32). With no kept file every rank makes a file of the smallest offer (none under 1 GiB) with
+  `--disk-gib` (default 32; 512 as served). With no kept file every rank makes a file of the smallest offer (none under 1 GiB) with
   `posix_fallocate`, opened `O_DIRECT`, mode 0600 in a directory of mode 0700. The file stays at
   exit: the next start opens it as it is and takes its conversations from it ([Kept sessions](#kept-sessions)); a smaller
   offer cuts it, an offer under 1 GiB leaves it alone.
   On 2026-10-12 the boxes had 209 GiB, 178 GiB, 1.3 TiB and 831 GiB free, so the cap could go to
   about 145 GiB.
   32 GiB holds about 170 thinned sessions of 128k, or 110 of 250k.
-- The file's room is a second pool of 64 KiB blocks. Every rank runs the same operations on it, so
-  every slice lands at the same offsets. When it is full, the least recently used spilled sessions
-  are dropped from it (`state: session … dropped from the disk tier`), and the server forgets them.
-- Writes stay off the critical path. A spill queues each block's copy to the pinned staging on the
-  model's stream, after whatever wrote the block, and frees the block in the store at once. A writer
-  thread waits for the copies' event and writes them out. A spill waits for the disk only when the
-  staging is full.
+- The file is made of 786,432-byte blocks (twelve 64 KiB grains), each with its own head. Every rank
+  runs the same operations on it, so every slice lands at the same offsets. When it is full, the least
+  recently used spilled sessions are dropped from it (`state: session … dropped from the disk tier`),
+  and the server forgets them.
+- Writes stay off the critical path: each image is copied to the pinned staging on a stream of its own,
+  in the background, and a writer thread writes it out ([The split cache](../../docs/engine.md#the-split-cache)).
 - A sync thread makes the writes durable: `fdatasync` every `--ssd-sync-ms` (5,000) when anything was written since the last
   one, or at once when `--ssd-sync-mib` (1,024) MiB were. It holds no lock while it waits for the disk, and it is stopped before the
   file is closed. `serve: SSD syncs:` says once a minute how many syncs were made, their time (mean and longest), the bytes written
   before one, how long the oldest write that is not yet durable has waited, and how long the oldest finished turn waits for its copy.
-- Eviction is otherwise unchanged. Between requests, the server spills least recently used sessions
-  down to its budget (`serve: spill session …`). Inside a request, an allocation that finds the store
-  full spills its victim.
+- Eviction writes nothing: a conversation's pieces are imaged when its request ends, and the pool gives
+  them up from the last one
+  ([The disk tier, piece by piece](../../docs/engine.md#the-disk-tier-piece-by-piece)).
 - A request whose session (or fork base) is on disk brings it back before it plans its restart: its
   pages, then its end snapshot, then its window snapshots from the latest down, as far as the store has
   room. The slots' sessions stay (every command pins them), so the room comes from other sessions. Reads go through two 8 MiB pinned buffers, each `pread`
@@ -611,9 +615,11 @@ path meet, whose summation orders differ:
 - positions first computed by the decode step keep the decode step's roundings: a continuation over
   generated tokens equals a replay of the same history, not a cold prefill of it (serve_test.py checks
   both);
-- a restart that reruns prefilled positions through the step (a remainder of at most `--small-rows`,
-  as a regenerate's last positions are) matches the prefill path to numerics, not bits: serve_test.py
-  checks the same first token and its log-probability within 2e-3 (3.6e-4 now).
+- with `DSGB10_REUSE_EXACT` unset or 0, a restart that reruns prefilled positions through the step (a
+  remainder of at most `--small-rows`, as a regenerate's last positions are) matches the prefill path to
+  numerics, not bits: serve_test.py checks the same first token and its log-probability within 2e-3
+  (3.6e-4 now). As served (`DSGB10_REUSE_EXACT=1`) such a remainder of a reused prompt takes the
+  prefill path, so a regenerate is bit-equal.
 
 **CED turns** (the default, DESIGN decision 5; `--exact` makes every turn exact). The rule depends
 on how many positions the turn adds after its restart point q:
@@ -655,7 +661,7 @@ Either way the result is bit-reproducible:
 One thread runs the requests ([serve.cpp](../engine/server/serve.cpp); [batching.md](batching.md) has
 the design, steps B1 and B2).
 
-- **Slots.** `--slots N` (1 to 8, 1 by default) lays out the per-session state N times (the window
+- **Slots.** `--slots N` (1 to 64; 32 as served) lays out the per-session state N times (the window
   rings, the compressed caches, index keys and carries, the drafter's windows: ~240 MB a slot at
   262,144 positions, allocated before the store). Each slot's state is one session's. A request takes
   its session's slot; else a free one; else the least recently used one whose session no request uses;
@@ -663,8 +669,12 @@ the design, steps B1 and B2).
   held it goes to the store: its pages and an end snapshot, as a switch of the one live session did.
   Every command pins the slots' sessions in the store.
 - **Prefill first.** A request that comes while others decode pauses them at their next step, through
-  the control word, if it can have a slot. It is prefilled whole and sends its first token; then it
-  decodes with them. A request for a session in flight waits for that request's end, as before.
+  the control word, if it can have a slot. When its processing fits `--interleave-gap-ms` (600) it is
+  prefilled whole and sends its first token; then it decodes with them. A longer one is read in pieces,
+  with decode windows between them ([interleave.md](../../docs/interleave.md)). With nobody decoding, a
+  prompt of up to `--interleave-whole-rows` (32,768) rows to compute is read whole. `--no-interleave`
+  (and `--exact`) reads every prompt whole. A request for a session in flight waits for that request's
+  end, as before.
 - **Runs.** Requests between their first token and their end wait in turn. A run takes those at the
   front, as many as there are slots. Two or more decode together, a row of each per step
   ([`batch_loop`](../engine/server/cmd.cpp), no drafts); one alone runs the speculative loop with
@@ -673,17 +683,17 @@ the design, steps B1 and B2).
   queued behind a pause may have written that position's KV already; it is written again, with the same
   values.
 - **Drafts across sessions** (B3, [batching.md](batching.md#b3-the-build-2026-10-13), 2026-10-13).
-  With drafts, a run of up to kMaxRows / 2 requests (eight at kMaxRows 16) decodes with drafts across
+  With drafts, a run of up to 32 requests as served (no more than half the step's row limit,
+  `DSGB10_WIDE` 128, nor than `--slots` or the batch graph's 32 entries) decodes with drafts across
   them ([`spec_batch_loop`](../engine/server/cmd.cpp), `kCmdSpecBatch`): a batch spec step holds each
-  request's bonus token and its drafts, at most (kMaxRows − S) / S each for S requests and never more
-  than the five the drafter makes (5 for two, 4 for three, 3 for four, 2 for five, 1 for six to
-  eight), laid out on the device in request order. The verdicts are per request, the accepts run per
+  request's bonus token and its drafts, never more than the five the drafter makes for each and within
+  the step's row limit, laid out on the device in request order. The verdicts are per request, the accepts run per
   request in its own slot, and the drafts in one pass over the requests on (each request's rows in its
   slot, every row computed as in a pass of its own; B3 phase 2a, 2026-10-13, the drafts bit for bit
   with each request's own pass by `--bgraph-check`), so every request's tokens and log-probabilities
   are its run's alone. Its end, stop ids, cancel (its slot's bit) and a pause act per
   request as in the speculative loop; a request that ends keeps its rows in the step already queued
-  (their KV counts, their tokens do not); the last one decoding pauses to go on alone with its five
+  (their KV counts, their tokens do not); the last one decoding pauses to go on alone with its own
   drafts. Larger runs take the plain batch loop. The batch log line adds `drafts: T tokens and R rows
   per step, A of V drafts accepted, copied rows past the first reject X of Y (sampled); GPU ms by rows: …`.
   The per-request `drafts:` line carries the same `, copied rows past the first reject X of Y (sampled)` after its gate figures. Y is
@@ -707,8 +717,9 @@ the design, steps B1 and B2).
   and the position. A request therefore gives the same tokens and log-probabilities batched, sliced,
   resumed or alone. [slice_test.py](../engine/server/tests/slice_test.py) and
   [batch_test.py](../engine/server/tests/batch_test.py) check that.
-- **Logs.** Each batched run prints `serve: batch of N: S steps in T ms, M ms a step (median); req,
-  tokens, end: …`. A request's line adds `K slices, paused P s, resumes R ms, B tokens in batches`.
+- **Logs.** With `DSGB10_LOG_DETAIL=1` each batched run prints `serve: batch of N: S steps in T ms,
+  M ms a step (median); req, tokens, end: …`. A request's line adds `K slices, paused P s, resumes R ms,
+  B tokens in batches`.
 
 **Measured on the ring, 2026-10-12** (engine 33de65fd: B2 before master's B4 GEMV/MoE half).
 - **Every request equals its run alone.** [batch_test.py](../engine/server/tests/batch_test.py) with
@@ -850,7 +861,10 @@ drafts, and how many lead with the golden tokens; `--big` takes the prompt throu
 change the speed and never the tokens (`--spec-drafts`, `--spec-thresh`, `--spec-cost`, `--spec-gate`,
 `--spec-row-ms`:
 [Drafts](#drafts-dspark)). `--draft-fp8` runs the drafter's head GEMV on an FP8 copy of the head, 0.75 ms
-less per step; serve does unless `--draft-bf16` ([The draft pass](#the-draft-pass)). `--profile` makes
+less per step; serve does unless `--draft-bf16` ([The draft pass](#the-draft-pass)). As served
+(`--draft-head4 --draft-markov8`) the draft passes read the head as MXFP4, made from that FP8 copy,
+and the Markov head is FP8. The FP8 copy stays loaded too (`DSGB10_HEAD4_C1=1`), for the certified LM
+head. `--profile` makes
 a decode loop nsys's capture range ([specprof.py](../engine/server/tools/specprof.py): the spec steps'
 draft pass by kernel). `--setenv NAME=VALUE` sets a variable in every rank's environment (experiments'
 knobs). `--layers N` / `--first N` run only blocks [first, N) (half-model tests with injection),
@@ -881,7 +895,7 @@ Settings come from the environment of `start`, which writes them to `run/setting
 |---|---|---|
 | `DSGB10_ADDR`, `DSGB10_PORT` | `127.0.0.1`, `18893` | the front-end's addresses and port: one or more specific IPv4 addresses, separated by spaces or commas (`"127.0.0.1 <address>"` in production: loopback and rank 0's private-network address), each passed to dsfront as a `--listen` of its own; `status` checks `/health` on every one. 18893 is a test port in the 18xxx range of rank 0's own services; 8888 is production's, taken only with `DSGB10_PROD=1` |
 | `DSGB10_KEY_FILE` | `~/dsgb10-data/dev-api-key` | the API key, read by dsfront from the file. The file must be readable by its owner only; the key is on no command line |
-| `DSGB10_ENGINE_ARGS` | `--max-ctx 262144` | the engine's arguments after `--mode serve --socket …`; the rest are serve's defaults (CED, drafts with the FP8 drafter head) |
+| `DSGB10_ENGINE_ARGS` | none | the engine's arguments after `--mode serve --socket …`; with none, the served configuration (`server/served.h`) |
 | `DSGB10_FRONT_ARGS`, `DSGB10_NOTE` | | more dsfront arguments; text for `ring.owner` (how long the service will hold the ring) |
 | `DSGB10_BIN`, `DSGB10_FRONT_BIN` | `engine/build/server/dsgb10_rank`, `frontend/target/release/dsfront` | copied at start to `~/dsgb10/service/bin`, and from there to the workers once the service has the ring, so a later build does not change a running service |
 | `MIN_AVAIL_GIB` | 100 GiB | the MemAvailable every box needs before the engine starts |
@@ -931,17 +945,18 @@ What it does:
   - The engine's socket is `~/dsgb10/service/run/engine.sock`, mode 0600 in a 0700 directory. Nothing
     of the engine listens on a TCP port.
 - **Files.** On rank 0, `~/dsgb10/service/run` holds the state, settings, pids, the engine's socket
-  and dsfront's admin socket (`front.admin`), and between a stop and the next start dsfront's session
-  table (`front.table`). The kept sessions are in the engine's spill directory on every box
+  and dsfront's admin socket (`front.admin`) and session table (`front.table`, saved while serving
+  and at a stop). The kept sessions are in the engine's spill directory on every box
   ([Kept sessions](#kept-sessions)).
   `~/dsgb10/service/logs` holds `service.log` (the supervisor: every start, exit, failure and state),
   `rank.0.log` and `front.log`; each worker has `logs/rank.<r>.log`. Every (re)start rotates its log,
   and on rank 0 a log past 64 MiB is rotated in place, copied and truncated (the processes append).
-  Five old logs are kept. Rank 0 writes one closing line per request (three, ~550 B, with `DSGB10_LOG_DETAIL=1`), dsfront two.
+  Five old logs are kept. Rank 0 writes a closing line per request, and a `drafts:` line for one that used drafts (more lines
+  with `DSGB10_LOG_DETAIL=1`), dsfront two.
 - **Where a turn started.** Both logs say it in counts, never text or ids, under the same request
   number. dsfront's `req N plan:` names the session the request continues in place, the one it
   forks from, or a new one, with the bytes of text and the ids it shares with the best match.
-  Rank 0's `serve: req N restart:` says where the state came from, and for a cold start why:
+  With `DSGB10_LOG_DETAIL=1`, rank 0's `serve: req N restart:` says where the state came from, and for a cold start why:
   - no base named: the best match shared under 64 bytes;
   - a session or base the engine does not hold: lost at an engine restart, or evicted;
   - a common prefix short of the base's first restart point.
@@ -984,7 +999,8 @@ Each deploy is checked on both addresses with the API key: the model list, a sho
 tool call, streaming, and 401 without the key. At the 12:59 deploy a pong sent while a 600-token answer decoded came
 back in 0.17 s (B1; f9b2ed8). The address list's rules (every address bound before any serves; 0.0.0.0, :: and
 ::ffff:0.0.0.0 refused; /health 200 on each for `status`) were tested against the mock engine on 127.0.0.1 and
-127.0.0.2: 25 of 25 (cefed2a). Still open:
+127.0.0.2: 25 of 25 (cefed2a). Still open then (in this repository the service runs as
+[systemd user units](../../docs/operations.md) and serves with `--slots 32`, so it batches):
 - Nothing brings the service back after a reboot. A systemd unit would change system configuration,
   so that is the owner's call.
 - The engine time-slices requests (B1, since 12:59) but does not batch them: one session's rows per
@@ -1212,7 +1228,8 @@ was written and synced (a sync thread syncs every `--ssd-sync-ms`, 5,000, or pas
 ```
 engine/server/service.sh stop --forget                  # stop, then remove the cache files on every box, and dsfront's table
 engine/server/service.sh forget                         # the same while stopped (refused while it runs)
-engine/server/service.sh restart                        # with --cache-wipe given to the engine: one start with a new, empty cache
+DSGB10_ENGINE_ARGS=--cache-wipe engine/server/service.sh restart   # one start with a new, empty cache
+engine/server/service.sh restart                        # then without it, or every engine start wipes the cache again
 ```
 
 **The stop.** On SIGTERM (`service.sh stop` and `restart`, a lend, `run4.sh stop`) rank 0's server ends the requests in flight (paused ones and
@@ -1223,8 +1240,9 @@ those waiting for their turn too: "the server is stopping"), then:
   go for room, as at any time;
 - sends `kStSync`: every rank waits for its writes and `fdatasync`s its file.
 Nothing else is written: no index of the sessions, no file of token ids. `--keep-gib` is accepted and ignored (one line at the start says so).
-dsfront saves its session table at its own stop (`--table-file`; the service's is `run/front.table`): each session's text and token ids, by which a
-restarted dsfront sends a conversation's next turn to the same session. During a lend dsfront keeps running, and its table stays in memory.
+dsfront saves its session table while serving (every `--table-save-s`, 30, seconds when it has changed) and at its own stop (`--table-file`;
+the service's is `run/front.table`): hashes and numbers of each session, no text or token ids, by which a restarted dsfront sends a
+conversation's next turn to the same session. During a lend dsfront keeps running, and its table stays in memory.
 
 **The start.** Each rank checks its file: a regular file of this user, mode 0600, whole blocks, with a header that is whole, written with this
 build's sizes and for this rank. The four ranks share what they found (one all-gather: the offer of space, whether the file is fit, its size and
@@ -1275,17 +1293,18 @@ list-3 pieces when a request uses it (each zone checked against its head's sum);
 conversation that is wholly out of the store's memory and whose pieces hold them.
 
 **What is kept, where, and for how long.** The kept files hold what the conversations left: the token
-histories are the conversations themselves, and dsfront's table holds their text.
+histories are the conversations themselves.
 
 | file | where | holds |
 |---|---|---|
-| `rank<r>.service.spill` | every box's spill directory (`RANK<r>_SPILL`): `/data/dsgb10/spill` on rank 0, `~/dsgb10/spill` on the others | rank r's slice of each session's state: compressed caches, window and end snapshots. It is the disk tier's file (`--disk-gib`, 32 GiB), reused as it is |
-| `front.table` | `~/dsgb10/service/run` on rank 0 | each dsfront session's text and token ids |
+| `rank<r>.service.spill` | every box's spill directory (`RANK<r>_SPILL`): `/data/dsgb10/spill` on rank 0, `~/dsgb10/spill` on the others | rank r's slice of each session's state: compressed caches, window and end snapshots. It is the disk tier's file (`--disk-gib`; 32 GiB by default, 512 as served), reused as it is |
+| `front.table` | `~/dsgb10/service/run` on rank 0 | each dsfront session's hashes and numbers (no text or token ids) |
 
 - **Private.** Every one is mode 0600, in a directory of mode 0700. The engine makes its spill
   directory 0700, and refuses a kept file that is not a regular file of its user, mode 0600; dsfront
-  does the same with its table. Each is written under a temporary name (`.new`, created exclusively,
-  following no link), synced and renamed into place, so it is whole or absent.
+  does the same with its table. dsfront's table is written under a temporary name (`.new`, created
+  exclusively, following no link), synced and renamed into place, so it is whole or absent. The
+  engine's cache file is written in place; each block carries its own checksum.
 - **Never in a repository.** The engine refuses a disk tier inside a git work tree (a `.git` in the
   directory or above it: `no disk tier: … is in a git tree`). The service's run directory is outside
   any checkout.
@@ -1294,21 +1313,23 @@ histories are the conversations themselves, and dsfront's table holds their text
   `rank<r>.service.spill`. A development run uses no tag (`rank<r>.spill`) or
   one of its own, and never touches them.
 - **How long.**
-  - dsfront's table lasts until the next start, which reads and removes it.
+  - dsfront's table stays on disk until a later save replaces it; a start takes it if it was saved
+    within `--table-days` (7), leaving out sessions unused for longer.
   - The conversations last as long as the disk tier keeps them. A session unused for `--keep-days` is
-    dropped while serving (not looked at at a start); dsfront's `--table-days` is 7. When the
-    file is full, its least recently used sessions are dropped.
+    dropped while serving (not looked at at a start). When the file is full, its least recently used
+    sessions are dropped.
   - `forget` removes them all.
-- **Forgetting.** `service.sh forget`, or `stop --forget`, removes the four kinds of file on every
-  box. It refuses while the service runs, since the service would keep them again at its stop. It
-  says so when files are left (a box unreachable): run it again. By hand, with the service stopped:
+- **Forgetting.** `service.sh forget`, or `stop --forget`, removes the cache files on every box and
+  dsfront's table. It refuses while the service runs, since the service would keep them again at its
+  stop. It says so when files are left (a box unreachable): run it again. By hand, with the service
+  stopped:
 
   ```
   rm -f /data/dsgb10/spill/*.service.* ~/dsgb10/service/run/front.table*; for h in 10.0.0.4 10.0.0.3 10.0.0.2; do ssh $h 'rm -f ~/dsgb10/spill/*.service.*'; done
   ```
 
-dsfront saves its table at the stop (mode 600) and takes it back at the next start, and the file is then gone; `forget` is refused while the
-service runs, and `stop --forget` stops it and removes the table. The table's round trip and its refusals (damaged, mode 0644, too old) are
+dsfront saves its table while serving and at the stop (mode 600) and takes it back at the next start, and the file stays; `forget` is
+refused while the service runs, and `stop --forget` stops it and removes the table. The table's round trip and its refusals (damaged, mode 0644, too old) are
 dsfront's unit tests ([tests/yield_test.sh](../engine/server/tests/yield_test.sh) runs the service against a mock engine).
 
 

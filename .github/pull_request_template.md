@@ -5,7 +5,7 @@
 ## Tests
 
 - [ ] A test that fails without the change and passes with it (name it and its failing line)
-- [ ] The tests of the areas touched pass (see README, "Tests and tools")
+- [ ] The tests of the areas touched pass (see README, "Tests")
 - [ ] Replies unchanged where they should be: bit for bit, alone and beside others (`engine/server/tests/bit_probe.py` or the area's test)
 
 ## Speed

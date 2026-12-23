@@ -4,14 +4,16 @@
 tiles, for all the engine's Sparks together: FIRST TOKEN, TOKENS IN, TOKENS OUT, CACHE HITS, CONTEXT CACHE, CONVERSATIONS, LONGEST PAUSE,
 MAX CONTEXT, SSD CACHE and ENGRAM CACHE ([below](#the-tiles-and-the-cache-chart)); LINES (the requests
 in flight) sits beside the DECODE and PREFILL charts of the last 15 minutes and the CACHE chart; NODE HEALTH is a table, one row a Spark;
-ENGINE SETTINGS (interleaved prefill's settings, [interleave.md](interleave.md), and the SSD tier's size and
-expiry, which it can change) sits beside COOLING AND CLOCK, there with `--fan-tool`: the fan profile and GPU clock limit of the Sparks, which it
+ENGINE SETTINGS (interleaved prefill's settings, [interleave.md](interleave.md), the SSD tier's size and
+expiry and the Engram cache's size, which it can change) sits beside COOLING AND CLOCK, there with `--fan-tool`: the fan profile and GPU clock limit of the Sparks, which it
 can change ([below](#the-fans)). The header shows the decode and prefill rates, the SPEED PROFILE * switch (* lossy output: the lossy MoE re-route,
 not recommended: faster with several users, a reply then depends on who shares its steps; it applies after the step that is running, a reply in
 flight going on in the new mode, and "Applying" shows under it until then, [batching.md](batching.md#the-lossy-moe-re-route)), beside it the
 ALLOW 4M CONTEXT switch (its label names the window the engine started with, so it may read ALLOW 2M CONTEXT; `status.engine.max_context`: whether a conversation may
-grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), and the served models (SERVED AS): `{name}` on its first line, and on its second every abliteration variant by its engine slot and
-suffix, `1: ablit  2: derisked` (from the front end's `--ablit-alias` list, any number, checked against the count the engine loaded: a
+grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), then the LOOP REPAIR switch (a loop in the reasoning is answered
+instead of ending the reply, [README](../README.md#loop-repair)), the ENGINE tile (whether the engine is connected, and for how long)
+and the served models (SERVED AS): `{name}` on its first line, and on its second every abliteration variant by its engine slot and
+suffix, `1: ablit  2: derisked` (from the front end's `--ablit-alias` list, up to 4, checked against the count the engine loaded: a
 variant it did not load reads `(not loaded)` and its requests are refused; an engine that does not send its count, or whose CAPS were given up on, has at most one variant, so `/v1/models` lists only the first). A request names a variant as `{name}-{suffix}`; the line's
 tip names each one in full ([protocol.md](protocol.md#the-ablit-flag)).
 
@@ -31,20 +33,20 @@ open. The routes answer only requests whose `Host` is `localhost`, one of the li
 `--dashboard-host` (a proxy's), so a page that points a name of its own at this address gets 403.
 
 The page polls the status and the requests every second, the series every 5 s and the memory ledger every 30 s.
-While nothing has asked for a dashboard route in the last 10 s the front-end asks the engine for no `STATS`
-and polls no sampler.
+While nothing has asked for a dashboard route in the last 10 s the front-end asks the engine for `STATS`
+every 10 s only (the CACHE chart's history) and polls no sampler.
 
 ## Routes (`/dashboard/api/v1/...`, JSON, no caching)
 
 | route | answer |
 |---|---|
-| `GET status` | `{at_ms, model_name, ablit: {variants: [{slot, suffix, name, loaded}]}, engine: {connected, connected_s, name, uptime_s}, health, sessions, interleave, node_health, engram, memory, copy, cache}` |
+| `GET status` | `{at_ms, model_name, ablit: {variants: [{slot, suffix, name, loaded}]}, engine: {connected, connected_s, name, uptime_s, max_context}, health, sessions, interleave, node_health, engram, memory, cache, loop_repair: {loop_repair, repaired, still_looped, cleaned}}` |
 | `GET requests` | `{in_flight: [{id, state, prompt_tokens, generated_tokens, key_label, age_s, kv_tokens, computed, to_compute, cached_tokens, endpoint, priority, ablit}], recent: [{ttft_s, prompt_tokens, cached_tokens, ablit}]}` |
 | `GET series?name=decode_tps\|prefill_tps&seconds=900&step=10` | `{points, peaks, step_s, last_ms}` |
 | `GET series?name=cache&seconds=1800&step=10` | the CACHE chart's buckets: `{points, step_s, last_ms, before}`, a point per bucket holding the prompt tokens that arrived in it split into memory, SSD and computed, the SSD pieces read and the time requests waited, and `before` the buckets ahead of the first point, so the first running rate has its whole window |
 | `GET ledger` | `{ranks: [{rank, device_bytes}], entries: [{rank, feature_id: weights\|store\|work, device_bytes}]}` |
-| `GET settings` | `{on, whole_rows, push_rows, gap_ms, share, burst_max_ms, reading, queued, ssd_gib, keep_days, extend, engram_mib, lossy, lossy_pending}`: the settings the engine runs and its long prompts being processed and waiting (from `STATS`); null before the first `STATS` or from an engine without interleaved prefill |
-| `POST settings` | a JSON object of the settings to change, e.g. `{"share": 60}`: `on` (true or false), `share` (10 to 90), `gap_ms` (100 to 60,000), `burst_max_ms` (50 to 60,000), `whole_rows` (8,192 to the context; the engine also ignores one below its `--prefill-rows`), `push_rows` (0 to the context), `ssd_gib` (1 to 131,071; the engine takes at most its disk tier's size at its start), `keep_days` (1 to 3,650), `extend` (true or false: whether a conversation may grow past 1,048,576 tokens, read again at 1M and 2M), `engram_mib` (0 to 131,072: the Engram row cache's size in MiB, the display reservation's included; the engine clamps it to its `--engram-cache-max-mib`, applies it at a run boundary and cuts a size the pool cannot lend; the page offers 2,032, 4,096 and 6,912), `lossy` (true or false: the lossy MoE re-route, not recommended, applied after the step that is running; `GET settings`' `lossy_pending` is true until then, [batching.md](batching.md#the-lossy-moe-re-route)). Anything else, an empty object, or a value out of range is refused with 400 and nothing is sent; else one `CONFIG` frame goes to the engine and the answer is `{sent: ...}`; `GET settings` shows the change within a second. The body goes as `Content-Type: application/json`; any other type is 415, so a page on another site cannot send a change |
+| `GET settings` | `{on, whole_rows, push_rows, gap_ms, share, burst_max_ms, reading, queued, ssd_gib, ssd_choices, keep_days, extend, engram_mib, lossy, lossy_pending}`: the settings the engine runs and its long prompts being processed and waiting (from `STATS`); null before the first `STATS` or from an engine without interleaved prefill |
+| `POST settings` | a JSON object of the settings to change, e.g. `{"share": 60}`: `on` (true or false), `share` (10 to 90), `gap_ms` (100 to 60,000), `burst_max_ms` (50 to 60,000), `whole_rows` (8,192 to the context; the engine also ignores one below its `--prefill-rows`), `push_rows` (0 to the context), `ssd_gib` (1 to 131,071; applied when no request is in flight; the tier can grow past its start size, on every Spark alike, as far as each Spark's free space less 32 GiB allows; without an SSD tier it does nothing), `keep_days` (1 to 3,650), `extend` (true or false: whether a conversation may grow past 1,048,576 tokens, read again at 1M and 2M), `engram_mib` (0 to 131,072: the Engram row cache's size in MiB, the display reservation's included; the engine clamps it to its `--engram-cache-max-mib`, applies it at a run boundary and cuts a size the pool cannot lend; the page offers 2,032, 4,096 and 6,912), `lossy` (true or false: the lossy MoE re-route, not recommended, applied after the step that is running; `GET settings`' `lossy_pending` is true until then, [batching.md](batching.md#the-lossy-moe-re-route)). `loop_repair` (true or false) is the front-end's own switch (the header's LOOP REPAIR): it sends nothing to the engine, works with no engine, and is kept across restarts in `front-settings.json` beside `--table-file`. Anything else, an empty object, or a value out of range is refused with 400 and nothing is sent; a change of an engine setting with no engine connected is 503 and changes nothing; else one `CONFIG` frame goes to the engine (none for `loop_repair` alone) and the answer is `{sent: ...}`; `GET settings` shows a change of an engine setting within a second (`ssd_gib` once it has been applied), and `GET status` shows `loop_repair`. The body goes as `Content-Type: application/json`; any other type is 415, so a page on another site cannot send a change |
 | `GET fans` | `{at_ms, tool, profiles: [{id, label, group}], wanted, mixed, clocks, clock, clock_mixed, pinned, nodes: [{rank, host, ok, stale, fallback, profile, requested, profile_error, state, floor_rpm, hottest_c, rpm: [fan1, fan2], guard, gpu_clock: {limit, at, ok, error} \| null, age_s, error}]}`: what each Spark's fan daemon reports, through the fan tool. `wanted` is the profile all four Sparks are asked for (null when they differ), `mixed` is true when the daemons run different profiles, `clocks` are the GPU clock limits on offer, `clock` is the limit all reachable Sparks recorded (null when they differ; `clock_mixed` says so), `pinned` is the reason a timing window holds the fans (null when free). A node is `stale` when its reading is older than 10 s or came from the kernel because the daemon is not answering. Without `--fan-tool`: `{tool: false, profiles: [], nodes: []}`. 502 when the tool fails |
 | `POST fans` | exactly one key: `{"profile": "<id>"}` with an id of `profiles` (`stock`, `medium`, `performance` (the page's default), `max`, `hold-4500`, `hold-6300`, `hold-9000`), or `{"gpu_clock": "<MHz>"}` with a string of `clocks` (`2400`, `2200`, `2000`, `1800`; never `unlocked`, a number, or any other value); two keys, any other key or a name outside the lists is 400 with the lists. 200 `{sent: {profile} or {gpu_clock}, nodes: [{rank, ok, error}]}` when at least one Spark took it (a Spark that did not is named), 409 when the fans are pinned (the reason in the message), 502 when no Spark took it or the tool failed, 503 without `--fan-tool`. The key and the Host check are the same as every route's, the JSON content type as for `POST settings` |
 
@@ -62,10 +64,10 @@ and polls no sampler.
   conversations. `lines` = `lines`, `usable_window` = `STATS` `ctx_limit` (the longest context a request may use at that
   moment: it follows `extend`; HELLO `max_context` from an engine that does not send it), `ranks` = `STATS` `ranks`;
   `pool: {numbers, free, held, shared, reserved, number_bytes, positions}` = `STATS`' `pool_*` and `number_bytes`;
-  `conversations: {on_lines, in_memory, on_disk, written, partly_written, sharing}` = `STATS`' `conv_*` (a stored conversation with some
+  `conversations: {on_lines, in_memory, on_disk, written, partly_written, sharing, split}` = `STATS`' `conv_*` (a stored conversation with some
   pieces only on the SSD and some chunks held counts in neither `in_memory` nor `on_disk`; `written` and `partly_written` count SSD copies,
   wherever the conversation is, so `written` includes every `on_disk` one); `held: {running, idle, with_image, without_image, unwritten, bookmarks,
-  image_rows, shared}` = `STATS`' `held_*` (the CONTEXT CACHE tile's tip names them while any is above 0). The ENGINE strip's tiles are described [below](#the-tiles-and-the-cache-chart). The header shows `live`'s decode
+  image_rows, shared}` = `STATS`' `held_*` (the CONTEXT CACHE tile's tip names them while any is above 0); `split: {on, ...}` is the split cache's state and counters. The ENGINE strip's tiles are described [below](#the-tiles-and-the-cache-chart). The header shows `live`'s decode
   and prefill rates; the charts draw their history. NODE HEALTH's memory split counts the whole pool as its KV part (the
   ledger's `store` is only the store's share of it).
 - SSD tier from `STATS`: `stored_bytes` = `disk_used_bytes`, `cap_bytes` = `disk_cap_bytes`, `points` =
@@ -79,18 +81,18 @@ and polls no sampler.
   memory); with any, the qualifier is in the warning colour. `spill.state` is `on` when `disk_cap_bytes > 0`.
 - A request's `state` is `queued` until the first `PROGRESS`, `prefill` until the first token, then
   `decode`; it is `waiting` while the engine says it waits for memory (`WAIT`), and then `wait` is `{kind, reason, seconds}` (else null;
-  `kind` is `window`, `pool`, `slot` or `parked`, `seconds` whole seconds): LINES shows WAITING with the seconds, and the reason in the
+  `kind` is `window`, `pool`, `slot`, `parked` or `lease` (image memory), `seconds` whole seconds): LINES shows WAITING with the seconds, and the reason in the
   row's tip. `computed` and `to_compute` are its last `PROGRESS` (0 before one); `cached_tokens` is
   `prompt_tokens - to_compute` once a `PROGRESS` came, all of `prompt_tokens` when it decodes without one (the whole
   prompt reused), null while it is queued. LINES shows each request's own state, progress and prefill rate: two long
-  prompts can be processed at once. `key_label` is the request's `user` field (32 printable characters at most), else `api`.
+  prompts can be processed at once. `key_label` is the request's `user` field, or without one `metadata.user_id` (32 printable characters at most), else `api`.
   `kv_tokens` is the prompt plus output while decoding, the tokens computed so far while prefilling, 0
   while queued. `endpoint` is `/v1/chat/completions`, `priority` `normal`. `recent` holds the last 200 requests
   that did not end in an error, newest first; `ttft_s = (queue_us + prefill_us) / 1e6` from `DONE`.
 - Series: 90 buckets of 10 s with the mean and peak of the once-a-second readings; `step` is rounded to a
   multiple of 10 s; a point with no reading is null; `last_ms` is the end of the newest bucket.
 - `status.interleave`: the same object as `GET settings`, with `ssd_gib` (the disk tier's current size), `keep_days`, `extend` (true or false), `engram_mib` (the Engram cache's size now), `lossy` (the lossy MoE re-route asked for) and `lossy_pending` (true while it waits to be applied) (the ENGINE SETTINGS box, and the header's two switches read it with the status).
-- `status.engram` (null from an engine that sends no Engram fields): `{cache_bytes, size_mib, groups, pending_mib (the size a change under way goes to, 0 none), lookups, hits, hit_rate_1m (hits over lookups in the last 60 s of STATS, null without lookups), evictions, lend_ok, lend_failed, owed_groups, huge_pct}`; `status.sessions.pool.image_numbers` is the chunks the running requests' images hold. The ENGRAM CACHE tile of the ENGINE strip reads them.
+- `status.engram` (null from an engine that sends no Engram fields): `{cache_bytes, size_mib, groups, pending_mib (the size a change under way goes to, 0 none), lookups, hits, hit_rate_1m (hits over lookups in the last 60 s of STATS, null without lookups), evictions, lend_ok, lend_failed, owed_groups, huge_pct, wait_s, wait_why, wait_marker}` (the last three for a size change that waits: the seconds, the reason's code, and whether the tile shows the wait); `status.sessions.pool.image_numbers` is the chunks the running requests' images hold. The ENGRAM CACHE tile of the ENGINE strip reads them.
 - `status.node_health`: `{ranks: [sample + {rank, age_ms, at_ms}], zone_names}`, one entry per `--node-stats`
   address in order; a rank whose sampler has not answered is `{rank, age_ms: null, at_ms: null}`. `age_ms` is the
   time since that sample arrived; `at_ms` is its arrival as Unix milliseconds, the same on every poll, so the page
@@ -178,8 +180,7 @@ Spark and each Spark's own daemon sets the fans from it. A front-end, a tool or 
 it was. `frontend/tools/fake_fan_tool.py` is the stand-in the smoke test runs. Each change is one line in the journal
 (`fan: profile=... ok=N/N peer=...` or `fan: gpu_clock=... ok=N/N peer=...`; the API has one shared key, so the peer address is the identity there is). The page shows a COOLING AND CLOCK box
 (a profile list and a GPU clock limit list for all four Sparks at once, what is in force, a warning when the Sparks differ or one does not answer,
-and the pin's reason) and FANS columns in NODE HEALTH's table (each fan's RPM, then the profile; the temperatures stay
-under TEMP.). Without `--fan-tool` both are absent.
+and the pin's reason) and FANS columns in NODE HEALTH's table (each fan's RPM; the temperatures stay under TEMP.). Without `--fan-tool` both are absent.
 
 ## The engine's side
 
@@ -204,5 +205,5 @@ the source tree the binary was built from), four `mock-node-stats` and `dsfront 
 version (`serve.log`), that STATS are asked from the start (one status read 2.5 s after the connection, before the page), every route,
 the page, the two model names (and that no switch route exists), `status.ablit` (the variants list), a request's states (its prompt is
 sized in the given tokenizer's tokens to span several of the mock's prefill chunks, whichever tokenizer it is, and the run says how many),
-STATS only while watched, the FANS routes through `frontend/tools/fake_fan_tool.py` (the key, every profile set and read back, the
+STATS only every 10 s while nobody watches, the FANS routes through `frontend/tools/fake_fan_tool.py` (the key, every profile set and read back, the
 refusals, a pin, a Spark down, no tool, no engine), and the stream's timing with and without the page polling.

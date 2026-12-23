@@ -12,7 +12,7 @@ named on its first lines; [`docs/setup.md`](../docs/setup.md) gives the order an
 - `pico-media.service` runs the media worker in a container (images and clips), on every Spark.
 - `pico-memlimit.service` runs the memory-limit helper (`pico-memlimit/`) on every Spark: it moves the media worker's and the
   front-end's memory limits with the image memory the engine lends. `pico-engine.service` pulls it in with `Wants=`.
-- `pico-ctl.sh` is the helper the units call: `prepare`, `ready`, `reap`, `install SRC_TREE`, `status`; `cache` lists each Spark's SSD cache file of every tag (`prepare` prints it before the ranks start) and `drop-tag TAG` removes a finished temporary tag's files on all four Sparks.
+- `pico-ctl.sh` is the helper the units call: `prepare`, `ready`, `reap`, `install SRC_TREE`, `status`; `cache` lists each Spark's SSD cache file of every tag (`prepare` prints it before the ranks start) and `drop-tag TAG` removes a finished temporary tag's files on all four Sparks; `tag-files TAG` says whether a tag has files on any Spark.
 - `setup.sh` takes four Sparks from the downloaded checkpoint to the served, checked engine, from the facts in `setup.conf`
   (copy `setup.conf.example`; the filled-in copy is not committed). [README, Install](../README.md#install).
 - `fabric-xfer/` sends the workers their files over RDMA on both rails, each file read once on rank 0 and every chunk

@@ -12,7 +12,7 @@ does when memory runs short. The user's view is in the [README](../README.md#the
 The store is one array of equal **chunks** (the engine's log and STATS call a chunk a number). A chunk is one 8,192-entry
 slice of each of four pool-wide arrays (compressed KV, its scales, index keys, their scales): 2,916,352 B (2.78 MiB) on each
 Spark, and the same count on all four. Every chunk is created and mapped before the engine serves; serving creates, maps
-and unmaps none (captured CUDA graphs keep their addresses). A **group** is 64 chunks, the smallest set whose slices of all
+and unmaps none, except the whole groups lent to tenants and taken back (captured CUDA graphs keep their addresses). A **group** is 64 chunks, the smallest set whose slices of all
 four arrays are whole 2 MiB physical allocations (178 MiB); it is the unit the store lends out.
 
 Rank 0 decides every change and sends it as a command; every rank applies the same operations in the same order. Decisions
@@ -36,8 +36,9 @@ Every conversation is a session of the store, a line is a slot (the dashboard sa
 | a conversation on no running request | its pieces: cache entries and bookmarks | to the SSD tier or dropped, least recently used first; a full or missing tier is counted and said (below the table) |
 | a ghost ([split.md](split.md)) | nothing: a free chunk whose bytes are still intact | taken like a free chunk, after the plain ones |
 | a window past 1M | groups lent out | closed on demand, when no request needs it |
-| the Engram row cache | groups lent out | by groups, down to its floor, last |
-| the image encoder's work area | three groups lent out (472 MiB used) | with `--leases`, right after the last image request; never while a request may encode |
+| the Engram row cache | groups lent out | by groups, down to its floor |
+| the prefill's second row set | groups lent out | last, all of it |
+| the image encoder's work area | three groups lent out (472 MiB used) | with `--leases`, as soon as the last image of every request is encoded; never while a request may encode |
 
 A running request is in flight and not paused between turns. Everything else in the store is cache, and it gives way in one
 order: free chunks; stored conversations, least recently used first (the last piece first); conversations on idle or paused
@@ -57,15 +58,15 @@ once a minute (`serve: SSD tier, since the start: …`).
 ## Tenants
 
 A **tenant** is a borrower that is not a request. The store lends it whole groups; it holds them as device or host memory and
-gives them back. The start prints a line per tenant (`store tenant N, NAME (host memory|device memory, required|cache|on
-demand): G groups of 178 MiB`).
+gives them back. The start prints a line per tenant (`store tenant N, NAME (host memory|device memory|outside the engine,
+required|cache|on demand): G groups of 178 MiB`).
 
 | Tenant | Memory | Standing | Sized by |
 |---|---|---|---|
 | 0, windows | device | on demand | a request's factor: the 2M and 4M windows' graphs and score buffers, opened when first needed |
 | 1, Engram cache | host | cache | `--engram-cache-mib`, between `--engram-cache-min-mib` and `--engram-cache-max-mib`; live from the dashboard |
 | 2, image staging | outside the engine (the front-end, rank 0's request frames, the media workers) | on demand | the open image leases: what each image request needs outside the store (`--lease-max-mib` at most), lent when its lease is granted and given back when the request ends; groups no lease uses go back at once |
-| 3, work area | device | on demand | the image encoder's two image areas and 16 output slots (472 MiB): taken when a read reaches an image and given back right after the last |
+| 3, work area | device | on demand | the image encoder's two image areas and 16 output slots (472 MiB): taken when a read reaches an image and given back as soon as the last image of every request is encoded |
 | 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (about 4,065 MiB per Spark), taken at the start and kept |
 
 No tenant keeps room aside for images, and no size is cut for them: every tenant (the prefill rows, a window, the Engram cache, image
@@ -128,8 +129,8 @@ dropped), a **governor** (the process sheds load when its reading passes the cap
 | front-end process (rank 0) | 840 MiB (the default); 0 refuses a `--pool-free-gib` start | `--front-mib` (engine and `dsfront serve`) | governor: the front-end's own memory governor, read every 10 s; `dsfront serve --front-mib 0` is not watched |
 | image process outside the engine (every rank with the media worker, rank 0 with the container) | the media worker: its idle line, 128 MiB; the encoder container: 1,260 MiB | `--media-idle-mib`; `--encoder-mib` | hard cap: its container's memory limit. The worker's share of each image request is lent with that request's lease from tenant 2 and its limit raised to match, then given back ([media.md](media.md#the-memory-lend)) |
 | front-end output queue (rank 0) | 64 MiB per connection | | refusal: the connection is dropped past it |
-| request frames (rank 0) | twice `--frame-stage-mib` (400) | `--frame-stage-mib` | refusal: a larger frame is answered `too-large` and skipped unread |
-| server token ids (rank 0) | 1,024 MiB | `--ids-host-mib` | governor: idle conversations' ids go to files past it: at every request's end (a file for the request's conversation and one for its base, then up to 8 files or 4 MiB more), and while idle the rest |
+| request frames (rank 0) | with `--leases` and the vision weights, twice the largest text frame (4 B per position of `--max-ctx`, plus 64 KiB); else twice `--frame-stage-mib` (400) plus the pulled images' slots | `--frame-stage-mib` | refusal: a larger frame is answered `too-large` and skipped unread |
+| server token ids (rank 0) | 1,024 MiB | `--ids-host-mib` | governor: past it, the ids of idle conversations that are wholly out of the store's memory and on the SSD tier leave memory, least recently used first, and are read back from their conversations' pieces when next used: at every request's end (as many bytes as that request brought in, from up to two conversations, then up to 8 more or 4 MiB; never the conversation that just ended), and while idle all that is over the cap |
 | state gather buffer | computed | | |
 | the kernel's own growth | 0.75 GiB | `--pool-slack-gib` | not enforced; shown as observed plus margin |
 | the split cache's buffers | computed | | counted |
@@ -169,11 +170,11 @@ rank 0: ready after N s; free device memory X GiB, available host memory Y GiB, 
 ## The memory watch
 
 While serving, every 10 seconds each Spark reads its available memory. Rank 0 prints `memory: rank R has X GiB available, under
-the G GiB left to the host; lines over their cap: ...` at each new low under the setting, and nothing while memory stays above it;
-STATS carries the smallest reading (`mem_avail_min_bytes`) and the count of new lows (`mem_avail_low_count`), and the dashboard's
-NODE HEALTH shows each Spark's available memory. The reading goes beside the device's work: inside a decoding run between two
-steps (one bit of the step's control word), and while a long prompt is processed, on the chunk's own command; a command of its own
-is issued only when neither is running. A run is never ended for the watch.
+the G GiB left to the host; lines over their cap: ...` at each new low more than 64 MiB under the setting. Every 10 minutes it
+also prints `memory: heap by rank ... MiB ...; available ... GiB`, low or not. STATS carries the smallest reading
+(`mem_avail_min_bytes`) and the count of new lows (`mem_avail_low_count`), and the dashboard's NODE HEALTH shows each Spark's
+available memory. The reading never goes inside a decoding run: it is taken between runs, on a long prompt's chunk command, or
+while the engine is idle, so it can be late by the length of one run. A run is never ended for the watch.
 
 The watch only reports: nothing gives memory back or takes more while serving. The sizing at start and the lines' caps are what
 keep G free.
@@ -182,16 +183,16 @@ keep G free.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `--pool-free-gib G` | unset | the reservation above. G is what the box keeps for the operating system, the page cache and anything else not under the engine's account; the engine's own lines are already inside the sum, so G need not allow for them. A larger G gives a smaller store |
+| `--pool-free-gib G` | unset; 6.3 as served | the reservation above. G is what the box keeps for the operating system, the page cache and anything else not under the engine's account; the engine's own lines are already inside the sum, so G need not allow for them. A larger G gives a smaller store |
 | `--pool-tokens N` | unset | a store of N positions (N x 5 / 16,384 chunks) |
 | `--pool-pick smaller\|larger` | smaller | which one decides when both are given |
 | `--pool-slack-gib G` | 0.75 | the kernel-drift line |
-| `--front-mib N` | no default: 0 refuses a `--pool-free-gib` start | the front-end process's cap (give `dsfront serve` the same `--front-mib`; `dsfront serve --front-mib 0` is not watched) |
+| `--front-mib N` | 0, which refuses a `--pool-free-gib` start; 840 as served | the front-end process's cap (give `dsfront serve` the same `--front-mib`; `dsfront serve --front-mib 0` is not watched) |
 | `--media-idle-mib N` | 128 | with `--leases` and `--memlimit-socket` (the helper): the media worker's line outside the store, its idle line (its share of an image request is lent with the request's lease) |
 | `--media-mib N` / `--encoder-mib N` | 2,048 / 1,260 | the image process's line outside the store: the encoder container's; the media worker's only when nothing lends it memory (with `--leases` and the helper, served, its line is `--media-idle-mib`, 128, and the rest is lent with each lease) |
 | `--frame-stage-mib N` | 400 | the largest request frame |
 | `--ids-host-mib N` | 1,024 | token ids kept in memory before the ids of idle conversations that are on the SSD leave it |
 | `--grow-ahead N` | 131,072 | the response horizon a request reserves |
 | `--snap-every N` | 1,024 | positions between window bookmarks |
-| `--engram-cache-mib`, `-max-mib`, `-min-mib` | 4,096; 16,384; the start size | the Engram tenant |
+| `--engram-cache-mib`, `-max-mib`, `-min-mib` | 4,096 (2,032 as served); 16,384; the start size | the Engram tenant |
 | `--window-idle-s S` | 0 | close a larger window after S seconds with no request of its factor (0 means only when the store needs it) |
