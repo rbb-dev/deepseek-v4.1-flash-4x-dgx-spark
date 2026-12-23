@@ -170,16 +170,16 @@ for f in glob.glob(os.path.join(HERE, '..', '*.cpp')) + glob.glob(os.path.join(H
 report('sites', not unnamed, 'every allgather_host call carries its id (%s)' % (unnamed or 'none unnamed'))
 imager_mod = importlib.util.module_from_spec(importlib.util.spec_from_file_location('split_test_b', FILE))
 importlib.util.spec_from_file_location('split_test_b', FILE).loader.exec_module(imager_mod)
-# row b's expectation, offline, on recorded numbers: the lists' pieces and 36 window bookmarks of a conversation still on its line are
-# 345 x 786,432 = 271,319,040 B written; the end bookmark's 1,572,864 B comes only when a line lets its conversation go into the store. Row b judges the first (no release: a
-# client RELEASE deletes the conversation); the full figure 273,678,336 is for a conversation that left its line.
+# row b's expectation, offline, on recorded numbers: the lists' pieces and window bookmarks at 786,432 B each, and the end bookmark's three blocks, which the
+# idle engine's checkpoint takes for a conversation still on its line too: 94 + 30 + 3 blocks = 99,876,864 B for 300,000 positions. Row b releases nothing.
 report('rowb', 345 * 786432 == 271319040 and imager_mod.imager_expected_bytes(1000000, 36) == 271319040 and imager_mod.imager_expected_bytes(1000000, 36, True) == 273678336,
-       'row b\'s expectation for a conversation on its line is the recorded 271,319,040 B (345 x 786,432); with the end bookmark 273,678,336')
+       'the lists\' pieces and window bookmarks of 1,000,000 positions are 271,319,040 B (345 x 786,432); with the end bookmark 273,678,336')
+report('rowb', imager_mod.imager_expected_bytes(300000, 30, end=True) == 99876864, 'row b\'s expectation for 300,000 positions and 30 window bookmarks is the recorded 99,876,864 B')
 ts = open(FILE, errors='replace').read()
 bi = ts[ts.index("elif a.event == 'b':"):ts.index('else:  # qi / qw / qd / qs')]
-report('rowb', 'e.release(' not in bi and 'imager_expected_bytes(a.size, snaps0)' in bi and 'imager_expected_bytes(a.size, snaps, True)' not in bi, 'event b releases nothing and judges no end bookmark')
+report('rowb', 'e.release(' not in bi and 'imager_expected_bytes(a.size, snaps0, end=True)' in bi and 'imager_expected_bytes(a.size, snaps, end=True)' in bi, 'event b releases nothing and counts the end bookmark')
 uses = [ln for ln in ts.splitlines() if 'imager_expected_bytes(' in ln and 'def ' not in ln]
-report('rowb', len(uses) == 2 and all(', True)' not in ln for ln in uses), 'every use of imager_expected_bytes (%d lines, the two calls of event b) counts no end bookmark' % len(uses))
+report('rowb', len(uses) == 2 and all(', end=True)' in ln for ln in uses), 'every use of imager_expected_bytes (%d lines, the two calls of event b) counts the end bookmark' % len(uses))
 # the imager rows read the shared connection through one demultiplexer. Two requests' frames interleaved on one connection (a decoder's request 9 and the
 # return turn 10): the demultiplexer routes each frame to its request; today's Engine.collect asserts on the first frame that is not its own (AssertionError (9, 10)).
 import socket

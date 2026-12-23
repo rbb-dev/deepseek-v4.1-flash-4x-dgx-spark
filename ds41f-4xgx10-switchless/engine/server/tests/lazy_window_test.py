@@ -9,8 +9,8 @@ short prompts, a window opens for a long one and shrinks the pool by whole group
          [--only s,a,b,c,d,e]
 
 (f) needs a fault build (DSGB10_TEST_FAULTS) started with DSGB10_LEND_FAIL=rank:R,step:win: the first window's memory check fails on
-that rank after its buffers were made; the buffers are freed on every rank (compare the ranks' used memory before and after with
-nvidia-smi: it returns to the start's), the pool is whole, and the next long prompt opens the window.
+that rank after its buffers were made; the buffers are freed and the groups go back to the pool on every rank, the request waits, the window
+opens when it is asked again, and the request is answered; the next long prompt finds the window open.
 """
 import argparse
 import os
@@ -197,15 +197,21 @@ def main():
         print('(f) a window whose memory check fails on one rank')
         n_before = len(lines(a.log))
         rid, o = submit(e, S0 + 5, tile(T, a.long, 9), max_new=8, n_top=1)
-        show('long prompt, first try', o)
-        check(wait_line(a.log, r'window: factor 32: too little memory on a rank', n_before, 15) is not None,
-              'rank 0 log: the window did not open (too little memory on a rank)')
-        check(pool_numbers(e) == N0, 'the pool is %d numbers again' % N0)
+        show('long prompt', o)
+        i_fail = wait_line(a.log, r'window: factor 32: too little memory on a rank .* groups are back in the pool', n_before, 15)
+        i_wait = wait_line(a.log, r'serve: req %d waits for the window of factor 32' % rid, n_before, 15)
+        i_open = wait_line(a.log, r'window: factor 32 open', n_before, 15)
+        check(i_fail is not None, 'rank 0 log: the first try failed on a rank and its groups are back in the pool')
+        check(i_wait is not None and i_open is not None and i_fail is not None and i_fail < i_wait < i_open, 'the request waited, then the window opened')
+        check(not o['error'] and o['completion'] > 0, 'it answers: %s' % o['reason'])
+        out = window_out(a.log, n_before)
+        took = N0 - pool_numbers(e)
+        check(out is not None and out[0] == took, 'the pool is smaller by the one window (%d fewer, the engine: %s)' % (took, out))
         n_before = len(lines(a.log))
         rid, o = submit(e, S0 + 6, tile(T, a.long, 11), max_new=8, n_top=1)
-        show('long prompt, second try', o)
+        show('the next long prompt', o)
         check(not o['error'] and o['completion'] > 0, 'it answers: %s' % o['reason'])
-        check(wait_line(a.log, r'window: factor 32 open', n_before, 15) is not None, 'rank 0 log: the window opens')
+        check(not any('window: factor' in l for l in lines(a.log)[n_before:]), 'the window was open: no window line for it')
 
     print('%s (%d failures)' % ('FAIL' if fails else 'PASS', fails))
     return 1 if fails else 0

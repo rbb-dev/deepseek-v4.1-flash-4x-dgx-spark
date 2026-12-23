@@ -261,6 +261,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `ring_copy_gpu.py` | Copy drafting past the copy mirror's cap (a 2.2M-position conversation). |
 | `seeded_sha_check.py` | A seeded bench run's replies against a reference run's, by hash. |
 | `copy_pause_test.py` | A lone reply in long copy steps, paused by arriving requests, has the tokens and log-probabilities of its run alone; through the front-end, with nothing else decoding. |
+| `partial_copy_test.py` | Long copy steps accepted only in part give the reply that short steps give, and leave the cache they leave: a run with `DSGB10_COPY_ROWS=8` and one with 64, compared bit for bit; through the front-end, with nothing else decoding. |
 
 ### Memory, store and SSD tier
 

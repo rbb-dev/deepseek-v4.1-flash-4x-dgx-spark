@@ -264,7 +264,7 @@ void run_batch(cudaStream_t st, int kE) {
     }
     if (!room) break;
     in.rows = r, in.nsess = kE, in.step = (uint32_t)(500 + i), in.spec = ops::kSpecVerify, in.sbatch = 1, in.force = -1;
-    in.gate = ops::kGateThresh, in.copy = kRows | kAdapt, in.copy_min = kOrder, in.rbudget = kE == 2 ? kDecodeRows : 0;  // 8 entries of 8 rows would meet the budget: the reference has none
+    in.gate = ops::kGateThresh, in.copy = kRows | kAdapt, in.copy_min = kOrder, in.rbudget = kE == 2 ? kDecodeRows : 64;  // room for 8 entries of 8 rows: the budget never decides (the reference has none); 0 would ask for no copy rows
     for (int k = 0; k < kE; ++k)
       in.sess_on[k] = on[k] ? 1 : 0, in.sess_slot[k] = k, in.scap[k] = ops::kDrafts, in.spos_end[k] = pos_end, in.sthresh[k] = thresh;
     put_in(din, in);

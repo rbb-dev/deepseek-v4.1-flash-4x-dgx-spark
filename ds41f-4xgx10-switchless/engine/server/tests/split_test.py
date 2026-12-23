@@ -624,8 +624,8 @@ IMAGE_BYTES, END_IMAGE_BYTES = 786432, 3 * 786432  # the end bookmark: three blo
 
 def imager_expected_bytes(size, window_snaps, end=False):
     """What rank 0 writes for a conversation of `size` positions once it is imaged: its lists' pieces and window bookmarks at 786,432 B each, and, only
-    when `end`, the end bookmark's three blocks (2,359,296 B; two blocks, 1,572,864 B, without the draft module's windows). The end bookmark is taken only when a line lets its conversation go into the store (serve.cpp persist_slot ->
-    persist_ops -> kStSnapEnd -> end_take); a conversation still on its line has none."""
+    when `end`, the end bookmark's three blocks (2,359,296 B; two blocks, 1,572,864 B, without the draft module's windows). The end bookmark is taken when a line lets its conversation go into the store, and
+    by the idle engine's checkpoint for a conversation still on its line (serve.cpp checkpoint, persist_slot -> persist_ops -> kStSnapEnd -> end_take)."""
     return (split_wanted(size) + window_snaps) * IMAGE_BYTES + (END_IMAGE_BYTES if end else 0)
 
 
@@ -1353,10 +1353,13 @@ def cmd_imager(a):
         need(d.poll_stats()['kv_split'] == 1, 'STATS: kv_split 1 (--kv-split tiered or max: ghosts exist)')
         t_end = time.time() + a.window
         s = d.poll_stats()
-        while time.time() < t_end and s['ghost_numbers'] == 0:
+        # written by the idle engine it is marked (ghosts); written in the pauses between runs its numbers stay its own until a taker needs them (clean):
+        # `back` reads the first; the others only need numbers that can be taken
+        takeable = lambda s: s['ghost_numbers'] + (0 if a.event == 'back' else s['clean_numbers'])
+        while time.time() < t_end and takeable(s) == 0:
             d.pump(time.time() + 1.0)
             s = d.poll_stats()
-        need(s['ghost_numbers'] > 0, 'premise: the conversation was marked (ghost_numbers %d)' % s['ghost_numbers'])
+        need(takeable(s) > 0, 'premise: the conversation is written and its numbers can be taken (ghosts %d, clean %d)' % (s['ghost_numbers'], s['clean_numbers']))
         pieces = split_wanted(a.size)
         if a.event == 'back':
             d.pump(time.time() + 2)
@@ -1371,8 +1374,8 @@ def cmd_imager(a):
                 if a.event == 'exchange':
                     sk = d.poll_stats()
                     print('  filler %d of %d positions: free %d, reserved %d, ghosts %d' % (k + 1, a.size, sk['pool_free'], sk['pool_reserved'], sk['ghost_numbers']))
-                    if s['ghost_numbers'] - sk['ghost_numbers'] >= 64:
-                        break  # the ghosts fell
+                    if s['ghost_numbers'] - sk['ghost_numbers'] >= 64 or sk['conv_on_disk'] > s['conv_on_disk']:
+                        break  # the ghosts fell, or the clean numbers were taken: one more conversation is only on the disk tier
                 f = d.submit_watch(sid + 1 + k, tokens_of(T, a.size, 4242 + 1000 * k), 1)
                 d.pump(time.time() + 3600, lambda f=f: 'done' in d.watch[f])
                 k += 1
@@ -1381,7 +1384,8 @@ def cmd_imager(a):
         if a.event == 'ssd':
             need(s3['conv_on_disk'] >= 1, 'premise: the conversation is only on the disk tier (conv_on_disk %d)' % s3['conv_on_disk'])
         if a.event == 'exchange':
-            need(s['ghost_numbers'] - s3['ghost_numbers'] >= 64, 'premise: the fillers took ghosts, at least 64 (%d -> %d)' % (s['ghost_numbers'], s3['ghost_numbers']))
+            need(s['ghost_numbers'] - s3['ghost_numbers'] >= 64 or s3['conv_on_disk'] > s['conv_on_disk'], 'premise: the fillers took its numbers (ghosts %d -> %d, at least 64 fewer; or conversations only on the disk tier %d -> %d)' % (
+                s['ghost_numbers'], s3['ghost_numbers'], s['conv_on_disk'], s3['conv_on_disk']))
         t0 = time.time()
         if a.event == 'exchange':
             r = exchange_turn(a, d, log, sid, hist, T, ctrl, ctrl_tok_s, ctrl_batches, ctrl_text)
@@ -1424,13 +1428,12 @@ def cmd_imager(a):
         s1 = d.poll_stats()
         rid = d.submit_watch(sid, tokens_of(T, a.size, 0), 1)
         d.pump(time.time() + 3600, lambda: 'done' in d.watch[rid])
-        # The conversation stays on its line: no end bookmark exists (it is taken only when a line lets its conversation go into the store, persist_slot ->
-        # end_take; a client RELEASE deletes the conversation and takes none). The row judges the lists' pieces and window bookmarks; the end bookmark's image
-        # is proven by the rows whose conversations leave their lines kept (s2: end_take and `restart point N of the N`; a2n, back, exchange).
+        # The conversation stays on its line; the idle engine's checkpoint (at most every --ssd-flush-s) takes its end bookmark all the same, so that a crash
+        # restarts it where the line stood: the lists' pieces, the window bookmarks and the end bookmark are written, each once.
         s = d.poll_stats()
         t_end = time.time() + a.window
         snaps0 = window_snapshots(log.text(mark), sid, a.size) or 0
-        want0 = imager_expected_bytes(a.size, snaps0)
+        want0 = imager_expected_bytes(a.size, snaps0, end=True)
         while time.time() < t_end and (s['image_pending'] > 0 or s['spill_bytes_total'] - s1['spill_bytes_total'] < want0):
             d.pump(time.time() + 1.0)
             s = d.poll_stats()
@@ -1438,9 +1441,9 @@ def cmd_imager(a):
         s = d.poll_stats()
         text = log.text(mark)
         snaps = window_snapshots(text, sid, a.size) or 0
-        want = imager_expected_bytes(a.size, snaps)
+        want = imager_expected_bytes(a.size, snaps, end=True)
         got = s['spill_bytes_total'] - s1['spill_bytes_total']
-        check(got == want, 'spill_bytes_total rose by %d B, wanted (%d lists + %d window bookmarks) x 786,432 = %d (the conversation is on its line: no end bookmark)' % (got, split_wanted(a.size), snaps, want))
+        check(got == want, 'spill_bytes_total rose by %d B, wanted (%d lists + %d window bookmarks + the end bookmark\'s 3) x 786,432 = %d' % (got, split_wanted(a.size), snaps, want))
         check(s['image_waits_total'] == 0, 'image_waits_total 0: %d' % s['image_waits_total'])
         check(not re.search(r'whole image', text), 'no whole-image line in the log')
         ev0, ev1 = time.time(), time.time()
