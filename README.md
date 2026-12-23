@@ -724,7 +724,8 @@ went the other way (log-probabilities differed by up to 0.36 before that).
 requests, each row keeps its top 4 experts and takes its other 2 from those the step already reads (among its top 12). Shared steps
 read fewer weights, and a reply then depends on who shares its steps. A request alone is never re-routed. The dashboard's SPEED
 PROFILE switch turns it on or off while serving, between two steps. In [Measured results](#measured-results) it adds 15 to 18 %
-at 16 users and 14 to 16 % at 32 (chat, code and copies). Details:
+at 16 users and 14 to 16 % at 32 (chat, code and copies). On 1,164 maths, knowledge and coding questions it gave as many right
+answers as the exact engine (1,042), mostly in other words. Details:
 [`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route).
 
 ### Token ids kept once

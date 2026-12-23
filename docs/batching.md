@@ -449,6 +449,10 @@ generates, replies of 1-2K tokens, a different code prompt each; README, [Measur
 511.1 re-routed; copies 477.8, 562.5; 32 users 539.3, 623.6; copies at 32 users 592.8, 675.5; chat at 16 / 32 users 281.2 / 367.3 exact,
 322.5 / 421.7 re-routed. pico-dgx-ds4 measured its quality eval at 71/72 with it against 71/73 of 75.
 
+Its effect on answers: 500 MATH problems, 500 MMLU-Pro questions and 164 HumanEval tasks on checkpoint 1214, thinking off, temperature 0,
+32 at once: 1,042 of 1,164 right without it and 1,042 with it (19 right only without, 19 only with). 14 % of the replies were the same to
+the letter; without it, 200 replies asked again after a restart were all the same.
+
 Tests: `test_kernels "" oea` (one captured graph of `router_topk_oea` at 17, 32 and 64 rows: off gives `router_topk`'s picks and
 weights bit for bit, on re-routes a step of two sessions (a control: it must differ) and leaves a step of one session as it was,
 off again gives `router_topk`'s); `test_kernels "" rows16moe` (the same for `moe_routed` at 16 rows, against a direct call with
