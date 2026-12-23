@@ -374,7 +374,7 @@ static void *raw_recv(void *a)
     return NULL;
 }
 
-/* the receiver's challenge-response: read its nonce, answer with HMAC-SHA256(token, nonce) in HELLO. 0 ok, -1 no challenge came */
+/* the sender's half of the handshake: read the receiver's nonce, answer with its proof and a nonce of its own in HELLO. 0 ok, -1 no challenge came */
 static int raw_login(fx_ctrl *s, const char *token)
 {
     fx_msg m;
@@ -382,11 +382,13 @@ static int raw_login(fx_ctrl *s, const char *token)
     fx_rd rd = { m.data, m.len, 0, 0 };
     uint32_t nl;
     const uint8_t *nonce = fx_get_bytes(&rd, &nl);
-    uint8_t mac[32];
-    fx_hmac_sha256(mac, token, strlen(token), nonce, nl);
+    if (rd.bad || nl != 32) { fx_msg_free(&m); return -1; }
+    uint8_t mac[32], own[32];
+    fx_random(own, sizeof own);
+    fx_auth_mac(mac, token, 0, nonce, own);
     fx_msg_free(&m);
     fx_buf b = { 0 };
-    fx_put_u32(&b, FX_PROTO); fx_put_bytes(&b, mac, 32);
+    fx_put_u32(&b, FX_PROTO); fx_put_bytes(&b, mac, 32); fx_put_bytes(&b, own, 32);
     fx_ctrl_send(s, FX_M_HELLO, &b); fx_buf_free(&b);
     return 0;
 }
@@ -571,6 +573,151 @@ static int challenge_nonce(uint8_t out[32])
     return ok;
 }
 
+/* a fake receiver: it challenges the sender and answers its HELLO in one of four ways; got_list = the sender went on and named its files */
+enum { FAKE_SILENT, FAKE_WRONG_TOKEN, FAKE_REFLECT, FAKE_OLD_NONCE, FAKE_RIGHT };
+typedef struct { fx_ctrl c; int how, got_list; } fakerecv;
+static void *fake_recv_main(void *p)
+{
+    fakerecv *f = p;
+    uint8_t rn[32], other[32], mac[32];
+    fx_random(rn, 32); fx_random(other, 32);
+    fx_buf b = { 0 };
+    fx_put_bytes(&b, rn, 32);
+    fx_ctrl_send(&f->c, FX_M_CHALLENGE, &b); fx_buf_free(&b);
+    fx_msg m;
+    if (fx_ctrl_recv(&f->c, 5000, &m) == 0 && m.type == FX_M_HELLO) {
+        fx_rd rd = { m.data, m.len, 0, 0 };
+        fx_get_u32(&rd);
+        uint32_t ml, nl;
+        const uint8_t *smac = fx_get_bytes(&rd, &ml), *sn = fx_get_bytes(&rd, &nl);
+        int have = !rd.bad && ml == 32 && nl == 32;
+        memset(mac, 0, sizeof mac);
+        if (have && f->how == FAKE_REFLECT) memcpy(mac, smac, 32);
+        if (have && f->how == FAKE_WRONG_TOKEN) fx_auth_mac(mac, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 1, rn, sn);
+        if (have && f->how == FAKE_OLD_NONCE) fx_auth_mac(mac, TOKEN, 1, rn, other);
+        if (have && f->how == FAKE_RIGHT) fx_auth_mac(mac, TOKEN, 1, rn, sn);
+        fx_buf h = { 0 };
+        fx_put_u32(&h, FX_PROTO); fx_put_u64(&h, 4 * CH);
+        if (f->how != FAKE_SILENT) fx_put_bytes(&h, mac, 32);
+        fx_msg_free(&m);
+        fx_ctrl_send(&f->c, FX_M_HELLO, &h); fx_buf_free(&h);
+        if (fx_ctrl_recv(&f->c, 5000, &m) == 0) { f->got_list = m.type == FX_M_LIST; fx_msg_free(&m); }
+    }
+    close(f->c.fd);
+    return NULL;
+}
+/* 1: the sender ended with an authentication error and the fake receiver was told no file name; 0: it was told them; -1: anything else */
+static int sender_refuses(int how)
+{
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    fx_loopnet *net = fx_loopnet_new(2);
+    fakerecv f;
+    memset(&f, 0, sizeof f);
+    f.how = how;
+    fx_ctrl_init(&f.c, sv[1]);
+    fx_ctrl sc;
+    fx_ctrl_init(&sc, sv[0]);
+    pthread_t th;
+    pthread_create(&th, NULL, fake_recv_main, &f);
+    fx_peer peer = { .ctrl = &sc };
+    snprintf(peer.name, sizeof peer.name, "fake");
+    fx_cfg cfg = { .token = TOKEN, .chunk = CH, .io_threads = 2, .direct = 1, .ring_bytes = 4 * CH };
+    char *paths[] = { "a" };
+    fx_send_res res;
+    memset(&res, 0, sizeof res);
+    int rc = fx_run_sender(srcd, paths, 1, &peer, 1, ident, fx_loopnet_transport(net), &cfg, &res);
+    close(sv[0]);
+    pthread_join(th, NULL);
+    fx_ctrl_free(&sc); fx_ctrl_free(&f.c);
+    if (f.got_list) return 0;
+    return rc == -1 && strstr(res.err, "authentication") ? 1 : -1;
+}
+
+/* two receivers of one run: the first is real, the second holds no token but sees the first's control connection (it cannot alter it): it sends the first's
+ * nonce as its own challenge and the first's proof as its own. 1: the sender refused and named no file to either; 0: it named them */
+typedef struct { fx_ctrl c[2]; int got_list; } relay;
+static void *relay_main(void *p)
+{
+    relay *f = p;
+    uint8_t rn[32], mac[32];
+    fx_random(rn, 32);
+    for (int i = 0; i < 2; i++) { fx_buf b = { 0 }; fx_put_bytes(&b, rn, 32); fx_ctrl_send(&f->c[i], FX_M_CHALLENGE, &b); fx_buf_free(&b); }
+    fx_msg m;
+    for (int i = 0; i < 2; i++) {
+        if (fx_ctrl_recv(&f->c[i], 5000, &m) || m.type != FX_M_HELLO) goto out;
+        fx_rd rd = { m.data, m.len, 0, 0 };
+        fx_get_u32(&rd);
+        uint32_t ml, nl;
+        fx_get_bytes(&rd, &ml);
+        const uint8_t *sn = fx_get_bytes(&rd, &nl);
+        if (i == 0) fx_auth_mac(mac, TOKEN, 1, rn, sn);    /* the real one's proof, for what the sender sent to the real one */
+        fx_msg_free(&m);
+    }
+    for (int i = 0; i < 2; i++) {
+        fx_buf h = { 0 };
+        fx_put_u32(&h, FX_PROTO); fx_put_u64(&h, 4 * CH); fx_put_bytes(&h, mac, 32);
+        fx_ctrl_send(&f->c[i], FX_M_HELLO, &h); fx_buf_free(&h);
+    }
+    for (int i = 0; i < 2; i++) if (fx_ctrl_recv(&f->c[i], 5000, &m) == 0) { f->got_list |= m.type == FX_M_LIST; fx_msg_free(&m); }
+out:
+    close(f->c[0].fd); close(f->c[1].fd);
+    return NULL;
+}
+static int relay_refused(void)
+{
+    int sv[2][2];
+    fx_loopnet *net = fx_loopnet_new(2);
+    relay f;
+    memset(&f, 0, sizeof f);
+    fx_ctrl sc[2];
+    fx_peer peers[2];
+    for (int i = 0; i < 2; i++) {
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv[i]);
+        fx_ctrl_init(&f.c[i], sv[i][1]);
+        fx_ctrl_init(&sc[i], sv[i][0]);
+        snprintf(peers[i].name, sizeof peers[i].name, "r%d", i);
+        peers[i].ctrl = &sc[i];
+    }
+    pthread_t th;
+    pthread_create(&th, NULL, relay_main, &f);
+    fx_cfg cfg = { .token = TOKEN, .chunk = CH, .io_threads = 2, .direct = 1, .ring_bytes = 4 * CH };
+    char *paths[] = { "a" };
+    fx_send_res res;
+    memset(&res, 0, sizeof res);
+    int rc = fx_run_sender(srcd, paths, 1, peers, 2, ident, fx_loopnet_transport(net), &cfg, &res);
+    close(sv[0][0]); close(sv[1][0]);
+    pthread_join(th, NULL);
+    for (int i = 0; i < 2; i++) { fx_ctrl_free(&sc[i]); fx_ctrl_free(&f.c[i]); }
+    return rc == -1 && strstr(res.err, "authentication") && !f.got_list;
+}
+/* a file of the list is missing here, which the sender finds before any receiver has proved itself: 1 = what it tells the receiver names no file */
+static int early_error_names_nothing(void)
+{
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    fx_loopnet *net = fx_loopnet_new(2);
+    fx_ctrl sc, rc;
+    fx_ctrl_init(&sc, sv[0]); fx_ctrl_init(&rc, sv[1]);
+    fx_peer peer = { .ctrl = &sc };
+    snprintf(peer.name, sizeof peer.name, "r0");
+    fx_cfg cfg = { .token = TOKEN, .chunk = CH, .io_threads = 2, .direct = 1, .ring_bytes = 4 * CH };
+    char *paths[] = { "private/list.bin" };
+    fx_send_res res;
+    memset(&res, 0, sizeof res);
+    int r = fx_run_sender(srcd, paths, 1, &peer, 1, ident, fx_loopnet_transport(net), &cfg, &res);
+    int ok = r == -1 && strstr(res.err, "private/list.bin") != NULL;      /* the sender's own user is told */
+    fx_msg m;
+    close(sv[0]);
+    while (fx_ctrl_recv(&rc, 1000, &m) == 0) {
+        if (memmem(m.data, m.len, "private", 7) || memmem(m.data, m.len, srcd, strlen(srcd))) ok = 0;
+        fx_msg_free(&m);
+    }
+    close(sv[1]);
+    fx_ctrl_free(&sc); fx_ctrl_free(&rc);
+    return ok;
+}
+
 static void test_auth(void)
 {
     fresh();
@@ -594,6 +741,13 @@ static void test_auth(void)
     o = O4; o.rtoken = "";                                                                            /* receiver with an empty token */
     o.stoken = "";
     CHECK(run(paths, 1, d, 1, &o, &sres, rr) == -1 && rr[0].rc == -1 && !exists(d[0], "a"));
+    CHECK(sender_refuses(FAKE_SILENT) == 1);               /* a receiver that proves nothing is told no file name */
+    CHECK(sender_refuses(FAKE_WRONG_TOKEN) == 1);
+    CHECK(sender_refuses(FAKE_REFLECT) == 1);              /* the sender's own proof sent back to it */
+    CHECK(sender_refuses(FAKE_OLD_NONCE) == 1);            /* a proof for another connection's nonce */
+    CHECK(sender_refuses(FAKE_RIGHT) == 0);                /* (the right proof is not refused) */
+    CHECK(relay_refused());                                /* one receiver's proof is no other's */
+    CHECK(early_error_names_nothing());
     CHECK(fx_ct_equal("abc", 3, "abc", 3) && !fx_ct_equal("abc", 3, "abd", 3) && !fx_ct_equal("abc", 3, "abcd", 4) && !fx_ct_equal("", 0, "x", 1));
     CHECK(run(paths, 1, d, 1, &O4, &sres, rr) == 0 && sres.ok && same(srcd, d[0], "a"));              /* the right token works */
 }

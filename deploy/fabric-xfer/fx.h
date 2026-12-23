@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define FX_PROTO 1
+#define FX_PROTO 2
 #define FX_ALIGN 4096u
 #define FX_MAX_SLOTS 4096u          /* the slot number is 12 bits of the immediate value */
 #define FX_MAX_CHUNKS (1u << 20)    /* the chunk number is the other 20 bits */
@@ -43,6 +43,7 @@ int fx_path_ok(const char *p, size_t len);                   /* 1 if a safe rela
 int fx_ct_equal(const void *a, size_t alen, const void *b, size_t blen);
 void fx_sha256(uint8_t out[32], const void *data, size_t len);                                  /* self-contained: no libssl on a stock Spark */
 void fx_hmac_sha256(uint8_t out[32], const void *key, size_t klen, const void *msg, size_t mlen);   /* RFC 2104 / RFC 4231 */
+void fx_auth_mac(uint8_t out[32], const char *token, int receiver, const uint8_t rnonce[32], const uint8_t snonce[32]);   /* each side's proof that it holds the token */
 int fx_random(void *buf, size_t n);                                                             /* getrandom(2), else /dev/urandom; 0 ok */
 int fx_ip_allowed(const char *csv, const char *ip);                                             /* ip is exactly one entry of the comma list */
 int fx_accept_allowed(int lfd, const char *allow_csv, int timeout_ms, char *peer, size_t peerlen);   /* accept; close strangers and keep listening; -1 on timeout */   /* constant time in the contents; 1 if equal */
@@ -158,7 +159,7 @@ int fx_verbs_probe(const fx_rail *rail, char *out, size_t outlen);   /* for self
 typedef struct {
     size_t chunk; uint64_t ring_bytes; int io_threads, direct, readback, verify_existing, dry;
     const char *manifest; double progress_s;
-    const char *token;             /* one-time shared secret; the sender presents it in HELLO, the receiver compares it; required on both */
+    const char *token;             /* one-time shared secret; each side proves in HELLO that it holds it, and never sends it; required on both */
     const uint64_t *path_masks;    /* sender: per path, the receivers it goes to (bit i = peer i); NULL = every receiver */
     void (*log)(void *ctx, const char *msg); void *logctx;
 } fx_cfg;

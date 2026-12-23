@@ -342,6 +342,16 @@ void fx_hmac_sha256(uint8_t out[32], const void *key, size_t klen, const void *m
     sha_init(&c); sha_update(&c, opad, 64); sha_update(&c, inner, 32); sha_final(&c, out);
 }
 
+/* HMAC-SHA256(token, who | the receiver's nonce | the sender's nonce): `who` differs by side, so neither side's proof is any use to the other */
+void fx_auth_mac(uint8_t out[32], const char *token, int receiver, const uint8_t rnonce[32], const uint8_t snonce[32])
+{
+    uint8_t m[24 + 64] = { 0 };
+    memcpy(m, receiver ? "fabric-xfer receiver" : "fabric-xfer sender", receiver ? 20 : 18);
+    memcpy(m + 24, rnonce, 32);
+    memcpy(m + 56, snonce, 32);
+    fx_hmac_sha256(out, token, strlen(token), m, sizeof m);
+}
+
 int fx_random(void *buf, size_t n)
 {
     uint8_t *p = buf;

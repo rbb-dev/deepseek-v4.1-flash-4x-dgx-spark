@@ -378,6 +378,7 @@ int fx_run_sender(const char *src, char **paths, int npaths, fx_peer *peers, int
     memset(&s, 0, sizeof s);
     memset(res, 0, sizeof *res);
     double t0 = now_s();
+    int proved = 0;                  /* every receiver has shown that it holds the token */
     int rc = -1;
     fx_msg msgs[FX_MAX_PEERS];
     memset(msgs, 0, sizeof msgs);
@@ -417,19 +418,25 @@ int fx_run_sender(const char *src, char **paths, int npaths, fx_peer *peers, int
 
     /* 1. hello: protocol and each receiver's memory budget */
     {
-        /* challenge-response: the receiver's random nonce comes first; HELLO carries HMAC-SHA256(token, nonce), never the token */
+        /* both sides prove that they hold the token, never sending it (fx_auth_mac): the receiver's nonce comes first, HELLO carries the
+         * sender's proof and a nonce of its own, another for each receiver (one's proof is no other's), and the receiver's HELLO its proof.
+         * Until every receiver has proved itself none is told a file name, not even in an error. */
+        uint8_t snonce[FX_MAX_PEERS][32], rnonce[FX_MAX_PEERS][32];
         const int kc[] = { FX_M_CHALLENGE };
         if (recv_each(&s, kc, 1, msgs, 0)) goto out;
         for (int i = 0; i < npeers; i++) {
             fx_rd cr = { msgs[i].data, msgs[i].len, 0, 0 };
             uint32_t nl;
             const uint8_t *nonce = fx_get_bytes(&cr, &nl);
-            if (cr.bad || nl < 16) { set_err(res->err, "%s: bad challenge", peers[i].name); goto out; }
+            if (cr.bad || nl != 32) { set_err(res->err, "%s: bad challenge", peers[i].name); goto out; }
+            memcpy(rnonce[i], nonce, 32);
+            if (fx_random(snonce[i], 32)) { set_err(res->err, "no random source for the challenge"); goto out; }
             uint8_t mac[32];
-            fx_hmac_sha256(mac, cfg->token, strlen(cfg->token), nonce, nl);
+            fx_auth_mac(mac, cfg->token, 0, rnonce[i], snonce[i]);
             fx_buf hb = { 0 };
             fx_put_u32(&hb, FX_PROTO);
             fx_put_bytes(&hb, mac, sizeof mac);
+            fx_put_bytes(&hb, snonce[i], 32);
             fx_ctrl_send(peers[i].ctrl, FX_M_HELLO, &hb);
             fx_buf_free(&hb);
         }
@@ -441,8 +448,14 @@ int fx_run_sender(const char *src, char **paths, int npaths, fx_peer *peers, int
             fx_rd rd = { msgs[i].data, msgs[i].len, 0, 0 };
             uint32_t v = fx_get_u32(&rd); uint64_t bg = fx_get_u64(&rd);
             if (rd.bad || v != FX_PROTO) { set_err(res->err, "%s: protocol %u, this side %d", peers[i].name, v, FX_PROTO); goto out; }
+            uint32_t ml;
+            const uint8_t *mac = fx_get_bytes(&rd, &ml);
+            uint8_t want[32];
+            fx_auth_mac(want, cfg->token, 1, rnonce[i], snonce[i]);
+            if (rd.bad || !fx_ct_equal(mac, ml, want, sizeof want)) { set_err(res->err, "%s: authentication failed: the receiver does not hold this run's token", peers[i].name); goto out; }
             if (bg < budget) budget = bg;
         }
+        proved = 1;
         free_msgs(msgs, npeers);
         size_t chunk;
         if (fx_fit_chunk(cfg->chunk, budget, &chunk)) { set_err(res->err, "a ring of %llu bytes cannot hold %u slots", (unsigned long long)budget, FX_MIN_SLOTS); goto out; }
@@ -584,7 +597,7 @@ int fx_run_sender(const char *src, char **paths, int npaths, fx_peer *peers, int
 
 out:
     free_msgs(msgs, npeers);
-    if (rc) for (int i = 0; i < npeers; i++) send_error(peers[i].ctrl, res->err[0] ? res->err : "sender stopped");
+    if (rc) for (int i = 0; i < npeers; i++) send_error(peers[i].ctrl, proved && res->err[0] ? res->err : "sender stopped");
     if (s.pool) fx_tp_free(s.pool);
     fx_node *nd;
     while ((nd = fx_queue_pop(&s.ready))) free(nd);
@@ -854,7 +867,7 @@ int fx_run_receiver(fx_ctrl *ctrl, fx_transport_factory mk, void *mkctx, const c
     int auth_failed = 0;
     r.dirfd = -1;
     if (!cfg->token || !cfg->token[0]) { auth_failed = 1; set_err(res->err, "no authentication token configured"); goto out; }
-    uint8_t nonce[32];
+    uint8_t nonce[32], proof[32];
     if (fx_random(nonce, sizeof nonce)) { auth_failed = 1; set_err(res->err, "no random source for the challenge"); goto out; }
     {
         fx_buf cb = { 0 };
@@ -865,22 +878,27 @@ int fx_run_receiver(fx_ctrl *ctrl, fx_transport_factory mk, void *mkctx, const c
     }
     if (recv_msg_t(&r, FX_M_HELLO, &m, 30000)) goto out;
     {
-        /* authentication: HMAC-SHA256(token, nonce), compared in constant time; a peer that fails gets no reply at all */
+        /* authentication: the sender's proof (fx_auth_mac), compared in constant time; a peer that fails gets no reply at all */
         fx_rd h = { m.data, m.len, 0, 0 };
-        uint32_t v = fx_get_u32(&h), ml;
-        const uint8_t *mac = fx_get_bytes(&h, &ml);
+        uint32_t v = fx_get_u32(&h), ml, nl;
+        const uint8_t *mac = fx_get_bytes(&h, &ml), *sn = fx_get_bytes(&h, &nl);
         uint8_t want[32];
-        fx_hmac_sha256(want, cfg->token, strlen(cfg->token), nonce, sizeof nonce);
-        if (h.bad || v != FX_PROTO || !fx_ct_equal(mac, ml, want, sizeof want)) {
+        int ok = !h.bad && v == FX_PROTO && nl == 32;
+        if (ok) {
+            fx_auth_mac(want, cfg->token, 0, nonce, sn);
+            ok = fx_ct_equal(mac, ml, want, sizeof want);
+        }
+        if (!ok) {
             auth_failed = 1;
             set_err(res->err, "authentication failed");
             goto out;
         }
+        fx_auth_mac(proof, cfg->token, 1, nonce, sn);
     }
     fx_msg_free(&m);
     {
         fx_buf b = { 0 };
-        fx_put_u32(&b, FX_PROTO); fx_put_u64(&b, ring_bytes);
+        fx_put_u32(&b, FX_PROTO); fx_put_u64(&b, ring_bytes); fx_put_bytes(&b, proof, sizeof proof);
         fx_ctrl_send(ctrl, FX_M_HELLO, &b);
         fx_buf_free(&b);
     }

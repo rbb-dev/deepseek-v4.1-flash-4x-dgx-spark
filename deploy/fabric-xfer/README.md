@@ -29,10 +29,12 @@ DGX OS 7.6). The setup stops, naming the cause, if it cannot be built or its `se
 
 - A receiver accepts one connection, only from the sender's addresses (`--allow`), and only after a challenge. The wrapper
   makes a one-time token and passes it to the receiver on ssh's stdin and to the sender on file descriptor 3, never on a
-  command line. The receiver sends a random nonce, and the sender answers with an HMAC-SHA256 over the nonce.
+  command line. Each side sends the other a random nonce and proves with an HMAC-SHA256 over both nonces that it holds the token;
+  until every receiver has, the sender names no file to any of them. After that the control connection is not signed: someone
+  who can alter the traffic between the two can still do so.
 - Every path must be relative and may not contain `.` or `..` segments or control characters. The receiver opens everything
-  beneath its destination folder with `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and masks mode bits to `0777`, so
-  no setuid, setgid or sticky bit can be set.
+  beneath its destination folder with `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`), or walks there one folder at a time with
+  `O_NOFOLLOW`, and masks mode bits to `0777`, so no setuid, setgid or sticky bit can be set.
 - The receiver checks the slot, chunk number and length of every write against its ring and the plan.
 - The fabric carries the data unencrypted.
 
@@ -73,7 +75,7 @@ make test       # the core, engine and wrapper tests; no RDMA device needed
 
 The transfer-engine tests run the real sender and receivers over an in-process wire and cover every tail size, more chunks
 than slots, three receivers in different states (each needed chunk is read once), routed files, corruption in flight, a bad
-disk write, hostile paths, symlinks in the destination, wrong tokens and hostile immediate values.
+disk write, hostile paths, symlinks in the destination, wrong tokens, receivers that do not hold the token and hostile immediate values.
 
 ## Measured
 
