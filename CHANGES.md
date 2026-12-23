@@ -319,6 +319,9 @@ checked is learned from which were accepted. The index covers the latest 2M toke
 pico-dgx-ds4's `0580fe6` by Pico.
 - Settings: `DSGB10_COPY_ROWS` (64; `8` turns long steps off), `DSGB10_COPY_ENTER`.
 - Measured: rewriting 1K, 4K and 8K-token passages takes 47, 41 and 37 % less time. Bit-equal.
+- A request that arrives during a long copy pauses it at the end of the steps already launched, and all their tokens are kept. Cut inside a step, the
+  reply went on from an overwritten carry of the compressor and its log-probabilities differed from its run alone. Found through
+  aidendle94/deep-pico, which drains a paused run too.
 
 **Drafting for several users.** In shared steps, pico-dgx-ds4's confidence network ranks the drafts by expected accepted tokens per
 millisecond.

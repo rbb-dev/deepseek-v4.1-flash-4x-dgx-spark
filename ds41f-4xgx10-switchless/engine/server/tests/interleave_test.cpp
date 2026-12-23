@@ -1067,15 +1067,10 @@ int main() {
     eq(il::run_count(0, 5), 5, "no window: the turn rule's");
     check(turns::ends_paused(false, true) && !turns::ends_paused(false, false) && turns::ends_paused(true, false),
           "red: a window's count ends labelled as a pause, the turn rule's count as a turn's end (with the turn rule both re-enter by their gap)");
-    check(turns::solo_may_launch(1, 2) && !turns::solo_may_launch(2, 2) && turns::solo_may_launch(5, 0),
+    check(turns::solo_may_launch(1, 2, false) && !turns::solo_may_launch(2, 2, false) && turns::solo_may_launch(5, 0, false),
           "red: a lone run with a count of 2 launches the given step and one verify step, no third; with no count, as today");
+    check(!turns::solo_may_launch(1, 0, true) && !turns::solo_may_launch(1, 9, true), "a paused lone run launches nothing more, with a count or without");
     check(!turns::solo_feeds_last(true) && turns::solo_feeds_last(false), "red: its end by the count feeds no last token; a stop id, the length or the word still do");
-    {
-      const il::SoloRun w = il::solo_run(48.0, 22.0, 48.0, false), k = il::solo_run(48.0, 22.0, 48.0, true);
-      check(w.steps == 4 && w.whole == 2 && w.part, "a window of one step by the word: 4 steps, the third's tokens after its first and the fourth's not emitted");
-      check(k.steps == 2 && k.whole == 2 && !k.part, ("red: counted: 2 steps, every token emitted (" + std::to_string(k.steps) + " steps, " +
-                                                     std::to_string(k.whole) + " whole)").c_str());
-    }
     {
       const il::Settings s0;
       check(!s0.edge_measured && !s0.window_counted, "a Settings no start has read: neither bit (the engine's default, both, is set at its start)");

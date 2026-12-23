@@ -562,7 +562,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   int launched = 1, prev_rows = 1;
   // c.turn_steps (the decoders' window as a count): no step is launched past it (turns::solo_may_launch)
   const bool counted = c.turn_steps > 0;
-  if (c.ahead && c.pos0 + 1 <= feed && turns::solo_may_launch(launched, c.turn_steps)) verify(c.pos0 + 1 + kR), ++launched;
+  bool paused = false;  // a step read the pause: what is launched runs to its end and every token of it counts
+  if (c.ahead && c.pos0 + 1 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused)) verify(c.pos0 + 1 + kR), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
@@ -628,6 +629,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (o.step_rows <= model::copy::kStepRows)  // a long copy step feeds neither the drafts' rate nor the step-ms model
       rate.add(c, o.rows, o.step_rows);
     e.spec_tok = rate.tok, e.spec_ms = rate.ms;
+    if (o.ctl & kCtlPause) paused = e.paused = true;  // every rank reads the same word: the same step
     // the tokens it emits, until a stop
     bool stop = false;
     int u = 0;
@@ -636,15 +638,15 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       if (on) on(e.sampled, o, j);
       ++e.sampled, ++u;
       toks.push_back(t);
-      if (memwatch::ends_reply(o.ctl)) stop = true, e.why = kEndCancel;
+      if (memwatch::ends_reply(o.ctl & ~kCtlPause)) stop = true, e.why = kEndCancel;
       for (int k = 0; !stop && k < c.n_stop; ++k)
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
-    // the count's last step read, nothing else stopped the run: a pause with every token emitted
+    // the count's last step read, or the last one of a paused run, and nothing else stopped it: a pause with every token emitted
     bool by_count = false;
-    if (!stop && counted && i + 1 == launched && !turns::solo_may_launch(launched, c.turn_steps)) stop = true, e.why = kEndPause, by_count = true;
+    if (!stop && (counted || paused) && i + 1 == launched && !turns::solo_may_launch(launched, c.turn_steps, paused)) stop = true, e.why = kEndPause, by_count = true;
     // positions o.pos0 .. F hold their final KV; the history now ends at H (F + 1: the token after them,
     // whose KV the next step's first row makes)
     const int F = o.pos0 + o.rows - 1, H = o.pos0 + u;
@@ -680,12 +682,12 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       e.last = toks[e.fed - 1];
       return e;
     }
-    if (i + 1 == launched && turns::solo_may_launch(launched, c.turn_steps)) {
+    if (i + 1 == launched && turns::solo_may_launch(launched, c.turn_steps, paused)) {
       verify(o.next_pos0 + o.next_rows - 1), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
-    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps))
+    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps, paused))
       verify(o.next_pos0 + o.next_rows + kR), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
     if (step) step();

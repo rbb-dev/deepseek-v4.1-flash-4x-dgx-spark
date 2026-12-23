@@ -57,7 +57,7 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   milliseconds is ended by the pause word, which lands two steps late, so a window of one step ran four. The run's end is labelled
   paused; with the turn rule, which the count needs, a pause and a turn's end both put the sessions back by their gap. The pause word
   still ends a run for an arrival. A run of one session is counted too: it launches no step past the count and ends with every token
-  of its last step sent (a lone run's pause word drops the rest of the step that reads it and runs the queued one for its cache only).
+  of its last step sent (as does one the pause word ends: nothing more is launched, and every token of the steps already launched is kept).
   Runs without drafts and a run waiting for an image's pixels are not counted. Nothing is added between two decode steps. `=0`:
   sets neither bit. A value other than 0 to 3 is named at the start, and the default runs.
 - **Nobody decoding: `--interleave-whole-rows` (32,768).** A prompt with at most that many rows to compute is processed

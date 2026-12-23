@@ -122,20 +122,6 @@ inline int run_steps(double window_ms, double first_ms, double step_ms, bool cou
   for (double t = first_ms; t < window_ms; t += step_ms) ++k;
   return k + 3;
 }
-// A lone session's run for a window: `whole` steps emit every token, `part`: one more emits its first only.
-struct SoloRun {
-  int steps = 0;
-  int whole = 0;
-  bool part = false;
-};
-inline SoloRun solo_run(double window_ms, double first_ms, double step_ms, bool counted) {
-  const int n = run_steps(window_ms, first_ms, step_ms, counted);
-#ifdef PICO_EDGE_V1
-  counted = false;
-#endif
-  if (counted) return {n, n, false};
-  return {n, n - 2, true};
-}
 // The steps of a run when a window and the turn rule both apply: the smaller; 0 when neither does.
 inline int run_count(int window_steps, int turn_steps) {
 #ifdef PICO_EDGE_V1

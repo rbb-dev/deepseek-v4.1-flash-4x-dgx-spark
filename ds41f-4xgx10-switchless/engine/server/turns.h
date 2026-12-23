@@ -166,7 +166,10 @@ inline bool stops_at_pause(bool queued_on) { return !queued_on; }
 // A run of one session (spec_loop) with a count (turn_steps): it launches no step past the count, so
 // nothing is in flight when the last one is read; its end by the count emits every token of that step and
 // launches no feeding step.
-inline bool solo_may_launch(int launched, int count) {
+// A pause (`paused`: a step read kCtlPause) ends it the same way: no further step, the queued one read to its end. Cut inside a step, a run in
+// long copy steps would go on from a position whose compressor carry later rows of that step, or of the queued one, had overwritten.
+inline bool solo_may_launch(int launched, int count, bool paused) {
+  if (paused) return false;
 #ifdef PICO_EDGE_V1
   (void)launched, (void)count;
   return true;

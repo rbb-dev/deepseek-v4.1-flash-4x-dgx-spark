@@ -5622,7 +5622,7 @@ class Server {
     issue(c);
     std::vector<int32_t> samples;
     bool ctl = false, cancel = false, pause = false;
-    uint64_t word = 0;  // rank 0's control word: bit 0 stops the response
+    uint64_t word = 0;  // rank 0's control word: bit 0 stops the response, kCtlPause pauses the run at the end of what is launched
     pause_why_ = lendpace::Why::None;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
@@ -5641,16 +5641,16 @@ class Server {
       }  // a paused request's last tokens are sent too: the session holds them
       // a new request: this one pauses for its prefill; while long prompts are prefilled, at its window's end instead
       if (!ctl && pause_wanted(false, false)) {
-        m_.set_ctl(word |= 1);
+        m_.set_ctl(word |= kCtlPause);
         ctl = pause = true;
       }
     }, [&] {  // once a step: the STATS frame and the reasons that pause a run (step_hook)
-      if (step_hook(word, ctl, 1u)) ctl = pause = true;
+      if (step_hook(word, ctl)) ctl = pause = true;
     });
     if (word) m_.set_ctl(0);
     if (g_log_detail && c.turn_steps > 0)
       std::printf("serve: req %llu run of one: %d steps of %d counted, %s\n", (unsigned long long)h.req_id, e.vsteps + 1, c.turn_steps,
-                  e.why == kEndPause ? "ended by the window's count" : "ended otherwise");
+                  e.why == kEndPause && !e.paused ? "ended by the window's count" : "ended otherwise");
     f.dec_s += now_s() - t_dec;
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
@@ -5822,7 +5822,7 @@ class Server {
         m_.set_ctl(ctl |= kCtlPause);
     };
     const OnStep step = [&] {  // once a step: the STATS frame and the reasons that pause a run (step_hook)
-      step_hook(ctl, (ctl & kCtlPause) != 0, kCtlPause);
+      step_hook(ctl, (ctl & kCtlPause) != 0);
       // A turn ends by the clock (turns::clock_end_due): after every step, with L this run's last step time and F a run's first step, the
       // run is paused when the request longest without a token in the turns would pass the bound waiting for the step that follows. The
       // step count of the command is only the plan. Every rank follows the pause through the control word, as for an arrival.
@@ -7074,17 +7074,16 @@ class Server {
   // runs while the device computes that step and not in the token callback (which runs for every row). The STATS frame at its limit and the
   // reasons that pause the run (lend_pause_due); one clock read for both. No exchange between the ranks and nothing for the store or the
   // memory watch is done here.
-  // `pausing`: a pause or cancel is already asked. `pause_bit`: the control word's bit this run pauses with (1 for a single run, kCtlPause for a
-  // batch). True when it asked for the pause itself (a reason is kept for pause_note). The control word is read when a step's sample kernel runs,
+  // `pausing`: a pause or cancel is already asked. True when it asked for the pause itself (a reason is kept for pause_note). The control word is read when a step's sample kernel runs,
   // so a bit set here, after the step was queued, is read by the step that is running or the next one.
-  bool step_hook(uint64_t& word, bool pausing, uint32_t pause_bit) {
+  bool step_hook(uint64_t& word, bool pausing) {
     const double t = now_s();
     enc_gap_us_ = 0;  // a step ran: the encoder's time between two steps starts again (STATS encode_gap_max_us)
     publish(true, t);
     if (pausing) return false;
     lendpace::Why why = lendpace::Why::None;
     if (!lend_pause_due(t, &why)) return false;
-    m_.set_ctl(word |= pause_bit);
+    m_.set_ctl(word |= kCtlPause);
     pause_why_ = why;
     return true;
   }

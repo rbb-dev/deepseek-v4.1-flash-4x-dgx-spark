@@ -703,11 +703,20 @@ int main() {
     for (size_t at = cm.find("window_q"); at != std::string::npos; at = cm.find("window_q", at + 1)) ++wq;
     const size_t def = cm.find("const bool window_q = (c.flags & kBatchWindow) != 0;"), loop = cm.find("auto may_launch", def);
     size_t sml = 0;
-    for (size_t at = cm.find("turns::solo_may_launch(launched, c.turn_steps)"); at != std::string::npos; at = cm.find("turns::solo_may_launch(launched, c.turn_steps)", at + 1)) ++sml;
+    for (size_t at = cm.find("turns::solo_may_launch(launched, c.turn_steps, paused)"); at != std::string::npos; at = cm.find("turns::solo_may_launch(launched, c.turn_steps, paused)", at + 1)) ++sml;
     check(sml == 4 && cm.find("turns::solo_feeds_last(by_count)") != std::string::npos &&
               sv.find("if (o_.spec && window_steps_ > 0) c.turn_steps = window_steps_;") != std::string::npos &&
               sv.find(": pause || e.why == kEndPause") != std::string::npos,
           "a lone run's window is counted (spec_loop: its launches and its end; decode_one: the count and the end as a pause)");
+    // a pause of a lone run waits for what is launched and keeps every token of it: cut inside a long copy step it went on over a carry later rows had overwritten
+    const size_t lone = cm.find("DecodeEnd spec_loop("), lone_end = cm.find("DecodeEnd decode_loop(", lone), one = sv.find("uint32_t decode_one("), one_end = sv.find("uint32_t window_end(", one);
+    const std::string lp = cm.substr(lone, lone_end - lone), d1 = sv.substr(one, one_end - one);
+    check(lp.find("if (o.ctl & kCtlPause) paused = e.paused = true;") != std::string::npos && lp.find("ends_reply(o.ctl & ~kCtlPause)") != std::string::npos && lp.find("ends_reply(o.ctl))") == std::string::npos &&
+              lp.find("(counted || paused) && i + 1 == launched") != std::string::npos,
+          "spec_loop: the pause word stops the launches, never the tokens of a step");
+    check(d1.find("pause_wanted(false, false)) {\n        m_.set_ctl(word |= kCtlPause);") != std::string::npos && d1.find("step_hook(word, ctl)") != std::string::npos &&
+              d1.find("m_.set_ctl(word |= 1);") != std::string::npos && sv.find("m_.set_ctl(word |= kCtlPause);\n    pause_why_ = why;") != std::string::npos,
+          "decode_one: an arrival and a tenant's change pause with kCtlPause, a cancel ends with bit 0");
     check(sv.find("serve: req %llu run of one: %d steps of %d counted, %s") != std::string::npos, "a counted lone run says its steps after it (detail log)");
     check(sv.find("return il::short_turn_whole(budget_ran_, sp) && il::read_whole_now(") != std::string::npos &&
               sv.find("il::burst_unit(sr, il_cost_, r.pos, r.n, r.ced, be, sp, budget_ran_)") != std::string::npos,

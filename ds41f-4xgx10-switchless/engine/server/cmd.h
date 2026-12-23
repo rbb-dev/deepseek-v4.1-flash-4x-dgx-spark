@@ -235,7 +235,8 @@ uint64_t run_rows(model::Model& m, const Cmd& c);
 // With c.spec, steps are DSpark's (model.h launch_spec / launch_verify): the first feeds tok_0, each
 // emits its accepted drafts and the token after them, and chooses the next step's rows, which is queued
 // before it ends with its rows left to the device. Stops act per token: what follows a stop token in
-// its step is dropped.
+// its step is dropped. kCtlPause is no stop: nothing more is launched, and the run ends (kEndPause) after the
+// last step launched with every token of it kept.
 // kEndTurn: kCmdSpecBatch's turn of Cmd::turn_steps steps is over (the entries' own ends and a pause come first)
 enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndTurn };
 struct DecodeEnd {
@@ -243,6 +244,7 @@ struct DecodeEnd {
   int fed = 0;         // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now
   int32_t last = 0;    // the token the last of them fed
   uint32_t why = kEndStop;
+  bool paused = false;  // a step of a lone run with drafts read the pause word
   int written = 0;     // positions [fed, written) past them were written too (the queued step, rejected
                        // drafts; the draft module's windows hold its block keys up to 5 past the anchor)
   // DSpark: verify steps, the drafts they verified and accepted, and how many verified 0..5
