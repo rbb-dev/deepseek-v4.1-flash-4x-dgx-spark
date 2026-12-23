@@ -48,12 +48,12 @@
 //                sizing the store's table is printed (model/pool_rules.h): with --pool-free-gib the store is
 //                shortened on every rank by what the lines outside it may still take (cap less what they hold at the read:
 //                the glibc heap, rank 0's front-end --front-mib (no default: a --pool-free-gib start refuses without it), the
-//                image process outside the engine (the encoder container, --encoder-mib 1260; with --vision-weights the media
+//                image process outside the engine (with --vision-weights the media
 //                worker, --media-mib 2048, on every rank: each Spark runs one; with --leases and --memlimit-socket only its idle line
 //                --media-idle-mib, the rest lent with the leases), the output queue, request frames --frame-stage-mib (400: a larger
 //                frame is answered DONE too-large and not read; and the pulled images' slots), the server's token ids --ids-host-mib (1024: past it
 //                the ids of idle conversations that the disk tier holds are freed and read back from it), kernel drift --pool-slack-gib (0.75)), so that G GiB stay
-//                free; --front-now-mib and --encoder-now-mib are what the two processes hold at the read (default 0: the
+//                free; --front-now-mib is what the front-end holds at the read (default 0: the
 //                whole cap comes off the store). The store is a whole number of groups of 64 numbers; the start is refused
 // when it cannot hold a conversation of --max-ctx, the Engram cache's groups, the largest window
 //                and the encoder's work areas the start takes (without --leases). An image request (at most
@@ -461,7 +461,7 @@ struct Args {
   double pool_slack_gib = 0.75;  // serve: kernel drift, a line outside the store that nothing enforces (slab the engine does not own)
   int front_mib = 0;            // serve, rank 0: what the front-end process may hold (dsfront's --front-mib: PICO_FRONT_MIB), a line outside the store; 0 refuses the start
   int front_now_mib = 0;        // serve, rank 0: what it holds at the start (its cgroup's memory.current); 0: unread, the whole cap comes off the store
-  int encoder_mib = 1260;       // serve, rank 0: what the image encoder process holds (device and host), a line outside the store
+  bool encoder_mib_given = false;  // --encoder-mib, --encoder-now-mib: retired (no image encoder runs outside the engine); said at the start and ignored
   // serve, every rank, with --vision-weights: the media worker's container cap on that Spark, a line outside the store. 2048: two decodes
   // at once of DeepSeek's largest image (8,192 x 8,192: RGBA 268 MB + RGB 268 MB while it converts, ESTIMATED); the real peak of that
   // decode, measured on a deployment, sets this (and MEDIA_MEMORY in deploy/pico-media.service)
@@ -473,7 +473,6 @@ struct Args {
   bool leases = false;  // --leases (serve, with --vision-weights): image memory lent per request (protocol 9); a front-end below 9 gets its images refused
   std::string memlimit_socket;  // --memlimit-socket PATH (with --leases): this Spark's helper pico-memlimit
   int media_idle_mib = memlimit::kMediaIdleMibDefault;  // --media-idle-mib: the worker's idle line (its limit with nothing lent); 128: its start line and the helper's floor
-  int encoder_now_mib = 0;      // serve, rank 0: what it holds at the start; 0: unread
   int frame_stage_mib = 400;    // serve, rank 0: a frame larger than this is not read (DONE too-large); the request frames line is twice this (payload and the request's rows)
   int64_t max_image_rows = fe::kMaxTotalImageRows;
   double pull_timeout_s = 120;  // serve: a pulling request whose asked image has not come for this long ends in an error (a hung front-end holds no room)
@@ -621,12 +620,11 @@ Args parse(int argc, char** argv) {
     else if (s == "--pool-slack-gib") a.pool_slack_gib = std::atof(val().c_str());
     else if (s == "--front-mib") a.front_mib = std::atoi(val().c_str());
     else if (s == "--front-now-mib") a.front_now_mib = std::atoi(val().c_str());
-    else if (s == "--encoder-now-mib") a.encoder_now_mib = std::atoi(val().c_str());
     else if (s == "--frame-stage-mib") a.frame_stage_mib = std::atoi(val().c_str());
     else if (s == "--max-image-rows") a.max_image_rows = std::atoll(val().c_str());
     else if (s == "--pull-timeout-s") a.pull_timeout_s = std::atof(val().c_str());
     else if (s == "--ids-host-mib") a.ids_host_mib = std::atoi(val().c_str());
-    else if (s == "--encoder-mib") a.encoder_mib = std::atoi(val().c_str());
+    else if (s == "--encoder-mib" || s == "--encoder-now-mib") (void)val(), a.encoder_mib_given = true;
     else if (s == "--media-mib") a.media_mib = std::atoi(val().c_str());
     else if (s == "--lease-max-mib") a.lease_max_mib = std::atoi(val().c_str());
     else if (s == "--leases") a.leases = true;
@@ -813,9 +811,9 @@ Args parse(int argc, char** argv) {
   if (a.mode == "serve" && a.pool_free_gib < 0 && a.pool_tokens < 0)
     refuse_start("serve: the chunk pool's size: --pool-free-gib G (leave G GiB free on every Spark) and/or --pool-tokens N "
         "(a pool of N positions of conversation)");
-  if (a.pool_slack_gib < 0 || a.front_mib < 0 || a.encoder_mib < 0 || a.media_mib < 0 || a.lease_max_mib < 0 || a.front_now_mib < 0 || a.encoder_now_mib < 0 || a.ids_host_mib < 0 ||
+  if (a.pool_slack_gib < 0 || a.front_mib < 0 || a.media_mib < 0 || a.lease_max_mib < 0 || a.front_now_mib < 0 || a.ids_host_mib < 0 ||
       a.frame_stage_mib < 1)
-    refuse_start("--pool-slack-gib, --front-mib, --encoder-mib, --media-mib, --lease-max-mib, --front-now-mib, --encoder-now-mib and --ids-host-mib must be >= 0, --frame-stage-mib >= 1");
+    refuse_start("--pool-slack-gib, --front-mib, --media-mib, --lease-max-mib, --front-now-mib and --ids-host-mib must be >= 0, --frame-stage-mib >= 1");
   if (a.max_image_rows < 1 || a.max_image_rows > (int64_t)fe::kMaxTotalImageRows)
     refuse_start("--max-image-rows must be 1 to %u (600 images of 1,024 rows)", fe::kMaxTotalImageRows);
   if (!(a.pull_timeout_s >= 1 && a.pull_timeout_s <= 86400)) refuse_start("--pull-timeout-s must be 1 to 86400 seconds");
@@ -1257,6 +1255,7 @@ int main(int argc, char** argv) {
     bool keep_files = false;  // no tier this start for want of room, every file fit and alike: the removal below leaves them
     const bool disk = a.disk_gib > 0 && !in_git_tree(disk_dir);
     if (a.disk_gib > 0 && !disk) std::printf("rank %d: no disk tier: %s is in a git tree\n", a.rank, disk_dir.c_str());
+    if (a.encoder_mib_given && a.rank == 0) std::printf("serve: --encoder-mib and --encoder-now-mib are ignored: no image encoder runs outside the engine (remove the options)\n");
     if (disk) {
       const uint64_t fr = spill_free(disk_dir, disk_base), margin = 32ull << 30;
       size_t kbytes = 0;
@@ -1370,9 +1369,9 @@ int main(int argc, char** argv) {
       ledger.set(rules::kFront, (uint64_t)a.front_mib << 20, (uint64_t)a.front_now_mib << 20, true);
       // the image process beside the engine: with --vision-weights the engine encodes images itself (tenant 3 holds its memory
       // inside the store) and the process is the media worker, at its idle line with leases and the helper, else capped by its
-      // container at --media-mib; without them it is the encoder container, capped at --encoder-mib
-      ledger.set(rules::kEncoder, rules::image_process_cap(vision != nullptr, a.encoder_mib, a.media_mib, media_lent_mib), (uint64_t)a.encoder_now_mib << 20, false);  // host part by its container, device part not
-      ledger.image_what = vision ? 1 : 2;
+      // container at --media-mib; without them no image process runs
+      ledger.set(rules::kEncoder, rules::image_process_cap(vision != nullptr, a.media_mib, media_lent_mib), 0, false);  // host part by its container, device part not
+      ledger.image_what = vision ? 1 : 0;
       ledger.set(rules::kOutQueue, bounds::kOutCap, 0, true);
       // a frame's payload and the request's copy of its rows, and the pulling reads' slots (pull.h: two images a read, two reads at most)
       // with --leases only the text frames stay reserved (two of the largest prompt's ids): an image's frames and pull slots are its lease's
@@ -1384,7 +1383,7 @@ int main(int argc, char** argv) {
       // the media worker runs on every Spark (the front-end spreads the images over them): each rank's own container comes off that
       // rank's store, at its idle line with leases and the helper (what a request needs beyond it is lent with its lease), else at
       // --media-mib (the start passes both to every rank)
-      ledger.set(rules::kEncoder, rules::image_process_cap(true, a.encoder_mib, a.media_mib, media_lent_mib), 0, false);
+      ledger.set(rules::kEncoder, rules::image_process_cap(true, a.media_mib, media_lent_mib), 0, false);
       ledger.image_what = 1;
     }
     const uint64_t outside = rules::outside_sum(ledger);

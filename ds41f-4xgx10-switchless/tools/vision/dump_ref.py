@@ -15,7 +15,7 @@ hooks, for every image. Free-running points (every attention mode; the points th
 
 Four attention modes, the same weights (--attn takes a comma list):
     ref    the reference unchanged (scaled_dot_product_attention on 3D strided views: PyTorch's MATH backend)
-    shim   what the running encoder does (tools/vision/vision_encoder.py: the same function on a contiguous 4D view,
+    shim   what pico-dgx-ds4's side encoder does (the same function on a contiguous 4D view,
            which takes the flash kernel)
     mem    the same 4D view, the memory-efficient backend forced
     flash  the same 4D view, the flash backend forced
@@ -298,7 +298,7 @@ class AttnShim:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# the model (the same loading and the same shim as tools/vision/vision_encoder.py)
+# the model (the same loading and the same shim as pico-dgx-ds4's side encoder)
 # ---------------------------------------------------------------------------------------------------------------
 
 

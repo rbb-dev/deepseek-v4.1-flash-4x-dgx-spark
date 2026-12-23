@@ -254,7 +254,6 @@ class DecoderTests(unittest.TestCase):
                 sample(raw, count)
 
 
-@unittest.skipUnless(os.environ.get("VISION_MODULE", "media_worker") == "media_worker", "the media worker's memory")
 class ClipHeldOnceTests(unittest.TestCase):
     """A clip is held once, in its file: written in pieces, its request text dropped before the frame process
     starts, and the frame process is given the path."""

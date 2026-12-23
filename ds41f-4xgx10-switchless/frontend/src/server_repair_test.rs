@@ -6,8 +6,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{FLAG_ABLIT, FLAG_IMAGES, FLAG_PIXELS, FLAG_PIXELS_PULL, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
-use crate::vision::VisionKind;
+use crate::protocol::{FLAG_ABLIT, FLAG_PIXELS, FLAG_PIXELS_PULL, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -34,26 +33,26 @@ impl Drop for Rig {
 /// The front-end with the loop guard on and Loop Repair `repair`, over a local TCP port, connected to the mock engine (text only),
 /// which sends an id a millisecond: as a real engine does, it sees the guard's cancel a few ids later.
 async fn rig(tag: &str, repair: bool) -> Rig {
-    rig_with(tag, repair, true, None, TOKEN_DELAY).await
+    rig_with(tag, repair, true, false, TOKEN_DELAY).await
 }
 
 const TOKEN_DELAY: Duration = Duration::from_millis(1);
 
-/// `rig` with the protocol choice (`prefix` false: `--no-prefix`, version 4), with `vision` a stand-in encoder (the media worker
-/// for `VisionKind::Engine`'s pixels, the container for its rows) and the tokenizer with the image placeholder, and the mock's delay
+/// `rig` with the protocol choice (`prefix` false: `--no-prefix`, version 4), with `vision` a stand-in media worker and the
+/// tokenizer with the image placeholder, and the mock's delay
 /// between ids (zero: it runs on long past the guard's cancel).
-async fn rig_with(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration) -> Rig {
+async fn rig_with(tag: &str, repair: bool, prefix: bool, vision: bool, delay: Duration) -> Rig {
     rig_full(tag, repair, prefix, vision, delay, 1 << 20).await
 }
 
 /// `rig_with` with the mock engine's context window `max_context` tokens.
-async fn rig_full(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration, max_context: u32) -> Rig {
+async fn rig_full(tag: &str, repair: bool, prefix: bool, vision: bool, delay: Duration, max_context: u32) -> Rig {
     rig_versioned(tag, repair, prefix, vision, delay, max_context, VERSION_PREFIX).await
 }
 
 /// `rig_full` with the mock engine speaking up to protocol version `version`.
-async fn rig_versioned(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration, max_context: u32, version: u32) -> Rig {
-    let tok = if vision.is_some() { super::pixels_test::tokenizer() } else { Arc::new(crate::tokenizer::synthetic::tokenizer()) };
+async fn rig_versioned(tag: &str, repair: bool, prefix: bool, vision: bool, delay: Duration, max_context: u32, version: u32) -> Rig {
+    let tok = if vision { super::pixels_test::tokenizer() } else { Arc::new(crate::tokenizer::synthetic::tokenizer()) };
     let path = crate::testsock::sock(&format!("repair-{tag}"));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mcfg = MockConfig {
@@ -70,13 +69,8 @@ async fn rig_versioned(tag: &str, repair: bool, prefix: bool, vision: Option<Vis
     let engine = EngineClient::start_with(path.clone(), prefix);
     assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some(), "the front-end did not connect to the mock engine");
     let mut cfg = ServerConfig { loop_guard: Some(Default::default()), loop_repair: repair, ..super::tests::cfg() };
-    if let Some(kind) = vision {
-        let (waddr, _) = super::pixels_test::worker(kind == VisionKind::Engine).await;
-        cfg.vision = kind;
-        match kind {
-            VisionKind::Engine => cfg.media_addr = Some(waddr),
-            VisionKind::Container => cfg.vision_addr = Some(waddr),
-        }
+    if vision {
+        cfg.media_addr = Some(super::pixels_test::worker().await.0);
     }
     let app = App::new(cfg, tok, engine);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -300,48 +294,46 @@ async fn a_looped_span_in_the_history_is_cut_before_the_engine_reads_it() {
 }
 
 /// A request with an image goes through the encoder; its follow-up carries its whole prompt (+ the reasoning + </think>) and the
-/// same images, byte for byte, as every request with images does: what the engine may compute again can be an image's. Both encoders,
-/// whole and streamed.
+/// same images, byte for byte, as every request with images does: what the engine may compute again can be an image's. Whole
+/// and streamed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_with_images_is_repaired_with_its_images() {
-    for (kind, tag) in [(VisionKind::Container, "img-rows"), (VisionKind::Engine, "img-pixels")] {
-        let r = rig_with(tag, true, true, Some(kind), TOKEN_DELAY).await;
-        let body = |stream: bool| json!({"messages": [user_with_image("MOCK_THINK_LOOP")], "thinking": {"type": "enabled"}, "max_tokens": 2000, "stream": stream});
-        let (status, b) = post(r.addr, "/v1/chat/completions", body(false)).await;
-        assert!(status.contains("200"), "{tag}: {status} {b}");
-        let v: Value = serde_json::from_str(&b).unwrap();
-        let (reasoning, answer) = reasoning_and_answer(&v);
-        assert!(reasoning.contains("The final answer."), "{tag}: {v}");
-        assert_eq!(answer, ANSWER, "{tag}: {v}");
-        let reasoning_tokens = v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap() as usize;
-        let s = submits(&r);
-        assert_eq!(s.len(), 2, "{tag}: {s:?}");
-        let (Seen::Submit { session: s0, n_prompt: n0, images: i0, flags: f0, .. }, Seen::Submit { session: s1, prefix, n_prompt: n1, images: i1, flags: f1, .. }) = (&s[0], &s[1]) else { unreachable!() };
-        assert_eq!(s0, s1, "{tag}: the same session");
-        assert_eq!((prefix, i0, i1), (&None, &true, &true), "{tag}: whole, with its images: {s:?}");
-        assert_eq!(*n1, n0 + reasoning_tokens + 1, "{tag}: the prompt, the reasoning the client got, </think>: {s:?}");
-        let kind_flag = if kind == VisionKind::Engine { FLAG_PIXELS } else { FLAG_IMAGES };
-        assert!(f0 & kind_flag != 0 && f1 & kind_flag != 0, "{tag}: {s:?}");
-        let parts = image_parts(&r);
-        assert_eq!(parts.len(), 2, "{tag}");
-        assert_eq!(parts[0], parts[1], "{tag}: the same images, byte for byte");
-        assert_eq!(r.app.repair.json()["repaired"], 1, "{tag}");
-        // streamed
-        let (status, b) = post(r.addr, "/v1/chat/completions", body(true)).await;
-        assert!(status.contains("200"), "{tag}: {status} {b}");
-        let (reasoning, answer, finishes) = streamed(&b);
-        assert!(reasoning.contains("The final answer."), "{tag}: {b}");
-        assert_eq!(answer, ANSWER, "{tag}: {b}");
-        assert_eq!(finishes, vec!["stop"], "{tag}: {b}");
-        assert_eq!(r.app.repair.json()["repaired"], 2, "{tag}");
-    }
+    let tag = "img-pixels";
+    let r = rig_with(tag, true, true, true, TOKEN_DELAY).await;
+    let body = |stream: bool| json!({"messages": [user_with_image("MOCK_THINK_LOOP")], "thinking": {"type": "enabled"}, "max_tokens": 2000, "stream": stream});
+    let (status, b) = post(r.addr, "/v1/chat/completions", body(false)).await;
+    assert!(status.contains("200"), "{tag}: {status} {b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let (reasoning, answer) = reasoning_and_answer(&v);
+    assert!(reasoning.contains("The final answer."), "{tag}: {v}");
+    assert_eq!(answer, ANSWER, "{tag}: {v}");
+    let reasoning_tokens = v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap() as usize;
+    let s = submits(&r);
+    assert_eq!(s.len(), 2, "{tag}: {s:?}");
+    let (Seen::Submit { session: s0, n_prompt: n0, images: i0, flags: f0, .. }, Seen::Submit { session: s1, prefix, n_prompt: n1, images: i1, flags: f1, .. }) = (&s[0], &s[1]) else { unreachable!() };
+    assert_eq!(s0, s1, "{tag}: the same session");
+    assert_eq!((prefix, i0, i1), (&None, &true, &true), "{tag}: whole, with its images: {s:?}");
+    assert_eq!(*n1, n0 + reasoning_tokens + 1, "{tag}: the prompt, the reasoning the client got, </think>: {s:?}");
+    assert!(f0 & FLAG_PIXELS != 0 && f1 & FLAG_PIXELS != 0, "{tag}: {s:?}");
+    let parts = image_parts(&r);
+    assert_eq!(parts.len(), 2, "{tag}");
+    assert_eq!(parts[0], parts[1], "{tag}: the same images, byte for byte");
+    assert_eq!(r.app.repair.json()["repaired"], 1, "{tag}");
+    // streamed
+    let (status, b) = post(r.addr, "/v1/chat/completions", body(true)).await;
+    assert!(status.contains("200"), "{tag}: {status} {b}");
+    let (reasoning, answer, finishes) = streamed(&b);
+    assert!(reasoning.contains("The final answer."), "{tag}: {b}");
+    assert_eq!(answer, ANSWER, "{tag}: {b}");
+    assert_eq!(finishes, vec!["stop"], "{tag}: {b}");
+    assert_eq!(r.app.repair.json()["repaired"], 2, "{tag}");
 }
 
 /// On an engine that pulls (protocol version 8) the follow-up is a pulled request too: its SUBMIT carries the same spans and grids and no
 /// pixels (nothing of the images is held for it but the records), and the engine pulls again what its read lacks (the mock: all of it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pulled_request_is_repaired_with_a_pulled_follow_up() {
-    let r = rig_versioned("img-pull", true, true, Some(VisionKind::Engine), TOKEN_DELAY, 1 << 20, VERSION_PULL).await;
+    let r = rig_versioned("img-pull", true, true, true, TOKEN_DELAY, 1 << 20, VERSION_PULL).await;
     let body = json!({"messages": [user_with_image("MOCK_THINK_LOOP")], "thinking": {"type": "enabled"}, "max_tokens": 2000});
     let (status, b) = post(r.addr, "/v1/chat/completions", body).await;
     assert!(status.contains("200"), "{status} {b}");
@@ -366,7 +358,7 @@ async fn a_pulled_request_is_repaired_with_a_pulled_follow_up() {
 /// The raw routes take the same path for an image: /v1/messages streamed and /v1/responses whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_request_on_the_raw_routes_is_repaired() {
-    let r = rig_with("img-raw", true, true, Some(VisionKind::Engine), TOKEN_DELAY).await;
+    let r = rig_with("img-raw", true, true, true, TOKEN_DELAY).await;
     // the raw routes decode the base64: a valid one the stand-in worker still reads as a 5 x 7 image (tag 300)
     let url = super::pixels_test::image_url(5, 7, 300);
     let data = url.rsplit_once("base64,").unwrap().1.to_string();
@@ -393,7 +385,7 @@ async fn an_image_request_on_the_raw_routes_is_repaired() {
 /// as they were sampled (never their text tokenised again) and </think>.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_no_prefix_the_follow_up_carries_the_whole_prompt() {
-    let r = rig_with("v4", true, false, None, TOKEN_DELAY).await;
+    let r = rig_with("v4", true, false, false, TOKEN_DELAY).await;
     let (status, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP", false)).await;
     assert!(status.contains("200"), "{status} {body}");
     let v: Value = serde_json::from_str(&body).unwrap();
@@ -459,7 +451,7 @@ async fn the_follow_up_keeps_the_seed_and_the_weights_path() {
 /// follow-up continues after everything it holds, so nothing is computed again, and still carries only the last id and </think>.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_that_ran_on_is_continued_after_all_it_holds() {
-    let r = rig_with("ran-on", true, true, None, Duration::ZERO).await;
+    let r = rig_with("ran-on", true, true, false, Duration::ZERO).await;
     let (status, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP", false)).await;
     assert!(status.contains("200"), "{status} {body}");
     let v: Value = serde_json::from_str(&body).unwrap();
@@ -506,7 +498,7 @@ async fn a_reasoning_that_spells_its_end_is_still_repaired() {
 /// sent within the limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follow_up_the_engine_refuses_ends_the_reply_at_its_length() {
-    let r = rig_versioned("refused", true, true, None, TOKEN_DELAY, 1 << 20, VERSION_REFUSE).await;
+    let r = rig_versioned("refused", true, true, false, TOKEN_DELAY, 1 << 20, VERSION_REFUSE).await;
     let (status, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP_REFUSED", false)).await;
     assert!(status.contains("200"), "{status} {body}");
     let v: Value = serde_json::from_str(&body).unwrap();
@@ -544,7 +536,7 @@ async fn a_reasoning_loop_that_fills_the_window_ends_at_its_length() {
     assert!(reasoned > 0, "the wide window repaired the loop: {v}");
     let mut seen = Vec::new();
     for extra in 0..4 {
-        let r = rig_full(&format!("fill-{extra}"), true, true, None, TOKEN_DELAY, (p + reasoned + extra) as u32).await;
+        let r = rig_full(&format!("fill-{extra}"), true, true, false, TOKEN_DELAY, (p + reasoned + extra) as u32).await;
         let (status, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP", false)).await;
         assert!(status.contains("200"), "{status} {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
@@ -622,32 +614,31 @@ async fn a_continued_reasoning_that_types_its_end_is_repaired() {
 /// the follow-up could not be sent ("the request's images are no longer held"), and the reply would end unrepaired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continued_reasoning_with_an_image_that_types_its_end_is_repaired_with_its_images() {
-    for (kind, tag) in [(VisionKind::Engine, "typedend-pixels"), (VisionKind::Container, "typedend-rows")] {
-        let r = rig_with(tag, true, true, Some(kind), TOKEN_DELAY).await;
-        let (status, body) = post(r.addr, "/v1/chat/completions", json!({"messages": [user_with_image("MOCK_THINK_LOOP"),
-            {"role": "assistant", "content": "", "reasoning_content": "Checking the worker. </think>", "prefix": true}],
-            "thinking": {"type": "enabled"}, "max_tokens": 2000})).await;
-        assert!(status.contains("200"), "{tag}: {status} {body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(r.app.repair.json()["repaired"], 1, "{tag}: {v}");
-        let (reasoning, answer) = reasoning_and_answer(&v);
-        assert!(reasoning.contains("The final answer."), "{tag}: {v}");
-        assert_eq!(answer, ANSWER, "{tag}: {v}");
-        let s = submits(&r);
-        assert_eq!(s.len(), 2, "{tag}: the request and its follow-up: {s:?}");
-        let (Seen::Submit { session: s0, images: i0, .. }, Seen::Submit { session: s1, prefix, images: i1, .. }) = (&s[0], &s[1]) else { unreachable!() };
-        assert_eq!((s0, prefix, i0, i1), (s1, &None, &true, &true), "{tag}: the follow-up goes whole, with its images: {s:?}");
-        let parts = image_parts(&r);
-        assert_eq!(parts.len(), 2, "{tag}");
-        assert_eq!(parts[0], parts[1], "{tag}: the same images, byte for byte");
-    }
+    let tag = "typedend-pixels";
+    let r = rig_with(tag, true, true, true, TOKEN_DELAY).await;
+    let (status, body) = post(r.addr, "/v1/chat/completions", json!({"messages": [user_with_image("MOCK_THINK_LOOP"),
+        {"role": "assistant", "content": "", "reasoning_content": "Checking the worker. </think>", "prefix": true}],
+        "thinking": {"type": "enabled"}, "max_tokens": 2000})).await;
+    assert!(status.contains("200"), "{tag}: {status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(r.app.repair.json()["repaired"], 1, "{tag}: {v}");
+    let (reasoning, answer) = reasoning_and_answer(&v);
+    assert!(reasoning.contains("The final answer."), "{tag}: {v}");
+    assert_eq!(answer, ANSWER, "{tag}: {v}");
+    let s = submits(&r);
+    assert_eq!(s.len(), 2, "{tag}: the request and its follow-up: {s:?}");
+    let (Seen::Submit { session: s0, images: i0, .. }, Seen::Submit { session: s1, prefix, images: i1, .. }) = (&s[0], &s[1]) else { unreachable!() };
+    assert_eq!((s0, prefix, i0, i1), (s1, &None, &true, &true), "{tag}: the follow-up goes whole, with its images: {s:?}");
+    let parts = image_parts(&r);
+    assert_eq!(parts.len(), 2, "{tag}");
+    assert_eq!(parts[0], parts[1], "{tag}: the same images, byte for byte");
 }
 
 /// A continued answer with an image in thinking mode: its reply is the answer from its first id, so a loop in it is ended by
 /// the guard and never repaired, as for text; the request keeps no copy of its images for a repair that cannot come.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continued_answer_with_an_image_that_loops_is_not_repaired() {
-    let r = rig_with("contloop-image", true, true, Some(VisionKind::Engine), TOKEN_DELAY).await;
+    let r = rig_with("contloop-image", true, true, true, TOKEN_DELAY).await;
     let (status, body) = post(r.addr, "/v1/chat/completions", json!({"messages": [user_with_image("MOCK_LOOP"),
         {"role": "assistant", "content": "Sure: ", "prefix": true}], "thinking": {"type": "enabled"}, "max_tokens": 2000})).await;
     assert!(status.contains("200"), "{status} {body}");
@@ -662,7 +653,7 @@ async fn a_continued_answer_with_an_image_that_loops_is_not_repaired() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_the_follow_up_runs_under_a_lease_of_its_own() {
     use crate::protocol::{Stage, STAGE_FINAL, VERSION_LEASE};
-    let r = rig_versioned("img-keep", true, true, Some(VisionKind::Engine), TOKEN_DELAY, 1 << 20, VERSION_LEASE).await;
+    let r = rig_versioned("img-keep", true, true, true, TOKEN_DELAY, 1 << 20, VERSION_LEASE).await;
     let user = json!({"role": "user", "content": [{"type": "text", "text": "MOCK_THINK_LOOP"}, {"type": "image_url", "image_url": {"url": super::pixels_test::real_png(3000)}}]});
     let body = json!({"messages": [user], "thinking": {"type": "enabled"}, "max_tokens": 2000});
     let (status, b) = post(r.addr, "/v1/chat/completions", body).await;

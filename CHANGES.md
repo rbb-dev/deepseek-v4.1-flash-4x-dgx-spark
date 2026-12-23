@@ -350,7 +350,8 @@ more attends in one split per row. The kernels are bonellisystems' (shan-krish/p
 [`docs/vision.md`](docs/vision.md), [`docs/media.md`](docs/media.md)
 
 **The image encoder inside the engine, split four ways.** Each Spark holds a quarter of the vision tower and encodes its share of every
-image. pico-dgx-ds4's separate encoder container is not started; `--vision container` still selects it.
+image. pico-dgx-ds4's separate encoder container, its program and its options (`--vision`, `--vision-addr`, and the engine's `--encoder-mib`, `--encoder-now-mib`) are gone; a start
+without `--vision-weights` no longer sets 1,260 MiB aside for it.
 - Setting: `--vision-weights` (made by `dsw_convert --vision`).
 
 | With 8 users decoding | Separate encoder | Inside the engine |

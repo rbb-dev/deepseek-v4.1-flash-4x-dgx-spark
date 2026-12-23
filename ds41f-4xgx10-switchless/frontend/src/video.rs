@@ -128,7 +128,7 @@ pub async fn expand(req: &mut Value, addr: Option<&str>, max_images: usize, work
     if videos.is_empty() {
         return Ok(());
     }
-    let addr = addr.ok_or_else(|| invalid("video input requires a configured vision encoder (--vision-addr)"))?;
+    let addr = addr.ok_or_else(|| invalid("video input needs a media worker (--media-addr)"))?;
     // a request's clips give at most MAX_CLIP_FRAMES frames (ours; DeepSeek takes no video), and its images and frames together are at
     // most its path's own limit (DeepSeek's 600 when the engine pulls them, the whole frame's 100 otherwise)
     let max_images = max_images.min(MAX_IMAGES);
@@ -138,7 +138,7 @@ pub async fn expand(req: &mut Value, addr: Option<&str>, max_images: usize, work
     }
     let timeout = Duration::from_secs(90 + 80 * videos.len() as u64);
     // with media workers, the clips go to them like any image call (named by their request, spread, a worker that does not answer
-    // skipped); else to the one address (the encoder container)
+    // skipped); else to the one address
     let (reply, _) = match workers.filter(|w| !w.is_empty()) {
         Some(w) => {
             let load = w.load();
@@ -212,7 +212,7 @@ mod tests {
         let mut content = json!([{"type": "video_url", "video_url": "x"}, still, {"type": "text", "text": "what happens?"}]);
         replace(&mut content, &mut parts);
         let mut cfg = crate::server::tests::cfg();
-        cfg.vision_addr = Some("127.0.0.1:18950".into());
+        cfg.media_addr = Some("127.0.0.1:18950".into());
         let mem = crate::vision::ImageMemory::new();
         let request = json!({"messages": [{"role": "user", "content": content}]});
         // the chat route renders the frames and the still as nine image records, held like any request's images
@@ -263,7 +263,7 @@ mod tests {
     /// take a clip of 100 frames; one of 520 images takes 80 of it; 600 images leave no frame.
     #[tokio::test]
     async fn a_clip_of_100_frames_beside_500_images() {
-        use crate::vision::tests::fake_encoder;
+        use crate::vision::tests::fake_reply;
         let t = |n_images: usize| {
             let still = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
             let mut content = vec![json!({"type": "video_url", "video_url": "https://example.com/a.mp4"})];
@@ -272,7 +272,7 @@ mod tests {
         };
         for (n, budget) in [(500usize, 100u64), (520, 80), (30, 100)] {
             let frames: Vec<Value> = (0..budget).map(|i| json!({"timestamp": i as f64, "url": "data:image/jpeg;base64,AA"})).collect();
-            let (addr, enc) = fake_encoder(json!({"ok": true, "videos": [{"duration": budget as f64, "frames": frames}]}), true).await;
+            let (addr, enc) = fake_reply(json!({"ok": true, "videos": [{"duration": budget as f64, "frames": frames}]})).await;
             let mut r = t(n);
             expand(&mut r, Some(&addr), MAX_IMAGES, None, None).await.unwrap();
             assert_eq!(enc.await.unwrap()["frame_budget"], budget, "{n} images");
@@ -333,12 +333,12 @@ mod tests {
     /// (--max-image-rows) exactly as still images do, together with them.
     #[tokio::test]
     async fn video_frames_count_against_the_row_cap() {
-        use crate::vision::tests::{fake_encoder, reply_with_rows};
-        use crate::vision::{encode, is_request_error, DEFAULT_MAX_IMAGE_ROWS};
+        use crate::vision::tests::{fake_media_frames, fake_reply, media_frames, Img};
+        use crate::vision::{encode_pixels, is_request_error};
         let t = Duration::from_secs(20);
         // a clip of 32 frames next to 30 still images
         let frames: Vec<Value> = (0..32).map(|i| json!({"timestamp": i as f64, "url": "data:image/jpeg;base64,AA"})).collect();
-        let (addr, enc) = fake_encoder(json!({"ok": true, "videos": [{"duration": 32.0, "frames": frames}]}), true).await;
+        let (addr, enc) = fake_reply(json!({"ok": true, "videos": [{"duration": 32.0, "frames": frames}]})).await;
         let still = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
         let mut content = vec![json!({"type": "video_url", "video_url": "https://example.com/a.mp4"})];
         content.extend(vec![still; 30]);
@@ -350,18 +350,14 @@ mod tests {
         let records: Vec<Value> = r["messages"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "image_url").map(|p| p["image_url"].clone()).collect();
         assert_eq!(records.len(), 62);
         assert!(records[0]["url"].as_str().unwrap().starts_with("data:image/jpeg") && records[61]["url"].as_str().unwrap().starts_with("data:image/png"));
-        // 32 frames of 383 rows and 30 full-size images of 994 are 42,076 rows: refused, with no row read
-        let rows: Vec<u32> = [vec![383u32; 32], vec![994; 30]].concat();
-        let (addr, _enc) = fake_encoder(reply_with_rows(&rows), false).await;
-        let e = encode(&addr, &records, t, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
-        assert_eq!(e, "at most 40000 image tokens per request (--max-image-rows); the images and video frames of this request take 42076");
+        // under a cap of 200 rows the 32 frames of 4 rows and 18 of the images pass; one image more does not
+        let small = Img { n_h: 3, n_w: 3, fill: 1, hash: 7 };
+        let (addr, _enc) = fake_media_frames(media_frames(&[small; 50]), None).await;
+        assert_eq!(encode_pixels(&addr, &records[..50], t, 200).await.unwrap().rows.len(), 50);
+        let (addr, _enc) = fake_media_frames(media_frames(&[small; 51]), None).await;
+        let e = encode_pixels(&addr, &records[..51], t, 200).await.unwrap_err();
+        assert_eq!(e, "at most 200 image tokens per request (--max-image-rows); the images and video frames of this request take 204");
         assert!(is_request_error(&e), "answered 400");
-        // the frames alone count too: under a cap of 100 rows, 32 frames of 3 rows pass and 34 do not
-        let (addr, _enc) = fake_encoder(reply_with_rows(&[3; 32]), true).await;
-        assert_eq!(encode(&addr, &records[..32], t, 100).await.unwrap().rows.len(), 32);
-        let (addr, _enc) = fake_encoder(reply_with_rows(&[3; 34]), false).await;
-        let e = encode(&addr, &records[..34], t, 100).await.unwrap_err();
-        assert!(e.starts_with("at most 100 image tokens per request") && e.ends_with("take 102"), "{e}");
     }
 
     #[tokio::test]
@@ -371,6 +367,6 @@ mod tests {
         expand(&mut r, None, MAX_IMAGES, None, None).await.unwrap();
         assert_eq!(r, old);
         r["messages"][0]["content"] = json!([{"type":"video_url","video_url":"https://example.com/a.mp4"}]);
-        assert!(expand(&mut r, None, MAX_IMAGES, None, None).await.unwrap_err().contains("--vision-addr"));
+        assert!(expand(&mut r, None, MAX_IMAGES, None, None).await.unwrap_err().contains("--media-addr"));
     }
 }

@@ -16,8 +16,7 @@ Contents: [The model's vision part](#the-models-vision-part), [pico-dgx-ds4's en
 [What this build changed, and why](#what-this-build-changed-and-why), [Where each part runs](#where-each-part-runs),
 [The path of one image](#the-path-of-one-image), [The path of a clip](#the-path-of-a-clip),
 [The engine's encoder](#the-engines-encoder), [Memory: what left rank 0](#memory-what-left-rank-0), [Options](#options),
-[Limits and refusals](#limits-and-refusals), [The pixels frame](#the-pixels-frame), [Measured](#measured), [Tests](#tests),
-[The container encoder](#the-container-encoder).
+[Limits and refusals](#limits-and-refusals), [The pixels frame](#the-pixels-frame), [Measured](#measured), [Tests](#tests).
 
 ```
 client --image_url / base64 / video_url--> dsfront (rank 0's Spark)
@@ -49,10 +48,10 @@ embedding.
 
 ## pico-dgx-ds4: an encoder beside the engine
 
-In pico-dgx-ds4 (by Pico), images reach the model through a side encoder; this build keeps the way the engine puts the rows
-into the prompt:
+In pico-dgx-ds4 (by Pico), images reach the model through a side encoder. It is not part of this repository; this build keeps the way the
+engine puts the rows into the prompt:
 
-- **The encoder** is a separate PyTorch process in a container on rank 0's Spark (`tools/vision/vision_encoder.py`). It imports
+- **The encoder** is a separate PyTorch process in a container on rank 0's Spark. It imports
   the checkpoint's own `inference/vision.py` and `inference/image_processor.py`, so the preprocessing (at least 544 x 544 pixels,
   grey padding, patch 14, at most 1,024 rows per image) and the span layout are the publisher's. It runs the whole tower on rank
   0's GPU and answers every row of each image's span, bf16 x 5,120: 10 KiB per row.
@@ -73,7 +72,7 @@ and about 0.4 GiB of host memory on rank 0's Spark.
 1. **Rank 0 carried it alone, and every Spark paid.** The tower's weights, PyTorch and its working memory lived on rank 0's Spark.
    The store is the same size on every Spark and is set by the Spark with the least memory to offer, which is rank 0 (it also holds
    the front-end), so what rank 0 alone held came off the store of all four. The engine set 1,260 MiB aside for the container on
-   rank 0 (`--encoder-mib`), and PyTorch's cache grew with image traffic and kept what it took: measured here, after a series of
+   rank 0, and PyTorch's cache grew with image traffic and kept what it took: measured here, after a series of
    image tests the container held 974 MiB, and rank 0 had 1.2 GiB less free memory at the next start until the container was
    restarted, so that start's store was smaller on every Spark.
 2. **Rows are heavy.** A row is 10 KiB, and it travelled from the encoder to the front-end, to rank 0 and over the fabric to ranks 1
@@ -113,11 +112,9 @@ and about 0.4 GiB of host memory on rank 0's Spark.
 6. **Encoding beside the decoding users.** While users decode, a request's images are queued whole to an encoder that runs beside
    decode, and its rows are processed in pieces, so the users keep getting tokens (`engine/server/serve.cpp`,
    `engine/server/interleave.h`, [interleave.md](interleave.md)).
-7. **The container out of the serving path.** With `--vision-weights` loaded and `--vision engine` (the front-end's default), no
-   encoder container runs, and rank 0's line for an image process outside the store is the media worker's instead of the container's 1,260 MiB:
+7. **The container out of the serving path.** No encoder container runs, and rank 0's line for an image process outside the store is the media worker's instead of the container's 1,260 MiB:
    its idle line (`--media-idle-mib`, 128 MiB), its share of each image request lent with the request's lease
-   ([media.md](media.md#the-memory-lend)); images need `--leases` and the memory-limit helper (`--memlimit-socket`), both defaults of `--mode serve`. pico-dgx-ds4's container encoder stays available as an alternative
-   ([The container encoder](#the-container-encoder)).
+   ([media.md](media.md#the-memory-lend)); images need `--leases` and the memory-limit helper (`--memlimit-socket`), both defaults of `--mode serve`.
 
 ## Where each part runs
 
@@ -268,11 +265,11 @@ every range that carries nothing over; `DSGB10_VIT_BUDGET_MS=x` sets an encode u
 
 ## Memory: what left rank 0
 
-What the encoder holds on each Spark, by the path in use:
+What the encoder holds on each Spark, against pico-dgx-ds4's side encoder:
 
-| | the encoder in the engine (served) | the container encoder (`--vision container`) |
+| | the encoder in the engine | pico-dgx-ds4's side encoder |
 |---|---|---|
-| every rank, a line outside the store | the media worker: its idle line, `--media-idle-mib` 128 MiB (its share of each image request lent with the lease) | the encoder container, `--encoder-mib` 1,260 MiB |
+| every rank, a line outside the store | the media worker: its idle line, `--media-idle-mib` 128 MiB (its share of each image request lent with the lease) | the encoder container, 1,260 MiB |
 | every rank, outside the store | its quarter of the tower, 232.80 MiB of device memory; 6 MiB of pinned memory (used on rank 0) | nothing |
 | every rank, inside the store | the encoder's work area (472 MiB) from the first read that reaches an image until the last image of every request is encoded; a running request's image rows (each rank's quarters of 819 rows per chunk number; a flight's rows may change numbers while it runs, the ledger follows) | a running request's image rows (each rank's quarters of 819 rows per chunk number, as the engine's) |
 | what a request carries | its pixels, 588 bytes per patch, pulled image by image from the front-end into rank 0's frames | its rows, 10 KiB each, from the encoder to the front-end to rank 0, then broadcast to ranks 1 to 3 |
@@ -297,13 +294,10 @@ work area's 356 MiB, that leaves the conversations about 100 MiB more on every S
 | engine | `--media-mib N` | 2,048 | the media worker's line outside the store only when nothing lends it memory; with `--leases` and the helper (served) its line is `--media-idle-mib` (128) and the rest is lent with each lease |
 | engine | `--leases` | on in `--mode serve` (`--no-leases`: off, and images are refused) | image memory lent per request (protocol 9): [media.md](media.md#the-memory-lend); `--lease-max-mib` (1,434) the largest lease, `--memlimit-socket PATH` each Spark's memory-limit helper (`~/dsgb10/run/pico-memlimit.sock` in `--mode serve`; `off`: none, and a start with images is then refused, exit 78), `--media-idle-mib` (128) the worker's idle line |
 | engine | `--max-image-rows N` | 614,400 | the image rows one request may take (600 images of 1,024); nothing is sized or kept for it (a request the store cannot give its memory is refused, 503); said to the front-end in `CAPS`; over it a request is refused |
-| engine | `--encoder-mib N` | 1,260 | the encoder container's cap, the same line without the vision weights |
 | engine | `--frame-stage-mib N` | 400 | the largest request frame the engine reads |
 | engine | `--interleave-gap-ms N` | 600 | the longest a decoding user should wait between steps; it decides whether a prompt is read whole, and row pieces are sized from it |
-| front-end | `--vision engine\|container` | engine | where images are encoded: the engine (pixels from the media worker) or the encoder container (rows) |
-| front-end | `--media-addr HOST:PORT[,...]` | unset | the media workers (one per Spark: each image's calls go to the least busy); without it image and clip requests are refused; an explicit `--vision engine` without it is an error |
-| front-end | `--vision-addr HOST:PORT` | unset | the encoder container, with `--vision container` |
-| front-end | `--max-image-rows N` | 40,000 | the rows (image tokens) of all one request's images sent whole (an engine of version 7, or the container), 1 to 110,000; the media worker's own `--max-rows` has the same default, and the lower applies |
+| front-end | `--media-addr HOST:PORT[,...]` | unset | the media workers (one per Spark: each image's calls go to the least busy); without it image and clip requests are refused |
+| front-end | `--max-image-rows N` | 40,000 | the rows (image tokens) of all one request's images sent whole (an engine of version 7), 1 to 110,000; the media worker's own `--max-rows` has the same default, and the lower applies |
 | front-end | `--max-body-mb N` | 48 | the JSON body (DeepSeek's 48 MiB), 1 to 4,096 |
 | media worker | `--max-images`, `--decodes`, `--pixel-decodes`, `--fetches`, `--max-rows`, `--max-bytes`, `--max-request-bytes`, `--max-side`, `--fetch-timeout-s`, `--revalidate-timeout-s`, `--max-video-bytes`, `--video-timeout-s`, `--allow` | 600, 3, 2, 16, 40,000, 32 MiB, 72 MiB, 8,192, 60 s, 5 s, 128 MiB, 60 s, any | [media.md](media.md) |
 
@@ -331,8 +325,7 @@ a slow body keeps neither memory it was lent nor the front-end's);
 413 for a body over its limit (48 MiB; a declared length over it before a byte is read; the answer is read by a client that goes on
 sending, since the connection is then closed by lingering: [media.md](media.md#the-front-end)), a whole request's pixels past
 the engine's 400 MiB frame, or a request whose images need more memory than the largest lease; 503 when no media worker answers, or when the engine cannot lend a request's image memory now (text requests are
-unaffected). A whole request (an engine of version 7, the
-encoder container) over `--max-image-rows-in-flight` waits for room, first come first served. `input_image` parts (the Responses
+unaffected). A whole request (an engine of version 7) over `--max-image-rows-in-flight` waits for room, first come first served. `input_image` parts (the Responses
 API, in messages and in `function_call_output` / `custom_tool_call_output` items) are images; audio parts are refused.
 
 A clip that cannot be used is answered 400: `cannot read the video: not a readable video`, `the clip has no video stream`,
@@ -342,7 +335,7 @@ video); a larger one goes by URL, up to 128 MiB.
 
 ## The pixels frame
 
-A request carries its images as rows (flag 8, `kFlagImages`, the container encoder's) or as pixels (flag 32, `kFlagPixels`), never
+A request carries its images as rows (flag 8, `kFlagImages`: a client that encodes them itself, on an engine without the vision weights) or as pixels (flag 32, `kFlagPixels`), never
 both. A request whose images are pulled (flags 32 + 128) carries up to 600 spans and grids and no pixels
 ([protocol.md](protocol.md#a-request-whose-images-are-pulled)); the layout here is a request sent whole. After the prompt ids: `u32 n` (1 to 100); `n` spans (`u32 start`, `u32 rows`, `u64 hash`); `n` grids `u16 n_h, u16 n_w`
 (patches; the array padded to 8 bytes); then each image's `588 x n_h x n_w` bytes of u8 (the media worker's padded image), each
@@ -441,9 +434,7 @@ Without a GPU (the engine's host tests need the CUDA toolkit to build, [tests.md
   read by every pass, freed on every way a request ends), `vit_sched_test.cpp` (which unit is next, one image at a time, the mark
   cleared by every way a request ends), `interleave_test.cpp` (a timeline of encode units, row pieces and decode runs),
   `pixels_test.cpp` (the pixels frame), `pool_rules_test.cpp` (the image process's line).
-- `frontend`: `server_pixels_test.rs` (the router with `--vision engine` against the mock engine and a stand-in media worker;
-  `--vision container` as the control), the tests in `vision.rs`, `video.rs`, `session.rs` (`a_saved_table_keeps_its_images`) and
-  `main.rs` (`the_vision_flag`).
+- `frontend`: `server_pixels_test.rs` (the router against the mock engine and a stand-in media worker), the tests in `vision.rs`, `video.rs`, and `session.rs` (`a_saved_table_keeps_its_images`).
 - `tools/vision`, CPU only: `test_media_worker.py` (the ported grid over a sweep of sizes; the pixels through the engine's table
   equal to the reference's patches; the reference side needs PyTorch on the CPU), `test_media_worker_fetch.py` (an http(s) name
   resolved once and its address checked), `test_encoder_limits.py` (the request limits), `test_video_frames.py` (PyAV and
@@ -480,24 +471,3 @@ tests streaming and non-streaming requests, bad inputs and the shared frame budg
 `--expected 1111 2222 3333` checks their order. `imgtest.py` (known-answer images and the time to first token an image adds),
 `conc_img.py` (eight users decoding and one image or text request) and `engine/server/tests/image_overlap.py` (two image prompts
 processed in pieces at once, each output equal to its own alone) are the others.
-
-## The container encoder
-
-pico-dgx-ds4's side encoder stays available: start the front-end with `--vision container --vision-addr HOST:PORT` instead of
-`--media-addr`, against an engine started without `--vision-weights` (a text-only engine: no image leases, so rows are admitted; an
-engine with the vision weights refuses rows on every connection); the request carries rows (flag 8), and the line outside the store
-on rank 0 is `--encoder-mib` (1,260). Its rows live in the store's chunks like the engine's (each rank its quarter of every row, 819 rows per chunk number; every rank takes chunks for them at the
-request's first pass, rank 0 sends the rows once and keeps no copy, and every rank gives them back at the end), and its requests
-are processed in pieces beside decoding users the same way. Its preprocessing, its attention shim (contiguous 4-D views, so PyTorch
-uses its flash kernel) and its own run line are in [pico-dgx-ds4's vision.md](../ds41f-4xgx10-switchless/docs/vision.md):
-
-```
-docker run -d --name dsgx10-vision --restart unless-stopped --gpus all --net=host --memory=6g -e VISION_PRELOAD=1 \
-  -v $MODEL:/model:ro -v $PWD/tools/vision:/app:ro --entrypoint python3 <image with torch + PIL + safetensors> \
-  /app/vision_encoder.py --host 127.0.0.1 --port 18950 --max-images 100
-dsfront serve ... --vision container --vision-addr 127.0.0.1:18950
-```
-
-The encoder's kind is part of every image's hash, so a conversation made under one encoder is never continued under the other:
-image conversations start cold once when the path changes. The media worker's script also listens on 18950 when given no
-`--port`; the served unit runs it on 18951, so the two can run side by side only on different ports.

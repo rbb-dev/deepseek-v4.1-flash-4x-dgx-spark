@@ -1,11 +1,10 @@
-//! Images with `--vision engine`: the real router against the mock engine and a stand-in media worker, with a real TCP client. What the
-//! engine saw of each request is the mock's record (`mock::Seen`); what the client got is the HTTP answer. `--vision container`, the
-//! control, runs through a stand-in encoder container the same way.
+//! Images: the real router against the mock engine and a stand-in media worker, with a real TCP client. What the
+//! engine saw of each request is the mock's record (`mock::Seen`); what the client got is the HTTP answer.
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
 use crate::protocol::{FLAG_IMAGE_KEYS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGE_FINAL, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
-use crate::vision::{pad8, rows_of_grid, VisionKind, ENGINE_ENCODER_KIND, IMAGE_DIM, PATCH_BYTES};
+use crate::vision::{pad8, rows_of_grid, ENGINE_ENCODER_KIND, PATCH_BYTES};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -23,10 +22,10 @@ fn grid_of(url: &str) -> (u16, u16, u64) {
     (h, w, t)
 }
 
-/// A stand-in worker on a local port that answers any number of requests: `pixels` is the media worker (the padded pixels, each byte
-/// its image's tag, one frame per image and an end frame), otherwise the encoder container (rows of zeros). An image with tag 413
+/// A stand-in media worker on a local port that answers any number of requests (the padded pixels, each byte its image's tag, one
+/// frame per image and an end frame). An image with tag 413
 /// is refused as the media worker refuses an image over its pixel limit (an error frame). Every request it was sent is kept.
-pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
+pub(super) async fn worker() -> (String, Arc<Mutex<Vec<Value>>>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -188,33 +187,19 @@ pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
                     out.extend((data.len() as u64).to_le_bytes());
                     out.extend(data);
                 };
-                if pixels {
-                    // the media worker: a frame per image, then the end frame; an image with tag 413 ends the reply with the error an
-                    // image over the worker's pixel limit gets, and what came before it is dropped by the reader
-                    for &(h, w, t) in &imgs {
-                        if t == 413 {
-                            frame(json!({"ok": false, "error": "Image size (41000000 pixels) exceeds limit of 40000000 pixels, could be decompression bomb DOS attack."}), &[]);
-                            let _ = s.write_all(&out).await;
-                            return;
-                        }
-                        frame(json!({"ok": true, "image": {"rows": rows_of_grid(h as u64, w as u64), "hash": 0x9000 + t, "grid": [h, w, h.div_ceil(3), w.div_ceil(3)],
-                                                           "ms": 1.0, "bytes": 588 * h as u64 * w as u64}}), &vec![t as u8; PATCH_BYTES * h as usize * w as usize]);
+                // the media worker: a frame per image, then the end frame; an image with tag 413 ends the reply with the error an
+                // image over the worker's pixel limit gets, and what came before it is dropped by the reader
+                for &(h, w, t) in &imgs {
+                    if t == 413 {
+                        frame(json!({"ok": false, "error": "Image size (41000000 pixels) exceeds limit of 40000000 pixels, could be decompression bomb DOS attack."}), &[]);
+                        let _ = s.write_all(&out).await;
+                        return;
                     }
-                    frame(json!({"ok": true, "images": imgs.len()}), &[]);
-                    let _ = s.write_all(&out).await;
-                } else {
-                    // the encoder container: one header, then the rows
-                    let reply = json!({"ok": true, "images": imgs.iter().map(|&(h, w, t)| json!({
-                        "rows": rows_of_grid(h as u64, w as u64), "hash": 0x9000 + t, "grid": [h, w, h.div_ceil(3), w.div_ceil(3)], "bytes": 588 * h as u64 * w as u64}))
-                        .collect::<Vec<_>>()});
-                    let hdr = reply.to_string().into_bytes();
-                    s.write_all(&(hdr.len() as u32).to_le_bytes()).await.unwrap();
-                    s.write_all(&hdr).await.unwrap();
-                    let rows: u64 = imgs.iter().map(|&(h, w, _)| rows_of_grid(h as u64, w as u64)).sum();
-                    let data = vec![0u8; rows as usize * IMAGE_DIM * 2];
-                    s.write_all(&(data.len() as u64).to_le_bytes()).await.unwrap();
-                    let _ = s.write_all(&data).await;
+                    frame(json!({"ok": true, "image": {"rows": rows_of_grid(h as u64, w as u64), "hash": 0x9000 + t, "grid": [h, w, h.div_ceil(3), w.div_ceil(3)],
+                                                       "ms": 1.0, "bytes": 588 * h as u64 * w as u64}}), &vec![t as u8; PATCH_BYTES * h as usize * w as usize]);
                 }
+                frame(json!({"ok": true, "images": imgs.len()}), &[]);
+                let _ = s.write_all(&out).await;
             });
         }
     });
@@ -244,19 +229,19 @@ impl Drop for Rig {
     }
 }
 
-async fn rig(tag: &str, kind: VisionKind) -> Rig {
-    rig_mib(tag, kind, 0).await
+async fn rig(tag: &str) -> Rig {
+    rig_mib(tag, 0).await
 }
 
 /// `rig`, its third argument unused (the front-end has no image budget of its own).
-async fn rig_mib(tag: &str, kind: VisionKind, front_image_mib: usize) -> Rig {
-    rig_v(tag, kind, front_image_mib, VERSION_PREFIX).await
+async fn rig_mib(tag: &str, front_image_mib: usize) -> Rig {
+    rig_v(tag, front_image_mib, VERSION_PREFIX).await
 }
 
 /// `rig_mib` with the mock engine speaking up to protocol version `version` (8: it pulls the images).
-async fn rig_v(tag: &str, kind: VisionKind, front_image_mib: usize, version: u32) -> Rig {
+async fn rig_v(tag: &str, front_image_mib: usize, version: u32) -> Rig {
     let _ = front_image_mib; // no image budget in the front-end any more (the memory lend)
-    rig_cfg(tag, kind, version, |_| {}).await
+    rig_cfg(tag, version, |_| {}).await
 }
 
 /// `rig_cfg` with the mock engine taking `delay` a token (a stream's pace to watch).
@@ -271,9 +256,8 @@ async fn rig_paced(tag: &str, version: u32, delay: Duration) -> Rig {
     assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some());
     // the stand-in worker on a runtime of its own: its work (reading a 32 MiB raw part, re-encoding it) is no load on the runtime
     // whose pace the paced tests measure
-    let (waddr, workers) = worker_on_own_runtime(true);
+    let (waddr, workers) = worker_on_own_runtime();
     let mut scfg = super::tests::cfg();
-    scfg.vision = VisionKind::Engine;
     scfg.media_addr = Some(waddr);
     let app = App::new(scfg, tok, engine);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -284,12 +268,12 @@ async fn rig_paced(tag: &str, version: u32, delay: Duration) -> Rig {
 }
 
 /// `worker`, served by a runtime on a thread of its own (kept for the process's life).
-fn worker_on_own_runtime(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
+fn worker_on_own_runtime() -> (String, Arc<Mutex<Vec<Value>>>) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.block_on(async move {
-            tx.send(worker(pixels).await).unwrap();
+            tx.send(worker().await).unwrap();
             std::future::pending::<()>().await
         })
     });
@@ -308,9 +292,8 @@ async fn rig_late(tag: &str, version: u32, after: Duration, f: impl FnOnce(&mut 
         crate::mock::run(cfg).await
     });
     let engine = EngineClient::start(path.clone());
-    let (waddr, workers) = worker(true).await;
+    let (waddr, workers) = worker().await;
     let mut scfg = super::tests::cfg();
-    scfg.vision = VisionKind::Engine;
     scfg.media_addr = Some(waddr);
     f(&mut scfg);
     let app = App::new(scfg, tok, engine);
@@ -322,12 +305,12 @@ async fn rig_late(tag: &str, version: u32, after: Duration, f: impl FnOnce(&mut 
 }
 
 /// `rig_v` with the server's configuration changed by `f`.
-async fn rig_cfg(tag: &str, kind: VisionKind, version: u32, f: impl FnOnce(&mut ServerConfig)) -> Rig {
-    rig_cfg_max(tag, kind, version, crate::mock::MOCK_LEASES, f).await
+async fn rig_cfg(tag: &str, version: u32, f: impl FnOnce(&mut ServerConfig)) -> Rig {
+    rig_cfg_max(tag, version, crate::mock::MOCK_LEASES, f).await
 }
 
 /// `rig_cfg` with the mock's lease limits: the largest lease its CAPS names, and the largest it grants.
-async fn rig_cfg_max(tag: &str, kind: VisionKind, version: u32, lease_max: (u64, u64), f: impl FnOnce(&mut ServerConfig)) -> Rig {
+async fn rig_cfg_max(tag: &str, version: u32, lease_max: (u64, u64), f: impl FnOnce(&mut ServerConfig)) -> Rig {
     let tok = tokenizer();
     let path = crate::testsock::sock(&format!("pixels-{tag}"));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -345,14 +328,10 @@ async fn rig_cfg_max(tag: &str, kind: VisionKind, version: u32, lease_max: (u64,
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start(path.clone());
     assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some(), "the front-end did not connect to the mock engine");
-    let (waddr, workers) = worker(kind == VisionKind::Engine).await;
+    let (waddr, workers) = worker().await;
     let mut scfg = super::tests::cfg();
-    scfg.vision = kind;
     f(&mut scfg);
-    match kind {
-        VisionKind::Engine => scfg.media_addr = Some(waddr),
-        VisionKind::Container => scfg.vision_addr = Some(waddr),
-    }
+    scfg.media_addr = Some(waddr);
     let app = App::new(scfg, tok, engine);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -409,11 +388,11 @@ fn submits(r: &Rig) -> Vec<u64> {
     r.seen.lock().unwrap().iter().filter_map(|s| if let Seen::Submit { session, .. } = s { Some(*session) } else { None }).collect()
 }
 
-/// `--vision engine`: the SUBMIT carries pixels in the layout pixels_test reads, from the media worker's answer, and the engine (the
-/// mock) takes it. The container's rows are never asked for.
+/// The SUBMIT carries pixels in the layout pixels_test reads, from the media worker's answer, and the engine (the
+/// mock) takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_vision_engine_the_submit_carries_the_media_workers_pixels() {
-    let r = rig("engine", VisionKind::Engine).await;
+    let r = rig("engine").await;
     let imgs = [image_url(3, 3, 1), image_url(39, 39, 2), image_url(5, 7, 3)];
     let (status, a) = chat(r.addr, json!([user("what are these", &imgs)])).await;
     assert_eq!(status, 200, "{a}");
@@ -436,26 +415,11 @@ async fn with_vision_engine_the_submit_carries_the_media_workers_pixels() {
     assert_eq!(r.workers.lock().unwrap().len(), 1, "one request to the media worker, for all three images");
 }
 
-/// The control: `--vision container` sends the rows it always sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn with_vision_container_the_submit_is_todays_rows() {
-    let r = rig("container", VisionKind::Container).await;
-    let imgs = [image_url(3, 3, 1), image_url(5, 7, 3)];
-    let (status, a) = chat(r.addr, json!([user("what are these", &imgs)])).await;
-    assert_eq!(status, 200, "{a}");
-    let p = parts(&r);
-    assert_eq!(p.len(), 1);
-    let (pixels, part) = &p[0];
-    assert!(!pixels, "FLAG_IMAGES");
-    assert_eq!(part.len(), 4 + 16 * 2 + (4 + 10) * IMAGE_DIM * 2, "span table, then the rows");
-    assert_eq!(spans(part).iter().map(|s| s.2).collect::<Vec<_>>(), vec![0x9000 + 1, 0x9000 + 3], "the encoder's hashes as they are");
-}
-
 /// A media worker that refuses an image (over its pixel limit) after two image frames: both are dropped, 413 to the client, and
 /// nothing reaches the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_over_the_workers_pixel_limit_is_413_and_never_reaches_the_engine() {
-    let r = rig("big", VisionKind::Engine).await;
+    let r = rig("big").await;
     let (status, a) = chat(r.addr, json!([user("look", &[image_url(3, 3, 1), image_url(5, 7, 2), image_url(3, 3, 413)])])).await;
     assert_eq!(status, 413, "{a}");
     assert!(a["error"]["message"].as_str().unwrap().contains("exceeds limit of 40000000 pixels"), "{a}");
@@ -465,11 +429,10 @@ async fn an_image_over_the_workers_pixel_limit_is_413_and_never_reaches_the_engi
     assert_eq!(status, 200);
 }
 
-/// What the image memory counts is what a request holds: under `--vision engine` its pixel part (not its rows at 10 KiB), under the
-/// container its rows; a request that ends gives it back.
+/// What the image memory counts is what a request holds: its pixel part (not its rows at 10 KiB); a request that ends gives it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_image_memory_counts_the_pixels_under_vision_engine() {
-    let r = rig("count", VisionKind::Engine).await;
+    let r = rig("count").await;
     let (status, a) = chat(r.addr, json!([user("look", &[image_url(39, 39, 1)])])).await;
     assert_eq!(status, 200, "{a}");
     assert_eq!(r.app.image_mem.image_bytes(), 0, "the request ended: nothing held");
@@ -486,7 +449,7 @@ async fn the_image_memory_counts_the_pixels_under_vision_engine() {
 /// encodes is its own rule).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_that_resends_five_images_and_adds_one_sends_all_six() {
-    let r = rig("f8", VisionKind::Engine).await;
+    let r = rig("f8").await;
     let five: Vec<String> = (1..=5).map(|t| image_url(3 + t as u16, 3, t)).collect();
     let (s1, a) = chat(r.addr, json!([user("first five", &five)])).await;
     assert_eq!(s1, 200, "{a}");
@@ -518,7 +481,7 @@ async fn a_turn_that_resends_five_images_and_adds_one_sends_all_six() {
 /// longer holds and would read cold (with 600 images, the second question read 113,465 positions cold instead of forking the first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_the_engine_lost_its_sessions_a_repeated_question_forks_this_runs_first() {
-    let r = rig_v("held-img", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("held-img", 0, VERSION_LEASE).await;
     // real PNG headers: a leased request reads each image's header itself (the coded stand-in images are no files)
     let imgs: Vec<String> = (1..=3).map(|t| data_url("image/png", &png_with(100 + t, 100, 3000))).collect();
     let ask = |q: &str| {
@@ -553,7 +516,7 @@ async fn after_the_engine_lost_its_sessions_a_repeated_question_forks_this_runs_
 /// request waits at the gate as a text request does, and opens its lease once the connection is published: never a 503 for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_image_request_sent_while_held_is_awaited_waits_and_runs() {
-    let r = rig_v("held-wait-img", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("held-wait-img", 0, VERSION_LEASE).await;
     crate::mock::control(&r.path, crate::mock::MockCtl { held_delay: Duration::from_millis(1500), ..Default::default() });
     assert!(crate::mock::restart(&r.path), "the mock restarts");
     let t0 = std::time::Instant::now();
@@ -574,7 +537,7 @@ fn sessions_and_bases(r: &Rig) -> Vec<(u64, u64)> {
 /// images, and the engine gets their pixels in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_video_on_chat_reaches_the_engine_as_its_frames() {
-    let r = rig("video", VisionKind::Engine).await;
+    let r = rig("video").await;
     let msg = json!({"role": "user", "content": [{"type": "text", "text": "what happens"}, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]});
     let (status, a) = chat(r.addr, json!([msg])).await;
     assert_eq!(status, 200, "{a}");
@@ -589,7 +552,7 @@ async fn a_video_on_chat_reaches_the_engine_as_its_frames() {
 /// its 22 characters, verbatim, never rewritten to `<|deepseek_image|>` before tokenising.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_typed_image_placeholder_is_text_beside_a_real_image() {
-    let r = rig("typed-ph", VisionKind::Engine).await;
+    let r = rig("typed-ph").await;
     let ph = crate::encoding::IMAGE_PLACEHOLDER;
     let (status, a) = chat(r.addr, json!([user(&format!("before {ph} after"), &[image_url(3, 3, 1)])])).await;
     assert_eq!(status, 200, "{a}");
@@ -619,7 +582,7 @@ fn flags_of(r: &Rig) -> Vec<u32> {
 /// front-end read the engine's CAPS (on version 8 only).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_a_version_8_engine_the_images_are_pulled() {
-    let r = rig_v("pull", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("pull", 0, VERSION_PULL).await;
     let caps = r.app.engine.caps().expect("CAPS on version 8");
     assert_eq!((caps.max_images, caps.max_image_rows), (600, crate::mock::MOCK_MAX_IMAGE_ROWS));
     let imgs = [image_url(3, 3, 1), image_url(39, 39, 2), image_url(5, 7, 3)];
@@ -647,7 +610,7 @@ async fn with_a_version_8_engine_the_images_are_pulled() {
 async fn with_a_version_10_engine_each_image_is_named_by_its_key() {
     // a connection of version 9 and 10 holds a lease for its images: the front-end reads the images' real headers first
     let imgs = [data_url("image/png", &png_header(544, 544))];
-    let r = rig_v("keys", VisionKind::Engine, 0, VERSION_KEYS).await;
+    let r = rig_v("keys", 0, VERSION_KEYS).await;
     assert!(r.app.engine.speaks_keys(), "the connection speaks version 10");
     let (status, a) = chat(r.addr, json!([user("what is this", &imgs)])).await;
     assert_eq!(status, 200, "{a}");
@@ -661,7 +624,7 @@ async fn with_a_version_10_engine_each_image_is_named_by_its_key() {
     assert_eq!(&k[30..32], &0x9000u16.to_be_bytes(), "the worker's SHA-256, whole (its stand-in's tag is 0)");
     assert_eq!(&k[..30], &[0u8; 30][..]);
     assert_eq!(&k[32..40], &[0u8; 8], "original detail, reserved zero");
-    let r9 = rig_v("keys9", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r9 = rig_v("keys9", 0, VERSION_LEASE).await;
     assert!(!r9.app.engine.speaks_keys());
     let (status, a) = chat(r9.addr, json!([user("what is this", &imgs)])).await;
     assert_eq!(status, 200, "{a}");
@@ -672,7 +635,7 @@ async fn with_a_version_10_engine_each_image_is_named_by_its_key() {
 /// DeepSeek's 600 images a request, end to end on a version-8 engine; 601 are refused (400) before anything reaches the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn six_hundred_images_are_taken_and_601_refused() {
-    let r = rig_v("600", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("600", 0, VERSION_PULL).await;
     let imgs: Vec<String> = (0..600).map(|i| image_url(3, 3, 10 + i % 200)).collect();
     let (status, a) = chat_within(r.addr, json!([user("all of them", &imgs)]), Duration::from_secs(180)).await;
     assert_eq!(status, 200, "{a}");
@@ -690,7 +653,7 @@ async fn six_hundred_images_are_taken_and_601_refused() {
 /// refused (400) before anything reaches the engine; the front-end has no CAPS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_version_7_engine_gets_the_whole_frame_under_todays_limits() {
-    let r = rig_v("v7", VisionKind::Engine, 0, VERSION_REFUSE).await;
+    let r = rig_v("v7", 0, VERSION_REFUSE).await;
     assert!(r.app.engine.caps().is_none(), "no CAPS below version 8");
     let imgs: Vec<String> = (0..100).map(|i| image_url(3, 3, 1 + i % 200)).collect();
     let (status, a) = chat(r.addr, json!([user("all of them", &imgs)])).await;
@@ -711,7 +674,7 @@ async fn a_version_7_engine_gets_the_whole_frame_under_todays_limits() {
 /// A file that does not decode is refused (400) at PLAN, before any SUBMIT; and the request after it goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broken_image_is_400_before_any_submit() {
-    let r = rig_v("broken", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("broken", 0, VERSION_PULL).await;
     let (status, a) = chat(r.addr, json!([user("look", &[image_url(3, 3, 1), image_url(5, 7, 400)])])).await;
     assert_eq!(status, 400, "{a}");
     assert!(a["error"]["message"].as_str().unwrap().starts_with("cannot read the image: image file is truncated"), "{a}");
@@ -727,8 +690,8 @@ async fn a_broken_image_is_400_before_any_submit() {
 /// The PLAN and PIXELS calls are spread over the workers (--media-addr lists several); a worker that does not answer is skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plan_and_pixels_spread_over_the_workers_and_a_dead_one_is_skipped() {
-    let r = rig_v("spread", VisionKind::Engine, 0, VERSION_PULL).await;
-    let (second, sent2) = worker(true).await;
+    let r = rig_v("spread", 0, VERSION_PULL).await;
+    let (second, sent2) = worker().await;
     let dead_addr = "127.0.0.1:1"; // nobody listens there (a port taken and let go could be another test's by the time it is called)
     let mut cfg = r.app.cfg.clone();
     cfg.media_addr = Some(format!("{dead_addr},{},{second}", cfg.media_addr.clone().unwrap()));
@@ -751,7 +714,7 @@ async fn plan_and_pixels_spread_over_the_workers_and_a_dead_one_is_skipped() {
 /// nothing is sent, the connection stays open and serves the next request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pulling_submit_to_a_version_7_engine_fails_alone() {
-    let r = rig_v("s3", VisionKind::Engine, 0, VERSION_REFUSE).await;
+    let r = rig_v("s3", 0, VERSION_REFUSE).await;
     assert!(r.app.engine.caps().is_none());
     let opens = |r: &Rig| r.seen.lock().unwrap().iter().filter(|s| matches!(s, Seen::Open | Seen::Closed)).count();
     let before = opens(&r);
@@ -855,7 +818,7 @@ fn data_url(mime: &str, bytes: &[u8]) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_video_frame_budget_is_the_paths_own_image_limit() {
     for (version, want) in [(VERSION_REFUSE, 20u64), (VERSION_PULL, 100)] {
-        let r = rig_v(&format!("vbudget{version}"), VisionKind::Engine, 0, version).await;
+        let r = rig_v(&format!("vbudget{version}"), 0, version).await;
         let mut content = vec![json!({"type": "text", "text": "look"})];
         content.extend((0..80).map(|i| json!({"type": "image_url", "image_url": {"url": image_url(3, 3, 1 + i)}})));
         content.push(json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}));
@@ -866,12 +829,12 @@ async fn the_video_frame_budget_is_the_paths_own_image_limit() {
     }
 }
 
-/// The whole-frame paths (an engine of version 7, the encoder container) keep a server-wide bound on the image rows in flight
+/// The whole-frame path (an engine of version 7) keeps a server-wide bound on the image rows in flight
 /// (--max-image-rows-in-flight), and a request over it WAITS for room, first come first served, never refused (requests
 /// wait; no artificial limits). One whose client leaves while it waits gives its place up; at the end every row is given back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whole_requests_wait_for_room_in_the_rows_in_flight() {
-    let r = rig_cfg("inflight7", VisionKind::Engine, VERSION_REFUSE, |c| c.max_image_rows_in_flight = 40_000).await;
+    let r = rig_cfg("inflight7", VERSION_REFUSE, |c| c.max_image_rows_in_flight = 40_000).await;
     let slow: Vec<String> = (0..40).map(|i| image_url(3, 3, if i == 0 { 777 } else { 1 + i })).collect();
     let addr = r.addr;
     let t0 = Instant::now();
@@ -904,7 +867,7 @@ async fn whole_requests_wait_for_room_in_the_rows_in_flight() {
 }
 
 /// While the engine is not connected (a restart, a reconnect), an image request takes the route the configuration gives (here
-/// --vision engine with media workers: pulled, up to 600 images, no rows of the whole paths reserved) and waits at the gate like any
+/// media workers: pulled, up to 600 images, no rows of the whole paths reserved) and waits at the gate like any
 /// request; it is never refused for limits of a route it will not take. After the gate the engine's own version decides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn while_the_engine_is_unknown_an_image_request_takes_the_configured_route() {
@@ -922,7 +885,7 @@ async fn while_the_engine_is_unknown_an_image_request_takes_the_configured_route
 /// path.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pulled_request_is_never_refused_for_rows_in_flight() {
-    let r = rig_cfg("inflight8", VisionKind::Engine, VERSION_PULL, |c| c.max_image_rows_in_flight = 40_000).await;
+    let r = rig_cfg("inflight8", VERSION_PULL, |c| c.max_image_rows_in_flight = 40_000).await;
     let slow: Vec<String> = (0..40).map(|i| image_url(3, 3, if i == 0 { 777 } else { 1 + i })).collect();
     let addr = r.addr;
     let first = tokio::spawn(async move { chat(addr, json!([user("slow", &slow)])).await });
@@ -938,7 +901,7 @@ async fn a_pulled_request_is_never_refused_for_rows_in_flight() {
 /// request, so the front-end refuses it before any PLAN.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inline_image_over_32_mib_is_400_before_any_plan() {
-    let r = rig_v("big32", VisionKind::Engine, 0, VERSION_PULL).await; // a tag of its own: one socket a rig
+    let r = rig_v("big32", 0, VERSION_PULL).await; // a tag of its own: one socket a rig
     let mut png = png_header(100, 100);
     png.resize((32 << 20) + 1, 0);
     let url = data_url("image/png", &png);
@@ -953,11 +916,11 @@ async fn an_inline_image_over_32_mib_is_400_before_any_plan() {
 /// takes, an inline image's side over DeepSeek's rule (8,192; 4,096 at 15 or more images) read from its header.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusals_the_request_shows_come_before_its_stream_opens() {
-    let r = rig_v("pre7", VisionKind::Engine, 0, VERSION_REFUSE).await;
+    let r = rig_v("pre7", 0, VERSION_REFUSE).await;
     let imgs: Vec<String> = (0..101).map(|i| image_url(3, 3, 1 + i)).collect();
     let (status, a) = chat_stream(r.addr, json!([user("many", &imgs)])).await;
     assert_eq!(status, 400, "101 images on a version-7 engine: {a}");
-    let r = rig_v("pre8", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("pre8", 0, VERSION_PULL).await;
     let (status, a) = chat_stream(r.addr, json!([user("wide", &[data_url("image/png", &png_header(8193, 10))])])).await;
     assert_eq!(status, 400, "{a}");
     assert!(a["error"]["message"].as_str().unwrap_or_default().contains("at most 8192 pixels a side"), "{a}");
@@ -992,7 +955,7 @@ async fn a_requests_pulls_end_with_it() {
             })
         }
     }
-    let r = rig_v("abort", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("abort", 0, VERSION_PULL).await;
     let live = Arc::new(AtomicUsize::new(0));
     let mut part = vec![0u8; 4 + 16 + 8];
     part[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -1044,7 +1007,7 @@ async fn a_requests_pulls_end_with_it() {
 /// at low, in the PLAN and in the PIXELS call (the worker's hash then says low); the other details leave the record as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detail_low_reaches_the_worker_with_its_image() {
-    let r = rig_v("detail", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("detail", 0, VERSION_PULL).await;
     let msg = json!({"role": "user", "content": [{"type": "text", "text": "see"},
         {"type": "image_url", "image_url": {"url": image_url(3, 3, 1), "detail": "low"}},
         {"type": "image_url", "image_url": {"url": image_url(3, 3, 2), "detail": "high"}},
@@ -1063,7 +1026,7 @@ async fn detail_low_reaches_the_worker_with_its_image() {
 /// the workers and the engine as the request's images, with their detail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn images_in_responses_tool_outputs_reach_the_engine() {
-    let r = rig_v("rsp", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("rsp", 0, VERSION_PULL).await;
     let body = json!({"model": "m", "max_output_tokens": 50, "tools": [
             {"type": "function", "name": "shot", "parameters": {"type": "object", "properties": {}}},
             {"type": "custom", "name": "apply_patch"}],
@@ -1087,7 +1050,7 @@ async fn images_in_responses_tool_outputs_reach_the_engine() {
 /// An image given inline in a chat `file` block (`file_data`, a data URL, beside its filename) is an image source like `image_url`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_block_with_file_data_is_an_image() {
-    let r = rig_v("file", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("file", 0, VERSION_PULL).await;
     let msg = json!({"role": "user", "content": [{"type": "text", "text": "see"},
         {"type": "file", "file": {"file_data": image_url(3, 3, 4), "filename": "a.png"}}]});
     let (status, a) = chat(r.addr, json!([msg])).await;
@@ -1100,7 +1063,7 @@ async fn a_file_block_with_file_data_is_an_image() {
 /// An image URL longer than 8,192 characters is refused (400) before anything is fetched (DeepSeek's limit).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_url_over_8192_characters_is_400() {
-    let r = rig_v("longurl", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("longurl", 0, VERSION_PULL).await;
     let url = format!("https://example.com/{}", "a".repeat(8200));
     let (status, a) = chat(r.addr, json!([user("look", &[url])])).await;
     assert_eq!(status, 400, "{a}");
@@ -1111,7 +1074,7 @@ async fn an_image_url_over_8192_characters_is_400() {
 /// B's image request and user C's text request are answered in their own time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_users_image_flood_holds_up_no_other_request() {
-    let r = rig_v("flood", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("flood", 0, VERSION_PULL).await;
     let slow = vec![image_url(3, 3, 777); 6]; // each one's PLAN takes 2 s
     let addr = r.addr;
     let a = tokio::spawn(async move { chat_within(addr, json!([user("slow ones", &slow)]), Duration::from_secs(60)).await });
@@ -1194,7 +1157,7 @@ async fn a_big_image_body_never_holds_up_another_users_token_stream() {
 /// always to the first worker of the list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clip_goes_to_the_workers_like_any_call() {
-    let r = rig_v("g10", VisionKind::Engine, 0, VERSION_PULL).await;
+    let r = rig_v("g10", 0, VERSION_PULL).await;
     let mut cfg = r.app.cfg.clone();
     cfg.media_addr = Some(format!("127.0.0.1:1,{}", cfg.media_addr.clone().unwrap())); // the first worker does not answer
     let app = App::new(cfg, tokenizer(), r.app.engine.clone());
@@ -1227,7 +1190,7 @@ pub(super) fn real_png(len: usize) -> String {
 /// A text body of any size within the window takes no lease (4 MB of text, read first, its scan finds no image part).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_text_body_takes_no_lease() {
-    let r = rig_v("lend-text", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-text", 0, VERSION_LEASE).await;
     assert!(r.app.engine.speaks_lease());
     // 4.2 MB of text: past the mock's window in tokens (answered 400 as too long) or not, it never stages a lease
     let (status, body) = chat(r.addr, json!([user(&"a few words ".repeat(350_000), &[])])).await;
@@ -1240,7 +1203,7 @@ async fn lend_a_text_body_takes_no_lease() {
 /// its final lease); every worker call names the lease and its charge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_an_image_request_runs_under_its_lease() {
-    let r = rig_v("lend-img", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-img", 0, VERSION_LEASE).await;
     let (status, body) = chat(r.addr, json!([user("look", &[real_png(3000)])])).await;
     assert_eq!(status, 200, "{body}");
     let st = stages(&r);
@@ -1263,7 +1226,7 @@ async fn lend_an_image_request_runs_under_its_lease() {
 /// A URL image is fetched first (a fetch-only call, no decode), then checked as raw bytes with its exact charge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_url_image_is_fetched_then_checked() {
-    let r = rig_v("lend-url", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-url", 0, VERSION_LEASE).await;
     let (status, body) = chat(r.addr, json!([user("look", &["https://example.invalid/a.png".to_string()])])).await;
     assert_eq!(status, 200, "{body}");
     let calls = r.workers.lock().unwrap().clone();
@@ -1292,7 +1255,7 @@ fn fetches(r: &Rig) -> Vec<Value> {
 /// the origin gave, "unchanged" ends the image's work (no first look), and the request goes on with the stored plan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_url_image_is_asked_of_its_origin_again_each_turn() {
-    let r = rig_v("lend-origin", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin", 0, VERSION_LEASE).await;
     for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-1.png", 2).await.into_iter().enumerate() {
         assert_eq!(status, 200, "turn {turn}: {body}");
     }
@@ -1311,7 +1274,7 @@ async fn lend_a_url_image_is_asked_of_its_origin_again_each_turn() {
 /// names the URL and the file it wants (the first turn's content hash and size).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_the_pixels_of_a_stored_plan_name_the_file_they_want() {
-    let r = rig_v("lend-origin-pull", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin-pull", 0, VERSION_LEASE).await;
     for (status, body) in turns_with(&r, "https://example.invalid/origin-1.png", 2).await {
         assert_eq!(status, 200, "{body}");
     }
@@ -1328,7 +1291,7 @@ async fn lend_the_pixels_of_a_stored_plan_name_the_file_they_want() {
 /// through the Chat Completions route's `image_url`: the second turn of each carries what the origin said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_url_image_of_every_route_is_asked_again_on_its_second_turn() {
-    let r = rig_v("lend-origin-routes", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin-routes", 0, VERSION_LEASE).await;
     let url = "https://example.invalid/origin-1.png";
     for _ in 0..2 {
         let content = json!([{"type": "text", "text": "look"}, {"type": "image", "source": {"type": "url", "url": url}}]);
@@ -1350,7 +1313,7 @@ async fn lend_a_url_image_of_every_route_is_asked_again_on_its_second_turn() {
 /// is not left holding the room a download would have taken (F is what the held bytes are, never the 32 MiB reserved for a fetch).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_an_unreachable_origin_gives_the_stored_plan_and_the_lease_is_not_left_holding_a_download() {
-    let r = rig_v("lend-origin-gone", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin-gone", 0, VERSION_LEASE).await;
     for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-gone.png", 2).await.into_iter().enumerate() {
         assert_eq!(status, 200, "turn {turn}: {body}");
     }
@@ -1366,7 +1329,7 @@ async fn lend_an_unreachable_origin_gives_the_stored_plan_and_the_lease_is_not_l
 /// after reads the image plainly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_404_is_the_error_and_the_stored_plan_goes() {
-    let r = rig_v("lend-origin-404", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin-404", 0, VERSION_LEASE).await;
     let t = turns_with(&r, "https://example.invalid/origin-404.png", 3).await;
     assert_eq!(t[0].0, 200, "{}", t[0].1);
     assert_eq!(t[1].0, 400, "{}", t[1].1);
@@ -1380,7 +1343,7 @@ async fn lend_a_404_is_the_error_and_the_stored_plan_goes() {
 /// the host again so soon (it was found out of reach a moment ago), still has it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_503_gives_the_stored_plan_and_keeps_it() {
-    let r = rig_v("lend-origin-503", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin-503", 0, VERSION_LEASE).await;
     for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-503.png", 3).await.into_iter().enumerate() {
         assert_eq!(status, 200, "turn {turn}: {body}");
     }
@@ -1393,7 +1356,7 @@ async fn lend_a_503_gives_the_stored_plan_and_keeps_it() {
 /// the next ones that do not ask again so soon (the error said then is said again), never the stored plan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_an_origin_that_forbids_stale_is_an_error_when_out_of_reach() {
-    let r = rig_v("lend-origin-nostale", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin-nostale", 0, VERSION_LEASE).await;
     let t = turns_with(&r, "https://example.invalid/origin-nostale.png", 3).await;
     assert_eq!(t[0].0, 200, "{}", t[0].1);
     assert_eq!(t[1].0, 400, "{}", t[1].1);
@@ -1408,7 +1371,7 @@ async fn lend_an_origin_that_forbids_stale_is_an_error_when_out_of_reach() {
 /// An origin that says no-store (or private): nothing is stored of the image, so every turn reads it plainly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_an_origin_that_says_no_store_keeps_nothing() {
-    let r = rig_v("lend-origin-none", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-origin-none", 0, VERSION_LEASE).await;
     for (turn, (status, body)) in turns_with(&r, "https://example.invalid/origin-none.png", 2).await.into_iter().enumerate() {
         assert_eq!(status, 200, "turn {turn}: {body}");
     }
@@ -1420,7 +1383,7 @@ async fn lend_an_origin_that_says_no_store_keeps_nothing() {
 /// the lease covers them up to the next step (4 x 8 MiB) before more is kept; a client that goes mid-upload closes the lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_body_over_t_read_is_leased_as_it_arrives() {
-    let r = rig_v("lend-tread", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-tread", 0, VERSION_LEASE).await;
     let len = 10usize << 20;
     let mut s = TcpStream::connect(r.addr).await.unwrap();
     let head = format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n");
@@ -1438,7 +1401,7 @@ async fn lend_a_body_over_t_read_is_leased_as_it_arrives() {
 /// A body that stops arriving for --body-idle-s (1 s here) ends with DeepSeek's 408, and its lease closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_body_that_stops_arriving_ends_408_and_closes_its_lease() {
-    let r = rig_cfg("lend-stall", VisionKind::Engine, VERSION_LEASE, |c| c.body_idle = Duration::from_secs(1)).await;
+    let r = rig_cfg("lend-stall", VERSION_LEASE, |c| c.body_idle = Duration::from_secs(1)).await;
     let mut s = TcpStream::connect(r.addr).await.unwrap();
     let head = "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 48000000\r\n\r\n";
     s.write_all(head.as_bytes()).await.unwrap();
@@ -1497,7 +1460,7 @@ fn rss_probe_600_images() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     rt.block_on(async {
         // each real PNG is 39 x 39 patches to the stand-in worker (184 rows): 600 of them take 110,400 rows, past the 40,000 default
-        let r = rig_cfg("rss600", VisionKind::Engine, VERSION_LEASE, |c| c.max_image_rows = 120_000).await;
+        let r = rig_cfg("rss600", VERSION_LEASE, |c| c.max_image_rows = 120_000).await;
         let (status, body) = chat(r.addr, json!([user("hello", &[])])).await;
         assert_eq!(status, 200, "{body}");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1558,7 +1521,7 @@ fn png_pixel_charge(bytes: &[u8]) -> u64 {
 /// client reads which limit it broke.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_url_header_past_the_sides_is_refused_before_any_ask() {
-    let r = rig_v("lend-sides", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-sides", 0, VERSION_LEASE).await;
     let (status, body) = chat(r.addr, json!([user("look", &["https://example.invalid/huge-gif.gif".to_string()])])).await;
     assert_eq!(status, 400, "{body}");
     assert!(body["error"]["message"].as_str().unwrap_or("").contains("pixels a side"), "{body}");
@@ -1573,7 +1536,7 @@ async fn lend_a_url_header_past_the_sides_is_refused_before_any_ask() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_final_past_the_largest_lease_is_refused_by_the_front() {
     let max = 300u64 << 20;
-    let r = rig_cfg_max("lend-max", VisionKind::Engine, VERSION_LEASE, (max, max), |_| {}).await;
+    let r = rig_cfg_max("lend-max", VERSION_LEASE, (max, max), |_| {}).await;
     let (status, body) = chat(r.addr, json!([user("look", &["https://example.invalid/big-jpeg.jpg".to_string()])])).await;
     assert_eq!(status, 413, "{body}");
     assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
@@ -1588,7 +1551,7 @@ async fn lend_a_final_past_the_largest_lease_is_refused_by_the_front() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_one_large_still_webp_fits_the_served_lease() {
     let max = 1434u64 << 20;
-    let r = rig_cfg_max("lend-webp", VisionKind::Engine, VERSION_LEASE, (max, max), |_| {}).await;
+    let r = rig_cfg_max("lend-webp", VERSION_LEASE, (max, max), |_| {}).await;
     let (status, body) = chat(r.addr, json!([user("look", &["https://example.invalid/big-webp.webp".to_string()])])).await;
     assert_eq!(status, 200, "{body}");
     let st = stages(&r);
@@ -1600,7 +1563,7 @@ async fn lend_one_large_still_webp_fits_the_served_lease() {
 async fn lend_one_large_still_webp_beside_another_image_fits_the_served_lease() {
     use crate::charge::{charge_of, Fields, Kind};
     let max = 1434u64 << 20;
-    let r = rig_cfg_max("lend-webp-two", VisionKind::Engine, VERSION_LEASE, (max, max), |_| {}).await;
+    let r = rig_cfg_max("lend-webp-two", VERSION_LEASE, (max, max), |_| {}).await;
     let urls = ["https://example.invalid/big-webp.webp".to_string(), "https://example.invalid/small.png".to_string()];
     let (status, body) = chat(r.addr, json!([user("look", &urls)])).await;
     assert_eq!(status, 200, "{body}");
@@ -1626,7 +1589,7 @@ fn webp_with(w: u32, h: u32, len: usize) -> Vec<u8> {
 async fn lend_two_looks_that_do_not_fit_together_run_one_after_the_other() {
     use crate::charge::{charge_of, fields_of};
     let max = 1434u64 << 20;
-    let r = rig_cfg_max("lend-serial", VisionKind::Engine, VERSION_LEASE, (max, max), |_| {}).await;
+    let r = rig_cfg_max("lend-serial", VERSION_LEASE, (max, max), |_| {}).await;
     let (a, b) = (webp_with(6400, 6400, 12 << 20), webp_with(6400, 6400, (12 << 20) + 1000));
     let (look, pixel) = {
         let c = charge_of(&fields_of(&a, a.len() as u64).unwrap());
@@ -1651,7 +1614,7 @@ async fn lend_two_looks_that_do_not_fit_together_run_one_after_the_other() {
 /// ended in the engine's book).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_refused_final_ends_the_request_without_a_submit() {
-    let r = rig_cfg_max("lend-refused", VisionKind::Engine, VERSION_LEASE, (crate::mock::MOCK_LEASE_MAX, 300 << 20), |_| {}).await;
+    let r = rig_cfg_max("lend-refused", VERSION_LEASE, (crate::mock::MOCK_LEASE_MAX, 300 << 20), |_| {}).await;
     let (status, body) = chat(r.addr, json!([user("look", &["https://example.invalid/big-jpeg.jpg".to_string()])])).await;
     assert_eq!(status, 503, "{body}");
     assert!(submits(&r).is_empty(), "a SUBMIT went after its final was refused");
@@ -1663,7 +1626,7 @@ async fn lend_a_refused_final_ends_the_request_without_a_submit() {
 /// A clip's decode goes to the media worker under the request's lease, charged as a clip (charge.rs CLIP), with W covering it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_clip_decode_runs_under_the_lease() {
-    let r = rig_v("lend-clip", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-clip", 0, VERSION_LEASE).await;
     let content = json!([{"type": "text", "text": "watch"}, {"type": "video_url", "video_url": {"url": "https://example.invalid/a.mp4"}}]);
     let _ = chat(r.addr, json!([{"role": "user", "content": content}])).await;
     let calls = r.workers.lock().unwrap().clone();
@@ -1677,7 +1640,7 @@ async fn lend_a_clip_decode_runs_under_the_lease() {
 /// A text request whose text holds a data URL (pasted HTML) takes no lease: only image parts do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_data_url_inside_text_takes_no_lease() {
-    let r = rig_v("lend-datatext", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-datatext", 0, VERSION_LEASE).await;
     let text = r#"<img src="data:image/png;base64,iVBORw0KGgo="> what does this HTML show?"#;
     let (status, body) = chat(r.addr, json!([{"role": "user", "content": text}])).await;
     assert_eq!(status, 200, "{body}");
@@ -1688,7 +1651,7 @@ async fn lend_a_data_url_inside_text_takes_no_lease() {
 /// images): the two largest pixel charges together.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_the_final_w_covers_two_pixel_calls_at_once() {
-    let r = rig_v("lend-two", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-two", 0, VERSION_LEASE).await;
     let (a, b) = (png_with(100, 100, 3000), png_with(120, 90, 3000));
     let (status, body) = chat(r.addr, json!([user("look", &[data_url("image/png", &a), data_url("image/png", &b)])])).await;
     assert_eq!(status, 200, "{body}");
@@ -1732,7 +1695,7 @@ async fn lend_images_are_held_and_counted_to_the_requests_end() {
 /// then the header refuses it (400) before any PLAN; no pixel source was ever made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_failed_plan_ends_its_lease_on_the_workers() {
-    let r = rig_v("lend-endworker", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-endworker", 0, VERSION_LEASE).await;
     let (status, body) = chat(r.addr, json!([user("look", &["https://example.invalid/not-image.png".to_string()])])).await;
     assert_eq!(status, 400, "{body}");
     assert!(submits(&r).is_empty(), "no SUBMIT");
@@ -1750,7 +1713,7 @@ async fn lend_a_failed_plan_ends_its_lease_on_the_workers() {
 /// rest is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_chunked_upload_past_t_read_is_staged_while_it_is_read() {
-    let r = rig_v("lend-chunked", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-chunked", 0, VERSION_LEASE).await;
     let mut s = TcpStream::connect(r.addr).await.unwrap();
     s.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n").await.unwrap();
     let chunk = format!("{{\"messages\": [{{\"role\": \"user\", \"content\": \"{}", "a".repeat(7 << 20));
@@ -1781,7 +1744,7 @@ fn submitted_images(r: &Rig) -> bool {
 /// Images go in a system message, as DeepSeek's chat template takes them there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parity_an_image_in_a_system_message_reaches_the_engine() {
-    let r = rig_v("p4sys", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("p4sys", 0, VERSION_LEASE).await;
     let sys = json!({"role": "system", "content": [{"type": "text", "text": "the reference"}, {"type": "image_url", "image_url": {"url": real_png(3000)}}]});
     let (status, body) = chat(r.addr, json!([sys, {"role": "user", "content": "describe the reference"}])).await;
     assert_eq!(status, 200, "{body}");
@@ -1791,7 +1754,7 @@ async fn parity_an_image_in_a_system_message_reaches_the_engine() {
 /// Images go in a tool result (a tool that returns a screenshot).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parity_an_image_in_a_tool_message_reaches_the_engine() {
-    let r = rig_v("p4tool", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("p4tool", 0, VERSION_LEASE).await;
     let call = json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "shot", "arguments": "{}"}}]});
     let tool = json!({"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "the screen"}, {"type": "image_url", "image_url": {"url": real_png(3000)}}]});
     let body = json!({"messages": [{"role": "user", "content": "take a screenshot"}, call, tool], "max_tokens": 50,
@@ -1804,7 +1767,7 @@ async fn parity_an_image_in_a_tool_message_reaches_the_engine() {
 /// Responses: a function_call_output whose output is content parts with an input_image reaches the engine with its image.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parity_an_image_in_a_function_call_output_reaches_the_engine() {
-    let r = rig_v("p4resp", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("p4resp", 0, VERSION_LEASE).await;
     let body = json!({"input": [
         {"role": "user", "content": "take a screenshot"},
         {"type": "function_call", "call_id": "c1", "name": "shot", "arguments": "{}"},
@@ -1818,7 +1781,7 @@ async fn parity_an_image_in_a_function_call_output_reaches_the_engine() {
 /// An image in an assistant message is refused (400) before anything reaches the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parity_an_image_in_an_assistant_message_is_400() {
-    let r = rig_v("p4asst", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("p4asst", 0, VERSION_LEASE).await;
     let asst = json!({"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": real_png(3000)}}]});
     let (status, body) = chat(r.addr, json!([{"role": "user", "content": "draw"}, asst, {"role": "user", "content": "again"}])).await;
     assert_eq!(status, 400, "{body}");
@@ -1829,7 +1792,7 @@ async fn parity_an_image_in_an_assistant_message_is_400() {
 /// file is 39 x 39 patches: rows_of_grid 184).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parity_usage_counts_the_image_tokens() {
-    let r = rig_v("p4usage", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("p4usage", 0, VERSION_LEASE).await;
     let (s1, text) = chat(r.addr, json!([user("look at this", &[])])).await;
     let (s2, img) = chat(r.addr, json!([user("look at this", &[real_png(3000)])])).await;
     assert_eq!((s1, s2), (200, 200), "{text} {img}");
@@ -1849,7 +1812,7 @@ fn anthropic(content: Value) -> Value {
 /// its status and its message (the messages of deepseek-recipe, DeepSeek's own library, where it has one): nothing reaches the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_image_limit_has_deepseeks_status_and_message() {
-    let r = rig_v("elimits", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("elimits", 0, VERSION_LEASE).await;
     let chat_body = |content: Value| json!({"messages": [{"role": "user", "content": content}], "max_tokens": 50});
     let parts = |urls: Vec<String>| Value::Array(urls.into_iter().map(|u| json!({"type": "image_url", "image_url": {"url": u}})).collect());
     let wide_at_15: Vec<String> = (0..15).map(|i| data_url("image/png", &png_header(if i == 0 { 4097 } else { 100 }, 100))).collect();
@@ -1881,7 +1844,7 @@ async fn every_image_limit_has_deepseeks_status_and_message() {
 /// DeepSeek's request body limit: 48 MiB, over it 413 (error codes: 413 Request Too Large).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_body_over_48_mib_is_413() {
-    let r = rig_v("e48", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("e48", 0, VERSION_LEASE).await;
     let body = json!({"messages": [{"role": "user", "content": "x".repeat((48 << 20) + 16)}], "max_tokens": 50});
     let (status, b) = post(r.addr, "/v1/chat/completions", &body, Duration::from_secs(60)).await;
     assert_eq!(status, 413, "{b}");
@@ -1891,7 +1854,7 @@ async fn a_body_over_48_mib_is_413() {
 /// is an image like any data URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inline_file_data_image_reaches_the_engine() {
-    let r = rig_v("efiledata", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("efiledata", 0, VERSION_LEASE).await;
     let content = json!([{"type": "text", "text": "what is it"}, {"type": "file", "file": {"file_data": real_png(3000), "filename": "a.png"}}]);
     let (status, b) = chat(r.addr, json!([{"role": "user", "content": content}])).await;
     assert_eq!(status, 200, "{b}");
@@ -1902,7 +1865,7 @@ async fn an_inline_file_data_image_reaches_the_engine() {
 /// guide: images in function_call_output and custom_tool_call_output items).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_image_in_a_custom_tool_call_output_reaches_the_engine() {
-    let r = rig_v("ecustom", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("ecustom", 0, VERSION_LEASE).await;
     let body = json!({"input": [
         {"role": "user", "content": "take a screenshot"},
         {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"},
@@ -1917,7 +1880,7 @@ async fn an_image_in_a_custom_tool_call_output_reaches_the_engine() {
 /// the list, one that ended is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_workers_get_the_open_leases() {
-    let r = rig_v("eleases", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("eleases", 0, VERSION_LEASE).await;
     let open = crate::lease::Lease::open(&r.app.engine, 1 << 20).await.unwrap();
     let gone = crate::lease::Lease::open(&r.app.engine, 1 << 20).await.unwrap();
     let gone_id = gone.req_id;
@@ -1938,7 +1901,7 @@ async fn the_workers_get_the_open_leases() {
 /// download and in an inline image's whole decode (bounded by the 32 MiB an image), and the image is taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_jpeg_frame_header_past_256_kib_is_found() {
-    let r = rig_v("lend-deepjpeg", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-deepjpeg", 0, VERSION_LEASE).await;
     for url in ["https://example.invalid/app-300k.jpg", "https://example.invalid/app-2m.jpg"] {
         let (status, body) = chat_within(r.addr, json!([user("look", &[url.to_string()])]), Duration::from_secs(60)).await;
         assert_eq!(status, 200, "{url}: {body}");
@@ -1954,7 +1917,7 @@ async fn lend_a_jpeg_frame_header_past_256_kib_is_found() {
 /// does not know (BMP here, HEIC or TIFF alike) is refused at once, never decoded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_an_inline_image_past_its_head_is_never_decoded_whole() {
-    let r = rig_v("lend-deepwalk", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-deepwalk", 0, VERSION_LEASE).await;
     let jpeg = data_url("image/jpeg", &jpeg_with_app((300 << 10) + 17));
     let (status, body) = chat_within(r.addr, json!([user("look", &[jpeg.clone()])]), Duration::from_secs(60)).await;
     assert_eq!(status, 200, "{body}");
@@ -1974,7 +1937,7 @@ async fn lend_an_inline_image_past_its_head_is_never_decoded_whole() {
 /// once; --body-idle-s 2: one byte every 1.5 s, so the idle bound alone never ends it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_body_that_drips_under_the_minimum_rate_ends_408_and_closes_its_lease() {
-    let r = rig_cfg("lend-drip", VisionKind::Engine, VERSION_LEASE, |c| c.body_idle = Duration::from_secs(2)).await;
+    let r = rig_cfg("lend-drip", VERSION_LEASE, |c| c.body_idle = Duration::from_secs(2)).await;
     let (mut rd, mut wr) = TcpStream::connect(r.addr).await.unwrap().into_split();
     wr.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 48000000\r\n\r\n").await.unwrap();
     wr.write_all(format!("{{\"messages\": [{{\"role\": \"user\", \"content\": \"{}", "a".repeat(7 << 20)).as_bytes()).await.unwrap();
@@ -2016,7 +1979,7 @@ async fn lend_a_body_that_drips_under_the_minimum_rate_ends_408_and_closes_its_l
 /// waits (here 2.5 s, past a 1 s --body-idle-s window, at a minimum of 4 MiB/s the client easily keeps) is not ended 408.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_fast_body_whose_grant_waits_is_not_ended_for_its_rate() {
-    let r = rig_cfg("lend-slowgrant", VisionKind::Engine, VERSION_LEASE, |c| {
+    let r = rig_cfg("lend-slowgrant", VERSION_LEASE, |c| {
         c.body_idle = Duration::from_secs(1);
         c.body_min_rate = 4 << 20;
     })
@@ -2034,7 +1997,7 @@ async fn lend_a_fast_body_whose_grant_waits_is_not_ended_for_its_rate() {
 /// --body-idle-s) while the client's bytes sit in the socket is not ended 408 for having stopped arriving, whatever the minimum rate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_body_whose_grant_waits_past_the_idle_bound_is_not_ended_as_stalled() {
-    let r = rig_cfg("lend-idlegrant", VisionKind::Engine, VERSION_LEASE, |c| {
+    let r = rig_cfg("lend-idlegrant", VERSION_LEASE, |c| {
         c.body_idle = Duration::from_secs(1);
         c.body_min_rate = 0;
     })
@@ -2050,7 +2013,7 @@ async fn lend_a_body_whose_grant_waits_past_the_idle_bound_is_not_ended_as_stall
 /// idle bound, ends 408 within about two windows (--body-idle-s 1 s here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_small_body_that_drips_ends_408() {
-    let r = rig_cfg("lend-smalldrip", VisionKind::Engine, VERSION_LEASE, |c| c.body_idle = Duration::from_secs(1)).await;
+    let r = rig_cfg("lend-smalldrip", VERSION_LEASE, |c| c.body_idle = Duration::from_secs(1)).await;
     let (mut rd, mut wr) = TcpStream::connect(r.addr).await.unwrap().into_split();
     wr.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n\r\n{").await.unwrap();
     let drip = tokio::spawn(async move {
@@ -2083,7 +2046,7 @@ async fn lend_a_small_body_that_drips_ends_408() {
 /// A declared Content-Length over the body limit (--max-body-mb) is refused 413 before any byte of it is read or leased.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_declared_length_over_the_body_limit_is_refused_before_it_is_read() {
-    let r = rig_v("lend-overlen", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-overlen", 0, VERSION_LEASE).await;
     let mut s = TcpStream::connect(r.addr).await.unwrap();
     s.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 900000000\r\n\r\n").await.unwrap();
     let mut got = Vec::new();
@@ -2108,7 +2071,7 @@ async fn lend_a_declared_length_over_the_body_limit_is_refused_before_it_is_read
 /// A body declared at 48 MB that does not come holds no lease: the body's lease follows the bytes that arrived (none here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_declared_body_that_does_not_come_holds_no_lease() {
-    let r = rig_v("lend-nobody", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("lend-nobody", 0, VERSION_LEASE).await;
     let mut s = TcpStream::connect(r.addr).await.unwrap();
     s.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 48000000\r\n\r\n").await.unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -2121,7 +2084,7 @@ async fn lend_a_declared_body_that_does_not_come_holds_no_lease() {
 /// the same message, never a count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn count_tokens_applies_the_image_limits() {
-    let r = rig_v("count-limits", VisionKind::Engine, 0, VERSION_LEASE).await;
+    let r = rig_v("count-limits", 0, VERSION_LEASE).await;
     let png = crate::vision::base64(&png_with(100, 100, 3000));
     let img = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
     let many: Vec<Value> = (0..601).map(|_| img(&png)).collect();

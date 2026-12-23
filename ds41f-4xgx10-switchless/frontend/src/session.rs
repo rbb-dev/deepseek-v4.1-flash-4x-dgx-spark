@@ -3106,13 +3106,13 @@ mod tests {
         assert_eq!(rig.t.engine_holds(&[b1.plan.session_id, b2.plan.session_id]), 0);
     }
 
-    /// The encoder's kind is part of an image's hash (`vision::ENGINE_ENCODER_KIND`): the same image made by the container and by the
+    /// The encoder's kind is part of an image's hash (`vision::ENGINE_ENCODER_KIND`): the same image made by another encoder and by the
     /// engine is two images to the table, so a session made under one is never continued under the other, in either direction.
     #[test]
     fn a_session_made_under_one_encoder_kind_is_not_continued_under_the_other() {
         use crate::vision::ENGINE_ENCODER_KIND as KIND;
         let tok = crate::tokenizer::synthetic::tokenizer();
-        for (made, then, name) in [(0u64, KIND, "container then engine"), (KIND, 0, "engine then container")] {
+        for (made, then, name) in [(0u64, KIND, "another encoder, then the engine"), (KIND, 0, "the engine, then another encoder")] {
             let mut rig = Rig::new(&tok, 5, false, 1);
             let first = format!("{SYS}<｜User｜>what is on {PH}?<｜Assistant｜></think>");
             let (x1, k1) = with_images(&first, 3, &[11 ^ made]);

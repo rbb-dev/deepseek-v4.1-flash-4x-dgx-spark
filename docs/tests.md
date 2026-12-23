@@ -378,8 +378,7 @@ image request costs other users no more than a text request), `conc_img.py`. Mea
 `media_highwater_8k.sh` (the worker's memory peaks), `pull_timing_600.sh` (a 600-image request beside other users, against the mock
 engine), `null_control.py`, `f0-gpu-run.sh` (the encoder's exactness run). Their clients and helpers: `media_highwater_8k_client.py`,
 `media_worker_highwater.py`, `media_worker_highwater_wrapper.py`, `pull_timing_client.py`, `dump_ref.py`, `vit_compare.py`,
-`make_test_images.py`. The worker itself is `media_worker.py` with `video_frames.py`; `vision_encoder.py` is the older container
-encoder.
+`make_test_images.py`. The worker itself is `media_worker.py` with `video_frames.py`.
 
 ## Deployment
 

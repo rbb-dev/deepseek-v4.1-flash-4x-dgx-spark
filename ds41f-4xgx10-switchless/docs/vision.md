@@ -1,8 +1,8 @@
 # Vision input (image_url / image parts)
 
-> This is pico-dgx-ds4's page, with sections added here. Its Design, Running it, Video input and Not done parts describe the container
-> encoder (`--vision container`, 100 images per request). In this repository the engine encodes images by default (600
-> images per request); with either encoder the body limit is 48 MiB, `input_image` is accepted and image turns reuse their
+> This is pico-dgx-ds4's page, with sections added here. Its Design, Running it, Video input and Not done parts describe
+> pico-dgx-ds4's container encoder (100 images per request), which is not part of this repository: here the engine encodes
+> images (600 per request); the body limit is 48 MiB, `input_image` is accepted and image turns reuse their
 > cached prefix: [this repository's vision.md](../../docs/vision.md).
 
 DeepSeek-V4.1-Flash (1017, 1214) ships a vision tower (`vision.*`, `aligner.*`, `image_start/newline/end`, 259 tensors,
@@ -217,7 +217,7 @@ it would select. The engine's own store of the image's rows is keyed by the byte
 directives: an image of a `no-store` origin is still found there by its content.
 
 Only http(s) URLs are asked again. Data URLs and bytes sent in the request are never revalidated, nor are the whole-request calls of an
-engine of protocol 7 or of the encoder container (their pixels are needed every turn), nor are the URLs of video clips (a clip is read
+engine of protocol 7 (their pixels are needed every turn), nor are the URLs of video clips (a clip is read
 again every turn). An image at `detail: low` and the same URL at the original detail are two images, each remembered on its own. A worker
 that does not know `revalidate` is simply asked as before: nothing is remembered of what it reads, and a plan made by a worker of other
 plan rules (`PLAN_RULES` in `media_worker.py`) is never used: the call that carries other rules is a plain read.

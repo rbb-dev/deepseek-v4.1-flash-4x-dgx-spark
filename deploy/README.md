@@ -24,6 +24,5 @@ named on its first lines; [`docs/setup.md`](../docs/setup.md) gives the order an
 
 Replace every `<placeholder>` (a user name, an address, a host name) before the first start. `pico-ctl.sh install` copies the
 binaries, the clock tool, the helper and the four units into `~/dsgb10/bin` and `~/.config/systemd/user` and starts nothing; the
-workers' helper and units come from `deploy/setup.sh install`. There is no unit for
-the container image encoder (`--vision container`, [`docs/vision.md`](../docs/vision.md)): the served engine encodes
-images itself. `engine/server/service.sh` (no systemd) is the other way to run the same engine; use one, never both.
+workers' helper and units come from `deploy/setup.sh install`. The engine encodes
+images itself ([`docs/vision.md`](../docs/vision.md)). `engine/server/service.sh` (no systemd) is the other way to run the same engine; use one, never both.

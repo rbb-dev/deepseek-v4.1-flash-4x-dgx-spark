@@ -1,11 +1,10 @@
-"""CPU tests of the media worker's request limits; no torch, no model, no GPU, no network (the encoder's own
-variant, VISION_MODULE=vision_encoder, needs torch).
+"""CPU tests of the media worker's request limits; no torch, no model, no GPU, no network.
 
     python3 -m unittest discover -s tools/vision -p test_encoder_limits.py -v
 
 media_worker.py is imported against a stand-in config directory, with stand-ins for the image reading (`plan`)
 and the padding (`pad`), so only the request handling runs: how many rows a request may take in total, where
-work stops, and what the reply says. Set VISION_MODULE=vision_encoder to run the same file against the encoder.
+work stops, and what the reply says.
 """
 import base64
 import json
@@ -25,21 +24,18 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-MODULE = os.environ.get("VISION_MODULE", "media_worker")
-
-
-def load_media_worker(max_rows=100):
+def load_encoder(max_rows=100):
     """The worker imported against a stand-in model directory (a config only), with --max-rows MAX_ROWS.
     A pixel is a byte: the stand-in "image" b"30" has 30 rows and pads to a [1, 30, 3] array."""
     model = tempfile.mkdtemp(prefix="vision-test-model-")
     os.makedirs(os.path.join(model, "inference"))
     with open(os.path.join(model, "inference", "config.json"), "w") as f:
         json.dump({"vision_n_layers": 1}, f)
-    sys.modules.pop(MODULE, None)
-    argv, sys.argv = sys.argv, [MODULE + ".py", "--model", model, "--max-rows", str(max_rows)]
+    sys.modules.pop("media_worker", None)
+    argv, sys.argv = sys.argv, ["media_worker.py", "--model", model, "--max-rows", str(max_rows)]
     sys.path.insert(0, HERE)
     try:
-        enc = __import__(MODULE)
+        import media_worker as enc
     finally:
         sys.argv = argv
         sys.path.remove(HERE)
@@ -60,73 +56,14 @@ def load_media_worker(max_rows=100):
     return enc
 
 
-def load_vision_encoder(max_rows=100):
-    """vision_encoder imported against a stand-in checkpoint directory, with --max-rows MAX_ROWS."""
-    import torch
-
-    model = tempfile.mkdtemp(prefix="vision-test-model-")
-    os.makedirs(os.path.join(model, "inference"))
-    with open(os.path.join(model, "inference", "config.json"), "w") as f:
-        json.dump({"vision_n_layers": 1}, f)
-    ip = types.ModuleType("image_processor")
-
-    def load_image_bytes(record):
-        data = record.get("data") or record.get("url", "").split(",", 1)[-1]
-        return base64.b64decode(data)
-
-    ip.load_image_bytes = load_image_bytes
-    vision = types.ModuleType("vision")
-    vision.Aligner = vision.ViT = object
-    vision.F = None
-    saved = {k: sys.modules.get(k) for k in ("image_processor", "vision", "vision_encoder")}
-    sys.modules.update({"image_processor": ip, "vision": vision})
-    sys.modules.pop("vision_encoder", None)
-    argv, sys.argv = sys.argv, ["vision_encoder.py", "--model", model, "--max-rows", str(max_rows)]
-    sys.path.insert(0, HERE)
-    try:
-        import vision_encoder as enc
-    finally:
-        sys.argv = argv
-        sys.path.remove(HERE)
-        for k, v in saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
-    enc.calls = []
-
-    def measure(raw):  # the "image" is its row count in ASCII: b"30" is an image of 30 rows
-        enc.measured.append(raw)
-        return raw, torch.zeros(int(raw), dtype=torch.int64), (1, 1, 1, 1)
-
-    def encode(patches, types, grid):  # the ViT's stand-in: counts what is really encoded
-        enc.calls.append(patches)
-        return torch.zeros((types.numel(), 8), dtype=torch.bfloat16), grid
-
-    enc.measured = []
-    enc.measure = measure
-    enc.encode = encode
-    enc.torch.cuda.synchronize = lambda: None
-    enc.padded, enc.planned = enc.calls, enc.measured  # the names the tests below use
-    enc.row_bytes = 8 * 2
-    return enc
-
-
-def load_encoder(max_rows=100):
-    return (load_vision_encoder if MODULE == "vision_encoder" else load_media_worker)(max_rows)
-
-
 def image(rows):
     return {"url": "data:image/png;base64," + base64.b64encode(str(rows).encode()).decode()}
 
 
 def drain(enc, req):
     """(records, padded bytes) of every image `handle` takes, one at a time as the worker sends them."""
-    taken = enc.handle(req)
-    if isinstance(taken, tuple):  # the encoder variant answers whole
-        return taken
     records, data = [], []
-    for record, pixels in taken:
+    for record, pixels in enc.handle(req):
         records.append(record)
         data.append(pixels.tobytes())
         del pixels
@@ -134,7 +71,7 @@ def drain(enc, req):
 
 
 def read_reply(enc, s):
-    """The reply to one request: (header, bytes) frames up to the end frame, an error frame, or a whole answer."""
+    """The reply to one request: (header, bytes) frames up to the end frame or an error frame."""
     frames = []
     while True:
         (n,) = struct.unpack("<I", enc.recv_exact(s, 4))
@@ -152,8 +89,6 @@ def ask_over_the_wire(enc, address, req):
         s.sendall(struct.pack("<I", len(body)) + body)
         frames = read_reply(enc, s)
     last = frames[-1][0]
-    if "images" in last and isinstance(last["images"], list):  # the encoder variant
-        return last["images"], frames[-1][1], last
     return [h["image"] for h, _ in frames[:-1]], b"".join(d for _, d in frames[:-1]), last
 
 
@@ -239,7 +174,6 @@ class FakeSocket:
         return out
 
 
-@unittest.skipUnless(MODULE == "media_worker", "the media worker's memory")
 class HeldOnceTests(unittest.TestCase):
     """Each thing the worker holds, it holds once."""
 
@@ -350,7 +284,6 @@ class HeldOnceTests(unittest.TestCase):
             enc.plan, enc.recv_exact, enc._intake = real_plan, real_recv, real_intake
 
 
-@unittest.skipUnless(MODULE == "media_worker", "the media worker's memory")
 class RequestBoundAndAllocatorTests(unittest.TestCase):
     """The worker bounds the request it will read, fixes glibc's mmap threshold, and has no switch for the
     public-address rule."""

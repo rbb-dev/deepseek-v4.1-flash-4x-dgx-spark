@@ -71,19 +71,14 @@ fn usage() -> ! {
                                 answers localhost and the listen addresses, and refuses every other Host
       --fan-tool PATH           the fan tool (dgx-fan-fleet, docs/dashboard.md): the dashboard then has a COOLING AND CLOCK box
                                 that sets the Sparks' fan profile and GPU clock limit; without it the box is absent
-      --vision-addr HOST:PORT   with --vision container: the image encoder (tools/vision) that turns images into
-                                embedding rows (docs/vision.md); without it, under that flag, images are refused
-      --vision engine|container where images are encoded: container (the rollback) asks the encoder at --vision-addr for
-                                embedding rows and sends them in the request; engine asks the media workers at --media-addr
-                                for each image's padded pixels, and the engine encodes them: an engine of protocol version 8
-                                pulls each image as it reaches it (DeepSeek's limits: 600 images a request, 8192 pixels a side
-                                or 4096 at 15 images or more, 32 MiB an image, 64 MiB of images a request, the engine's own
-                                image rows), an older one gets them all in the request (100 images) (docs/vision.md)
       --media-addr HOST:PORT[,HOST:PORT...]
                                 the media workers (tools/vision/media_worker.py, one on each Spark), which read and pad
                                 the images and decode video, and hold no model; each image's calls go to the least busy one,
                                 and one that does not answer is skipped; the first takes a whole request's images and video;
-                                required with an explicit --vision engine; without --media-addr images are refused
+                                without --media-addr images are refused. The engine encodes the images: one of protocol version 8
+                                pulls each image as it reaches it (DeepSeek's limits: 600 images a request, 8192 pixels a side
+                                or 4096 at 15 images or more, 32 MiB an image, 64 MiB of images a request, the engine's own
+                                image rows), an older one gets them all in the request (100 images) (docs/vision.md)
       --max-body-mb N           the largest request body taken, in MiB: 48 (DeepSeek's); a larger one is
                                 answered 413. Raise it for requests that carry many large images or video
                                 inline; a body costs several times its size in memory while its
@@ -97,8 +92,8 @@ fn usage() -> ! {
       --body-min-kib-s N        the least any request body must send a second, measured over each --body-idle-s
                                 (an image lease's wait for its grant not counted): 16 (0: no minimum); under it
                                 the request ends as for --body-idle-s
-      --max-image-rows N        the whole-frame paths only (an engine of protocol version 7, or --vision
-                                container): the most image tokens (embedding rows) the images of one request
+      --max-image-rows N        the whole-frame path only (an engine of protocol version 7): the most
+                                image tokens (embedding rows) the images of one request
                                 sent whole may take together: 40000; more is answered 400 (docs/vision.md); at
                                 most 110000. Not the engine's --max-image-rows (the rows a pulled request may
                                 take there, which a version-8 engine says in its CAPS; the front-end keeps none)
@@ -152,9 +147,11 @@ fn runtime() -> tokio::runtime::Runtime {
 /// Options `serve` took once and reads no more: every route renders through deepseek-recipe, which applies its own effort rules
 /// and renders the served checkpoint's format. Given, the option and its value are left unread, with one warning line at the start,
 /// so a pico.env that still passes them starts the front end.
-const RETIRED_SERVE_OPTIONS: [(&str, &str); 2] = [
+const RETIRED_SERVE_OPTIONS: [(&str, &str); 4] = [
     ("--effort", "--effort is ignored: a request with no effort gets deepseek-recipe's default (75)"),
     ("--encoding", "--encoding is ignored: deepseek-recipe renders the served checkpoint's format"),
+    ("--vision", "--vision is ignored: the engine encodes images; they come from the media workers (--media-addr), and without them image requests are refused"),
+    ("--vision-addr", "--vision-addr is ignored: there is no encoder beside the engine; images come from the media workers (--media-addr)"),
 ];
 
 /// The warning line of each retired option `args` gives, in the table's order.
@@ -200,10 +197,6 @@ fn serve(args: &[String]) {
     if api_key.is_none() {
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
-    let vision = vision_opt(args).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
     let mut dashboard_hosts: Vec<String> = vec!["localhost".into()];
     dashboard_hosts.extend(listen.iter().map(|a| a.ip().to_string()));
     dashboard_hosts.extend(opts(args, "--dashboard-host").into_iter().map(|h| h.to_ascii_lowercase()));
@@ -237,8 +230,6 @@ fn serve(args: &[String]) {
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", dsfront::served::HOLD_S)),
-        vision_addr: opt(args, "--vision-addr"),
-        vision,
         media_addr: opt(args, "--media-addr"),
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
@@ -421,20 +412,6 @@ fn max_body_bytes(args: &[String]) -> usize {
     mb << 20
 }
 
-/// --vision: engine (the default: the engine encodes the media worker's pixels) or container (the rollback: the encoder at
-/// --vision-addr answers rows). An explicit engine needs --media-addr; without it and without --vision, images are refused.
-fn vision_opt(args: &[String]) -> Result<dsfront::vision::VisionKind, String> {
-    use dsfront::vision::VisionKind;
-    let kind = match opt(args, "--vision") {
-        None => VisionKind::Engine,
-        Some(v) => VisionKind::parse(&v).ok_or_else(|| format!("bad value for --vision: {v} (container or engine)"))?,
-    };
-    if kind == VisionKind::Engine && opt(args, "--vision").is_some() && opt(args, "--media-addr").is_none() {
-        return Err("--vision engine needs --media-addr HOST:PORT (the media worker)".into());
-    }
-    Ok(kind)
-}
-
 /// --max-image-rows: 1 to what the engine's frame has room for (100 images of 1100 rows).
 fn max_image_rows(args: &[String]) -> usize {
     use dsfront::vision::{DEFAULT_MAX_IMAGE_ROWS, MAX_TOTAL_IMAGE_ROWS};
@@ -459,7 +436,7 @@ fn max_image_rows_in_flight(args: &[String]) -> usize {
 
 #[cfg(test)]
 mod limit_tests {
-    use super::{max_body_bytes, max_image_rows, max_image_rows_in_flight, vision_opt};
+    use super::{max_body_bytes, max_image_rows, max_image_rows_in_flight};
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -474,17 +451,6 @@ mod limit_tests {
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve")), 80_000, "two full whole requests unless set");
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows-in-flight 200000")), 200_000);
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows 99400")), 99_400, "one full request always fits");
-    }
-
-    #[test]
-    fn the_vision_flag() {
-        use dsfront::vision::VisionKind;
-        assert_eq!(vision_opt(&args("dsfront serve")), Ok(VisionKind::Engine), "the engine's encoder unless the rollback is asked");
-        assert_eq!(vision_opt(&args("dsfront serve --media-addr 127.0.0.1:18951")), Ok(VisionKind::Engine));
-        assert_eq!(vision_opt(&args("dsfront serve --vision container")), Ok(VisionKind::Container));
-        assert_eq!(vision_opt(&args("dsfront serve --vision engine --media-addr 127.0.0.1:18951")), Ok(VisionKind::Engine));
-        assert!(vision_opt(&args("dsfront serve --vision engine")).unwrap_err().contains("--media-addr"), "the engine's images come from the media worker");
-        assert!(vision_opt(&args("dsfront serve --vision gpu")).unwrap_err().contains("container or engine"));
     }
 }
 

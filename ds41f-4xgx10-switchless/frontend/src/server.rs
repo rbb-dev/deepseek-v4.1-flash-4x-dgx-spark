@@ -65,16 +65,12 @@ pub struct ServerConfig {
     /// How long a request waits while the engine is down (the ring lent, or a restart) before it is
     /// answered 503 with Retry-After.
     pub hold: Duration,
-    /// vision: the encoder container's address (host:port, --vision-addr), used with `VisionKind::Container`
-    pub vision_addr: Option<String>,
-    /// vision: where images are encoded (--vision): `Container` asks `vision_addr` for rows; `Engine` asks the media workers at
-    /// `media_addr` for padded pixels: an engine of protocol version 8 pulls them image by image, an older one gets them in the SUBMIT
-    pub vision: crate::vision::VisionKind,
-    /// vision: the media workers' addresses (--media-addr, comma separated: one on each Spark), used with `VisionKind::Engine`; the
+    /// vision: the media workers' addresses (--media-addr, comma separated: one on each Spark): an engine of protocol version 8
+    /// pulls their padded pixels image by image, an older one gets them in the SUBMIT; None: images are refused. The
     /// first takes the calls that are not spread (a whole request's pixels for an engine of version 7, video)
     pub media_addr: Option<String>,
     /// vision: the most rows (image tokens) the images of one request sent whole may take together (--max-image-rows: an engine of
-    /// protocol version 7, or the encoder container); an engine of version 8 says its own cap (CAPS) and the front-end keeps none. Not
+    /// protocol version 7); an engine of version 8 says its own cap (CAPS) and the front-end keeps none. Not
     /// the engine's --max-image-rows, which is what a pulled request may take there (614,400 by default)
     pub max_image_rows: usize,
     /// The largest request body taken, in bytes (--max-body-mb, DeepSeek's 48 MiB by default); a larger one is answered 413.
@@ -90,7 +86,7 @@ pub struct ServerConfig {
     /// lease's grant (bytes; 0: no minimum).
     pub body_min_rate: u64,
     /// vision: the most rows the image requests in flight on the whole-frame paths may hold together (--max-image-rows-in-flight;
-    /// an engine of version 7, the encoder container); a request that does not fit waits for room, first come first served. A pulled
+    /// an engine of version 7); a request that does not fit waits for room, first come first served. A pulled
     /// request is never counted (its images are not held whole)
     pub max_image_rows_in_flight: usize,
     /// The fan tool (`--fan-tool`, src/fans.rs): None, and the dashboard has no COOLING AND CLOCK box
@@ -125,12 +121,9 @@ impl ServerConfig {
         self.effective_ablit_aliases().iter().position(|s| variant_name(&self.model_name, s) == name).map(|i| (i + 1) as u8)
     }
 
-    /// The address image and video requests go to: the container's, or with `VisionKind::Engine` the media worker's.
+    /// The address image and video requests go to: the first media worker's.
     pub fn image_addr(&self) -> Option<&str> {
-        match self.vision {
-            crate::vision::VisionKind::Container => self.vision_addr.as_deref(),
-            crate::vision::VisionKind::Engine => self.media_addr.as_deref().and_then(|l| l.split(',').map(str::trim).find(|a| !a.is_empty())),
-        }
+        self.media_addr.as_deref().and_then(|l| l.split(',').map(str::trim).find(|a| !a.is_empty()))
     }
 }
 
@@ -228,7 +221,7 @@ impl App {
         let repair = crate::repair::LoopRepair::new(cfg.loop_repair, cfg.loop_repair_file.clone());
         let gate = Gate::new(cfg.hold);
         let image_mem = crate::vision::ImageMemory::new();
-        let workers = Arc::new(crate::vision::Workers::new(if cfg.vision == crate::vision::VisionKind::Engine { cfg.media_addr.as_deref() } else { None }));
+        let workers = Arc::new(crate::vision::Workers::new(cfg.media_addr.as_deref()));
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         let fans = crate::fans::Fans::new(cfg.fan_tool.clone());
         let mut table = SessionTable::new(256, 16 << 20);
@@ -605,8 +598,8 @@ fn refused(r: Refused) -> ApiError {
     ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg)
 }
 
-/// The CAPS of the engine when a request with images goes the pulled way now (`--vision engine`, media workers, an engine of protocol
-/// version 8 that said its CAPS); None: it goes whole (an engine of version 7, the encoder container).
+/// The CAPS of the engine when a request with images goes the pulled way now (media workers, an engine of protocol
+/// version 8 that said its CAPS); None: it goes whole (an engine of version 7).
 
 pub(crate) fn pull_caps(app: &App, info: &crate::protocol::HelloEngine) -> Option<crate::protocol::Caps> {
     if !configured_to_pull(app) || info.version < crate::protocol::VERSION_PULL {
@@ -615,9 +608,9 @@ pub(crate) fn pull_caps(app: &App, info: &crate::protocol::HelloEngine) -> Optio
     app.engine.caps()
 }
 
-/// Whether the configuration sends images the pulled way (`--vision engine` with media workers), whatever engine is connected now.
+/// Whether the configuration sends images the pulled way (it names media workers), whatever engine is connected now.
 pub(crate) fn configured_to_pull(app: &App) -> bool {
-    app.cfg.vision == crate::vision::VisionKind::Engine && !app.workers.is_empty()
+    !app.workers.is_empty()
 }
 
 /// The images and video frames a request may carry on the way it would go now: the engine's CAPS up to DeepSeek's 600 when it pulls,
@@ -1244,7 +1237,7 @@ struct Retry {
 
 /// What Loop Repair's follow-up of a request with images sends of them (it carries its whole prompt, so its images go again). A pulled
 /// request: its small image part (spans and grids) and the same images for the engine's PULLs, which pull only what the follow-up's
-/// read lacks. A request sent whole (an engine of protocol version 7, or the encoder container): its images read again from their
+/// read lacks. A request sent whole (an engine of protocol version 7): its images read again from their
 /// records, which must give the same rows and hashes; no copy of the pixels or rows is held for it.
 enum RepairImages {
     Pulled { part: Vec<u8>, source: Arc<crate::vision::PulledImages> },
@@ -1261,11 +1254,7 @@ const PIXELS_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 async fn whole_part_again(app: &Arc<App>, records: &[Value], starts: &[u32], rows: &[u32], hashes: &[u64]) -> Result<Vec<u8>, String> {
     let addr = app.cfg.image_addr().ok_or("no image encoder")?.to_string();
     let timeout = Duration::from_secs(90 + 20 * records.len().saturating_sub(1) as u64);
-    let enc = if app.cfg.vision == crate::vision::VisionKind::Engine {
-        crate::vision::encode_pixels(&addr, records, timeout, app.cfg.max_image_rows).await?
-    } else {
-        crate::vision::encode(&addr, records, timeout, app.cfg.max_image_rows).await?
-    };
+    let enc = crate::vision::encode_pixels(&addr, records, timeout, app.cfg.max_image_rows).await?;
     if enc.rows != rows || enc.hashes != hashes {
         return Err("the request's images read again are not the ones that went".into());
     }
@@ -2155,7 +2144,6 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     };
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let pixels = app.cfg.vision == crate::vision::VisionKind::Engine;
     // an engine of protocol version 8 that said its CAPS pulls the images, up to its CAPS and DeepSeek's 600; any other gets them
     // whole, under the whole frame's limits (100 images, --max-image-rows, the frame stage). The route checked the same before the
     // request's stream opened; checked again here, as the engine may have changed since.
@@ -2195,7 +2183,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     };
     let mut source: Option<Arc<crate::vision::PulledImages>> = None;
     // protocol 9: the request's memory lease (staged when its body's scan found image parts; opened here otherwise, from its records)
-    let lease = match (&caps, app.engine.speaks_lease() && pixels) {
+    let lease = match (&caps, app.engine.speaks_lease()) {
         (Some(_), true) => match &p.lease {
             Some(l) => Some(l.clone()),
             None => Some(crate::lease::Lease::open(&app.engine, p.images.iter().map(crate::vision::record_bytes).sum::<usize>() as u64).await.map_err(answer)?),
@@ -2216,12 +2204,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         }
         source = Some(Arc::new(src));
         enc
-    } else if pixels {
+    } else {
         crate::vision::encode_pixels_counted(&addr, &p.images, image_timeout, app.cfg.max_image_rows, usize::MAX, p.image_held.as_ref())
             .await
             .map_err(answer)?
-    } else {
-        crate::vision::encode(&addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(answer)?
     };
     let (text, ats) = crate::vision::expand_text(&p.prompt, &enc.rows).map_err(bad)?;
     let keys: Vec<ImageKey> = (0..ats.len()).map(|i| ImageKey { at: ats[i], rows: enc.rows[i], hash: enc.hashes[i] }).collect();
@@ -2241,11 +2227,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     if let Some(r) = &rows_held {
         r.shrink_to(n_rows as usize);
     }
-    // what the request holds from here: the container's rows, or the pixel part (a pulled request's images are counted by their plan)
+    // what the request holds from here: the pixel part (a pulled request's images are counted by their plan)
     if let Some(held) = &p.image_held {
-        if !enc.pixels {
-            held.set_bytes(n_rows as usize * crate::vision::IMAGE_ROW_BYTES);
-        } else if !enc.pull {
+        if !enc.pull {
             held.set_bytes(enc.data.len());
         }
     }
@@ -2278,7 +2262,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         top_k: p.top_k,
         max_new_tokens: max_new,
         flags: FLAG_KEEP
-            | if enc.pixels { crate::protocol::FLAG_PIXELS } else { crate::protocol::FLAG_IMAGES }
+            | crate::protocol::FLAG_PIXELS
             | if enc.pull { crate::protocol::FLAG_PIXELS_PULL } else { 0 }
             | if enc.keys { crate::protocol::FLAG_IMAGE_KEYS } else { 0 }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
@@ -2521,8 +2505,6 @@ pub(crate) mod tests {
             tokenize_threads: 1,
             dump_dir: None,
             hold: Duration::from_secs(600),
-            vision_addr: None,
-            vision: crate::vision::VisionKind::Container,
             media_addr: None,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,

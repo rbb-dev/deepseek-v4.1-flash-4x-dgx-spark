@@ -1679,7 +1679,7 @@ mod tests {
         let n = 7 * IMAGE_DIM * 2;
         let mut data = vec![0u8; 4 + 16 * 2 + n];
         data[4 + 16 * 2..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
-        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0, pixels: false, pull: false, keys: false });
+        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0, pull: false, keys: false });
         let mut prompt = vec![0u32; 10];
         prompt[1..4].fill(IMAGE_TOKEN_ID);
         prompt[5..9].fill(IMAGE_TOKEN_ID);

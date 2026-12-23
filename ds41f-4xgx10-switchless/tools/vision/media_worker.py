@@ -1902,7 +1902,7 @@ def answer(s, n, t0, pixel_lane, req):
                 raise MediaError("the video could not be processed") from e
             send({"ok": True, "videos": videos})
         else:
-            # a whole request (an engine of protocol version 7, the encoder container): its images, URLs included, read in turn in its
+            # a whole request (an engine of protocol version 7): its images, URLs included, read in turn in its
             # decode slot, as before the lanes
             enter(_decode, s, deadline, req, long=True)
             lane, long = _decode, True

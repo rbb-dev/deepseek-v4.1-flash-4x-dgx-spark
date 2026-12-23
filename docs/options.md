@@ -77,8 +77,6 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 | `--front-now-mib N` | 0 | 0 | What the front-end holds at the read. 0 means the whole cap comes off the store. |
 | `--media-mib N` | 2048 | 2048 | The media worker's line outside the store when nothing lends it memory. |
 | `--media-idle-mib N` | 128 | 128 | With `--leases` and the helper: the media worker's line between image requests; each request's share is lent. |
-| `--encoder-mib N` | 1260 | 1260 | The encoder container's line outside the store (the container encoder only). |
-| `--encoder-now-mib N` | 0 | 0 | What the encoder container holds at the read. |
 | `--frame-stage-mib N` | 400 | 400 | The largest request frame. A larger frame is answered `too-large` unread. The reserved line is twice the largest text frame (4 bytes a position of `--max-ctx`, plus 64 KiB) with `--leases` and the image encoder, else twice this plus the pulled images' slots. |
 | `--ids-host-mib N` | 1024 | 1024 | Token ids kept in memory on rank 0. Past it, the ids of idle conversations that are on the SSD leave memory; they are read back from the SSD pieces, each checked, before the conversation is used. |
 | `--grow-ahead N` | 131072 | 131072 | Positions of output a request reserves past where it is (at least 64; at most its `max_tokens`). |
@@ -393,9 +391,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--tokenize-threads N` | 8 | Tokenizer threads. |
 | `--dump-dir DIR` | none | Write each request, prompt and ids, and the output's ids, for debugging. |
 | `--media-addr ADDR:PORT,...` | none | The media workers, rank 0's first. Without it image requests are refused. |
-| `--vision engine\|container` | engine | Where images are encoded; `container` with `--vision-addr` is the older container encoder. |
-| `--vision-addr ADDR:PORT` | none | The container encoder. |
-| `--max-image-rows N` | 40000 | Image rows of one request sent whole (an engine of protocol version 7, or `--vision container`). |
+| `--max-image-rows N` | 40000 | Image rows of one request sent whole (an engine of protocol version 7). |
 | `--max-image-rows-in-flight N` | 80000 | Those whole requests together (at least `--max-image-rows`). |
 | `--max-body-mb N` | 48 | The body limit (1 to 4096). A declared length over it is answered 413 before it is read. |
 | `--body-idle-s N` | 30 | A request head that is not whole within this long closes the connection, and so does an idle keep-alive connection that long after its last answer (clients' own pools expire earlier, such as httpx's 5 s, and open a new connection); a request body that sends nothing this long ends the request (408 on the generation routes, 400 where the body is read before the handler runs). |

@@ -263,7 +263,7 @@ in flight ([media.md](media.md#the-memory-lend)). The engine leases only when it
 without `--leases` answers that version with `lease_max_bytes` 0, the front-end stages nothing there (and such an engine answers any `STAGE`
 granted as asked). An engine that lends refuses the images of a request from an older connection, and rows sent as rows (`FLAG_IMAGES`)
 from any connection, version 9 included: no lease accounts for them. Rows sent as rows are served by an engine run without
-`--vision-weights` (the container encoder's path), which lends nothing.
+`--vision-weights` (its client encodes the images itself), which lends nothing.
 
 - A lease has three sizes, in bytes: F, what the front-end holds for the request on rank 0's Spark (its body's copies, its records, its URL
   images' downloads); E, rank 0's frames of the request's pixels (the engine's pull window, `pull_window_bytes`); W, what the request's

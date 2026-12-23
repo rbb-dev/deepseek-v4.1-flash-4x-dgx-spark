@@ -1,28 +1,23 @@
-//! Vision (docs/vision.md): the image encoder's client. The encoder (tools/vision/vision_encoder.py, the
-//! checkpoint's own ViT + aligner) turns each image record of a request into its span's rows: bf16
-//! [rows][5120] for `[IMAGE_START] + ([IMAGE] * w + [IMAGE_NEW_LINE]) * h + [IMAGE_END]`. The prompt's
-//! placeholder ids are expanded into that many image ids, and the rows go to the engine with the SUBMIT
-//! (protocol FLAG_IMAGES). Text requests never come here.
+//! Vision (docs/vision.md): the images of a request on their way to the engine, which encodes them. Each image record becomes its
+//! span's rows, `[IMAGE_START] + ([IMAGE] * w + [IMAGE_NEW_LINE]) * h + [IMAGE_END]`; the prompt's placeholder ids are expanded into
+//! that many image ids. Text requests never come here.
 //!
-//! With `--vision engine` (`VisionKind::Engine`) the encoder runs in the engine: the media worker (tools/vision/media_worker.py,
-//! `--media-addr`) answers each image's padded u8 pixels and grid instead of rows. An engine of protocol version 8 pulls them: the
+//! The media worker (tools/vision/media_worker.py,
+//! `--media-addr`) answers each image's padded u8 pixels and grid. An engine of protocol version 8 pulls them: the
 //! front-end asks the workers to PLAN each image (its grid, rows, hash and size, the file checked), sends the SUBMIT with the spans
 //! and grids only (FLAG_PIXELS | FLAG_PIXELS_PULL), and answers each of the engine's PULLs with that image's PIXELS from a worker
 //! (`PulledImages`). An older engine gets every image's pixels in the SUBMIT (FLAG_PIXELS; the layout is engine/server/pixels.h's):
-//! `encode_pixels` is that path's `encode`. The limits are DeepSeek's (api-docs.deepseek.com/guides/vision): 600 images a request,
+//! `encode_pixels` is that path. The limits are DeepSeek's (api-docs.deepseek.com/guides/vision): 600 images a request,
 //! 8,192 pixels a side (4,096 when a request has 15 or more images), 32 MiB an image and 64 MiB of images a request; the image rows a
-//! request may take are the engine's own (its CAPS frame). An engine of version 7 and the encoder container keep their limits: 100
+//! request may take are the engine's own (its CAPS frame). An engine of version 7 keeps its limits: 100
 //! images a request, `--max-image-rows`.
 //!
 //! An image by URL is asked of its origin again each turn (docs/vision.md, "Images by URL are asked of their origin again each turn"):
 //! the front-end keeps, for each URL image it has read, what the origin said and the plan made (`Origins`), and a worker's "unchanged"
 //! answer, or an origin out of reach, gives that plan again with no download and no first look.
 //!
-//! Wire format (TCP, loopback): request u32 len + JSON {"images": [record, ...]}; reply u32 len + JSON
-//! {"ok", "error", "images": [{"rows", "hash", "grid", "ms", "bytes"}]}, then u64 len + the rows.
-//! The request also carries "max_rows", the cap on the rows of all its images together, so that an
-//! encoder that knows it stops early; the reply's JSON is checked against the cap here before any of
-//! the rows are read.
+//! Wire format (TCP): request u32 len + JSON {"images": [record, ...], "max_rows": the cap on the rows of all its images together};
+//! the reply is `encode_pixels_counted`'s.
 
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -36,7 +31,7 @@ pub const IMAGE_DIM: usize = 5120;
 const MAX_HEADER: usize = 16 << 20;
 /// DeepSeek's API limit (api-docs.deepseek.com/guides/vision): the images (video frames included) one request may carry.
 pub const MAX_IMAGES: usize = 600;
-/// The images a whole frame carries: an engine of protocol version 7 and the encoder container (the engine's `kMaxFrameImages`).
+/// The images a whole frame carries: an engine of protocol version 7 (the engine's `kMaxFrameImages`).
 pub const MAX_FRAME_IMAGES: usize = 100;
 /// The frames the video clips of one request may give (ours: DeepSeek takes no video).
 pub const MAX_CLIP_FRAMES: usize = 100;
@@ -57,7 +52,7 @@ pub fn side_limit(n_images: usize) -> u64 {
     }
 }
 /// The default cap on the rows (image tokens) of all the images of one request sent whole (--max-image-rows: an engine of protocol
-/// version 7, or the encoder container). An engine of version 8 says its own (CAPS), and the front-end has no cap of its own there.
+/// version 7). An engine of version 8 says its own (CAPS), and the front-end has no cap of its own there.
 /// Memory follows rows, not the number of images: a row is 10 KiB here (bf16 x 5120) and again in the
 /// engine, so 100 full-size images (994 rows each) are ~1 GB per copy. 40,000 rows is what 100 images
 /// of ~380 rows, or 40 full-size ones, take.
@@ -65,28 +60,8 @@ pub const DEFAULT_MAX_IMAGE_ROWS: usize = 40_000;
 /// What a whole frame has room for; --max-image-rows cannot be raised past it.
 pub const MAX_TOTAL_IMAGE_ROWS: usize = MAX_FRAME_IMAGES * MAX_IMAGE_ROWS;
 
-/// Where the images are encoded (--vision).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VisionKind {
-    /// The rollback: the encoder container (--vision-addr) answers rows; the SUBMIT carries rows (FLAG_IMAGES).
-    Container,
-    /// The default: the engine encodes; the media worker (--media-addr) answers padded pixels and the SUBMIT carries them (FLAG_PIXELS).
-    Engine,
-}
-
-impl VisionKind {
-    pub fn parse(s: &str) -> Option<VisionKind> {
-        match s {
-            "container" => Some(VisionKind::Container),
-            "engine" => Some(VisionKind::Engine),
-            _ => None,
-        }
-    }
-}
-
-/// Mixed into the hash of every image the engine encodes. The engine's rows and the container's differ in the last bits, so a
-/// session made under one is no candidate under the other: the hash is part of what a session must match (session.rs).
-/// The container's hash is sent as the encoder made it.
+/// Mixed into the hash of every image: the encoder that made its rows. Another encoder's rows differ in the last bits, so a session made
+/// under one is no candidate under another: the hash is part of what a session must match (session.rs).
 pub const ENGINE_ENCODER_KIND: u64 = 0x7069_7865_6c73_0001;
 
 /// A pixel part's limits: the engine's own (pixels.h: `kMaxRows`, `vit::kMaxPatches`, `kPatchK`) and the frame stage it reads a
@@ -97,7 +72,7 @@ pub const PATCH_BYTES: usize = 588;
 pub const MAX_PIXEL_PART: usize = 400 << 20;
 
 /// The images (video frames included) a request may carry on its path: with the CAPS of an engine that pulls, the engine's own number
-/// up to DeepSeek's 600; without (an engine of version 7, the encoder container), the whole frame's 100.
+/// up to DeepSeek's 600; without (an engine of version 7), the whole frame's 100.
 pub fn image_limit(caps: Option<crate::protocol::Caps>) -> usize {
     caps.map_or(MAX_FRAME_IMAGES, |c| (c.max_images as usize).min(MAX_IMAGES))
 }
@@ -134,7 +109,7 @@ pub fn rows_estimate(n_images: usize, max_rows: usize) -> usize {
     (n_images * MAX_IMAGE_ROWS).min(max_rows.min(MAX_TOTAL_IMAGE_ROWS))
 }
 
-/// The image rows held by the requests in flight on the whole-frame paths (an engine of protocol version 7, the encoder container),
+/// The image rows held by the requests in flight on the whole-frame path (an engine of protocol version 7),
 /// against --max-image-rows-in-flight (server.rs `start_images`). Those paths hold a request's rows or pixels whole in this process
 /// and again in the engine's frame, so several at once multiply that. A request that does not fit WAITS for room, first come first
 /// served (a fair semaphore of rows), never refused; one whose client leaves gives its place up (its wait is dropped). A pulled request
@@ -293,14 +268,10 @@ pub struct Encoded {
     /// rows per image, in prompt order
     pub rows: Vec<u32>,
     pub hashes: Vec<u64>,
-    /// The SUBMIT's image part, as `payload` completes it: room for the span table (u32 n and 16 bytes
-    /// per image), then every image's rows, bf16 little-endian, in order. The rows are read from the
-    /// encoder straight into their place here, so the front-end holds them once, not once as the reply
-    /// and again as the SUBMIT's part.
+    /// The SUBMIT's image part, as `payload` completes it: room for the span table (u32 n and 16 bytes per image), then the grids and
+    /// the pixels. The pixels are read from the media worker straight into their place here, so the front-end holds them once.
     pub data: Vec<u8>,
     pub ms: f64,
-    /// The part carries pixels (FLAG_PIXELS), not rows (FLAG_IMAGES).
-    pub pixels: bool,
     /// The part is the spans and the grids only (FLAG_PIXELS_PULL): the engine pulls each image (`PulledImages`).
     pub pull: bool,
     /// The part ends with each image's key (FLAG_IMAGE_KEYS): the engine may keep and read back the images' rows (`pull_part`).
@@ -308,8 +279,7 @@ pub struct Encoded {
 }
 
 /// A loopback encoder RPC whose answer is its JSON header: video expansion (video.rs), which returns
-/// frame records and no binary data. Image rows go through `encode`, which checks the header against
-/// the row cap before it reads them.
+/// frame records and no binary data.
 pub(crate) async fn exchange(addr: &str, body: &Value, timeout: Duration, max_data: usize) -> Result<(Value, Vec<u8>), String> {
     let body = body.to_string().into_bytes();
     if body.len() > 256 << 20 {
@@ -341,7 +311,7 @@ pub(crate) async fn exchange(addr: &str, body: &Value, timeout: Duration, max_da
     tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())?
 }
 
-/// Whether an error of `encode` is the request's fault (answered 400) rather than the encoder's (503).
+/// Whether an error of `encode_pixels` is the request's fault (answered 400) rather than the encoder's (503).
 pub fn is_request_error(e: &str) -> bool {
     e.starts_with("cannot read") || e.starts_with("at most ")
 }
@@ -349,80 +319,6 @@ pub fn is_request_error(e: &str) -> bool {
 fn too_many_rows(max_rows: usize, total: usize) -> String {
     // video frames are images by now (video.rs): they count like any other
     format!("at most {max_rows} image tokens per request (--max-image-rows); the images and video frames of this request take {total}")
-}
-
-/// The rows and hash of each image from the encoder's reply header, checked against the request and the
-/// cap on its rows in total. Nothing of the rows themselves has been read or allocated at this point.
-fn spans(h: &Value, n_records: usize, max_rows: usize) -> Result<(Vec<u32>, Vec<u64>), String> {
-    if h.get("ok").and_then(Value::as_bool) != Some(true) {
-        let e = h.get("error").and_then(Value::as_str).unwrap_or("unknown error");
-        // an encoder that knows the cap stops at the image that crosses it
-        if h.get("code").and_then(Value::as_str) == Some("too_many_rows") && e.starts_with("at most ") {
-            return Err(e.to_string());
-        }
-        return Err(format!("cannot read the image: {e}"));
-    }
-    let imgs = h.get("images").and_then(Value::as_array).ok_or("image encoder: no images in its reply")?;
-    if imgs.len() != n_records {
-        return Err("image encoder: wrong number of images".into());
-    }
-    let mut rows = Vec::new();
-    let mut hashes = Vec::new();
-    for i in imgs {
-        let r = i.get("rows").and_then(Value::as_u64).ok_or("image encoder: rows")?;
-        if !(3..=MAX_IMAGE_ROWS as u64).contains(&r) {
-            return Err("image encoder: bad span".into());
-        }
-        rows.push(r as u32);
-        hashes.push(i.get("hash").and_then(Value::as_u64).ok_or("image encoder: an image without its hash")?);
-    }
-    let total: usize = rows.iter().map(|&r| r as usize).sum();
-    if total > max_rows {
-        return Err(too_many_rows(max_rows, total));
-    }
-    Ok((rows, hashes))
-}
-
-/// The images' rows from the encoder. `max_rows` caps the rows of all the images together: over it the
-/// request is refused (an error that `is_request_error`) before any row is read from the encoder.
-pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: usize) -> Result<Encoded, String> {
-    if records.len() > MAX_FRAME_IMAGES {
-        return Err(format!("at most {MAX_FRAME_IMAGES} images per request"));
-    }
-    let max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
-    let t0 = Instant::now();
-    let fut = async {
-        let mut s = TcpStream::connect(addr).await.map_err(|e| format!("the image encoder is not reachable: {e}"))?;
-        // serialised from the records where they are (no copy of them first), and freed once sent:
-        // inline images are megabytes each, and the wait for the encoder is the long part
-        let body = EncodeRequest { images: records, max_rows }.to_bytes()?;
-        s.write_all(&(body.len() as u32).to_le_bytes()).await.map_err(|e| format!("image encoder: {e}"))?;
-        s.write_all(&body).await.map_err(|e| format!("image encoder: {e}"))?;
-        drop(body);
-        let mut n4 = [0u8; 4];
-        s.read_exact(&mut n4).await.map_err(|e| format!("image encoder: {e}"))?;
-        let header_len = u32::from_le_bytes(n4) as usize;
-        if header_len > MAX_HEADER {
-            return Err("image encoder: JSON reply too large".to_string());
-        }
-        let mut h = vec![0u8; header_len];
-        s.read_exact(&mut h).await.map_err(|e| format!("image encoder: {e}"))?;
-        let h: Value = serde_json::from_slice(&h).map_err(|e| format!("image encoder: {e}"))?;
-        // the spans, and the cap on their rows, before the rows: a refused request reads and allocates none
-        let (rows, hashes) = spans(&h, records.len(), max_rows)?;
-        let total: usize = rows.iter().map(|&r| r as usize).sum();
-        let mut n8 = [0u8; 8];
-        s.read_exact(&mut n8).await.map_err(|e| format!("image encoder: {e}"))?;
-        if u64::from_le_bytes(n8) != (total * IMAGE_DIM * 2) as u64 {
-            return Err("image encoder: the rows do not match the spans".to_string());
-        }
-        let table = span_table_len(rows.len());
-        let mut data = vec![0u8; table + total * IMAGE_DIM * 2];
-        s.read_exact(&mut data[table..]).await.map_err(|e| format!("image encoder: {e}"))?;
-        Ok::<_, String>((rows, hashes, data))
-    };
-    let (rows, hashes, data) = tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
-    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3, pixels: false, pull: false, keys: false })
 }
 
 /// One image of the media worker's reply, from its frame's JSON `{"ok": true, "image": {rows, hash, grid, bytes, ...}}`: its span rows,
@@ -462,7 +358,7 @@ pub async fn encode_pixels(addr: &str, records: &[Value], timeout: Duration, max
 /// `{"ok": false, "error", "code"}` ends the reply at any image and what came before it is dropped. Each image is read straight
 /// into its place in the part, and the part's bytes are counted as the frames arrive (`held`, the front-end's image count): a request
 /// is refused after the frame that takes it over `max_bytes` (at most `MAX_PIXEL_PART`, the engine's frame stage), an error
-/// `is_too_large`, as it is over `max_rows` (the rows of all the images together, as for `encode`). The hashes carry
+/// `is_too_large`, as it is over `max_rows` (the rows of all the images together). The hashes carry
 /// `ENGINE_ENCODER_KIND`.
 pub async fn encode_pixels_counted(addr: &str, records: &[Value], timeout: Duration, max_rows: usize, max_bytes: usize, held: Option<&ImageHeld>) -> Result<Encoded, String> {
     if records.len() > MAX_FRAME_IMAGES {
@@ -546,7 +442,7 @@ pub async fn encode_pixels_counted(addr: &str, records: &[Value], timeout: Durat
         }
     }
     let (rows, hashes, data) = r?;
-    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3, pixels: true, pull: false, keys: false })
+    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3, pull: false, keys: false })
 }
 
 // ------------------------------------------------------------------ pulled images: an engine of protocol version 8
@@ -2093,7 +1989,6 @@ pub fn pull_part(planned: &[Planned], keys: bool) -> Encoded {
         hashes: planned.iter().map(|p| p.hash ^ ENGINE_ENCODER_KIND).collect(),
         data,
         ms: 0.0,
-        pixels: true,
         pull: true,
         keys: keyed,
     }
@@ -2588,9 +2483,9 @@ pub fn span_starts(ids: &[u32], rows: &[u32]) -> Result<Vec<u32>, String> {
     Ok(starts)
 }
 
-/// The SUBMIT's image part (after prompt[]): u32 n, {u32 start, u32 rows, u64 hash} per image, the rows.
-/// The rows are already in place in `e.data`; this writes the table in front of them and hands the
-/// buffer over, without copying the rows.
+/// The SUBMIT's image part (after prompt[]): u32 n, {u32 start, u32 rows, u64 hash} per image, the grids and the pixels.
+/// They are already in place in `e.data`; this writes the table in front of them and hands the
+/// buffer over, without a copy.
 pub fn payload(starts: &[u32], e: Encoded) -> Vec<u8> {
     assert_eq!(starts.len(), e.rows.len(), "one span per image");
     let mut v = e.data;
@@ -2605,7 +2500,7 @@ pub fn payload(starts: &[u32], e: Encoded) -> Vec<u8> {
     v
 }
 
-/// The encoder's request, serialised from the image records in place.
+/// The media worker's request, serialised from the image records in place.
 #[derive(serde::Serialize)]
 struct EncodeRequest<'a> {
     images: &'a [Value],
@@ -2669,10 +2564,9 @@ pub(crate) mod tests {
         assert!(expand(&[IMAGE_TOKEN_ID], &[3, 3]).is_err());
     }
 
-    /// A stand-in for tools/vision/vision_encoder.py: answers one request with `reply`, then the rows
-    /// of its images (zeros) when `send_rows`; otherwise it sends nothing more and keeps the connection
-    /// open. Returns its address and, when it is done, the request it was sent.
-    pub(crate) async fn fake_encoder(reply: Value, send_rows: bool) -> (String, tokio::task::JoinHandle<Value>) {
+    /// A stand-in for the media worker's one-frame answers (a clip's frames, an error): answers one request with `reply` and no
+    /// bytes. Returns its address and, when it is done, the request it was sent.
+    pub(crate) async fn fake_reply(reply: Value) -> (String, tokio::task::JoinHandle<Value>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let h = tokio::spawn(async move {
@@ -2684,56 +2578,18 @@ pub(crate) mod tests {
             let hdr = reply.to_string().into_bytes();
             s.write_all(&(hdr.len() as u32).to_le_bytes()).await.unwrap();
             s.write_all(&hdr).await.unwrap();
-            if send_rows {
-                let rows: u64 = reply["images"].as_array().map_or(0, |a| a.iter().map(|i| i["rows"].as_u64().unwrap()).sum());
-                let n = rows as usize * IMAGE_DIM * 2;
-                s.write_all(&(n as u64).to_le_bytes()).await.unwrap();
-                let _ = s.write_all(&row_bytes(n)).await;
-            } else {
-                // the client must answer from the header alone: nothing else ever comes
-                let _ = s.read(&mut [0u8; 1]).await;
-            }
+            s.write_all(&0u64.to_le_bytes()).await.unwrap();
             serde_json::from_slice(&body).unwrap()
         });
         (addr, h)
     }
 
-    /// What the stand-in encoder sends as rows: a pattern, so that a test sees where each byte lands.
-    fn row_bytes(n: usize) -> Vec<u8> {
-        (0..n).map(|i| (i % 251) as u8).collect()
-    }
-
-    #[tokio::test]
-    async fn rows_land_in_the_submit_part_without_a_copy() {
-        let rows = [3u32, 5, 4];
-        let (addr, _enc) = fake_encoder(reply_with_rows(&rows), true).await;
-        let e = encode(&addr, &records(3), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        let n = 12 * IMAGE_DIM * 2;
-        assert_eq!(e.data.len(), 4 + 16 * 3 + n, "room for the span table, then the rows");
-        let (at, hashes) = (e.data.as_ptr(), e.hashes.clone());
-        let part = payload(&[7, 20, 40], e);
-        assert_eq!(part.as_ptr(), at, "the same buffer: the rows are not copied");
-        // the layout the engine reads (docs/protocol.md): u32 n, {u32 start, u32 rows, u64 hash} each, the rows
-        let mut want = 3u32.to_le_bytes().to_vec();
-        for (i, (start, r)) in [7u32, 20, 40].iter().zip(rows).enumerate() {
-            want.extend_from_slice(&start.to_le_bytes());
-            want.extend_from_slice(&r.to_le_bytes());
-            want.extend_from_slice(&hashes[i].to_le_bytes());
-        }
-        want.extend_from_slice(&row_bytes(n));
-        assert!(part == want, "span table and rows as before");
-        // and the request the encoder gets is the same JSON as before, plus the cap
-        let (addr, enc) = fake_encoder(reply_with_rows(&[3]), true).await;
+    #[test]
+    fn the_request_is_the_records_and_the_cap_sized_once() {
         let recs = vec![json!({"url": "data:image/png;base64,QUJD", "detail": "high"})];
-        encode(&addr, &recs, T, 123).await.unwrap();
-        assert_eq!(enc.await.unwrap(), json!({"images": recs, "max_rows": 123}));
         let bytes = EncodeRequest { images: &recs, max_rows: 123 }.to_bytes().unwrap();
         assert_eq!(bytes, json!({"images": recs, "max_rows": 123}).to_string().into_bytes());
         assert_eq!(bytes.capacity(), bytes.len(), "sized once");
-    }
-
-    pub(crate) fn reply_with_rows(rows: &[u32]) -> Value {
-        json!({"ok": true, "images": rows.iter().enumerate().map(|(i, r)| json!({"rows": r, "hash": i})).collect::<Vec<_>>()})
     }
 
     fn records(n: usize) -> Vec<Value> {
@@ -2742,40 +2598,11 @@ pub(crate) mod tests {
 
     const T: Duration = Duration::from_secs(20);
 
-    #[tokio::test]
-    async fn hundred_small_images_pass() {
-        // 100 images of 383 rows (768 x 768) are 38,300 rows: under the default cap
-        let rows = vec![383u32; 100];
-        assert!(rows.iter().sum::<u32>() as usize <= DEFAULT_MAX_IMAGE_ROWS);
-        let (h, _) = spans(&reply_with_rows(&rows), 100, DEFAULT_MAX_IMAGE_ROWS).unwrap();
-        assert_eq!(h, rows);
-        // and end to end with the stand-in encoder (short spans, so the test moves 3 MB rather than 392)
-        let (addr, enc) = fake_encoder(reply_with_rows(&[3; 100]), true).await;
-        let e = encode(&addr, &records(100), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert_eq!((e.rows.len(), e.data.len()), (100, 4 + 16 * 100 + 300 * IMAGE_DIM * 2));
-        let sent = enc.await.unwrap();
-        assert_eq!(sent["max_rows"], DEFAULT_MAX_IMAGE_ROWS, "the encoder is told the cap");
-        assert_eq!(sent["images"].as_array().unwrap().len(), 100);
-    }
-
-    #[tokio::test]
-    async fn rows_over_the_cap_are_refused_before_any_row_is_read() {
-        // 41 full-size images (994 rows each) are 40,754 rows: over the default cap of 40,000
-        let (addr, _enc) = fake_encoder(reply_with_rows(&[994; 41]), false).await;
-        let t0 = Instant::now();
-        let e = encode(&addr, &records(41), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
-        assert_eq!(e, "at most 40000 image tokens per request (--max-image-rows); the images and video frames of this request take 40754");
-        assert!(is_request_error(&e), "answered 400, not 503");
-        assert!(t0.elapsed() < Duration::from_secs(5), "refused from the reply's header, without waiting for rows");
-        // 40 of them are exactly 39,760: allowed
-        assert!(spans(&reply_with_rows(&[994; 40]), 40, DEFAULT_MAX_IMAGE_ROWS).is_ok());
-    }
+    const SMALL: Img = Img { n_h: 3, n_w: 3, fill: 1, hash: 7 }; // 4 rows
 
     #[test]
     fn an_image_without_its_hash_is_refused() {
         // with no hash every image would compare as one (hash 0) in the front-end's and the engine's reuse checks
-        let no_hash = json!({"ok": true, "images": [{"rows": 3}]});
-        assert_eq!(spans(&no_hash, 1, DEFAULT_MAX_IMAGE_ROWS).unwrap_err(), "image encoder: an image without its hash");
         let frame = json!({"image": {"rows": rows_of_grid(1, 1), "grid": [1, 1]}});
         assert_eq!(image_frame(&frame).unwrap_err(), "image encoder: an image without its hash");
         let with_hash = json!({"image": {"rows": rows_of_grid(1, 1), "grid": [1, 1], "hash": 7}});
@@ -2784,44 +2611,39 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_cap_is_a_setting() {
-        // exactly at the cap passes, one row over does not
-        assert!(spans(&reply_with_rows(&[3, 4, 5]), 3, 12).is_ok());
-        assert!(spans(&reply_with_rows(&[3, 4, 5]), 3, 11).unwrap_err().starts_with("at most 11 image tokens"));
-        // raised, 100 full-size images fit; the engine's frame limit is the ceiling whatever is asked
-        assert!(spans(&reply_with_rows(&[994; 100]), 100, MAX_TOTAL_IMAGE_ROWS).is_ok());
-        let (addr, enc) = fake_encoder(reply_with_rows(&[3]), true).await;
-        encode(&addr, &records(1), T, usize::MAX).await.unwrap();
+        assert_eq!(rows_of_grid(3, 3), 4);
+        // exactly at the cap passes, one image over does not, and the error is the request's (400)
+        let (addr, enc) = fake_media_frames(media_frames(&[SMALL; 100]), None).await;
+        let e = encode_pixels(&addr, &records(100), T, 400).await.unwrap();
+        assert_eq!((e.rows.len(), e.rows.iter().sum::<u32>()), (100, 400));
+        assert_eq!(enc.await.unwrap()["max_rows"], 400, "the worker is told the cap");
+        let (addr, _enc) = fake_media_frames(media_frames(&[SMALL; 100]), None).await;
+        let e = encode_pixels(&addr, &records(100), T, 399).await.unwrap_err();
+        assert_eq!(e, "at most 399 image tokens per request (--max-image-rows); the images and video frames of this request take 400");
+        assert!(is_request_error(&e), "answered 400, not 503");
+        // the engine's frame limit is the ceiling whatever is asked
+        let (addr, enc) = fake_media_frames(media_frames(&[SMALL]), None).await;
+        encode_pixels(&addr, &records(1), T, usize::MAX).await.unwrap();
         assert_eq!(enc.await.unwrap()["max_rows"], MAX_TOTAL_IMAGE_ROWS);
         assert!(MAX_TOTAL_IMAGE_ROWS * IMAGE_DIM * 2 + (8 << 20) <= crate::protocol::MAX_FRAME);
     }
 
     #[tokio::test]
-    async fn errors_are_sorted_into_the_requests_and_the_encoders() {
-        // an encoder that knows the cap stops early and says so: the request's fault
-        let stop = json!({"ok": false, "code": "too_many_rows", "error": "at most 40000 image tokens per request; the first 41 of 100 images already take 40754"});
-        let (addr, _enc) = fake_encoder(stop, false).await;
-        let e = encode(&addr, &records(100), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
-        assert!(e.starts_with("at most 40000 image tokens") && is_request_error(&e), "{e}");
-        // an unreadable image: the request's fault, as before
-        let (addr, _enc) = fake_encoder(json!({"ok": false, "error": "cannot identify image file"}), false).await;
-        let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+    async fn errors_are_sorted_into_the_requests_and_the_workers() {
+        // an unreadable image: the request's fault
+        let (addr, _enc) = fake_reply(json!({"ok": false, "error": "cannot identify image file"})).await;
+        let e = encode_pixels(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert_eq!(e, "cannot read the image: cannot identify image file");
         assert!(is_request_error(&e));
-        // more than 100 images never reaches the encoder
-        let e = encode("127.0.0.1:1", &records(101), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        // more than 100 images never reaches the worker
+        let e = encode_pixels("127.0.0.1:1", &records(101), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert_eq!(e, "at most 100 images per request");
-        // a broken or absent encoder is not the request's fault
-        let (addr, _enc) = fake_encoder(reply_with_rows(&[3, 3]), true).await;
-        let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
-        assert!(!is_request_error(&e), "{e}");
-        let (addr, _enc) = fake_encoder(reply_with_rows(&[2000]), true).await;
-        assert!(!is_request_error(&encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err()));
-        // no encoder at the address: a refused connection here; a system that answers a closed port by taking the connection and
-        // ending it gives the encoder's read or write error instead. Either way the encoder's fault, named as the encoder's.
+        // no worker at the address: a refused connection here; a system that answers a closed port by taking the connection and
+        // ending it gives the worker's read or write error instead. Either way the worker's fault, named as such.
         let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string();
-        let e = encode(&gone, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        let e = encode_pixels(&gone, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert!((e.starts_with("the image encoder is not reachable") || e.starts_with("image encoder: ")) && !is_request_error(&e), "{e}");
-        // an encoder that takes the connection and drops it at once: the same, on every system
+        // a worker that takes the connection and drops it at once: the same, on every system
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dropper = l.local_addr().unwrap().to_string();
         let _accepts = tokio::spawn(async move {
@@ -2829,7 +2651,7 @@ pub(crate) mod tests {
                 drop(c);
             }
         });
-        let e = encode(&dropper, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        let e = encode_pixels(&dropper, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert!(e.starts_with("image encoder: ") && !is_request_error(&e), "{e}");
     }
 
@@ -2856,7 +2678,7 @@ pub(crate) mod tests {
         assert!(span_starts(&ids, &[4, 4]).is_err());
     }
 
-    // ------------------------------------------------------------------ pixels (--vision engine)
+    // ------------------------------------------------------------------ pixels
 
     /// What a stand-in media worker answers for an image: its padded pixels are `fill` bytes, 588 x n_h x n_w of them.
     #[derive(Clone, Copy)]
@@ -2957,7 +2779,6 @@ pub(crate) mod tests {
         let (addr, enc) = fake_media_frames(media_frames(&imgs), None).await;
         let recs = vec![json!({"type": "image", "url": "data:image/png;base64,AAAA"}); 3];
         let e = encode_pixels(&addr, &recs, T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert!(e.pixels, "the part says it carries pixels");
         assert_eq!(e.rows, vec![4, 184, 10]);
         let part = payload(&[10, 20, 400], e);
         assert!(part == pixel_part(&[10, 20, 400], &imgs, ENGINE_ENCODER_KIND), "the part equals pixels_test's well-formed layout, byte for byte");
@@ -2967,7 +2788,7 @@ pub(crate) mod tests {
         assert_eq!(part[data_at + pad8(588 * 9)], 2);
         assert_eq!(part[data_at + pad8(588 * 9) + pad8(588 * 39 * 39)], 3);
         assert_eq!(data_at + pad8(588 * 9) + pad8(588 * 39 * 39) + pad8(588 * 35), part.len());
-        // and the worker is asked what the container is asked: the records and the rows cap
+        // and the worker is asked for the records under the rows cap
         assert_eq!(enc.await.unwrap(), json!({"images": recs, "max_rows": DEFAULT_MAX_IMAGE_ROWS}));
     }
 
@@ -2977,11 +2798,6 @@ pub(crate) mod tests {
         let (addr, _enc) = fake_media_frames(media_frames(&imgs), None).await;
         let e = encode_pixels(&addr, &[json!({"url": "x"})], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
         assert_eq!(e.hashes, vec![0xabcd ^ ENGINE_ENCODER_KIND]);
-        assert_ne!(e.hashes[0], 0xabcd, "the same image under the container's encoder has another hash");
-        // the container's hash is sent as the encoder made it
-        let (addr, _enc) = fake_encoder(reply_with_rows(&[3]), true).await;
-        let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert_eq!((e.hashes[0], e.pixels), (0, false));
     }
 
     #[tokio::test]
@@ -3600,7 +3416,7 @@ pub(crate) mod tests {
         let (a, _) = fake_worker(false).await;
         let p = plan_images(&workers(&[&a]), &std::sync::Arc::new(vec![pimg(544, 544, 1000, 1), pimg(544, 544, 1000, 2), pimg(544, 544, 1000, 3)]), PT, 614_400, None).await.unwrap();
         let e = pull_part(&p, false);
-        assert!(e.pixels && e.pull);
+        assert!(e.pull);
         assert_eq!(e.data.len(), 4 + 16 * 3 + 16, "the span table's room, three grids padded to 16, nothing more");
         assert_eq!(&e.data[52..64], &[39, 0, 39, 0, 39, 0, 39, 0, 39, 0, 39, 0]);
         assert_eq!(e.hashes, vec![(0x5001) ^ ENGINE_ENCODER_KIND, (0x5002) ^ ENGINE_ENCODER_KIND, (0x5003) ^ ENGINE_ENCODER_KIND]);
@@ -3618,7 +3434,7 @@ pub(crate) mod tests {
         let plain = pull_part(&p, false);
         assert!(!plain.keys && plain.data.len() == 4 + 16 * 3 + 16, "no version 10: no keys");
         let e = pull_part(&p, true);
-        assert!(e.keys && e.pull && e.pixels);
+        assert!(e.keys && e.pull);
         assert_eq!(e.data.len(), 4 + 16 * 3 + 16 + 40 * 3, "the keys, 40 bytes an image, after the grids");
         let at = 4 + 16 * 3 + 16;
         for (i, tag) in [0x5001u64, 0x5002, 0x5003].iter().enumerate() {
@@ -4904,12 +4720,5 @@ pub(crate) mod tests {
         assert_eq!(host_of("https://h?x").as_deref(), Some("h"));
         assert_eq!(host_of("https://h#x").as_deref(), Some("h"));
         assert_eq!((host_of("no host"), host_of("https:///a")), (None, None));
-    }
-
-    #[test]
-    fn the_vision_kinds() {
-        assert_eq!(VisionKind::parse("container"), Some(VisionKind::Container));
-        assert_eq!(VisionKind::parse("engine"), Some(VisionKind::Engine));
-        assert_eq!(VisionKind::parse("Engine"), None);
     }
 }

@@ -352,20 +352,20 @@ struct Ledger {
   uint64_t cap[kLedgerSlots] = {};  // what the line may hold
   uint64_t now[kLedgerSlots] = {};  // what it holds at the read of free memory
   uint8_t enforced[kLedgerSlots] = {};
-  uint8_t image_what = 0;  // what the image-process line counts, named in the table (the ledger is exchanged by memory): 0 none, 1 media worker, 2 encoder container
+  uint8_t image_what = 0;  // what the image-process line counts, named in the table (the ledger is exchanged by memory): 0 none, 1 media worker
   void set(int i, uint64_t cap_bytes, uint64_t now_bytes, bool enforce) { cap[i] = cap_bytes, now[i] = now_bytes, enforced[i] = enforce; }
 };
 
 // The cap of the image process outside the engine (line kEncoder): with the encoder in the engine (--vision-weights) the media worker
-// (tools/vision/media_worker.py), whose container's memory cap is `media_mib`; otherwise the encoder container (`encoder_mib`).
+// (tools/vision/media_worker.py), whose container's memory cap is `media_mib`; without it no image process runs, and no line is kept for one.
 // `lent_idle_mib`: with leases and the helper that sets the worker's limit, the worker's idle line (its requests' share is lent from the
 // store with their leases); 0 otherwise.
-inline uint64_t image_process_cap(bool engine_encodes, uint64_t encoder_mib, uint64_t media_mib, uint64_t lent_idle_mib = 0) {
+inline uint64_t image_process_cap(bool engine_encodes, uint64_t media_mib, uint64_t lent_idle_mib = 0) {
 #ifdef PICO_OLD_RULES
-  (void)lent_idle_mib, (void)media_mib;
-  return engine_encodes ? 0 : encoder_mib << 20;  // without the rule: the media worker is no line
+  (void)engine_encodes, (void)lent_idle_mib, (void)media_mib;
+  return 0;  // without the rule: the media worker is no line
 #else
-  if (!engine_encodes) return encoder_mib << 20;
+  if (!engine_encodes) return 0;
   return (lent_idle_mib > 0 ? lent_idle_mib : media_mib) << 20;
 #endif
 }
@@ -505,7 +505,7 @@ inline std::string floor_refusal(const FloorTerms& t) {
   std::snprintf(b, sizeof b,
                 "the start is refused: the store of %llu numbers cannot hold one conversation of --max-ctx %d (%llu), the Engram cache (%llu groups), "
                 "the largest window (%llu groups) and the encoder's work areas the start takes (%llu groups) (%llu numbers, the groups whole beside "
-                "the %llu every tenant leaves; table above; lower --front-mib, --encoder-mib, --ids-host-mib or --pool-slack-gib, or --pool-free-gib)",
+                "the %llu every tenant leaves; table above; lower --front-mib, --media-mib, --ids-host-mib or --pool-slack-gib, or --pool-free-gib)",
                 (unsigned long long)t.store, t.max_ctx, (unsigned long long)t.conversation, (unsigned long long)t.engram_groups,
                 (unsigned long long)t.window_groups, (unsigned long long)t.work_groups, (unsigned long long)t.need, (unsigned long long)t.room_whole);
   return b;
@@ -562,7 +562,7 @@ inline std::string store_table(const Ledger* all, const StoreRead& rd, uint64_t 
   for (int i = 0; i < kLineCount; ++i) {
     if (i == kEncoder && all[0].cap[i] == 0 && all[0].now[i] == 0) continue;  // no image process beside the engine: the line does not exist
     std::string nm = kLines[i].name;
-    if (i == kEncoder && all[0].image_what) nm += all[0].image_what == 1 ? " (media worker)" : " (encoder container)";
+    if (i == kEncoder && all[0].image_what) nm += " (media worker)";
     std::snprintf(b, sizeof b, "    %-30s %s", nm.c_str(), kLines[i].kind == Kind::Counted ? "counted in the store's offer" : "outside the store");
     o += b;
     // cap - held at the read, as rank 0 reads it (the ranks agree on the caps; a line only rank 0 holds is rank 0's)

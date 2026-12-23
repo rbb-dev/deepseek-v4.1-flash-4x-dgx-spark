@@ -746,7 +746,6 @@ async fn a_cut_between_the_invoke_closers_dsml_and_its_name_is_max_tokens_with_t
 #[tokio::test]
 async fn an_image_request_over_front_mib_is_never_refused_for_it() {
     let r = rig_with("rows429", None, false, |c| {
-        c.vision_addr = Some("127.0.0.1:1".into());
         c.media_addr = Some("127.0.0.1:1".into());
         c.front_mib = 64;
     })

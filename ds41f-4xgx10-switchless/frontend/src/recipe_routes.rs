@@ -58,9 +58,9 @@ pub(super) async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: 
 
 use crate::bodytime::{BODY_SLOW, BODY_STALLED};
 
-/// Whether image requests run under a memory lease here: the engine speaks protocol 9 and the engine encodes (the pulled path).
+/// Whether image requests run under a memory lease here: the engine speaks protocol 9 and there are media workers (the pulled path).
 fn lend_on(app: &App) -> bool {
-    app.engine.speaks_lease() && app.cfg.vision == crate::vision::VisionKind::Engine && app.cfg.image_addr().is_some()
+    app.engine.speaks_lease() && app.cfg.image_addr().is_some()
 }
 
 /// The body read (within --max-body-mb), with its lease when it has image parts: a body over T_read (the engine's

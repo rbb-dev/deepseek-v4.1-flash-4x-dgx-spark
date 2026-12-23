@@ -352,17 +352,17 @@ int main() {
     const std::string t5 = rules::store_table(noenc, rd, have, 0, 6272, img, keep10, 14, 15, rules::store_check(noenc, 6272, need));
     // with the engine encoding (--vision-weights) the media worker is the line: its cap comes off the store
     {
-      check(rules::image_process_cap(true, 1260, 512) == 512 * MiB, "red: with vision weights the image-process line is the media worker's cap (--media-mib)");
-      check(rules::image_process_cap(false, 1260, 512) == 1260 * MiB, "without vision weights the line is the encoder container's cap");
+      check(rules::image_process_cap(true, 512) == 512 * MiB, "red: with vision weights the image-process line is the media worker's cap (--media-mib)");
+      check(rules::image_process_cap(false, 512) == 0, "without vision weights no image process runs beside the engine: no line");
       // with leases and the helper the worker holds only its idle line outside the store; each request's share W is lent from the store
       // with its lease (tenant 2), and the helper raises the worker's limit by what tenant 2 lends
-      check(rules::image_process_cap(true, 1260, 2048, 128) == 128 * MiB, "red: with leases and the helper the media worker's line is its idle line, not its container's cap");
-      check(rules::image_process_cap(true, 1260, 2048, 0) == 2048 * MiB, "red: without leases it is its container's cap (--media-mib)");
-      check(rules::image_process_cap(false, 1260, 2048, 128) == 1260 * MiB, "without vision weights the encoder container's cap, whatever the leases");
+      check(rules::image_process_cap(true, 2048, 128) == 128 * MiB, "red: with leases and the helper the media worker's line is its idle line, not its container's cap");
+      check(rules::image_process_cap(true, 2048, 0) == 2048 * MiB, "red: without leases it is its container's cap (--media-mib)");
+      check(rules::image_process_cap(false, 2048, 128) == 0, "without vision weights no line, whatever the leases");
       rules::Ledger zero[4], media[4];
       for (int r = 0; r < 4; ++r) zero[r] = media[r] = skew[r];
-      zero[0].set(kEncoder, rules::image_process_cap(true, 1260, 0), 0, false);
-      media[0].set(kEncoder, rules::image_process_cap(true, 1260, 512), 0, false);
+      zero[0].set(kEncoder, rules::image_process_cap(true, 0), 0, false);
+      media[0].set(kEncoder, rules::image_process_cap(true, 512), 0, false);
       media[0].image_what = 1;
       const uint64_t oz = rules::store_offer(have, (uint64_t)std::llround(read7617[0][0] * G), (uint64_t)std::llround(read7617[0][1] * G), keep10,
                                              rules::outside_sum(zero[0]), 0, img);

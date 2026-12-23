@@ -3,7 +3,7 @@
 A chat request can carry images (`image_url` and `image` parts) and clips (`video_url`). This build reads them in a small
 **media worker** that has no model and no GPU, sends their pixels to the engine in the request, and encodes them inside the
 engine with the model's vision tower split over the four Sparks. [vision.md](vision.md) describes the whole path, the limits and the
-measurements, and the alternative path (`--vision container`), where a separate encoder container (PyTorch) answers the rows. The user's view is in the [README](../README.md#images-and-video).
+measurements. The user's view is in the [README](../README.md#images-and-video).
 
 ```
 client --image_url / base64 / file_data / video_url--> dsfront --STAGE: the request's memory lease (protocol version 9)--> rank 0
@@ -29,9 +29,8 @@ image's rows, hash and grid with the padded image as bytes. The engine turns the
 
 The container (`tools/vision/Dockerfile.media-worker`) is `python:3.12-slim` pinned by digest with Pillow, numpy and PyAV
 pinned by version and hash, no runtime dependencies, running as an unprivileged user; its default command is
-`--host 127.0.0.1 --port 18951 --max-images 600`. The script itself listens on port 18950 when given no `--port`, and the
-container encoder ([vision.md](vision.md)) also uses 18950: run one at a time. The front-end's `--media-addr` example and the
-container's default command use 18951. Images are served with the lease and each Spark's memory-limit helper (`--leases` and
+`--host 127.0.0.1 --port 18951 --max-images 600`. The script itself listens on port 18950 when given no `--port`; the front-end's
+`--media-addr` example and the container's default command use 18951. Images are served with the lease and each Spark's memory-limit helper (`--leases` and
 `--memlimit-socket`, both defaults of `--mode serve`; a start with `--vision-weights` and either turned off is refused). The worker's
 memory starts at its idle line (`--idle-mib` / `--media-idle-mib`, 128 MiB), the only line the engine keeps for it outside the store, and
 grows only while image requests are in flight: each request's lease lends the worker W bytes, and the engine raises the container's
@@ -150,7 +149,7 @@ share the limit of 600 per request (100 with an engine of version 7, so 80 image
 
 ## The front-end
 
-`dsfront serve --media-addr HOST:PORT[,HOST:PORT...]` (`--vision engine` is the default): with an engine of protocol version 9 or
+`dsfront serve --media-addr HOST:PORT[,HOST:PORT...]`: with an engine of protocol version 9 or
 later that leases (its `CAPS` name a largest lease) each image request runs under its memory lease ([the memory lend](#the-memory-lend));
 with one of version 8 or later each image is PLANned on the least busy worker and the engine pulls its pixels as it reaches it ([protocol.md](protocol.md#a-request-whose-images-are-pulled));
 a worker that cannot be connected to, or answers nothing to anyone for 10 s and then no ping, is hung: the call goes to the next worker
@@ -184,15 +183,14 @@ with the text's. Once rendered, the request keeps its images once (the records t
 and video frames, under `--max-image-rows` and the 400 MiB frame stage, and those whole requests hold their rows in flight under
 `--max-image-rows-in-flight` (80,000: two full requests; one that does not fit waits for room, first come first served, and gives
 its place up if its client leaves). Without
-`--media-addr` and without `--vision`, image requests are refused; `--vision engine` given without `--media-addr` is an error. A
+`--media-addr`, image requests are refused. A
 request that cannot run is answered 400 (DeepSeek's limits, a file that does not decode) or 413 (a whole request's pixels past the frame
 stage, a body over its limit, a request whose images need more memory than the engine's largest lease) and never reaches the engine; one
 whose lease the engine cannot lend now (the workers' limits could not be set) is answered 503. Such an answer (and any other sent before
 the request's body was read) is followed by a lingering close: the front-end shuts its write side, reads what the client still sends and
 throws it away, at most 64 MiB and for 5 s, and only then closes the socket; a socket closed with input unread is reset, and a client whose
-stack drops an answer it has not read when it sees a reset never reads it. `--vision container --vision-addr HOST:PORT` is the alternative path, against a text-only engine (started without
-`--vision-weights`): an engine with the vision weights refuses rows-form images. The encoder's kind is part of every image's
-hash, so a session made under one encoder is never continued under the other.
+stack drops an answer it has not read when it sees a reset never reads it. An engine with the vision weights refuses
+images that come as rows.
 
 | Option | Default | |
 |---|---|---|
@@ -266,7 +264,7 @@ At its start each engine rank brings its worker's limit to the idle line (waitin
 After the prompt ids: `u32 n` (1 to 100); `n` spans (`start`, `rows`, `u64 hash`); `n` grids `u16 n_h, u16 n_w` (patches; the
 array padded to 8 bytes); then each image's `588 x n_h x n_w` bytes of u8, each padded to 8 bytes. A span's rows are
 `ceil(n_h / 3) x (ceil(n_w / 3) + 1) + 2`, at most 1,024; a grid is at most 9,216 patches. A frame is either pixels or rows
-(`flag 8`, the container encoder's), never both; any other byte count is malformed and closes the connection. A well-formed frame the engine
+(`flag 8`, a client that encodes them itself), never both; any other byte count is malformed and closes the connection. A well-formed frame the engine
 will not run is answered with an error and the connection lives (a grid of 0 patches, more than 9,216 patches, rows that do not
 match their grid). The layout and its checks are in `engine/server/pixels.h`.
 
