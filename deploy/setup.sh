@@ -606,11 +606,15 @@ EOF
   say "pico is serving: http://$lan:8000/v1 (OpenAI and Anthropic APIs), the dashboard at http://$lan:8000/dashboard, the key in $PICO/api-key"
 }
 
-# setup replaces the binaries and starts the services; beside a running engine the old one would keep serving. Stopping it
+# setup replaces the binaries and starts the services; beside a running engine the old one would keep serving, and one that is starting
+# (the unit is "activating" until the engine serves, and between two tries) would take new files and old ones together. Stopping it
 # ends the requests in flight, so it is the user's choice: setup names the command and stops nothing itself.
 refuse_beside_a_running_engine() {
-  local u running=()
-  for u in pico-front pico-engine; do systemctl --user is-active -q "$u" 2> /dev/null && running+=("$u"); done
+  local u s running=()
+  for u in pico-front pico-engine; do
+    s=$(systemctl --user show -p ActiveState --value "$u" 2> /dev/null) || s=  # no user bus to ask: nothing of ours runs under it
+    case "$s" in '' | inactive | failed) ;; active) running+=("$u") ;; *) running+=("$u ($s)") ;; esac
+  done
   (( ${#running[@]} )) || return 0
   die "${running[*]} running: setup replaces the binaries and restarts the services, and stopping them ends the requests in flight, so stop them when you choose: systemctl --user stop pico-front pico-engine (an upgrade with the engine serving: docs/operations.md, Upgrade)"
 }

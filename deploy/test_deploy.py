@@ -40,9 +40,13 @@ dest=${args[-1]}; unset 'args[-1]'; host=${dest%%:*}; path=${dest#*:}
 case $path in /*) t=$path;; *) t="$FAKE_ROOT/$host/$path";; esac
 exec cp "${args[@]}" "$t"
 """,
-    # systemctl: logged; is-active answers "running" only for a unit named in $FAKE_ROOT/active
+    # systemctl: logged; is-active answers "running" only for a unit named in $FAKE_ROOT/active; ActiveState is "active" for those,
+    # what $FAKE_ROOT/state says of the unit ("UNIT STATE" a line), else "inactive"
     "systemctl": "#!/bin/bash\necho \"$HOME $*\" >> \"$FAKE_ROOT/systemctl.log\"\n"
-                 "if [[ \" $* \" == *\" is-active \"* ]]; then for u in \"$@\"; do grep -qxF -e \"$u\" \"$FAKE_ROOT/active\" < /dev/null 2>/dev/null && exit 0; done; exit 3; fi\n",
+                 "if [[ \" $* \" == *\" is-active \"* ]]; then for u in \"$@\"; do grep -qxF -e \"$u\" \"$FAKE_ROOT/active\" < /dev/null 2>/dev/null && exit 0; done; exit 3; fi\n"
+                 "[[ ! -e \"$FAKE_ROOT/nobus\" ]] || { echo 'Failed to connect to bus' >&2; exit 1; }\n"
+                 "if [[ \" $* \" == *\" show -p ActiveState --value \"* ]]; then u=${*: -1}; s=$(sed -n \"s/^$u //p\" \"$FAKE_ROOT/state\" 2>/dev/null); "
+                 "grep -qxF -e \"$u\" \"$FAKE_ROOT/active\" 2>/dev/null && s=active; echo \"${s:-inactive}\"; exit 0; fi\n",
     # curl: /health answers at once (the first-answer checks after it then fail: no engine here)
     # a download (-o FILE URL) is a copy from $FAKE_ROOT/hub/REPO/REV/FILE
     "curl": "#!/bin/bash\nout=; url=; while (($#)); do case $1 in -o) out=$2; shift 2;; -*) shift;; *) url=$1; shift;; esac; done\n"
@@ -533,7 +537,23 @@ class SetupTests(unittest.TestCase):
             self.assertIn(unit, out)
             self.assertFalse(os.path.exists(os.path.join(self.root, "build.log")), unit + ": a build ran")
             calls = open(os.path.join(self.root, "systemctl.log")).read().splitlines()
-            self.assertTrue(all(" is-active " in c for c in calls), unit + ": systemctl did more than ask\n" + "\n".join(calls))
+            self.assertTrue(all(" show -p ActiveState " in c for c in calls), unit + ": systemctl did more than ask\n" + "\n".join(calls))
+
+    def test_setup_refuses_beside_an_engine_that_starts_or_stops(self):
+        # the unit is "activating" for the whole load of the weights and between two tries, "deactivating" while requests end
+        for unit in ("pico-engine", "pico-front"):
+            for state in ("activating", "deactivating", "reloading"):
+                open(os.path.join(self.root, "state"), "w").write("%s %s\n" % (unit, state))
+                p = subprocess.run(["bash", self.setup_sh], env=self.env, capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(p.returncode, 0, "%s %s: setup ran on\n%s" % (unit, state, p.stdout + p.stderr))
+                self.assertIn("%s (%s)" % (unit, state), p.stdout + p.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.root, "build.log")), "%s %s: a build began" % (unit, state))
+        open(os.path.join(self.root, "state"), "w").write("pico-engine failed\n")  # a failed engine runs nothing: setup may go on
+        p = subprocess.run(["bash", self.setup_sh, "units"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotIn("setup replaces the binaries", p.stdout + p.stderr)
+        open(os.path.join(self.root, "nobus"), "w").close()  # no user bus to ask: setup goes on to its steps, never a silent end
+        p = subprocess.run(["bash", self.setup_sh, "nosuchstep"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertIn("no step 'nosuchstep'", p.stdout + p.stderr)
 
     def test_start_restarts_a_running_worker_and_helper_on_every_spark_before_the_engine(self):
         # an upgrade over a running install: setup has refused a running engine, so restarting the workers ends no request,
