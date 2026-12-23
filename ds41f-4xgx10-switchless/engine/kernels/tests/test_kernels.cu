@@ -877,6 +877,64 @@ static void test_oea_router() {
   cudaFree(dl), cudaFree(db), cudaFree(dw0), cudaFree(dw1), cudaFree(di0), cudaFree(di1), cudaFree(dsess), cudaFree(drows);
 }
 
+// The certified head's norm: rmsnorm with chead's threads (32 wn wk, model.cu cert_head) + gemv_bf16x gives the masked exact head's own
+// fused norm (gemv_bf16x_norm) bit for bit on 512 random rows with outliers, so that the certificate bounds the x the exact head reads.
+// Control: rmsnorm's default D / 8 = 640 threads, the rows that differ counted. TK_CERT_RED=1: the check itself runs with 640 threads
+// and FAILS when any row differs.
+static Npy Lr(const std::string& name);  // a reference file where the folder has it, else a synthetic stand-in
+static void test_certnorm() {
+  Npy w = Lr("head_w"), nw = Lr("norm_w");
+  const int N = w.shape[0], K = w.shape[1];
+  if ((int)nw.shape[0] != K) {
+    printf("certnorm: norm_w does not match the head\n");
+    ++g_fail;
+    return;
+  }
+  const dsk::GemvCfg chead{2, 1, 16};  // model/impl.h's
+  const int fused = 32 * chead.wn * chead.wk, red = getenv("TK_CERT_RED") ? 0 : fused;
+  printf("certified head's norm: rmsnorm(%d threads) + gemv_bf16x == gemv_bf16x_norm, [%d x %d]%s\n", fused, N, K,
+         red ? "" : " [RED: the old 640 threads]");
+  uint8_t* nat = dev_alloc<uint8_t>((size_t)N * K * 2);
+  CUDA_CHECK(cudaMemcpy(nat, w.as<uint16_t>(), (size_t)N * K * 2, cudaMemcpyHostToDevice));
+  uint8_t* W = dev_alloc<uint8_t>((size_t)N * K * 2);
+  dsk::tile_fp8(nat, W, N, 2 * K, 0);
+  size_t bytes = 0;
+  int raw = 0;
+  uint8_t* X = dsk::bf16x_encode(W, N, K, &bytes, &raw, 0);
+  auto* dnw = dev<__nv_bfloat16>(nw);
+  constexpr int M = 8, kBatches = 64;
+  auto *xb = dev_alloc<__nv_bfloat16>((size_t)M * K), *hn = dev_alloc<__nv_bfloat16>((size_t)M * K);
+  float *yA = dev_alloc<float>((size_t)M * N), *yB = dev_alloc<float>((size_t)M * N);
+  std::vector<uint16_t> hx((size_t)M * K);
+  uint32_t s = 12345;
+  auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (float)(s >> 8) / (float)(1u << 24); };
+  long rows_new = 0, rows_old = 0;
+  for (int bt = 0; bt < kBatches; ++bt) {
+    for (size_t i = 0; i < hx.size(); ++i) {
+      float v = 2.f * rnd() - 1.f;
+      if (i % 997 == 0) v *= 60.f;  // the massive activations of a residual stream
+      uint32_t u;
+      memcpy(&u, &v, 4);
+      hx[i] = (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+    }
+    CUDA_CHECK(cudaMemcpy(xb, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    dsk::gemv_bf16x_norm(xb, dnw, 1e-6f, M, X, N, K, yA, nullptr, chead, 0);
+    for (int pass = 0; pass < 2; ++pass) {
+      const int th = pass ? 0 : red;  // pass 0: the call under test; pass 1: the D / 8 control
+      dsk::rmsnorm(xb, dnw, M, K, 1e-6f, hn, nullptr, nullptr, 0, th);
+      dsk::gemv_bf16x(hn, M, X, N, K, yB, nullptr, chead, 0);
+      const auto a = host(yA, (size_t)M * N), b = host(yB, (size_t)M * N);
+      for (int r = 0; r < M; ++r)
+        if (memcmp(a.data() + (size_t)r * N, b.data() + (size_t)r * N, (size_t)N * 4)) (pass ? rows_old : rows_new) += 1;
+    }
+  }
+  const bool ok = rows_new == 0;
+  g_fail += !ok;
+  printf("  %s %d rows: %ld differ from the fused head with %d threads; control (640 threads): %ld differ\n", ok ? "ok  " : "FAIL",
+         M * kBatches, rows_new, red, rows_old);
+  cudaFree(nat), cudaFree(W), cudaFree(X), cudaFree(dnw), cudaFree(xb), cudaFree(hn), cudaFree(yA), cudaFree(yB);
+}
+
 static void test_router() {
   Npy w = L("gate_w"), b = L("gate_b"), x = L("gate_x"), lg = L("gate_logits"), ix = L("gate_idx"), wt = L("gate_wts");
   const int E = w.shape[0], K = w.shape[1], M8 = x.shape[0];
@@ -5167,6 +5225,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "g16p" || only == "pers") test_gemv16p();
   if (only.empty() || only == "router") test_router();
   if (only.empty() || only == "router" || only == "oea") test_oea_router();
+  if (only.empty() || only == "head" || only == "certnorm") test_certnorm();
   if (only.empty() || only == "oea") test_oea_moe();
   if (only.empty() || only == "rows16") test_rows16_gemv();
   if (only.empty() || only == "rows16" || only == "rows16moe") test_rows16_moe();

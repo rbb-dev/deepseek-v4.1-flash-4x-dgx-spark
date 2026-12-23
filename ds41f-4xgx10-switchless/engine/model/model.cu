@@ -1851,7 +1851,8 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 
 void Model::Impl::cert_head(int R) {
   if (R > kCertRows) die("model: a certified body of %d rows", R);
-  dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
+  // the exact head's own normed rows, bit for bit (its thread count): the bound is about one x
+  dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
   dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale,
