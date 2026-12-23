@@ -34,6 +34,8 @@
 // (default rows 1,2,7,8,9,12,16, as each of the four ranks), then the order with no proxy: mix_finish does not end, and so the all-reduce
 // (m + 1) is not posted, before m has arrived. --mode ring on the four boxes: the same comparison on the real ring, and the same bits on every rank.
 //   --red (loop mode): mix_finish as it would be on the number before m (the device counter put back one): passes only if the bits differ.
+// sample (one box, loop mode): ops::sample as each of the four ranks with the other three's real posts: an ordinary row's candidates are
+// samp_rule.h's bit for bit (S0); a rank with more than 64 logits within 0.25 of its max still sends its 64 best (S1), in every row of a wide step (S2).
 // bench: graphs of --n collectives back to back, bf16 and fp32 partials alternating (attention's and
 // the FFN's), µs per collective, the variants interleaved, median of --rounds. With --mode ring on all
 // four boxes (engine/comm/run4.sh build/model/coll_tests --mode ring bench) every rank's outputs are
@@ -41,6 +43,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -58,6 +61,7 @@
 #include "fill.cuh"
 #include "model/config.h"
 #include "model/ops.h"
+#include "model/samp_rule.h"
 #include "testutil.h"
 
 using namespace attn_test;
@@ -312,6 +316,182 @@ void prime(const comm::Ring& ring, const std::function<std::vector<uint8_t>(int)
 }
 void prime(const comm::Ring& ring, const Inputs& in, bool f32, bool mixes) {
   prime(ring, [&](int k) { return in.contribution(k, f32, mixes); });
+}
+
+// ---- sample: ops::sample on rows a model rarely gives, one box, loop mode, as each of the four ranks ----------------------
+// sample.cu's RowCand, mirrored: what a rank posts per row after the 16-byte header (its size is checked against the kernel's
+// bytes: 16 + rows * 560, docs in sample.cu)
+struct RowCandT {
+  float m;
+  int32_t mi;
+  float z, gv;
+  int32_t gi;
+  float gl, t;
+  int32_t n;
+  float v[model::ops::kCand];
+  int32_t id[model::ops::kCand];
+  float dl, z1;
+  int32_t pad_[2];
+};
+static_assert(sizeof(RowCandT) == 560, "sample.cu's RowCand is 560 bytes (8 rows x 4 ranks x 560 B, sample.cu's comment)");
+constexpr size_t samp_bytes(int rb) { return 16 + rb * sizeof(RowCandT); }  // what a rank posts at the instance of rb rows
+
+struct SampCase {
+  std::string name;
+  std::vector<std::vector<float>> logits;  // [4][rows * kVocabPart]
+  model::ops::StepSamp sp;
+  int rb = model::ops::kLowRows;           // the sampler's instance (ops::sample's max_rows)
+  int rows() const { return (int)(logits[0].size() / model::kVocabPart); }
+};
+struct SampRun {
+  std::vector<std::vector<uint8_t>> posted;  // what each rank posted
+  std::vector<model::ops::SampleRow> row;    // row 0's sample as each rank saw it
+  std::vector<std::vector<int32_t>> top;     // its top ids
+};
+// what a rank with no row posts (sample.cu's b >= R): the merge reads n = 0
+std::vector<uint8_t> neutral_post(int rb) {
+  std::vector<uint8_t> c(samp_bytes(rb), 0);
+  auto* rc = reinterpret_cast<RowCandT*>(c.data() + 16);
+  for (int b = 0; b < rb; ++b)
+    rc[b].m = -INFINITY, rc[b].mi = INT_MAX, rc[b].gv = -INFINITY, rc[b].gi = INT_MAX, rc[b].t = -INFINITY, rc[b].dl = -INFINITY;
+  return c;
+}
+SampRun run_sample(const SampCase& sc, comm::Options o) {
+  constexpr int VP = model::kVocabPart;
+  const int R = sc.rows();
+  SampRun out;
+  float* dl = nullptr;
+  model::ops::StepIn* din = nullptr;
+  int32_t* dfb = nullptr;
+  uint32_t* dctr = nullptr;
+  uint64_t* hctl = nullptr;
+  model::ops::SampleOut* hout = nullptr;
+  CUDA_CHECK(cudaMalloc(&dl, (size_t)R * VP * 4));
+  CUDA_CHECK(cudaMalloc(&din, sizeof(model::ops::StepIn)));
+  CUDA_CHECK(cudaMalloc(&dfb, model::kMaxRows * 4));
+  CUDA_CHECK(cudaMalloc(&dctr, 4));
+  CUDA_CHECK(cudaMallocHost(&hctl, 16));
+  CUDA_CHECK(cudaMallocHost(&hout, model::ops::kOutSlots * sizeof(model::ops::SampleOut)));
+  hctl[0] = hctl[1] = 0;
+  model::ops::StepIn in{};
+  in.rows = R, in.nsess = 1, in.step = 0;
+  for (int b = 0; b < R; ++b) in.pos[b] = 10 + b, in.sess[b] = 0;
+  in.spec = model::ops::kSpecOff, in.samp[0] = sc.sp;
+  CUDA_CHECK(cudaMemcpy(din, &in, sizeof in, cudaMemcpyHostToDevice));
+  // pass A: each rank's own post (the others neutral), then pass B: each rank with the other three's real posts
+  std::vector<std::vector<uint8_t>> posts(kRanks, neutral_post(sc.rb));
+  for (int pass = 0; pass < 2; ++pass)
+    for (int rank = 0; rank < kRanks; ++rank) {
+      o.rank = rank;
+      comm::Ring ring(o);
+      const comm::DevChannel& ch = ring.dev();
+      prime(ring, [&](int k) { return pass ? posts[k] : neutral_post(sc.rb); });
+      unsigned long long seq = 0;
+      CUDA_CHECK(cudaMemcpy(&seq, ch.seq, sizeof seq, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(dl, sc.logits[rank].data(), (size_t)R * VP * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemset(dctr, 0, 4));
+      std::memset(hout, 0, model::ops::kOutSlots * sizeof(model::ops::SampleOut));
+      model::ops::sample(ch, dl, rank * VP, din, hctl, hout, dfb, dctr, g_s, nullptr, sc.rb);
+      sync();
+      const uint8_t* mine = ch.src[(seq + 1) % comm::kSlots][rank];
+      if (!pass) {
+        posts[rank].assign(mine, mine + samp_bytes(sc.rb));
+        continue;
+      }
+      const model::ops::SampleOut& so = hout[0];
+      out.row.push_back(so.row[0]);
+      out.top.emplace_back(so.top_id[0], so.top_id[0] + model::ops::kTopLogprobs);
+    }
+  out.posted = posts;
+  cudaFree(dl), cudaFree(din), cudaFree(dfb), cudaFree(dctr), cudaFreeHost(hctl), cudaFreeHost(hout);
+  return out;
+}
+void expect(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) ++g_fail;
+  std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+}
+// a rank's posted candidates of row b against the host rule (samp_rule.h cand_select), bit for bit
+bool post_is_rule(const SampRun& r, const SampCase& sc, int rank, int b = 0) {
+  const auto* rc = reinterpret_cast<const RowCandT*>(r.posted[rank].data() + 16) + b;
+  float v[64], t;
+  int id[64];
+  const int n = model::ops::cand_select(sc.logits[rank].data() + (size_t)b * model::kVocabPart, model::kVocabPart, rank * model::kVocabPart, 64, v, id, &t);
+  bool eq = rc->n == n && std::memcmp(&rc->t, &t, 4) == 0;
+  for (int i = 0; eq && i < n; ++i) eq = std::memcmp(&rc->v[i], &v[i], 4) == 0 && rc->id[i] == id[i];
+  if (!eq) std::printf("    rank %d posted %d candidates (first id %d, cut %g); the rule: %d (first id %d, cut %g)\n", rank, rc->n,
+                       rc->n > 0 ? rc->id[0] : -1, rc->t, n, n ? id[0] : -1, t);
+  return eq;
+}
+std::vector<float> gauss_row(float sd, uint64_t seed) {
+  std::vector<float> l(model::kVocabPart);
+  uint64_t s = model::ops::mix64(seed + 0x9E3779B97F4A7C15ull);  // mixed: a small state gives a first uniform near 0, a first logit far out
+  auto u01 = [&] { s ^= s << 13, s ^= s >> 7, s ^= s << 17; return ((s >> 11) + 0.5) * (1.0 / 9007199254740992.0); };
+  for (float& x : l) x = (float)(sd * std::sqrt(-2 * std::log(u01())) * std::cos(6.283185307179586 * u01()));
+  return l;
+}
+// S0 ordinary rows: every rank's candidates are the rule's (the branch every model row takes); S1 100 logits tied at the max on rank 2:
+// its 64 lowest ids are its candidates and the top logprobs, and the draw takes one of its tokens. Every rank sees the same sample.
+// RED, k_sample without flat_cands: S1 "rank 2 posted 0 candidates" and its top ids from another rank; S0 passes on both.
+void sample_test(comm::Options o) {
+  const int VP = model::kVocabPart;
+  auto all_same = [&](const SampRun& r) {
+    bool eq = true;
+    for (int k = 1; k < kRanks; ++k)
+      eq &= r.row[k].token == r.row[0].token && r.row[k].flags == r.row[0].flags && r.top[k] == r.top[0];
+    return eq;
+  };
+  {
+    SampCase c{"S0", {}, {77, 1.f, 0.95f, 0, 20, 0.f}};
+    for (int k = 0; k < kRanks; ++k) c.logits.push_back(gauss_row(2.f, 1000 + k));
+    const SampRun r = run_sample(c, o);
+    bool rule = true;
+    for (int k = 0; k < kRanks; ++k) rule &= post_is_rule(r, c, k);
+    std::printf("S0 ordinary rows (T 1, top-p 0.95, 20 top logprobs): token %d\n", r.row[0].token);
+    expect(rule, "S0 every rank's candidates and cut are samp_rule.h cand_select's, bit for bit");
+    expect(all_same(r), "S0 every rank samples the same");
+  }
+  {
+    SampCase c{"S1", {}, {77, 1.f, 0.95f, 0, 20, 0.f}};
+    for (int k = 0; k < kRanks; ++k) c.logits.push_back(gauss_row(2.f, 2000 + k));
+    std::vector<int> tied;
+    for (int k = 0; k < 100; ++k) tied.push_back((k * 7919 + 13) % VP);
+    for (int i : tied) c.logits[2][i] = 10.f;
+    std::sort(tied.begin(), tied.end());
+    const SampRun r = run_sample(c, o);
+    bool top = true;
+    for (int i = 0; i < 20; ++i) top &= r.top[0][i] == 2 * VP + tied[i];
+    std::printf("S1 100 tied at 10 on rank 2: token %d (rank %d), first top id %d (want %d), flags %u\n", r.row[0].token,
+                r.row[0].token / VP, r.top[0][0], 2 * VP + tied[0], r.row[0].flags);
+    expect(post_is_rule(r, c, 2), "S1 rank 2's 64 candidates are its lowest tied ids (cand_select), not none");
+    expect(top, "S1 the 20 top logprobs are rank 2's tied tokens, lowest ids first");
+    expect(r.row[0].token / VP == 2, "S1 the top-p draw takes a rank 2 token");
+    expect(all_same(r), "S1 every rank samples the same");
+  }
+  // S2 a wide step: 40 rows in the 64-row instance (a block takes rows g, g + 16, g + 32), flat and ordinary rows in one block and beside
+  // each other, on different ranks: every row's candidates on every rank are the rule's
+  {
+    SampCase c{"S2", {}, {77, 1.f, 0.95f, 0, 20, 0.f}, model::kStdWideRows};
+    const int R = 40;
+    const auto flat = [](int b, int k) { return (b == 3 && k == 2) || (b == 19 && k == 0) || (b == 20 && k != 1) || (b == 39 && k == 3); };
+    for (int k = 0; k < kRanks; ++k) {
+      c.logits.emplace_back();
+      for (int b = 0; b < R; ++b) {
+        std::vector<float> l = gauss_row(2.f, 3000 + 4 * b + k);
+        if (flat(b, k)) for (int i = 0; i < 100; ++i) l[(i * 7919 + 13 * (b + 1)) % VP] = 10.f - (i % 3) * 0.05f;
+        c.logits[k].insert(c.logits[k].end(), l.begin(), l.end());
+      }
+    }
+    const SampRun r = run_sample(c, o);
+    int bad = 0, n64 = 0;
+    for (int k = 0; k < kRanks; ++k)
+      for (int b = 0; b < R; ++b) {
+        bad += !post_is_rule(r, c, k, b);
+        n64 += flat(b, k) && (reinterpret_cast<const RowCandT*>(r.posted[k].data() + 16) + b)->n == model::ops::kCand;
+      }
+    std::printf("S2 40 rows, 6 flat ones: %d of %d rows unlike the rule, %d flat rows with 64 candidates\n", bad, R * kRanks, n64);
+    expect(bad == 0 && n64 == 6, "S2 every row of a wide step, flat or not: cand_select's candidates and cut, bit for bit");
+  }
 }
 
 struct Outs {
@@ -1066,6 +1246,9 @@ int main(int argc, char** argv) {
       g_fail += !(over == -1);
       std::printf("resident: %s; least room %d (must be >= 0)%s; control: a grid of %d blocks of 1,024 threads has room %d (must be -1)\n",
                   what_s, judged, red ? " [RED: the over-large grid in the sampler's place]" : "", tight + 1, over);
+    } else if (w == "sample") {
+      if (o.mode == comm::Options::kRing) die("sample runs in loop mode (one box)");
+      sample_test(o);
     } else if (w == "bench") {
       comm::Ring ring(o);
       bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);

@@ -86,6 +86,65 @@ SAMP_HD inline int gumbel_pick(const float* uv, const int* ui, int keep, float i
   return pick;
 }
 
+// ---- one rank's candidates (sample.cu's producer half) ----------------------------------------------------------------
+// The order of the candidates and of the sampler's argmax: (a, ia) before (b, ib)
+SAMP_HD inline bool samp_better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+// The bin of logit l in a row whose largest logit on this rank is m: floor((m - l) * 4) when that is below 256 (within 64 of
+// the max), else 256 (NaN too)
+SAMP_HD inline int cand_bin(float m, float l) {
+  const float d = (m - l) * 4.f;
+  return d < 256.f ? (int)d : 256;
+}
+// The last bin of the candidates (hist: the counts of bins 0 .. 255): the best bins that together hold at most kcand logits.
+// -1 when bin 0 alone holds more (more than kcand logits within 0.25 of the max): the candidates are then bin 0's kcand best
+// in samp_better's order (sample.cu flat_cands), never none: none would leave this rank's best tokens out of the union,
+// the top-k / top-p draw over the other ranks' tokens alone and the top logprobs without them.
+SAMP_HD inline int cand_last_bin(const int* hist, int kcand) {
+  int cum = 0, last = -1;
+  for (int k = 0; k < 256 && cum + hist[k] <= kcand; ++k) cum += hist[k], last = k;
+  return last;
+}
+// The rule on the host (tests; k_sample computes the same in parallel): the row's logits l[0 .. n), ids id0 + i. Writes its
+// candidates in samp_better's order to v, id (at most kcand) and the largest logit left out to *t (-inf: none; NaN is never a
+// candidate nor counted); returns their count.
+inline int cand_select(const float* l, int n, int id0, int kcand, float* v, int* id, float* t) {
+  float m = -INFINITY;
+  for (int i = 0; i < n; ++i)
+    if (l[i] > m) m = l[i];
+  int hist[256] = {};
+  for (int i = 0; i < n; ++i)
+    if (const int k = cand_bin(m, l[i]); k < 256) ++hist[k];
+  const int last = cand_last_bin(hist, kcand);
+  int nc = 0;
+  float ex = -INFINITY;
+  if (last >= 0) {
+    for (int i = 0; i < n; ++i) {
+      if (cand_bin(m, l[i]) <= last) v[nc] = l[i], id[nc] = id0 + i, ++nc;
+      else ex = fmaxf(ex, l[i]);
+    }
+    for (int a = 1; a < nc; ++a)  // insertion sort by samp_better
+      for (int b = a; b > 0 && samp_better(v[b], id[b], v[b - 1], id[b - 1]); --b) {
+        const float tv = v[b]; v[b] = v[b - 1], v[b - 1] = tv;
+        const int ti = id[b]; id[b] = id[b - 1], id[b - 1] = ti;
+      }
+  } else {
+    float pv = INFINITY;
+    int pi = -1;
+    for (; nc < kcand; ++nc) {  // the next best of bin 0 after the previous pick
+      float bv = -INFINITY;
+      int bi = 0x7fffffff;
+      for (int i = 0; i < n; ++i)
+        if (cand_bin(m, l[i]) == 0 && samp_better(pv, pi, l[i], id0 + i) && samp_better(l[i], id0 + i, bv, bi)) bv = l[i], bi = id0 + i;
+      if (bi == 0x7fffffff) break;
+      v[nc] = bv, id[nc] = bi, pv = bv, pi = bi;
+    }
+    for (int i = 0; i < n; ++i)
+      if (samp_better(pv, pi, l[i], id0 + i)) ex = fmaxf(ex, l[i]);
+  }
+  *t = ex;
+  return nc;
+}
+
 // ---- the settings -----------------------------------------------------------------------------------------------------
 // What the four ranks must hold alike (main.cpp compares them at the start): a rank with another A, B computes another survival
 // and chooses other rows. No padding: compared as bytes.

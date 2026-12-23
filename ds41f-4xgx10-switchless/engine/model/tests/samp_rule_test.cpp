@@ -11,6 +11,9 @@
 //  H6  the noise's uniform stays inside the open interval (0, 1): the top bin, (2^24 - 1 + 0.5) / 2^24, rounds to 1.0 in float32,
 //      where -log(-log(u)) is +inf and that id would win whatever its logit; it takes the float just under 1, and every other bin
 //      keeps its bits; the draft module's copy the same
+//  H7  a rank's candidates (cand_select, the rule k_sample computes): with more than 64 logits within 0.25 of the rank's max, its 64
+//      best (logit descending, id ascending) and the cut at the next, never none, so the union and the top logprobs hold them;
+//      every row whose bin 0 holds 64 or fewer gets the old rule's candidates and cut bit for bit (300 rows, NaN and -inf among them)
 // Every row has its control: the wrong rule compiled into this test must FAIL the same check (reported as "control rejected").
 // Command: samp_rule_test (exit 0 = all pass)
 #include <algorithm>
@@ -180,6 +183,59 @@ uint32_t bits(float f) {
   return u;
 }
 
+// ---- H7 ---------------------------------------------------------------------------------------------------------------
+// The candidate rule before the fallback, as k_sample ran it: the bins' counts, the last bin whose
+// running count stays within kcand (-1 when bin 0 alone holds more), every logit of a bin up to it, then sorted.
+int old_select(const float* l, int n, int id0, int kcand, float* v, int* id, float* t) {
+  float m = -INFINITY;
+  for (int i = 0; i < n; ++i)
+    if (l[i] > m) m = l[i];
+  int hist[256] = {};
+  for (int i = 0; i < n; ++i) {
+    const float d = (m - l[i]) * 4.f;
+    const int k = d < 256.f ? (int)d : 256;
+    if (k < 256) ++hist[k];
+  }
+  int cum = 0, last = -1;
+  for (int k = 0; k < 256 && cum + hist[k] <= kcand; ++k) cum += hist[k], last = k;
+  int nc = 0;
+  float ex = -INFINITY;
+  for (int i = 0; i < n; ++i) {
+    const float d = (m - l[i]) * 4.f;
+    const int k = d < 256.f ? (int)d : 256;
+    if (k <= last) v[nc] = l[i], id[nc] = id0 + i, ++nc;
+    else ex = fmaxf(ex, l[i]);
+  }
+  std::vector<int> o(nc);
+  for (int i = 0; i < nc; ++i) o[i] = i;
+  std::sort(o.begin(), o.end(), [&](int a, int b) { return v[a] > v[b] || (v[a] == v[b] && id[a] < id[b]); });
+  std::vector<float> vv(nc);
+  std::vector<int> ii(nc);
+  for (int i = 0; i < nc; ++i) vv[i] = v[o[i]], ii[i] = id[o[i]];
+  for (int i = 0; i < nc; ++i) v[i] = vv[i], id[i] = ii[i];
+  *t = ex;
+  return nc;
+}
+using Select = int (*)(const float*, int, int, int, float*, int*, float*);
+// The merge's union over four ranks (sample.cu's consumer half): every rank's candidates, sorted by samp_better, and tx, the
+// largest logit any rank left out. Returns the union's ids in order.
+std::vector<int> merged(const std::vector<std::vector<float>>& q, Select sel, float* tx, int* exact) {
+  std::vector<std::pair<float, int>> u;
+  *tx = -INFINITY;
+  for (int r = 0; r < 4; ++r) {
+    float v[64], t;
+    int id[64];
+    const int n = sel(q[r].data(), (int)q[r].size(), r * (int)q[r].size(), 64, v, id, &t);
+    for (int i = 0; i < n; ++i) u.push_back({v[i], id[i]});
+    *tx = fmaxf(*tx, t);
+  }
+  std::sort(u.begin(), u.end(), [](auto a, auto b) { return samp_better(a.first, a.second, b.first, b.second); });
+  std::vector<int> ids;
+  *exact = 0;
+  for (auto& p : u) ids.push_back(p.second), *exact += p.first > *tx;
+  return ids;
+}
+
 }  // namespace
 
 int main() {
@@ -308,6 +364,68 @@ int main() {
     check(parse_ab(nullptr, ab) == 0 && parse_ab("", ab) == 0 && parse_ab("1.5,-0.25", ab) == 1 && ab[0] == 1.5f && ab[1] == -0.25f &&
               parse_ab("1.5", ab) == -1 && parse_ab("a,b", ab) == -1,
           "H5 DSGB10_GCOUPLE_CF");
+  }
+  // H7: the candidates of a rank whose bin 0 holds more than 64 logits; every other row as before, bit for bit
+  {
+    constexpr int kN = 32320;  // a rank's vocabulary quarter
+    std::vector<float> l(kN);
+    float v0[64], v1[64], t0, t1;
+    int i0[64], i1[64];
+    // (a) ordinary rows (spreads 0.5 to 4, a few NaN and -inf, a few near ties under 64): old and new rule give the same bits
+    long rows = 0, same = 0, fell = 0;
+    for (int r = 0; r < 300; ++r) {
+      const double sd = 0.5 + 3.5 * rnd01();
+      for (int i = 0; i < kN; ++i) {
+        const double g = std::sqrt(-2 * std::log(rnd01() + 1e-300)) * std::cos(6.283185307179586 * rnd01());
+        l[i] = (float)(sd * g);
+      }
+      if (r % 3 == 1) for (int k = 0; k < 40; ++k) l[rnd64() % kN] = 12.f;  // 40 tied at the top: bin 0 within 64
+      if (r % 5 == 2) l[rnd64() % kN] = NAN, l[rnd64() % kN] = -INFINITY;
+      const int n0 = old_select(l.data(), kN, kN * (r & 3), 64, v0, i0, &t0);
+      const int n1 = cand_select(l.data(), kN, kN * (r & 3), 64, v1, i1, &t1);
+      int hist0 = 0;
+      float m = -INFINITY;
+      for (float x : l) m = x > m ? x : m;
+      for (float x : l) hist0 += cand_bin(m, x) == 0;
+      if (hist0 > 64) { ++fell; continue; }
+      ++rows;
+      bool eq = n0 == n1 && bits(t0) == bits(t1);
+      for (int i = 0; eq && i < n0; ++i) eq = bits(v0[i]) == bits(v1[i]) && i0[i] == i1[i];
+      same += eq;
+    }
+    check(same == rows && rows > 0, "H7 every row with bin 0 within 64: the new rule's candidates and cut equal the old's bit for bit", rows - same);
+    std::printf("H7: %ld ordinary rows, %ld identical to the old rule (%ld had bin 0 past 64 and were skipped)\n", rows, same, fell);
+    // (b) 100 logits tied at the max in one quarter
+    for (int i = 0; i < kN; ++i) l[i] = (float)(rnd01() * 6.0 - 3.0);
+    std::vector<int> tied;
+    for (int k = 0; k < 100; ++k) tied.push_back((int)((k * 7919 + 13) % kN));
+    for (int i : tied) l[i] = 10.f;
+    std::sort(tied.begin(), tied.end());
+    const int base = 2 * kN;
+    const int nn = cand_select(l.data(), kN, base, 64, v1, i1, &t1);
+    bool lowest = nn == 64 && t1 == 10.f;
+    for (int i = 0; lowest && i < 64; ++i) lowest = v1[i] == 10.f && i1[i] == base + tied[i];
+    check(lowest, "H7 100 tied logits: 64 candidates, the tied ones' lowest ids in order, the cut at the tie", nn);
+    const int no = old_select(l.data(), kN, base, 64, v0, i0, &t0);
+    check(no == 0, "H7 control: the old rule gives this row no candidate", no);
+    std::printf("H7: 100 tied at the max: new rule %d candidates (first id %d, cut %g); control: old rule %d candidates, cut %g\n",
+                nn, nn ? i1[0] : -1, t1, no, t0);
+    // (c) the four ranks' union: rank 2 holds the 100 ties at 10, the others logits below 8
+    std::vector<std::vector<float>> q(4, std::vector<float>(kN));
+    for (int r = 0; r < 4; ++r)
+      for (int i = 0; i < kN; ++i)  // the others: spread 2 around 0, their largest near 8, bin 0 sparse (a model's logits)
+        q[r][i] = r == 2 ? l[i] : (float)(2.0 * std::sqrt(-2 * std::log(rnd01() + 1e-300)) * std::cos(6.283185307179586 * rnd01()));
+    float txn, txo;
+    int exn, exo;
+    const std::vector<int> un = merged(q, cand_select, &txn, &exn), uo = merged(q, old_select, &txo, &exo);
+    bool top20 = un.size() >= 20;
+    for (int i = 0; top20 && i < 20; ++i) top20 = un[i] == base + tied[i];
+    check(top20, "H7 the union's first 20 (the top logprobs) are rank 2's tied tokens, lowest ids first", (long)un.size());
+    bool old20 = uo.size() >= 20;
+    for (int i = 0; old20 && i < 20; ++i) old20 = uo[i] == base + tied[i];
+    check(!old20, "H7 control: the old rule's union misses them");
+    std::printf("H7: union first id new %d (rank %d), old %d (rank %d); tx new %g old %g\n", un.empty() ? -1 : un[0],
+                un.empty() ? -1 : un[0] / kN, uo.empty() ? -1 : uo[0], uo.empty() ? -1 : uo[0] / kN, txn, txo);
   }
   std::printf("samp_rule_test: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

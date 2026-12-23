@@ -11,6 +11,7 @@
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
 #include "model/ops.h"
+#include "model/samp_rule.h"
 #include "model/spec_batch.h"
 
 namespace model::ops {
@@ -48,7 +49,7 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+__device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return samp_better(a, ia, b, ib); }
 
 // Block reductions (fixed order, the result in every thread).
 __device__ void block_argmax(float& v, int& i, float* sv, int* si) {
@@ -89,10 +90,42 @@ __device__ float block_max(float v, float* sv) {
   return s;
 }
 
-// Candidate bins: a logit l falls in bin floor((m - l) * 4) when that is below 256 (within 64 of the max).
-__device__ __forceinline__ int bin_of(float m, float l) {
-  const float d = (m - l) * 4.f;
-  return d < 256.f ? (int)d : 256;
+// Candidate bins: a logit l falls in bin floor((m - l) * 4) when that is below 256 (within 64 of the max) (samp_rule.h).
+__device__ __forceinline__ int bin_of(float m, float l) { return cand_bin(m, l); }
+
+// The candidates of a row whose bin 0 alone holds more than kCand logits (more than kCand within 0.25 of this rank's max m): bin 0's
+// kCand best into mine, one block argmax each below the one before (samp_rule.h cand_select); returns the largest logit left out;
+// *n (shared memory) is their count; both stand when it returns. Such a row is rare: a function of its own, so that it takes no
+// register of the rows that are not.
+__device__ __noinline__ float flat_cands(const float4* l4, float m, int vocab0, RowCand* mine, int* n, float* sv, int* si) {
+  const int t = threadIdx.x;
+  float pv = INFINITY;
+  int pi = -1, nc = 0;
+  for (int k = 0; k < kCand; ++k) {
+    float bv = -INFINITY;
+    int bi = INT_MAX;
+    for (int i = t; i < kVec; i += kThreads) {
+      const float4 q = l4[i];
+      const float e[4] = {q.x, q.y, q.z, q.w};
+      for (int c = 0; c < 4; ++c) {
+        const int id = vocab0 + 4 * i + c;
+        if (bin_of(m, e[c]) == 0 && better(pv, pi, e[c], id) && better(e[c], id, bv, bi)) bv = e[c], bi = id;
+      }
+    }
+    block_argmax(bv, bi, sv, si);  // the result in every thread; ends with a barrier
+    if (bi == INT_MAX) break;
+    if (t == 0) mine->v[k] = bv, mine->id[k] = bi;
+    pv = bv, pi = bi, nc = k + 1;
+  }
+  float ex = -INFINITY;
+  for (int i = t; i < kVec; i += kThreads) {
+    const float4 q = l4[i];
+    const float e[4] = {q.x, q.y, q.z, q.w};
+    for (int c = 0; c < 4; ++c)
+      if (better(pv, pi, e[c], vocab0 + 4 * i + c)) ex = fmaxf(ex, e[c]);
+  }
+  if (t == 0) *n = nc;
+  return block_max(ex, sv);  // its barriers also publish *n and mine
 }
 
 // RB rows (the step's at most RB): the instance of kLowRows is the kernel of before B4, launch and bytes alike,
@@ -210,37 +243,38 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         }
       }
       __syncthreads();
-      if (t == 0) {
-        int cum = 0, last = -1;
-        for (int k = 0; k < 256 && cum + hist[k] <= kCand; ++k) cum += hist[k], last = k;
-        s_b = last;
-      }
+      if (t == 0) s_b = cand_last_bin(hist, kCand);
       __syncthreads();
       const int last = s_b;
-      float ex = -INFINITY;
-      for (int i = t; i < kVec; i += kThreads) {
-        const float4 q = l4[i];
-        const float e[4] = {q.x, q.y, q.z, q.w};
+      if (last >= 0) {
+        float ex = -INFINITY;
+        for (int i = t; i < kVec; i += kThreads) {
+          const float4 q = l4[i];
+          const float e[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          if (bin_of(m, e[c]) <= last) {
-            const int k = atomicAdd(&s_n, 1);
-            cv[k] = e[c];
-            ci[k] = vocab0 + 4 * i + c;
-          } else {
-            ex = fmaxf(ex, e[c]);
+          for (int c = 0; c < 4; ++c) {
+            if (bin_of(m, e[c]) <= last) {
+              const int k = atomicAdd(&s_n, 1);
+              cv[k] = e[c];
+              ci[k] = vocab0 + 4 * i + c;
+            } else {
+              ex = fmaxf(ex, e[c]);
+            }
           }
         }
-      }
-      tcut = block_max(ex, sv);  // its barriers also publish cv, ci, s_n
-      nc = s_n;
-      if (t < nc) {  // sort by counting: rank = the candidates that come before
-        const float v = cv[t];
-        const int id = ci[t];
-        int rk = 0;
-        for (int k = 0; k < nc; ++k) rk += better(cv[k], ci[k], v, id);
-        mine->v[rk] = v;
-        mine->id[rk] = id;
+        tcut = block_max(ex, sv);  // its barriers also publish cv, ci, s_n
+        nc = s_n;
+        if (t < nc) {  // sort by counting: rank = the candidates that come before
+          const float v = cv[t];
+          const int id = ci[t];
+          int rk = 0;
+          for (int k = 0; k < nc; ++k) rk += better(cv[k], ci[k], v, id);
+          mine->v[rk] = v;
+          mine->id[rk] = id;
+        }
+      } else {
+        tcut = flat_cands(l4, m, vocab0, mine, &s_n, sv, si);
+        nc = s_n;
       }
     }
     __syncthreads();
