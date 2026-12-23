@@ -50,8 +50,8 @@ pub const OUT: u64 = 9216 * 588;
 pub const STRIP: u64 = MIB;
 /// A fetch-only call: the download (at most 32 MiB) and its send.
 pub const FETCH: u64 = 32 * MIB + 2 * MIB;
-/// A clip: its measured worst case (a 128 MiB clip by URL: 202 MiB) and the slack.
-pub const CLIP: u64 = 202 * MIB + SLACK;
+/// A clip: its worst case (its file, 128 MiB by URL, and what its decoder can hold, 664 MiB: video_frames.py MAX_DATA) and the slack.
+pub const CLIP: u64 = 792 * MIB + SLACK;
 
 pub fn charge_of(f: &Fields) -> Charge {
     let same = |c| Charge { look: c, pixel: c };

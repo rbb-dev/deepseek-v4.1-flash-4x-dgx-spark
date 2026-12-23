@@ -144,7 +144,8 @@ from its length to the end of its response.
 
 Public http(s) addresses only (no fetch into the local network); nested media protocols are disabled. Clips are sampled to
 up to `max_frames` frames (1 to 100 in the part, 32 by default), uniformly from the start through the end, each frame at most 768x768
-with its timestamp and the clip's duration, in a separate process. A request's clips give at most 100 frames; frames and stills
+with its timestamp and the clip's duration, in a separate process. A clip's frames may have up to 9,437,184 pixels (4096 x 2304, 4K); a clip
+of larger ones is refused, and so is one whose decoder needs more than 800 MiB. A request's clips give at most 100 frames; frames and stills
 share the limit of 600 per request (100 with an engine of version 7, so 80 images leave a clip 20 frames) and the engine's row cap. Audio is ignored.
 
 ## The front-end
@@ -216,7 +217,7 @@ while its lease stays to its end; a request whose lease came while the areas wer
 - **What it charges.** Every media worker call under the lease names it and its charge, an upper bound from the image's header by
   format (`frontend/src/charge.rs`; the worker's `charge_of` is the same rule, both held to `tools/vision/charge_cases.json`): a first
   look (PLAN) and a pixel call (PIXELS) of a PNG, JPEG (progressive or baseline), GIF or WebP, a fetch-only call (34 MiB) and a clip
-  (234 MiB). The sides a header claims are checked against DeepSeek's before anything is charged for them. Each request has at most two
+  (824 MiB, so a request with a clip has the rest of the largest lease, 610 of 1,434 MiB, for everything else). The sides a header claims are checked against DeepSeek's before anything is charged for them. Each request has at most two
   calls in flight on each worker, so before a first look goes W grows to the sum of the two largest first looks the request has read
   the headers of so far (one look when it has one image): a large still WebP beside a small image asks for the two looks' sum, never
   twice its own. When that sum, with F and E, passes the engine's largest lease, W is what the lease has room for instead (the largest

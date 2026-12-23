@@ -900,7 +900,7 @@ CHARGE_SLACK = 32 << 20
 CHARGE_OUT = 9216 * 588  # the padded output at its largest (9,216 patches of 588 B)
 CHARGE_STRIP = 1 << 20  # a baseline JPEG's working strip at a first look
 FETCH_CHARGE = (32 << 20) + (2 << 20)  # a fetch-only call: the download (at most --max-bytes, 32 MiB) and its send
-CLIP_CHARGE = (202 << 20) + CHARGE_SLACK  # a clip's measured worst case (128 MiB by URL: 202 MiB)
+CLIP_CHARGE = (792 << 20) + CHARGE_SLACK  # a clip's worst case: its file on /tmp (128 MiB by URL) and what the decoder can hold (664 MiB under video_frames.py MAX_DATA)
 
 
 def charge_of(c):

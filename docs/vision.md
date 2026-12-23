@@ -417,7 +417,10 @@ worker; five runs): one image 0.285 s, the 32 frames 11.2 s, and the longest pau
   ([Memory: what left rank 0](#memory-what-left-rank-0)).
 - The media worker (one Spark, its container's peak memory under the unit's settings): 12 to 36 MiB idle; 388 MiB for a
   40-megapixel image, 421 MiB for 38 four-megapixel pages and a 40-megapixel image in one request, 186 MiB for a 47 MiB clip sent
-  inline, 202 MiB for a 128 MiB clip by URL, all under the 512 MiB cap it ran with then. Sampling 32 frames took about 1.5 s for the 47 MiB clip and
+  inline, 202 MiB for a 128 MiB clip by URL, all under the 512 MiB cap it ran with then. The clips were 720p; the frame decoder alone takes 37 MiB at
+  720p, 160 to 290 at 4K (3840 x 2160) and up to 566 at the largest frame read (4096 x 2304, AV1 with 10 bits), so a clip is lent 824 MiB:
+  its file, 664 MiB for the decoder and 32 MiB more. The decoder's process may allocate 800 MiB, which holds it there; a stream that needs more
+  (H.264 4:4:4 with 10 bits and 16 reference frames, 736 held) is refused. Sampling 32 frames took about 1.5 s for the 47 MiB clip and
   1.8 s for the 128 MiB one (720p test clips, timed by the test client).
 - Image rows in the store: a request of 39,600 rows held 195 chunks on every Spark and gave all of them back when it ended, the
   other Sparks' available memory unchanged; moving the rows from pinned host buffers into the store changed an image request's

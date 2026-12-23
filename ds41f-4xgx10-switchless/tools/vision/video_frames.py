@@ -5,10 +5,21 @@ import io
 import json
 import math
 import os
+import resource
 import sys
 
 import av
 from PIL import Image
+
+
+# The largest frame read: as many pixels as 4096 x 2304 (4K). A frame is decoded whole before it is made small, and a clip of a few
+# megabytes can declare frames that take gigabytes; the memory a clip is lent (media_worker.py CLIP_CHARGE) is measured at this size.
+MAX_FRAME_PIXELS = 4096 * 2304
+# What the decoder process may allocate (its data segment, RLIMIT_DATA, about 140 MiB more than it comes to hold). The largest of the usual
+# formats at 4096 x 2304, AV1 with 10 bits, takes 733 MiB of it (566 held), HEVC 4:4:4 with 12 bits 705, H.264 4:2:2 with 10 bits and 16
+# reference frames 695. A stream that needs more (H.264 4:4:4 with 10 bits and 16 reference frames: 880), or a container whose first frame is
+# decoded while it is opened, fails here, in this process, and never takes the memory of the worker and the calls beside it.
+MAX_DATA = 800 << 20
 
 
 class VideoError(ValueError):
@@ -25,7 +36,9 @@ def sample(clip, max_frames):
         return _sample(clip, max_frames)
     except VideoError:
         raise
-    except Exception as e:  # noqa: BLE001  (PyAV, Pillow, MemoryError, ...)
+    except (MemoryError, BlockingIOError) as e:  # at MAX_DATA (a thread that cannot start says EAGAIN)
+        raise VideoError("the video needs too much memory to decode (at most %d MiB)" % (MAX_DATA >> 20)) from e
+    except Exception as e:  # noqa: BLE001  (PyAV, Pillow, ...)
         raise VideoError("not a readable video") from e
 
 
@@ -38,11 +51,19 @@ def _sample(clip, max_frames):
         with open(clip, "rb") as f:
             return _sample(f, max_frames)
     source = io.BytesIO(clip) if isinstance(clip, (bytes, bytearray)) else clip
-    with av.open(source, options={"protocol_whitelist": ""}) as container:
+    # max_pixels: FFmpeg's own check, here for the frame it may decode while it opens the file, below for the stream itself
+    limit = {"max_pixels": str(MAX_FRAME_PIXELS)}
+    with av.open(source, options={"protocol_whitelist": "", **limit}) as container:
         if not container.streams.video:
             raise VideoError("the clip has no video stream")
         stream = container.streams.video[0]
-        stream.codec_context.thread_count = 2
+        codec = stream.codec_context
+        if codec.width * codec.height > MAX_FRAME_PIXELS:
+            raise VideoError("the video's frames are %d x %d; at most %d pixels a frame are read (4096 x 2304, 4K)" % (codec.width, codec.height, MAX_FRAME_PIXELS))
+        if codec.width * codec.height == 0:  # some formats tell a frame's size only by decoding one, which the limit stopped
+            raise VideoError("the size of the video's frames cannot be read; at most %d pixels a frame are read (4096 x 2304, 4K)" % MAX_FRAME_PIXELS)
+        codec.thread_count = 2
+        codec.options = limit  # for a stream that grows later on
         start = float((stream.start_time or 0) * stream.time_base)
         duration = float(stream.duration * stream.time_base) if stream.duration else float(container.duration or 0) / av.time_base
         if not math.isfinite(duration) or duration <= 0:
@@ -63,7 +84,7 @@ def _sample(clip, max_frames):
                     break
             if selected is None:
                 raise VideoError("could not decode a requested video frame")
-            image = selected.to_image().convert("RGB")
+            image = selected.to_image()  # RGB
             image.thumbnail((768, 768), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             image.save(buf, format="JPEG", quality=85)
@@ -81,6 +102,7 @@ if __name__ == "__main__":
     parser.add_argument("input")
     parser.add_argument("--max-frames", type=int, default=32)
     args = parser.parse_args()
+    resource.setrlimit(resource.RLIMIT_DATA, (MAX_DATA, MAX_DATA))
     try:
         result = sample(args.input, args.max_frames)
         print(json.dumps({"ok": True, **result}))
