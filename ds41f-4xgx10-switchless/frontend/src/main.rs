@@ -153,8 +153,8 @@ fn runtime() -> tokio::runtime::Runtime {
 /// and renders the served checkpoint's format. Given, the option and its value are left unread, with one warning line at the start,
 /// so a pico.env that still passes them starts the front end.
 const RETIRED_SERVE_OPTIONS: [(&str, &str); 2] = [
-    ("--effort", "--effort is no longer used: a request with no effort gets deepseek-recipe's default (75)"),
-    ("--encoding", "--encoding is no longer used: deepseek-recipe renders V4.1-1017"),
+    ("--effort", "--effort is ignored: a request with no effort gets deepseek-recipe's default (75)"),
+    ("--encoding", "--encoding is ignored: deepseek-recipe renders the served checkpoint's format"),
 ];
 
 /// The warning line of each retired option `args` gives, in the table's order.
@@ -765,8 +765,8 @@ mod tests {
         assert_eq!(
             retired_option_warnings(&a),
             [
-                "--effort is no longer used: a request with no effort gets deepseek-recipe's default (75)",
-                "--encoding is no longer used: deepseek-recipe renders V4.1-1017",
+                "--effort is ignored: a request with no effort gets deepseek-recipe's default (75)",
+                "--encoding is ignored: deepseek-recipe renders the served checkpoint's format",
             ]
         );
         assert_eq!(opts(&a, "--listen"), vec!["127.0.0.1:18891".to_string()], "a guard: the options after them are read");
