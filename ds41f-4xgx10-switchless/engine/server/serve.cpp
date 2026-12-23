@@ -6218,11 +6218,12 @@ class Server {
 
   // DONE, then the session kept (its snapshots thinned) or freed, and the store held to its budget; the
   // requests held for the session go on.
-  void finish(Flight& f, uint32_t why) {
+  // `ran` false: it ended in the queue, never begun: its conversation is as it was, so the DONE has no DoneTail (docs/protocol.md)
+  void finish(Flight& f, uint32_t why, bool ran = true) {
     const fe::SubmitHeader& h = f.rq.h;
     if (!f.done_sent) {
-      const fe::DoneTail tail = report_of(f, -1);
-      done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err, &tail);
+      const fe::DoneTail tail = ran ? report_of(f, -1) : fe::DoneTail{};
+      done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err, ran ? &tail : nullptr);
     }
     Io::forget(f.rq);
     end_images(f);
@@ -7633,7 +7634,7 @@ class Server {
   // A long prompt that ends in the queue, never read: a first run's time was all queue time (DONE queue_us)
   void end_queued(Long& L, uint32_t why) {
     if (!L.resume) L.f.t_start = now_s();
-    finish(L.f, why);
+    finish(L.f, why, L.resume);  // a resume ran before it queued
   }
   std::deque<std::unique_ptr<Long>> pfq_;
   il::Settings il_;             // interleaved prefill's settings: the flags', then what CONFIG frames set (apply_config)

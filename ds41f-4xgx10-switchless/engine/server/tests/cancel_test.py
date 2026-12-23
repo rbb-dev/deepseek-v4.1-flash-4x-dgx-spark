@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Interleaved prefill, cancels: a session (A) decodes throughout while a long prompt (B) is read in pieces. Checks that a
-waiting second prompt (C) cancelled at once gets its DONE and counts its wait as queue time, that B cancelled at 40 % of
+waiting second prompt (C, the next turn of a kept conversation) cancelled at once gets its DONE, counts its wait as queue time and
+leaves its conversation as it was (no DoneTail; the turn sent again goes on from it), that B cancelled at 40 % of
 its read ends within a piece and a window while A goes on, and that B again on its own session keeps its rows and equals
 B read alone. The second reader is off for the test (--interleave-push-rows 0, set live, put back at the end).
 
@@ -28,17 +29,21 @@ def main():
     ap.add_argument('--b-len', type=int, default=200000)
     a = ap.parse_args()
     T = list(load_npy_i32(a.tokens))
-    e = Engine(a.socket)
+    e = Engine(a.socket, 5)  # the protocol version with kFlagPrefix and the DoneTail (fe::kVersionPrefix)
     S = 0x63616e6300000000 | (int(time.time() * 1000) & 0xffffffff) << 8
     pa, pb, pc = T[0:2000], T[100000:100000 + a.b_len], T[310000:310000 + 80000]
     b_alone = e.run(S + 9, pb, max_new=8, n_top=2, keep=False)
     show('B alone', b_alone)
+    c0 = e.run(S + 3, pc[:4000], max_new=8, keep=True, stop=())  # C's conversation, kept
+    show('C, first turn', c0)
+    pc = pc[:4000] + list(c0['ids']) + pc[4000:]
     config(e, push_rows=0)  # C (80K rows) would otherwise read beside B as the second reader
     ra = e.submit(S + 1, pa, max_new=20000, keep=False, stop=())[0]
     rb = rc = None
     t_c_cancel = t_b_cancel = None
     c_at = 0.0
     done = {}
+    tails = {}
     times = {}
     last_a = None
     gaps = []
@@ -62,13 +67,14 @@ def main():
             if r == rb:
                 b_rows = rows
                 if rc is None and rows >= 8192:
-                    rc = e.submit(S + 3, pc, max_new=8, keep=False)[0]
+                    rc = e.submit(S + 3, pc, max_new=8, keep=True)[0]
                     c_at = now + 1.0  # admitted and queued behind B by then; the cancel goes from the frame loop
                 if t_b_cancel is None and rows >= 0.4 * total:
                     e.send(CANCEL, struct.pack('<Q', rb))
                     t_b_cancel = time.time()
         elif t == DONE:
-            (r, reason, _, _, _, q_us, p_us, _) = struct.unpack('<QIIIIQQQ', p[:48])
+            (r, reason, _, _, _, q_us, p_us, _, el) = struct.unpack('<QIIIIQQQI', p[:52])
+            tails[r] = len(p) == 72 + el
             done[r] = (REASONS[reason], now)
             times[r] = (q_us / 1e6, p_us / 1e6)
             if r == rb:
@@ -84,10 +90,15 @@ def main():
     res['a queued long prompt\'s cancel ends it within 1 s'] = done.get(rc, ('',))[0] == 'cancelled' and 0 <= c_ms <= 1000
     res['the reading prompt\'s cancel ends it within 2 s'] = done.get(rb, ('',))[0] == 'cancelled' and 0 <= b_ms <= 2000
     res['the decoder never waits more than 1 s meanwhile'] = bool(gaps) and max(gaps) <= 1.0
-    qc, pc = times.get(rc, (-1, -1))
-    print('C\'s DONE: queue %.2f s, prefill %.2f s' % (qc, pc))
-    res['C\'s wait in the queue is queue time, not prefill (it was never read)'] = qc >= 0.8 and pc < 0.05
+    qc, pfc = times.get(rc, (-1, -1))
+    print('C\'s DONE: queue %.2f s, prefill %.2f s' % (qc, pfc))
+    res['C\'s wait in the queue is queue time, not prefill (it was never read)'] = qc >= 0.8 and pfc < 0.05
+    res['C never ran: its DONE has no DoneTail; B, cancelled in its read, has one'] = tails.get(rc) is False and tails.get(rb) is True
     config(e, push_rows=131072)
+    c1 = e.run(S + 3, pc[c0['n_hist']:], max_new=8, keep=False, stop=(), prefix=(c0['epoch'], c0['n_hist']))
+    show('C sent again, its new part only', c1)
+    res['C\'s conversation is as its first turn left it: the epoch and size it told still build the next turn'] = (
+        c1['reason'] == 'length' and c1['prompt'] == len(pc) and c1['cached'] >= 3968)
     b2 = e.run(S + 2, pb, max_new=8, n_top=2, keep=False)
     show('B again on its session', b2)
     res['B keeps the rows it read'] = b2['cached'] >= b_rows - 1024 and b2['cached'] > 0

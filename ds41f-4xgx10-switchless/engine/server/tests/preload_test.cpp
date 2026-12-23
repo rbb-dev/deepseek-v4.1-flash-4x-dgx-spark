@@ -328,11 +328,16 @@ int main() {
       const size_t eol = sv.find('\n', at), next = sv.find('\n', eol + 1);
       if (sv.substr(at, next - at).find("f.t_done = ") != std::string::npos) ++stamped;
     }
-    const std::string fin = body_of(sv, "  void finish(Flight& f, uint32_t why) {");
+    const std::string fin = body_of(sv, "  void finish(Flight& f, uint32_t why, bool ran = true) {");
     const size_t td = fin.find("const double t_dec"), line_end = fin.find('\n', td);
     check(sent >= 3 && stamped == sent, "every in-batch DONE stamps its time (f.t_done): " + std::to_string(stamped) + " of " + std::to_string(sent));
     check(td != std::string::npos && fin.substr(td, line_end - td).find("t_done") != std::string::npos,
           "finish()'s DONE line measures the decode to the DONE's time when it went out inside a batch, not to the run's end");
+    // a request that ends in the queue, never begun, says nothing of its conversation: no DoneTail, and the epoch's record untouched; a
+    // resume in the queue ran before
+    check(fin.find("ran ? report_of(f, -1)") != std::string::npos && fin.find("ran ? &tail : nullptr") != std::string::npos &&
+              body_of(sv, "  void end_queued(Long& L, uint32_t why) {").find("finish(L.f, why, L.resume)") != std::string::npos,
+          "a request that ends in the queue without having begun sends no DoneTail");
   }
   // a collective captured into a step graph takes the encoder's fixed ceiling while beside decode is on; the fixed
   // 40-block all-reduces need 40 SMs outside the green context, so --vit-beside-sms leaves at least that many or the start is refused
