@@ -229,8 +229,8 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_WIDE_SH` | 1 | off | Wide steps run the shared expert on the side stream. Same bits. |
 | `DSGB10_WIDE_AR` | 2 | 0 | Wide steps all-reduce as reduce-scatter + all-gather; 2 gathers the FFN's sums in bf16. Same bits. Every rank. |
 | `DSGB10_HEADG` | 2 | 1 | 1: a wide step's head in one read of its weights; 2: on rows normalised once; 0: 16-row groups. Same bits. |
-| `DSGB10_NORM_EXACT` | 1 | 0 | A row's RMSNorm sums in the fused kernels' order in steps of 9 rows or more. Set it on every rank; the start does not compare it. |
-| `DSGB10_WIDE_EXACT` | 95 | 0 | Bit set of the families of a wide step computed with the 1-8-row arithmetic: 1 wq_a, wkv and wq_b; 2 wo_a and wo_b; 4 the gate; 8 the MoE; 16 the Engram GEMV; 64 through the row-group kernels. Set it on every rank; the start does not compare it. |
+| `DSGB10_NORM_EXACT` | 1 | 0 | A row's RMSNorm sums in the fused kernels' order in steps of 9 rows or more. Every rank. |
+| `DSGB10_WIDE_EXACT` | 95 | 0 | Bit set of the families of a wide step computed with the 1-8-row arithmetic: 1 wq_a, wkv and wq_b; 2 wo_a and wo_b; 4 the gate; 8 the MoE; 16 the Engram GEMV; 64 through the row-group kernels. Every rank. |
 | `DSGB10_WIDE_EXACT_MT` | 2 | 1 | wo_b's row-group kernel: tiles of 8 weight rows per warp. Same bits. |
 | `DSGB10_WIDE_EXACT_SH` | 1 | follows `DSGB10_WIDE_SH` | With bits 8 and 64: the shared expert on the side stream. Same bits. |
 | `DSGB10_WIDE_EXACT_RS` | 1 | 0 | With bit 64: the exact FP8 GEMVs on an activation tile with the slice-serial kernel. `2` chooses per site and step size. Same bits. |
@@ -257,8 +257,8 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 
 | Variable | Default | What it does |
 |---|---|---|
-| `DSGB10_OEA=K0,KP,MINROWS` | off | The lossy MoE re-route (`4,12,9`): in a step of MINROWS rows or more holding two or more requests, each row keeps its top K0 experts and takes the rest from those the step already reads among its top KP. Replies then depend on who shares a step. The dashboard's SPEED PROFILE switch turns it on and off between two steps. |
-| `DSGB10_WIDE_OEA=K0,KP` | `DSGB10_OEA`'s | The re-route's pair for wide steps. |
+| `DSGB10_OEA=K0,KP,MINROWS` | off | The lossy MoE re-route (`4,12,9`): in a step of MINROWS rows or more holding two or more requests, each row keeps its top K0 experts and takes the rest from those the step already reads among its top KP. Replies then depend on who shares a step. The dashboard's SPEED PROFILE switch turns it on and off between two steps. Every rank. |
+| `DSGB10_WIDE_OEA=K0,KP` | `DSGB10_OEA`'s | The re-route's pair for wide steps. Every rank. |
 | `DSGB10_RELAX=G`, `DSGB10_RELAX_P=P`, `DSGB10_RELAX_THRESH=T` | off | Lossy relaxed accepts for greedy one-session steps (a logit gap, a probability floor, a fixed survival threshold). Either of the first two turns the copy learner off and needs `DSGB10_CERT=0`: with the served certified head the start stops. Every rank. |
 | `DSGB10_GSAMPLE=0\|1\|2`, `DSGB10_GCOUPLE=Td,...`, `DSGB10_GCOUPLE_CF=A,B` | off | Sampled requests without a seed draw through the Gumbel-max sampler, and the drafter picks drafts with the request's own noise ([batching.md](batching.md#sampled-requests-the-gumbel-path-and-coupled-drafts)). Every rank. |
 | `DSGB10_COPY_ADAPT=0\|1` | on with copy drafting | The copy learner. 0 means the table alone decides. With a relaxed accept it is off; naming 1 beside one stops the start. |
@@ -285,7 +285,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_LCP_CHECK=1` | off | A test switch. A request that waits for room keeps its common prefix with its conversation instead of comparing the two again; with this, rank 0 also compares them every time and stops the engine if the kept value differs. The start prints a line when it is on. Rank 0's environment is enough. |
 | `DSGB10_NO_GATHER_ALIAS=1`, `DSGB10_ALIAS_CHECK=1` | off | Keep separate copies of gathered weights, or check every slot's checksum in place. |
 | `DSGB10_VMM_POISON=1` | off | Freed chunks are filled, so a stale read shows. |
-| `DSGB10_CERT_SAMPLED=0` | on | With `DSGB10_CERT=1`, sampled rows keep the full head. |
+| `DSGB10_CERT_SAMPLED=0` | on | With `DSGB10_CERT=1`, sampled rows keep the full head. Every rank. |
 | `DSGB10_CERT_BSCALE=S` | 1 | Widen the certified head's error bound (at least 1). |
 | `DSGB10_L2PF_SKIP=LO-HI[:WINDOWS]` | unset | A measuring control: the L2 weight prefetch off in steps of LO to HI rows, in the windows listed (1 the FFN's all-reduce, 2 the attention's all-gather, 3 the attention, 4 its all-reduce). Same bits. |
 | `DSK_PRE2=<mask>` | 3 | Decode GEMVs that fetch their second weight batch before the dependency wait: 1 wq_a + wkv, 2 the router gate. |
@@ -322,7 +322,7 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_MIX_SPLIT=0` | The FFN's mixes by a collective of their own instead of posted by the projection. |
 | `DSGB10_FUSED16=1` | Restore the fused prologues of 9 to 16-row steps. Same bits. |
 | `DSGB10_ACCEPT_ALL=1` | A batch step's accepts in one call at the start of each draft body. Same bytes. |
-| `DSGB10_R16_EXACT=N` | The 9 to 16-row families as two groups of 8 rows. |
+| `DSGB10_R16_EXACT=N` | The 9 to 16-row families as two groups of 8 rows. Every rank. |
 | `DSGB10_WIDE_EXACT_GQ=0\|2\|4 (+16)` | The exact row-group MoE's groups of 16 row slots per pass; +16 reads the raw scales. |
 | `DSGB10_TF_SOLO=1`, `DSGB10_TF_SESSROWS` | Teacher-forced batch-mode controls. Never set in serve. |
 | `DSGB10_PF_STALL=1` | The prefill's join clock ([ring.md](ring.md)). |

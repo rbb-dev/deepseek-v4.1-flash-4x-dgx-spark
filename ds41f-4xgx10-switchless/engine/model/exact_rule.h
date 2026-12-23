@@ -153,6 +153,10 @@ inline int narrow_moe(const char* e) {
 // the others issue two, and the ring waits for the missing one. DSGB10_PF_WOB_DIST is another: a rank whose limit is lower (or 0, off) takes
 // the form that exchanges wo_a's outputs for a pass where the others exchange wo_b's partials, so the byte counts of the two all-to-alls
 // differ. The ranks compare its effective value (unset, empty and 128 are the same), not its text.
+// DSGB10_OEA and DSGB10_WIDE_OEA choose a row's experts: a rank with another setting adds the outputs of other experts than the rest.
+// DSGB10_NORM_EXACT, DSGB10_WIDE_EXACT and DSGB10_R16_EXACT choose the order of a step's sums: a rank with another setting rounds its part
+// otherwise, and a reply then depends on the size of its steps with nothing said. DSGB10_CERT_SAMPLED chooses the head of a sampled row: a rank
+// with another setting makes other collectives than the rest, and the ring waits.
 // Not in it: DSGB10_PF_DEEPSELECT (kernels/deepselect_rule.h). It changes how a rank's own rows are selected, but the picks are
 // the same bit for bit and no collective depends on it, so ranks that differ still agree on every byte they exchange.
 // Compared by their texts as each rank sees them, one hash per name (agree_env_hash: DSGB10_PF_WOB_DIST by its effective value); the
@@ -160,7 +164,9 @@ inline int narrow_moe(const char* e) {
 inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S",  "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",  "DSGB10_CF_ALPHA",
                                             "DSGB10_RELAX_THRESH", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN",
                                             "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
-                                            "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN", "DSGB10_PF_WOB_DIST"};
+                                            "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN", "DSGB10_PF_WOB_DIST",
+                                            "DSGB10_OEA",      "DSGB10_WIDE_OEA",  "DSGB10_NORM_EXACT", "DSGB10_WIDE_EXACT",
+                                            "DSGB10_R16_EXACT", "DSGB10_CERT_SAMPLED"};
 inline constexpr int kAgreeEnvN = (int)(sizeof kAgreeEnv / sizeof kAgreeEnv[0]);
 // Not in it: the drafter's DSGB10_DRAFT_HEAD4_BATCH, DSGB10_DRAFT_FP4 and DSGB10_DRAFT_SPLITS (dspark/draft_rule.h). They change only the numbers a
 // rank computes for its own share (its vocabulary slice's logits, its heads' attention, its share of the weights), and every rank takes the drafts and the
