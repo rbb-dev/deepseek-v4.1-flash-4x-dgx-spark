@@ -435,7 +435,9 @@ any exact setting is on (one user is unchanged), and a step of fewer than MINROW
 It is set at start by those variables, or switched while the engine serves by the dashboard's SPEED PROFILE (`CONFIG` `lossy`,
 [protocol.md](protocol.md)): a decoding run pauses after the step it is on, as it does for any waiting setting, one command switches
 every rank together (`kStLossy`) and the run's requests go on in the next run, so no step mixes the two and no restart is needed;
-a reply in flight then has its tokens before the switch in the old mode and those after it in the new one. The kernels read the setting
+a reply in flight then has its tokens before the switch in the old mode and those after it in the new one. What a conversation keeps, in
+memory and on the SSDs, stays as it was computed and carries no mark: after the switch goes off, a conversation decoded with it on
+continues from that state. Only one begun, or read again whole, after that is exact throughout. The kernels read the setting
 from device memory each time a step runs (`dsk::oea_dev`: `moe_routed` for steps of 9 to 16 rows, `router_topk_oea` for the
 wide steps), so the step graphs captured at start serve both. Off, `router_topk_oea` computes `router_topk`'s selection row by
 row with the same `router_row`, so the bits are those of an engine without it. "On" is the start's value when one was given,

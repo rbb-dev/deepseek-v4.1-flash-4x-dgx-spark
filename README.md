@@ -723,7 +723,8 @@ went the other way (log-probabilities differed by up to 0.36 before that).
 **The lossy MoE re-route** (`DSGB10_OEA=4,12,9`, off as served, not recommended): in a step of 9 or more rows holding two or more
 requests, each row keeps its top 4 experts and takes its other 2 from those the step already reads (among its top 12). Shared steps
 read fewer weights, and a reply then depends on who shares its steps. A request alone is never re-routed. The dashboard's SPEED
-PROFILE switch turns it on or off while serving, between two steps. In [Measured results](#measured-results) it adds 15 to 18 %
+PROFILE switch turns it on or off while serving, between two steps. A conversation decoded with it on keeps that state, in memory and on
+the SSDs, after it is off. In [Measured results](#measured-results) it adds 15 to 18 %
 at 16 users and 14 to 16 % at 32 (chat, code and copies). On 1,164 maths, knowledge and coding questions it gave as many right
 answers as the exact engine (1,042), mostly in other words. Details:
 [`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route).
