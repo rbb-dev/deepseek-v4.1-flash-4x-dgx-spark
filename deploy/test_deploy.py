@@ -800,6 +800,56 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(open(os.path.join(bin_, "dsgb10_rank.prev")).read(), "x")
         self.assertEqual(open(os.path.join(bin_, "dsgb10_rank")).read(), "new engine")
 
+    def test_an_install_cut_off_anywhere_keeps_the_rollback_copies_through_a_rerun(self):
+        # an upgrade cut off while it copies or renames (a full disk, a kill), then run again: .prev is what ran before the upgrade, whole, never the
+        # new engine and never half a file. The stand-ins fail or are killed at one step, on the file whose name ends as given
+        half = "#!/bin/bash\nfor t; do :; done\nif [[ $t == */%s* ]]; then printf 'ha' > \"$t\"; kill -9 $PPID; exit 1; fi\nexec /usr/bin/%s \"$@\"\n"
+        full = "#!/bin/bash\nfor t; do :; done\nif [[ $t == */%s* ]]; then echo 'No space left on device' >&2; exit 1; fi\nexec /usr/bin/%s \"$@\"\n"
+        kill = "#!/bin/bash\nfor t; do :; done\nif [[ $t == */%s ]]; then kill -9 $PPID; exit 1; fi\nexec /usr/bin/%s \"$@\"\n"
+        pair = ("dsgb10_rank", "dsfront")
+        steps = [(tool, text % (name, tool), "%s at %s, %s" % (tool, name, how))
+                 for tool, how, text, names in (("install", "no space", full, pair), ("install", "killed halfway", half, pair), ("cp", "killed halfway", half, pair),
+                                                ("mv", "killed before it", kill, ("dsgb10_rank.prev", "dsfront.prev", "dsfront.for-*") + pair))
+                 for name in names]
+        for tool, text, what in steps:
+            with self.subTest(what):
+                home = self.install()
+                bin_ = os.path.join(home, "dsgb10", "bin")
+                read = lambda n: open(os.path.join(bin_, n)).read()
+                open(os.path.join(home, "dsgb10", "pico.env"), "w").write("old settings\n")
+                for f, t in (("engine/build/server/dsgb10_rank", "new engine"), ("frontend/target/release/dsfront", "new front")):
+                    open(os.path.join(home, "src", f), "w").write(t)
+                fake = os.path.join(home, "fakebin", tool)
+                open(fake, "w").write(text)
+                os.chmod(fake, 0o755)
+                p = subprocess.run(["bash", os.path.join(HERE, "pico-ctl.sh"), "install", os.path.join(home, "src")],
+                                   env=dict(os.environ, HOME=home, USER="tester", PATH=os.path.join(home, "fakebin") + ":" + os.environ["PATH"]),
+                                   capture_output=True, text=True)
+                self.assertNotEqual(p.returncode, 0, "the stand-in did not cut the install off")
+                self.assertIn(read("dsgb10_rank"), ("x", "new engine"), "what is installed is a whole engine")
+                self.assertIn(read("dsfront"), ("x", "new front"), "what is installed is a whole front-end")
+                for n in ("dsgb10_rank.prev", "dsfront.prev"):
+                    if os.path.exists(os.path.join(bin_, n)):
+                        self.assertEqual(read(n), "x", "a kept copy is whole")
+                os.remove(fake)
+                self.install(home)
+                self.assertEqual((read("dsgb10_rank"), read("dsfront")), ("new engine", "new front"))
+                self.assertEqual((read("dsgb10_rank.prev"), read("dsfront.prev")), ("x", "x"), "the pair that ran before the upgrade")
+                self.assertEqual(open(os.path.join(home, "dsgb10", "pico.env.prev")).read(), "old settings\n")
+                self.assertEqual([f for f in os.listdir(bin_) if f.endswith((".new", ".tmp")) or ".for-" in f], [], "no copy is left behind")
+
+    def test_half_a_front_end_from_a_cut_install_is_never_put_in_place(self):
+        # the engine's copy of a cut-off install is gone (engine-test.sh uses the same name), the front-end's is half: the next install starts over
+        home = self.install()
+        bin_ = os.path.join(home, "dsgb10", "bin")
+        with open(os.path.join(bin_, "dsfront.new"), "w") as f:
+            f.write("ha")
+        for f, t in (("engine/build/server/dsgb10_rank", "new engine"), ("frontend/target/release/dsfront", "new front")):
+            open(os.path.join(home, "src", f), "w").write(t)
+        self.install(home)
+        self.assertEqual([open(os.path.join(bin_, n)).read() for n in ("dsgb10_rank", "dsfront", "dsgb10_rank.prev", "dsfront.prev")],
+                         ["new engine", "new front", "x", "x"])
+
 
 class CtlTests(unittest.TestCase):
     """pico-ctl.sh's ready and prepare against stand-in systemctl and ssh, in a temporary HOME."""

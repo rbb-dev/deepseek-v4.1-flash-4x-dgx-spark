@@ -365,8 +365,7 @@ reap() {
 do_install() {
   local src=${1:?install SRC_TREE}
   local here; here=$(cd "$(dirname "$0")" && pwd)
-  # everything this install copies must be there before anything is changed: an install that stops halfway would leave a new engine
-  # beside an old front-end, and its rerun would keep the new engine as .prev
+  # everything this install copies must be there before anything is changed
   local f
   for f in "$src/engine/build/server/$NAME" "$src/frontend/target/release/dsfront" "$src/engine/server/fleet.sh" "$src/engine/server/tools/evict_cache.py" \
            "$src/tools/stack4/cfmlp_cml.bin" "$src/tools/gpu-clock" "$src/tools/wait-addr" "$here/pico-engine.service" "$here/pico-front.service" \
@@ -375,15 +374,27 @@ do_install() {
   done
   [ -r "$BIN/fleet.conf" ] || die "put your fleet file at $BIN/fleet.conf (deploy/fleet.conf.example)"
   mkdir -p "$BIN" "$RUN" "$LOGS" "$HOME/.config/systemd/user"
+  # an install killed between its two renames (below) left the new engine beside the old front-end, whose .prev copies are right: it is finished
+  # first, so that the copies made next are of a pair that belongs together. Its front-end carries the checksum of the engine it belongs to
+  if [ -e "$BIN/$NAME" ]; then
+    f=$BIN/dsfront.for-$(md5sum < "$BIN/$NAME" | cut -d' ' -f1)
+    [ ! -e "$f" ] || mv -f "$f" "$BIN/dsfront"
+  fi
+  rm -f "$BIN"/dsfront.for-*
+  # both binaries are copied whole beside the installed ones; a copy cut off (a full disk, a kill) has changed nothing that is installed
+  install -m 755 "$src/engine/build/server/$NAME" "$BIN/$NAME.new"
+  install -m 755 "$src/frontend/target/release/dsfront" "$BIN/dsfront.new"
   # what runs now is kept for a rollback (docs/operations.md, Rollback): the engine, the front-end and pico.env as .prev,
   # all three together and only when a binary changes, so that installing the same build again keeps the earlier copies
-  if { [ -e "$BIN/$NAME" ] && ! cmp -s "$src/engine/build/server/$NAME" "$BIN/$NAME"; } ||
-     { [ -e "$BIN/dsfront" ] && ! cmp -s "$src/frontend/target/release/dsfront" "$BIN/dsfront"; }; then
-    for f in "$BIN/$NAME" "$BIN/dsfront" "$PICO/pico.env"; do [ ! -e "$f" ] || cp -p "$f" "$f.prev"; done
+  if { [ -e "$BIN/$NAME" ] && ! cmp -s "$BIN/$NAME.new" "$BIN/$NAME"; } ||
+     { [ -e "$BIN/dsfront" ] && ! cmp -s "$BIN/dsfront.new" "$BIN/dsfront"; }; then
+    for f in "$BIN/$NAME" "$BIN/dsfront" "$PICO/pico.env"; do [ ! -e "$f" ] || { cp -p "$f" "$f.prev.tmp" && mv -f "$f.prev.tmp" "$f.prev"; }; done
     log "kept what ran as $BIN/$NAME.prev, $BIN/dsfront.prev and $PICO/pico.env.prev"
   fi
-  install -m 755 "$src/engine/build/server/$NAME" "$BIN/$NAME"
-  install -m 755 "$src/frontend/target/release/dsfront" "$BIN/dsfront"
+  f=$BIN/dsfront.for-$(md5sum < "$BIN/$NAME.new" | cut -d' ' -f1)
+  mv -f "$BIN/dsfront.new" "$f"
+  mv -f "$BIN/$NAME.new" "$BIN/$NAME"
+  mv -f "$f" "$BIN/dsfront"
   install -m 644 "$src/engine/server/fleet.sh" "$BIN/fleet.sh"
   install -m 644 "$src/engine/server/tools/evict_cache.py" "$BIN/evict_cache.py"
   install -m 644 "$src/tools/stack4/cfmlp_cml.bin" "$BIN/cfmlp_cml.bin"

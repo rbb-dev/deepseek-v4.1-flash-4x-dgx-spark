@@ -46,6 +46,7 @@ copies both to the workers).
 2. Put the rebuilt binaries and rank 0's units in place: `../deploy/pico-ctl.sh install "$PWD"` (from `ds41f-4xgx10-switchless`). It enables and starts nothing.
 3. What ran is kept for a rollback by that install: when the engine or the front-end binary changes, it copies the running
    `dsgb10_rank`, `dsfront` and `pico.env` to `.prev` first. Installing the same build again keeps those copies.
+   An install that was cut off (a full disk, a kill) is run again: the `.prev` copies stay those of what ran before it.
 4. A front-end change alone: `systemctl --user restart pico-front`. An engine or settings change: `systemctl --user restart pico-engine`
    (the front-end holds requests meanwhile). The first start copies the rebuilt engine to the workers.
 5. Check the start lines, `/health`, one request, and `MemAvailable` on every Spark (more than `--pool-free-gib` at an idle
