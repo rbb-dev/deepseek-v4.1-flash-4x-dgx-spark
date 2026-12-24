@@ -515,6 +515,44 @@ static void test_symlinks_refused(void)
         for (int dir_link = 0; dir_link < 2; dir_link++) symlink_case(fallback, dir_link);
 }
 
+/* a name whose ".partial" is longer than a file name may be (248 to 255 bytes) is refused, with nothing made and nothing overwritten, the same with openat2
+ * and with the per-component walk; 247 bytes, the longest that fits, are copied */
+static void long_name_case(int fallback, int len)
+{
+    fresh();
+    fx_openat2_disabled = fallback;
+    char name[260];
+    memset(name, 'n', (size_t)len); name[len] = 0;
+    make_file(srcd, name, 100);
+    char d[1][400]; dest_of(d, 0);
+    mkdirs(d[0]);
+    char *paths[] = { name };
+    if (len > 247) make_file(d[0], name, 20);                         /* an older file of that name: it stays as it is */
+    size_t n0 = 0, n1 = 0; uint8_t *v0 = len > 247 ? slurp(d[0], name, &n0) : NULL, *v1 = NULL;
+    fx_send_res sres; rarg rr[1];
+    int rc = run(paths, 1, d, 1, &O4, &sres, rr);
+    if (len <= 247) CHECK(rc == 0 && sres.ok && same(srcd, d[0], name));
+    else {
+        CHECK(rc != 0 || !sres.ok);
+        v1 = slurp(d[0], name, &n1);
+        CHECK(v0 && v1 && n0 == n1 && memcmp(v0, v1, n0) == 0);
+        int left = 0;
+        DIR *dir = opendir(d[0]);
+        for (struct dirent *e; dir && (e = readdir(dir));) left += e->d_name[0] != '.';
+        if (dir) closedir(dir);
+        CHECK(left == 1);
+    }
+    free(v0); free(v1);
+    fx_openat2_disabled = 0;
+}
+
+static void test_long_names(void)
+{
+    static const int lens[] = { 247, 248, 250, 255 };
+    for (int fallback = 0; fallback < 2; fallback++)
+        for (unsigned i = 0; i < 4; i++) long_name_case(fallback, lens[i]);
+}
+
 /* a fake sender presents `stok` to a receiver configured with `rtok`; returns 1 if the receiver dropped it without a reply */
 static int raw_hello(const char *rtok, const char *stok)
 {
@@ -832,6 +870,7 @@ int main(void)
     test_manifest();
     test_traversal_refused();
     test_symlinks_refused();
+    test_long_names();
     test_auth();
     test_hostile_immediate();
     rmrf(tmp);

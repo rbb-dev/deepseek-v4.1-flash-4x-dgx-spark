@@ -801,7 +801,12 @@ int fx_open_parent(int dirfd, const char *rel, int make_dirs, char *leaf, size_t
     const char *p = rel;
     for (;;) {
         const char *sl = strchr(p, '/');
-        if (!sl) { snprintf(leaf, leaflen, "%s", p); return cur; }
+        if (!sl) {                                         /* never cut to what fits: a shortened name is another file */
+            size_t n = strlen(p);
+            if (n >= leaflen) { close(cur); errno = ENAMETOOLONG; return -1; }
+            memcpy(leaf, p, n + 1);
+            return cur;
+        }
         char comp[256];
         size_t n = (size_t)(sl - p);
         if (n >= sizeof comp) { close(cur); errno = ENAMETOOLONG; return -1; }
