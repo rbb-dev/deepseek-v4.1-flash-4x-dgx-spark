@@ -244,10 +244,11 @@ drop_tag() {
   inst=$(grep -oE -- '--disk-tag [a-z0-9_-]+' <<< "$(grep -m1 '^ENGINE_ARGS=' "$PICO/pico.env.serving" 2> /dev/null || true)" | tail -1 | cut -d' ' -f2 || true)
   [ "$inst" != "$t" ] || die "drop-tag: the serving copy of the settings (pico.env.serving) names the tag $t: it is the serving tag; nothing was removed"
   load_fleet
-  out=$(bash -c "$(running_tag_text)" 2> /dev/null || true)
+  # a Spark that cannot be asked is not a Spark without an engine: nothing is removed anywhere
+  out=$(bash -c "$(running_tag_text)" 2> /dev/null) || die "drop-tag: what runs on rank 0 could not be read; nothing was removed"
   [ "$out" != "$t" ] || die "drop-tag: the running engine on rank 0 uses the tag $t: its files go after it is stopped (systemctl --user stop pico-engine), never under it; nothing was removed"
   for w in "${FLEET_WORKERS[@]}"; do
-    out=$("${SSH[@]}" "$w" "$(running_tag_text)" 2> /dev/null || true)
+    out=$("${SSH[@]}" "$w" "$(running_tag_text)" 2> /dev/null) || die "drop-tag: $w did not answer, so an engine may be using the tag $t there; nothing was removed"
     [ "$out" != "$t" ] || die "drop-tag: the running engine on $w uses the tag $t: its files go after it is stopped, never under it; nothing was removed"
   done
   if out=$(bash -c "$(drop_text "$(home_path "$(spill_dir 0)")" "$t")"); then log "tag $t: removed on rank 0: $out"; else echo "pico-ctl: tag $t: rank 0's files could not be removed" >&2; failed=1; fi

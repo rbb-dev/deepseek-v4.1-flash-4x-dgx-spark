@@ -1081,6 +1081,20 @@ class CacheFilesTests(unittest.TestCase):
         self.assertIn("tester@w1", p.stderr)
         self.assertTrue(all(os.path.exists(f) for f in files))
 
+    def test_drop_tag_removes_nothing_when_a_worker_cannot_be_asked_what_it_runs(self):
+        # the first ssh to the worker fails, the next would answer: "not read" is not "no engine there"
+        sleeper = subprocess.Popen(["python3", "-c", "import time; time.sleep(120)", "--disk-tag", "cold"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        self.stand_in("pgrep", "#!/bin/bash\n[[ $HOME == *w1 ]] && echo %d\n" % sleeper.pid)
+        self.stand_in("ssh", '#!/bin/bash\n[ -e "$FAKE_ROOT/failed" ] || { touch "$FAKE_ROOT/failed"; exit 255; }\n' + FAKES["ssh"].split("\n", 1)[1])
+        files = [self.put(self.home, "rank0.cold.spill", 1), self.put(self.worker, "rank1.cold.spill", 1)]
+        p = self.ctl("drop-tag", "cold")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("tester@w1", p.stderr)
+        self.assertIn("nothing was removed", p.stderr)
+        self.assertTrue(all(os.path.exists(f) for f in files))
+
     def test_drop_tag_refuses_the_tag_the_installed_settings_name(self):
         # the installed pico.env is what starts the engine next: its tag is the serving one, whatever it is called (a test's settings stay there until the serving ones are put back)
         files = [self.put(self.home, "rank0.prod.spill", 1), self.put(self.worker, "rank1.prod.spill", 1)]
