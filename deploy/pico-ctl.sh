@@ -61,7 +61,9 @@ spill_dir() {
 home_path() { case $1 in "~/"*) echo "$HOME/${1#\~/}" ;; *) echo "$1" ;; esac; }
 
 # shell text for a box: "TAG BYTES" for every cache file in directory $1 (as that box's shell reads it; "-" is an untagged file), "@free BYTES" for the
-# directory's free space and "@want BYTES" for the size the serving tag's ($2) file is to grow back to (recorded beside it by a start that cut it for want of room)
+# directory's free space, "@want BYTES" for the size the serving tag's ($2) file is to grow back to (recorded beside it by a start that cut it for want of room)
+# and "@head FORMAT RESULTS SET" for that file's cache format, model results number and file set, from the first good copy of its header ("@head none": no copy
+# has the header's mark; model/file_header.h: words 0, 4, 5 and 12 of the copies at 0 and at 384 KiB). SET holds the image encoder's number too: the four files must agree on it
 cache_text() {
   local d=$1 tag=${2:-service}
   cat <<EOF
@@ -70,11 +72,19 @@ for f in rank?.*.spill; do [ -f "\$f" ] || continue; t=\${f#rank?.}; echo "\${t%
 for f in rank?.spill; do [ -f "\$f" ] && echo "- \$(stat -c %s "\$f")"; done
 echo "@free \$(df -P -B1 . 2>/dev/null | awk 'NR == 2 { print \$4 }')"
 for f in rank?.$tag.want; do [ -f "\$f" ] && echo "@want \$(head -c 40 "\$f" | tr -d '\n')"; done
+for f in rank?.$tag.spill; do
+  [ -f "\$f" ] || continue
+  h=
+  for at in 0 393216; do
+    [ -n "\$h" ] || h=\$(od -An -v -tx8 -w8 -j \$at -N 104 "\$f" 2>/dev/null | awk '{ w[NR] = \$1 } END { if (w[1] == "3130484647514344") print "0x" substr(w[5], 9), "0x" substr(w[5], 1, 8), w[13] "-" w[6] }')
+  done
+  if [ -n "\$h" ]; then set -- \$h; echo "@head \$(printf '%d %d' "\$1" "\$2") \$3"; else echo "@head none"; fi
+done
 exit 0
 EOF
 }
 
-# one Spark's lines from its "TAG BYTES" lines on stdin: the line to show, then "@S\tlabel\tfile\toffer\twant\tbyroom" for the summary. The serving start's offer is the
+# one Spark's lines from its "TAG BYTES" lines on stdin: the line to show, then "@S\tlabel\tfile\toffer\twant\tbyroom\thead" for the summary. The serving start's offer is the
 # free space plus its own file (the engine counts it as free), less 32 GiB, at most --disk-gib ($2, in GiB); $3 is the serving tag; byroom: the offer is the free space
 cache_line() {
   sort | awk -v label="$1" -v cap="$2" -v tag="${3:-service}" '
@@ -82,6 +92,7 @@ cache_line() {
     NF < 2 { next }
     $1 == "@free" { free = $2 + 0; hasfree = 1; next }
     $1 == "@want" { want = ($2 ~ /^[0-9]+$/) ? $2 + 0 : 0; next }
+    $1 == "@head" { head = $2 == "none" ? "none" : $2 " " $3 " " $4; next }
     $1 == tag { sv = $2 + 0; have = 1; next }
     { oth += $2; list = list (list == "" ? "" : ", ") ($1 == "-" ? "(untagged)" : $1) " " gib($2); n++ }
     END {
@@ -92,22 +103,32 @@ cache_line() {
       else printf "; no other tag\047s files"
       if (hasfree) printf "; free %s, offer %s\n", gib(free), gib(offer)
       else printf "\n"
-      printf "@S\t%s\t%d\t%d\t%d\t%d\n", label, have ? sv : -1, hasfree ? offer : -1, want, byroom
+      printf "@S\t%s\t%d\t%d\t%d\t%d\t%s\n", label, have ? sv : -1, hasfree ? offer : -1, want, byroom, head == "" ? "none" : head
     }'
 }
 
 # what the next serving start will do with the kept files, from every Spark's "@S" line on stdin (the rule of model/start_rule.h); the serving size
-# is the installed settings' --disk-gib (the served default, 512, when they give none)
+# is the installed settings' --disk-gib (the served default, 512, when they give none). $1: the "FORMAT RESULTS" the serving engine reads ("": it does not say,
+# and the files' are not compared with it)
 cache_verdict() {
-  awk -F'\t' '
+  awk -F'\t' -v eng="$1" '
     function gib(b) { return sprintf("%.2f GiB", b / 1073741824) }
     $1 != "@S" { next }
-    { n++; lab[n] = $2; f[n] = $3 + 0; o[n] = $4 + 0; w[n] = $5 + 0; br[n] = $6 + 0 }
+    { n++; lab[n] = $2; f[n] = $3 + 0; o[n] = $4 + 0; w[n] = $5 + 0; br[n] = $6 + 0; h[n] = $7 }
     END {
       if (!n) exit
       for (i = 1; i <= n; i++) { if (f[i] < 0) nofile = nofile (nofile == "" ? "" : ", ") lab[i]; if (o[i] < 0) { unk = 1 } }
       if (unk) { print "pico-ctl: the next serving start: the free space of a Spark was not read"; exit }
       if (nofile != "") { print "pico-ctl: the next serving start makes new cache files on every Spark: there is no kept file on " nofile; exit }
+      split(eng, e2, " ")
+      for (i = 1; i <= n && bad == ""; i++) {
+        split(h[i], x, " ")
+        if (h[i] == "none") bad = "the kept file on " lab[i] " has no header an engine reads"
+        else if (eng != "" && x[1] != e2[1]) bad = "the kept file on " lab[i] " has cache format " x[1] ", the engine reads " e2[1]
+        else if (eng != "" && x[2] != e2[2]) bad = "the kept file on " lab[i] " has model results " x[2] ", the engine reads " e2[2]
+        else if (h[i] != h[1]) bad = "the kept files on " lab[1] " and " lab[i] " are not of one set"
+      }
+      if (bad != "") { print "pico-ctl: the next serving start makes new cache files on every Spark: " bad; exit }
       sm = lg = f[1]; mo = o[1]; who = lab[1]; wl = (w[1] > f[1] ? w[1] : f[1])
       for (i = 2; i <= n; i++) {
         if (f[i] < sm) sm = f[i]; if (f[i] > lg) lg = f[i]
@@ -146,9 +167,18 @@ serving_tag() {
   echo "${t:-service}"
 }
 
+# the cache format and the model results number the serving engine reads ("1 1"), asked of its binary: bin/dsgb10_rank.serving while a test holds the
+# installed one; nothing when it does not know the question
+engine_cache_versions() {
+  local b=$BIN/$NAME v
+  [ ! -x "$BIN/$NAME.serving" ] || b=$BIN/$NAME.serving
+  v=$(timeout 10 "$b" --cache-versions 2> /dev/null) || return 0
+  [[ ! $v =~ ^[0-9]+\ [0-9]+$ ]] || echo "$v"
+}
+
 # the cache files of every tag on every box, and what the serving start will do with its own: a note, never a refusal (a Spark that does not answer is said so)
 cache_note() {
-  local w out r=1 others=0 line res summary cap tag
+  local w out r=1 others=0 line res summary cap tag eng
   tag=$(serving_tag)
   cap=$(grep -oE -- '--disk-gib [0-9.]+' <<< "$(serving_args)" | tail -1 | cut -d' ' -f2 || true)
   cap=${cap:-512}  # the served default (engine/server/served.h)
@@ -170,7 +200,9 @@ cache_note() {
     r=$((r + 1))
   done
   if [ "$(grep -c '^@S' <<< "$summary" || true)" = "$((${#FLEET_WORKERS[@]} + 1))" ]; then
-    printf '%s\n' "$summary" | cache_verdict
+    eng=$(engine_cache_versions)
+    echo "$(printf '%s\n' "$summary" | cache_verdict "$eng")"  # printed by this shell: the journal can lose the unit of a line whose program has ended
+    [ -n "$eng" ] || log "the engine does not say which cache version it reads: not compared with the kept files' (a start that cannot read them makes new ones)"
   else
     echo "pico-ctl: the next serving start: not every Spark's cache files were read, so what it will do with them is not said"
   fi

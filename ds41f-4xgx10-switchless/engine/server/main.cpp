@@ -246,6 +246,7 @@
 #include "dspark/dspark.h"
 #include "engram/display.h"
 #include "engram/engram.h"
+#include "model/cache_versions.h"
 #include "model/copy.h"
 #include "model/exact_rule.h"
 #include "model/img_rows.h"
@@ -897,6 +898,11 @@ void mem_report(int rank, const char* when) {
 int main(int argc, char** argv) {
   heap::limit_arenas();
   setvbuf(stdout, nullptr, _IOLBF, 0);
+  // the cache format and the model results number this engine reads, for deploy/pico-ctl.sh's forecast of what a start does with the kept files
+  if (argc == 2 && std::string(argv[1]) == "--cache-versions") {
+    std::printf("%u %u\n", model::cachever::kCacheFormat, model::cachever::kModelResults);
+    return 0;
+  }
   const Args a = parse(argc, argv);
   {  // the exact shared steps' settings (model/exact_rule.h): a value outside its range stops the start
     char msg[160];

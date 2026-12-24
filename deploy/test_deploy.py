@@ -906,8 +906,10 @@ class CacheFilesTests(unittest.TestCase):
             f.write(text)
         os.chmod(os.path.join(self.fakes, name), 0o755)
 
-    def put(self, home, name, gib=0, folder=False):
-        """a cache file of `gib` GiB (sparse) in the spill directory of the Spark whose home is `home`, or an ids folder holding a file"""
+    def put(self, home, name, gib=0, folder=False, head=(1, 1, 7)):
+        """a cache file of `gib` GiB (sparse) in the spill directory of the Spark whose home is `home`, or an ids folder holding a file. A .spill file has
+        the engine's header (model/file_header.h) in both copies: `head` is its cache format, model results, file set and image encoder's number (1 when
+        not given), None for no header"""
         d = os.path.join(home, "dsgb10", "spill")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, name)
@@ -918,7 +920,19 @@ class CacheFilesTests(unittest.TestCase):
         else:
             with open(path, "wb") as f:
                 f.truncate(gib << 30)
+                if gib and head and name.endswith(".spill"):
+                    words = [0x3130484647514344, 1, 0, 0, head[0] | head[1] << 32, (head + (1,))[3], 1, 1, 1, 0, 0, 0, head[2], 0, 0, 0]
+                    for at in (0, 384 << 10):
+                        f.seek(at)
+                        f.write(struct.pack("<16Q", *words))
         return path
+
+    def engine_reads(self, text):
+        """the installed engine's answer to --cache-versions (None: an engine that does not know the question)"""
+        path = os.path.join(self.home, "dsgb10", "bin", "dsgb10_rank")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + ("echo 'unknown argument' >&2; exit 2\n" if text is None else '[ "$1" = --cache-versions ] && echo "%s"\n' % text))
+        os.chmod(path, 0o755)
 
     def ctl(self, *args, timeout=60):
         env = dict(os.environ, HOME=self.home, USER="tester", FAKE_ROOT=self.root, PATH=self.fakes + ":" + os.environ["PATH"])
@@ -1039,6 +1053,42 @@ class CacheFilesTests(unittest.TestCase):
         p = self.ctl("cache")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("will cut", p.stdout)
+        self.assertIn("holds", p.stdout)
+
+    def test_cache_says_when_the_engine_cannot_use_the_kept_files(self):
+        # the rule the start decides by (model/start_rule.h): every file is one this engine reads, and the four are one set
+        self.df(self.home, 500), self.df(self.worker, 500)
+        both = lambda a, b: (self.put(self.home, "rank0.service.spill", 50, head=a), self.put(self.worker, "rank1.service.spill", 50, head=b))
+        self.engine_reads("2 1")
+        for a, b, engine, why in (((2, 1, 7), (2, 1, 7), "2 1", None), ((1, 1, 7), (1, 1, 7), "2 1", "cache format 1"), ((2, 1, 7), (2, 3, 7), "2 1", "model results 3"),
+                                  ((2, 1, 7, 2), (2, 1, 7, 1), "2 1", "not of one set"), ((2, 1, 7), None, "2 1", "no header"), ((2, 1, 7), (2, 1, 8), "2 1", "not of one set"), ((2, 1, 7), (1, 1, 7), None, "not of one set")):
+            with self.subTest(a=a, b=b, engine=engine):
+                both(a, b), self.engine_reads(engine)
+                p = self.ctl("cache")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                if why is None:
+                    self.assertIn("holds", p.stdout)
+                else:
+                    self.assertNotIn("holds", p.stdout)
+                    self.assertIn("new cache files on every Spark", p.stdout)
+                    self.assertIn(why, p.stdout)
+
+    def test_cache_says_when_the_engine_does_not_tell_its_cache_version(self):
+        self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)
+        self.df(self.home, 500), self.df(self.worker, 500)
+        for engine in (None, "2 1; rm x"):
+            self.engine_reads(engine)
+            p = self.ctl("cache")
+            self.assertIn("holds", p.stdout)
+            self.assertIn("not compared", p.stdout)
+
+    def test_cache_reads_the_headers_second_copy_when_the_first_is_damaged(self):
+        self.engine_reads("1 1")
+        self.df(self.home, 500), self.df(self.worker, 500)
+        for f in (self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)):
+            with open(f, "r+b") as h:
+                h.write(bytes(4096))
+        p = self.ctl("cache")
         self.assertIn("holds", p.stdout)
 
     def test_cache_counts_a_lowered_disk_gib_as_the_cut_too_and_a_short_disk_as_no_tier(self):
