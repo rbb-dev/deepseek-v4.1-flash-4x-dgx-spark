@@ -10,7 +10,8 @@
 // slicing bug in the converter or a TOC that misdescribes its data both show up as mismatches.
 // Tiled tensors are un-tiled first with layout.h, the host implementation of the README's formulas
 // (the converter tiles with the kernels' own GPU functions instead). It also checks every CRC, that
-// padding is zero, that every checkpoint tensor of the text model is referenced exactly once, and
+// padding is zero, that every checkpoint tensor of the text model is referenced exactly once, that each
+// entry's name, type and shape are its source's cut as described (equal bytes do not show a wrong one), and
 // that every wo_a scale byte is <= 134.
 #include <atomic>
 #include <cstdio>
@@ -39,6 +40,34 @@ std::string expand(const char* tmpl, int e) {
   size_t p = s.find("{e}");
   if (p != std::string::npos) s.replace(p, 3, std::to_string(e));
   return s;
+}
+
+// What the entry says of itself against its source: the name (the source's, without the expert index), the type and the natural shape after
+// the cut. "" when they agree.
+std::string misdescribed(const TocEntry& e, const SrcTensor& src, int world) {
+  std::string name = e.source;
+  if (const size_t p = name.find("{e}."); p != std::string::npos) name.erase(p, 4);
+  if (name != e.name) return "the name is not its source's, " + name;
+  static const std::pair<const char*, DType> kTypes[] = {{"F32", DType::F32}, {"BF16", DType::BF16}, {"F8_E4M3", DType::F8_E4M3},
+                                                         {"F8_E8M0", DType::F8_E8M0}, {"I8", DType::E2M1X2}};
+  bool typed = false;
+  for (const auto& [st, dt] : kTypes) typed = typed || (src.dtype == st && DType(e.dtype) == dt);
+  if (!typed) return std::string("the type is ") + dtype_name(DType(e.dtype)) + ", the source's " + src.dtype;
+  std::vector<uint64_t> want = src.shape;
+  const uint64_t w = uint64_t(world), seg = std::max(1u, e.nseg);
+  if (SliceKind(e.kind) == SliceKind::Rows) want.at(0) /= w;
+  if (SliceKind(e.kind) == SliceKind::RowsSeg) want.at(0) = want.at(0) / seg / w * seg;
+  if (SliceKind(e.kind) == SliceKind::Cols) want.at(1) /= w;
+  if (e.nstack) want.insert(want.begin(), e.nstack);
+  auto text = [](const uint64_t* d, size_t n) {
+    std::string s = "[";
+    for (size_t i = 0; i < n; i++) s += (i ? "," : "") + std::to_string(d[i]);
+    return s + "]";
+  };
+  const size_t nd = std::min<size_t>(e.ndim, 4);
+  if (e.ndim != want.size() || !std::equal(want.begin(), want.end(), e.shape))
+    return "the shape is " + text(e.shape, nd) + ", the source's cut " + text(want.data(), want.size());
+  return "";
 }
 
 // Expected bytes of one stacked element (or the whole tensor) of entry `te`, read from the checkpoint.
@@ -132,6 +161,8 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < e.ndim; i++) elems *= e.shape[i];
     if (elems * dtype_bytes(DType(e.dtype)) != e.bytes) die("%s: shape does not match size", e.name);
     expect_off += align_up(e.bytes);
+    if (h.version >= kEmbedCutVersion && SliceKind(e.kind) == SliceKind::Replicated && old_embed_cut(e.name, kEmbedCutVersion - 1))
+      die("%s: held whole, but a version %u file cuts it by vocabulary rows", e.name, h.version);
     TileGeom g;
     std::string why;
     if (e.layout > uint32_t(Layout::L3) || (h.version < 2 && e.layout != 0)) die("%s: layout %u", e.name, e.layout);
@@ -196,6 +227,10 @@ int main(int argc, char** argv) {
         uint64_t per = e.bytes / ns;
         for (uint32_t k = 0; k < ns && ok; k++) {
           const SrcTensor& src = ck.at(expand(e.source, int(k)));
+          if (why = misdescribed(e, src, int(h.world)); !why.empty()) {
+            ok = false;
+            break;
+          }
           expected(e, src, int(h.rank), int(h.world), sfd[src.shard], ck.shard_bytes[src.shard], exp, scratch);
           if (exp.size() != per) {
             ok = false;

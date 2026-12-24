@@ -160,7 +160,8 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `comm/qp_retry_test` | How long the queue pairs outlast a link that is down. |
 | `comm/ring_repair_test` | The repair of a failed queue pair on four simulated ranks; six broken variants must each fail. |
 | `comm/tests/race_model.py`, `seg_model.py` | Model checks of the ring kernels' send-buffer reuse and the segment arithmetic, by enumeration. |
-| `weights/dsw_rank_test` | The loader refuses another rank's file. |
+| `weights/dsw_rank_test` | The loader refuses another rank's file, and a load in reads of 0 bytes. |
+| `engine/weights/tests/verify_test.py DSW_VERIFY` | `dsw_verify` refuses a file whose table gives a tensor another name, type, shape or cut than its source's, with every byte and checksum right. |
 | `weights/dsw_embed_plan_test` | The plan cuts the embedding and the Markov embedding by vocabulary rows. |
 | `vision/vision_dsw_roundtrip` | The vision weight files against the checkpoint, the file check and the digest. |
 | `vision/vit_host_test` | Slices, grids, the copy kernels' host references, a checkpoint round trip. |

@@ -132,7 +132,8 @@ void fp4s(const Ent& w, int stride) {
     kept.push_back(s);
   }
   int b0 = (int)(std::max_element(hs.begin(), hs.end()) - hs.begin());
-  const int base = hs[b0 - 1] > hs[b0 + 1] ? b0 - 1 : b0;  // {base, base + 1}: the best pair
+  const uint64_t below = b0 > 0 ? hs[b0 - 1] : 0, above = b0 < 255 ? hs[b0 + 1] : 0;
+  const int base = b0 == 255 || below > above ? b0 - 1 : b0;  // {base, base + 1}: the best pair
   uint64_t groups = 0, in_pair = 0, in_quad = 0;
   int qbase = base - 1;  // {base - 1 .. base + 2}
   for (const auto& v : kept)

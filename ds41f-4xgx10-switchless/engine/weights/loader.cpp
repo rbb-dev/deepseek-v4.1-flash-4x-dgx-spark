@@ -93,6 +93,7 @@ const DeviceTensor& WeightFile::operator[](const std::string& name) const {
 
 LoadStats WeightFile::load(const LoadOptions& opt) {
   if (arena_) die("%s: already loaded", path_.c_str());
+  if (!opt.chunk) die("%s: reads of 0 bytes asked for (LoadOptions::chunk)", path_.c_str());
   const uint64_t chunk = align_up(opt.chunk);
 
   // The chosen tensors, packed in file order (with no selection the arena is the file's data region

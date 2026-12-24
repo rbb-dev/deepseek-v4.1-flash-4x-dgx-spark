@@ -1,6 +1,7 @@
 // dsw_rank_test: the loader refuses another rank's weight file (dsw::rank_mismatch; WeightFile(path, rank,
 // world), which the engine constructs with its own rank). Host only: WeightFile's constructor reads the
 // header and TOC and makes no CUDA call, so no device is needed (CUDA_VISIBLE_DEVICES= makes sure).
+// Also: a load in reads of 0 bytes is refused, never without an end.
 //   dsw_rank_test [DIR]        rank_mismatch on headers; then a small synthetic file per rank in DIR
 //                              (default .; read with O_DIRECT, so not on tmpfs): each opened as its own
 //                              rank, refused as the three others with the file and both ranks in the
@@ -73,7 +74,8 @@ struct Outcome {
   bool opened = false, aborted = false;
   std::string err;  // the child's stderr
 };
-Outcome open_as(const std::string& path, int rank) {
+// (`chunk` given: then loaded with reads of that many bytes; a load that does not end is killed after 10 s)
+Outcome open_as(const std::string& path, int rank, int64_t chunk = -1) {
   int p[2];
   if (pipe(p)) die("pipe");
   std::fflush(stdout);
@@ -83,6 +85,12 @@ Outcome open_as(const std::string& path, int rank) {
     dup2(p[1], 2);
     close(p[0]);
     WeightFile wf(path, rank, 4);
+    if (chunk >= 0) {
+      alarm(10);
+      LoadOptions opt;
+      opt.chunk = uint64_t(chunk);
+      wf.load(opt);
+    }
     std::_Exit(0);
   }
   close(p[1]);
@@ -138,6 +146,8 @@ int main(int argc, char** argv) {
       check_file(path, r);
       const Outcome any = open_as(path, -1);
       expect(any.opened, path + " opened with no rank given (no check)");
+      const Outcome zero = open_as(path, r, 0);  // refused before the first CUDA call
+      expect(zero.aborted && zero.err.find("0 bytes") != std::string::npos, "a load in reads of 0 bytes is refused: " + zero.err);
       unlink(path.c_str());
     }
     // a rank file of the whole-table versions holds embed.weight and the Markov embedding whole: refused with the way out
