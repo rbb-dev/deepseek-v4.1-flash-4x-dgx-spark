@@ -608,8 +608,8 @@ static void test_norm_gemv() {
     auto* y2 = dev_alloc<__nv_bfloat16>((size_t)M8 * K);
     auto *q1 = dev_alloc<uint8_t>((size_t)M8 * K), *s1 = dev_alloc<uint8_t>((size_t)M8 * K / 32);
     auto *q2 = dev_alloc<uint8_t>((size_t)M8 * K), *s2 = dev_alloc<uint8_t>((size_t)M8 * K / 32);
-    for (int m : {8, 6, 1})
-      for (dsk::GemvCfg cfg : {dsk::GemvCfg{1, 1, 8}, dsk::GemvCfg{1, 1, 16}, dsk::GemvCfg{2, 1, 8}}) {
+    for (int m : {8, 6, 1})  // 1 and 2 warps: too few for the persistent kernel, which must leave them to the plain one
+      for (dsk::GemvCfg cfg : {dsk::GemvCfg{1, 1, 8}, dsk::GemvCfg{1, 1, 16}, dsk::GemvCfg{2, 1, 8}, dsk::GemvCfg{1, 1, 1}, dsk::GemvCfg{1, 1, 2}}) {
         cfg.tiled = true;
         dsk::rmsnorm(dx, dw, m, K, 1e-20f, y1, q1, s1, 0);
         dsk::gemv_fp8_multi(q1, s1, m, seg, nseg, K, cfg, 0);
@@ -646,7 +646,7 @@ static void test_norm_gemv() {
     auto *q2 = dev_alloc<uint8_t>((size_t)M8 * K), *s2 = dev_alloc<uint8_t>((size_t)M8 * K / 32);
     float *l1 = dev_alloc<float>((size_t)M8 * E), *l2 = dev_alloc<float>((size_t)M8 * E);
     for (int m : {8, 6, 1})
-      for (dsk::GemvCfg cfg : {dsk::GemvCfg{1, 1, 8}, dsk::GemvCfg{1, 1, 16}, dsk::GemvCfg{2, 1, 8}}) {
+      for (dsk::GemvCfg cfg : {dsk::GemvCfg{1, 1, 8}, dsk::GemvCfg{1, 1, 16}, dsk::GemvCfg{2, 1, 8}, dsk::GemvCfg{1, 1, 1}, dsk::GemvCfg{1, 1, 2}}) {
         dsk::rmsnorm(dx, dw, m, K, 1e-20f, y1, q1, s1, 0);
         dsk::gemv_bf16(y1, m, dgt, E, K, l1, nullptr, cfg, false, 0);
         CUDA_CHECK(cudaMemset(q2, 0, (size_t)M8 * K));

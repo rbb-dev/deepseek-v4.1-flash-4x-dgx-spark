@@ -901,11 +901,14 @@ void launch_fp8p(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
 
 // The persistent kernel's grid and ring: as asked, or one CTA per SM (at most one per tile) and the
 // deepest ring within kRingBudget, but no deeper than a warp's whole run. False when even the
-// shallowest ring does not fit: the caller runs k_gemv_fp8.
+// shallowest ring does not fit, or with too few warps: the caller runs k_gemv_fp8.
 template <bool NORM>
 bool persist_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, const NormIn& nin,
                  cudaStream_t st) {
   const int ntile = segs.row0[segs.n] / 8, wk = cfg.wk;
+  // too few warps for it: rmsnorm_rows takes 256 + kLowRows floats of `red`, which holds 2 * wk * 64, and each of the M * 8
+  // sums of a tile needs a thread
+  if ((NORM && 2 * wk * 64 < 256 + kLowRows) || 32 * wk < 8 * M) return false;
   const int ctas = std::min(ntile, cfg.ctas > 0 ? cfg.ctas : sm_count());
   int S = cfg.ring;
   if (S == 0) {

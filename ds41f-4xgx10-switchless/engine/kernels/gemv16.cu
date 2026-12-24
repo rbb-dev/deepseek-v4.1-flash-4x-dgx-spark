@@ -879,12 +879,13 @@ void launch16p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, fl
 
 // Grid and ring as gemv_fp8.cu's persist_fp8: as asked, or one CTA per SM and the deepest ring within
 // kRingBudget, no deeper than a warp's run. False when even the shallowest ring does not fit beside
-// the normed input (8 rows of 5120: 80 KB): the caller runs k_gemv16.
+// the normed input (8 rows of 5120: 80 KB), or with too few warps: the caller runs k_gemv16.
 template <bool NORM>
 bool persist16(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, __nv_bfloat16* yb, GemvCfg cfg,
                const NormIn& nin, cudaStream_t st) {
   if (N % 8 || reinterpret_cast<uintptr_t>(W) % 16) die("gemv16: persistent kernel, N=%d", N);
   const int ntile = N / 8, wk = cfg.wk;
+  if (32 * wk < 8 * M) return false;  // each of the M * 8 sums of a tile needs a thread
   const int ctas = std::min(ntile, cfg.ctas > 0 ? cfg.ctas : sm_count());
   int S = cfg.ring;
   if (S == 0) {
