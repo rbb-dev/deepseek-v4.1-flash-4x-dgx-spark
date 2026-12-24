@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <chrono>
 #include <cmath>
@@ -62,6 +63,7 @@
 #include "model/config.h"
 #include "model/ops.h"
 #include "model/samp_rule.h"
+#include "model/samp_whole.h"
 #include "testutil.h"
 
 using namespace attn_test;
@@ -347,16 +349,24 @@ struct SampRun {
   std::vector<std::vector<uint8_t>> posted;  // what each rank posted
   std::vector<model::ops::SampleRow> row;    // row 0's sample as each rank saw it
   std::vector<std::vector<int32_t>> top;     // its top ids
+  std::vector<std::vector<float>> top_lp;    // and their log-probabilities
+  std::vector<std::vector<model::ops::SampleRow>> rows;  // [rank][row]
+  std::vector<uint32_t> whole;               // SampleOut::whole on each rank
+  std::vector<int> colls;                    // the collectives the step took on each rank: 1, and one per row drawn from the whole vocabulary
+  bool clean = true;                         // the sampler's device words are zero after every step
 };
-// what a rank with no row posts (sample.cu's b >= R): the merge reads n = 0
-std::vector<uint8_t> neutral_post(int rb) {
+// what a rank with no row posts (sample.cu's b >= R): the merge reads n = 0. `sure`: in every row one candidate far above any other
+// token, so that no row of the step needs more than the candidates
+std::vector<uint8_t> neutral_post(int rb, bool sure = false) {
   std::vector<uint8_t> c(samp_bytes(rb), 0);
   auto* rc = reinterpret_cast<RowCandT*>(c.data() + 16);
   for (int b = 0; b < rb; ++b)
     rc[b].m = -INFINITY, rc[b].mi = INT_MAX, rc[b].gv = -INFINITY, rc[b].gi = INT_MAX, rc[b].t = -INFINITY, rc[b].dl = -INFINITY;
+  for (int b = 0; sure && b < rb; ++b) rc[b].m = rc[b].v[0] = 1e4f, rc[b].z = rc[b].z1 = 1.f, rc[b].n = 1;
   return c;
 }
-SampRun run_sample(const SampCase& sc, comm::Options o) {
+// whole: the rows (two at most: the ring's other two buffer sets) that will be drawn from the whole vocabulary, in order
+SampRun run_sample(const SampCase& sc, comm::Options o, const std::vector<int>& whole = {0}) {
   constexpr int VP = model::kVocabPart;
   const int R = sc.rows();
   SampRun out;
@@ -369,7 +379,7 @@ SampRun run_sample(const SampCase& sc, comm::Options o) {
   CUDA_CHECK(cudaMalloc(&dl, (size_t)R * VP * 4));
   CUDA_CHECK(cudaMalloc(&din, sizeof(model::ops::StepIn)));
   CUDA_CHECK(cudaMalloc(&dfb, model::kMaxRows * 4));
-  CUDA_CHECK(cudaMalloc(&dctr, 4));
+  CUDA_CHECK(cudaMalloc(&dctr, model::ops::kSamplerWords * 4));
   CUDA_CHECK(cudaMallocHost(&hctl, 16));
   CUDA_CHECK(cudaMallocHost(&hout, model::ops::kOutSlots * sizeof(model::ops::SampleOut)));
   hctl[0] = hctl[1] = 0;
@@ -385,14 +395,25 @@ SampRun run_sample(const SampCase& sc, comm::Options o) {
       o.rank = rank;
       comm::Ring ring(o);
       const comm::DevChannel& ch = ring.dev();
-      prime(ring, [&](int k) { return pass ? posts[k] : neutral_post(sc.rb); });
+      prime(ring, [&](int k) { return pass ? posts[k] : neutral_post(sc.rb, k == (rank + 1) % kRanks); });
+      for (size_t w = 0; pass && w < whole.size(); ++w)
+        prime(ring, [&](int k) {
+          const uint8_t* l = reinterpret_cast<const uint8_t*>(sc.logits[k].data() + (size_t)whole[w] * VP);
+          return std::vector<uint8_t>(l, l + VP * 4);
+        }, 2 + (int)w);
       unsigned long long seq = 0;
       CUDA_CHECK(cudaMemcpy(&seq, ch.seq, sizeof seq, cudaMemcpyDeviceToHost));
       CUDA_CHECK(cudaMemcpy(dl, sc.logits[rank].data(), (size_t)R * VP * 4, cudaMemcpyHostToDevice));
-      CUDA_CHECK(cudaMemset(dctr, 0, 4));
+      CUDA_CHECK(cudaMemset(dctr, 0, model::ops::kSamplerWords * 4));
       std::memset(hout, 0, model::ops::kOutSlots * sizeof(model::ops::SampleOut));
       model::ops::sample(ch, dl, rank * VP, din, hctl, hout, dfb, dctr, g_s, nullptr, sc.rb);
       sync();
+      unsigned long long seq1 = 0;
+      CUDA_CHECK(cudaMemcpy(&seq1, ch.seq, sizeof seq1, cudaMemcpyDeviceToHost));
+      std::vector<uint32_t> words(model::ops::kSamplerWords);
+      CUDA_CHECK(cudaMemcpy(words.data(), dctr, words.size() * 4, cudaMemcpyDeviceToHost));
+      out.clean &= words[0] == 0 && words[1] == 0;
+      for (int b = 0; b < model::kMaxRows; ++b) out.clean &= words[4 + 4 * b] == 0;
       const uint8_t* mine = ch.src[(seq + 1) % comm::kSlots][rank];
       if (!pass) {
         posts[rank].assign(mine, mine + samp_bytes(sc.rb));
@@ -401,6 +422,10 @@ SampRun run_sample(const SampCase& sc, comm::Options o) {
       const model::ops::SampleOut& so = hout[0];
       out.row.push_back(so.row[0]);
       out.top.emplace_back(so.top_id[0], so.top_id[0] + model::ops::kTopLogprobs);
+      out.top_lp.emplace_back(so.top_lp[0], so.top_lp[0] + model::ops::kTopLogprobs);
+      out.rows.emplace_back(so.row, so.row + R);
+      out.colls.push_back((int)(seq1 - seq));
+      out.whole.push_back(so.whole);
     }
   out.posted = posts;
   cudaFree(dl), cudaFree(din), cudaFree(dfb), cudaFree(dctr), cudaFreeHost(hctl), cudaFreeHost(hout);
@@ -430,9 +455,51 @@ std::vector<float> gauss_row(float sd, uint64_t seed) {
   for (float& x : l) x = (float)(sd * std::sqrt(-2 * std::log(u01())) * std::cos(6.283185307179586 * u01()));
   return l;
 }
+// samp_whole.h's Row over a case's row b on the host
+struct HostRow {
+  const SampCase& c;
+  int b;
+  template <class F>
+  void each(F&& f) const {
+    for (int k = 0; k < kRanks; ++k)
+      for (int i = 0; i < model::kVocabPart; ++i)
+        if (const float l = c.logits[k][(size_t)b * model::kVocabPart + i]; l == l) f(l, k * model::kVocabPart + i);
+  }
+  void sum(uint64_t&) const {}
+  void best(float&, int&) const {}
+  mutable std::vector<uint64_t> bins = std::vector<uint64_t>(model::ops::kWholeBins);
+  void clear() const { std::fill(bins.begin(), bins.end(), 0); }
+  void add(int b, uint64_t w) const { bins[b] += w; }
+  model::ops::WholeBin find(uint64_t x, bool down) const {
+    model::ops::WholeBin f{down ? 0 : model::ops::kWholeBins - 1, 0, 0};
+    bool found = false;
+    for (int k = 0; k < model::ops::kWholeBins; ++k) {
+      const int b = down ? model::ops::kWholeBins - 1 - k : k;
+      if (!found && bins[b] && f.total + bins[b] >= x) f.bin = b, f.before = f.total, found = true;
+      f.total += bins[b];
+    }
+    return f;
+  }
+};
+// the row's token by the rule (top-k, top-p over the whole row), and its log-probability at the temperature the row reports
+model::ops::WholePick want_token(const SampCase& c, int b, double* lp) {
+  using namespace model::ops;
+  HostRow r{c, b};
+  const int pos = 10 + b;
+  const float invT = 1.f / c.sp.temperature;
+  const WholePick p = whole_draw(r, samp_top_k(c.sp.top_k), c.sp.top_p, invT, samp_gumbel(c.sp.top_k, c.sp.temperature), noise_base(c.sp.seed, pos), walk_unit(c.sp.seed, pos));
+  const double rT = c.sp.n_top > 0 ? 1. : invT;
+  double z = 0;
+  r.each([&](float l, int) { z += std::exp((double)l * rT); });
+  *lp = p.value * rT - std::log(z);
+  return p;
+}
 // S0 ordinary rows: every rank's candidates are the rule's (the branch every model row takes); S1 100 logits tied at the max on rank 2:
 // its 64 lowest ids are its candidates and the top logprobs, and the draw takes one of its tokens. Every rank sees the same sample.
 // RED, k_sample without flat_cands: S1 "rank 2 posted 0 candidates" and its top ids from another rank; S0 passes on both.
+// S3 one row, 48 requests over spreads, top-k, top-p, both draws: the token, its value and its log-probability are the rule's over the
+// whole row (samp_whole.h on the host), whether the candidates settle it or not; S4 a wide step with two such rows among 38 ordinary
+// ones; S5 a top-logprobs list the candidates do not reach. RED, k_sample without whole_rows: S3, S4 and S5 fail.
 void sample_test(comm::Options o) {
   const int VP = model::kVocabPart;
   auto all_same = [&](const SampRun& r) {
@@ -471,7 +538,7 @@ void sample_test(comm::Options o) {
   // S2 a wide step: 40 rows in the 64-row instance (a block takes rows g, g + 16, g + 32), flat and ordinary rows in one block and beside
   // each other, on different ranks: every row's candidates on every rank are the rule's
   {
-    SampCase c{"S2", {}, {77, 1.f, 0.95f, 0, 20, 0.f}, model::kStdWideRows};
+    SampCase c{"S2", {}, {77, 1.f, 0.95f, 0, 0, 0.f}, model::kStdWideRows};
     const int R = 40;
     const auto flat = [](int b, int k) { return (b == 3 && k == 2) || (b == 19 && k == 0) || (b == 20 && k != 1) || (b == 39 && k == 3); };
     for (int k = 0; k < kRanks; ++k) {
@@ -479,10 +546,11 @@ void sample_test(comm::Options o) {
       for (int b = 0; b < R; ++b) {
         std::vector<float> l = gauss_row(2.f, 3000 + 4 * b + k);
         if (flat(b, k)) for (int i = 0; i < 100; ++i) l[(i * 7919 + 13 * (b + 1)) % VP] = 10.f - (i % 3) * 0.05f;
+        if (k == 1) l[b] = 40.f;  // the row's token: the candidates settle every row
         c.logits[k].insert(c.logits[k].end(), l.begin(), l.end());
       }
     }
-    const SampRun r = run_sample(c, o);
+    const SampRun r = run_sample(c, o, {});
     int bad = 0, n64 = 0;
     for (int k = 0; k < kRanks; ++k)
       for (int b = 0; b < R; ++b) {
@@ -492,6 +560,201 @@ void sample_test(comm::Options o) {
     std::printf("S2 40 rows, 6 flat ones: %d of %d rows unlike the rule, %d flat rows with 64 candidates\n", bad, R * kRanks, n64);
     expect(bad == 0 && n64 == 6, "S2 every row of a wide step, flat or not: cand_select's candidates and cut, bit for bit");
   }
+  // S3
+  {
+    using namespace model::ops;
+    int n = 0, whole = 0, inside = 0, bounds = 0, bad = 0, bad_lp = 0, bad_seq = 0, dirty = 0, differ = 0;
+    for (float sd : {0.05f, 1.f, 2.f, 3.5f})
+      for (int k : {0, 5, 300, 20000})
+        for (int v = 0; v < 3; ++v) {
+          const bool gum = v == 2;
+          SampCase c{"S3", {}, {(uint64_t)(900 + n), v == 1 ? 0.7f : 1.f, k ? (v ? 0.95f : 1.f) : 0.95f, k | (gum ? kSampGumbel : 0), v == 1 ? 3 : 0, 0.f}};
+          for (int q = 0; q < kRanks; ++q) c.logits.push_back(gauss_row(sd, 5000 + 4 * n + q));
+          const SampRun r = run_sample(c, o);
+          double lp = 0;
+          const WholePick w = want_token(c, 0, &lp);
+          ++n;
+          differ += !all_same(r);
+          for (int q = 0; q < kRanks; ++q) {
+            const SampleRow& s = r.row[q];
+            bad += s.token != w.token || s.value != w.value;
+            bad_lp += !(std::fabs(s.logprob - lp) < 1e-3);
+            const int one = (s.flags & kSampWhole) ? 1 : 0;
+            bad_seq += r.colls[q] != 1 + one || r.whole[q] != (uint32_t)one;
+          }
+          dirty += !r.clean;
+          (r.row[0].flags == kSampWhole ? whole : r.row[0].flags == kSampBounds ? bounds : inside) += 1;
+        }
+    std::printf("S3 %d requests: %d drawn from the whole row, %d named by the bounds, %d from the candidates; wrong tokens %d, log-probabilities %d, collectives %d (of %d)\n", n, whole,
+                bounds, inside, bad, bad_lp, bad_seq, n * kRanks);
+    expect(bad == 0 && differ == 0, "S3 every rank takes the rule's token over the whole vocabulary");
+    expect(bad_lp == 0, "S3 its log-probability");
+    expect(whole >= 8 && bounds >= 3 && inside >= 3, "S3 all three ways occur");
+    expect(bad_seq == 0 && dirty == 0, "S3 one more collective for a row drawn from the whole vocabulary, none otherwise; the sampler's words are zero after");
+  }
+  // S4
+  {
+    using namespace model::ops;
+    SampCase c{"S4", {}, {4242, 1.f, 0.95f, 0, 0, 0.f}, model::kStdWideRows};
+    const int R = 40;
+    const std::vector<int> open = {5, 22};
+    for (int k = 0; k < kRanks; ++k) {
+      c.logits.emplace_back();
+      for (int b = 0; b < R; ++b) {
+        std::vector<float> l = gauss_row(b == 5 || b == 22 ? 0.05f : 2.f, 7000 + 4 * b + k);
+        if (k == 1 && b != 5 && b != 22) l[b] = 40.f;
+        c.logits[k].insert(c.logits[k].end(), l.begin(), l.end());
+      }
+    }
+    const SampRun r = run_sample(c, o, open);
+    int bad = 0, flags = 0, colls = 0;
+    for (int k = 0; k < kRanks; ++k) {
+      colls += r.colls[k] == 3;
+      for (int b = 0; b < R; ++b) {
+        double lp = 0;
+        const WholePick w = want_token(c, b, &lp);
+        bad += r.rows[k][b].token != w.token || !(std::fabs(r.rows[k][b].logprob - lp) < 1e-3);
+        flags += (r.rows[k][b].flags & kSampWhole) != 0;
+      }
+    }
+    std::printf("S4 40 rows, 2 drawn from the whole row: %d of %d samples unlike the rule, %d flagged, %d ranks took 3 collectives\n", bad, R * kRanks, flags, colls);
+    expect(bad == 0 && flags == 2 * kRanks && colls == kRanks && r.clean, "S4 two such rows in a wide step, each its own exchange; the other rows as they were");
+  }
+  // S5: rank 0 keeps 3 candidates (the next bin alone passes the room), so of the row's best only 3 are known
+  {
+    using namespace model::ops;
+    for (const bool greedy : {true, false}) {
+      SampCase c{"S5", {}, {31, greedy ? 0.f : 1.f, 1.f, 0, 20, 0.f}};
+      for (int k = 0; k < kRanks; ++k) c.logits.push_back(gauss_row(1.f, 8000 + k));
+      for (int i = 0; i < 3; ++i) c.logits[0][100 + i] = 12.f - 0.01f * i;
+      for (int i = 0; i < 90; ++i) c.logits[0][1000 + 11 * i] = 11.7f - 0.002f * i;
+      const SampRun r = run_sample(c, o);
+      HostRow h{c, 0};
+      double z = 0;
+      h.each([&](float l, int) { z += std::exp((double)l); });
+      int bad = 0;
+      float v = INFINITY;
+      int id = -1;
+      for (int i = 0; i < 20; ++i) {
+        whole_next(h, v, id);
+        for (int k = 0; k < kRanks; ++k) bad += r.top[k][i] != id || !(std::fabs(r.top_lp[k][i] - (v - std::log(z))) < 1e-3);
+      }
+      std::printf("S5 %s, 20 top log-probabilities, 3 of them known from the candidates: %d of 80 wrong, %d collectives\n", greedy ? "greedy" : "sampled", bad, r.colls[0]);
+      expect(bad == 0 && r.colls[0] == 2 && r.clean && all_same(r), "S5 the list is the whole row's");
+    }
+  }
+}
+
+// S6 on the four boxes: steps whose rows go through the whole vocabulary by the dozen, over the real ring, each rank with its own
+// quarter: past two such rows an exchange takes a buffer set an earlier one of the step used. Every such step is followed by an
+// ordinary one, sampled at the temperature alone, whose tokens and log-probabilities need all four ranks' candidates of that very step
+// (another seed each round). The time a step takes gives what one such row costs.
+void sample_ring(comm::Options o) {
+  using namespace model::ops;
+  constexpr int VP = model::kVocabPart, kRounds = 4;
+  o.cap = std::max<size_t>(o.cap, 4u << 20);
+  comm::Ring ring(o);
+  const int rank = ring.rank();
+  const comm::DevChannel& ch = ring.dev();
+  Dev<float> dl((size_t)model::kStdWideRows * VP);
+  Dev<uint32_t> dctr(kSamplerWords);
+  Dev<int32_t> dfb(model::kMaxRows);
+  Dev<StepIn> din(1);
+  uint64_t* hctl = nullptr;
+  SampleOut* hout = nullptr;
+  CUDA_CHECK(cudaMallocHost(&hctl, 16));
+  CUDA_CHECK(cudaMallocHost(&hout, kOutSlots * sizeof(SampleOut)));
+  hctl[0] = hctl[1] = 0;
+  std::memset(hout, 0, kOutSlots * sizeof(SampleOut));
+  uint32_t step = 0;
+  struct Got {
+    int bad = 0, whole = 0;
+    bool counted = true;
+    double ms = 0;
+  };
+  // one step of case c over the ring, against the rule
+  const auto run = [&](const SampCase& c) {
+    const int rows = c.rows();
+    const bool plain = !(samp_top_k(c.sp.top_k) > 0 || c.sp.top_p < 1.f);
+    std::vector<WholePick> want;
+    std::vector<double> lp(rows);
+    for (int b = 0; b < rows; ++b) {
+      WholePick w = want_token(c, b, &lp[b]);
+      if (plain) {  // the Gumbel-max winner over the whole vocabulary
+        const uint64_t base = noise_base(c.sp.seed, 10 + b);
+        float g = -INFINITY;
+        HostRow{c, b}.each([&](float l, int id) {
+          if (const float x = l + gumbel_noise_at(base, id); x > g) lp[b] += (double)l - w.value, g = x, w = {id, l};
+        });
+      }
+      want.push_back(w);
+    }
+    CUDA_CHECK(cudaMemcpy(dl.p, c.logits[rank].data(), c.logits[rank].size() * 4, cudaMemcpyHostToDevice));
+    StepIn in{};
+    in.rows = rows, in.nsess = 1, in.step = step, in.spec = kSpecOff, in.samp[0] = c.sp;
+    for (int b = 0; b < rows; ++b) in.pos[b] = 10 + b;
+    CUDA_CHECK(cudaMemcpy(din.p, &in, sizeof in, cudaMemcpyHostToDevice));
+    unsigned long long s0 = 0, s1 = 0;
+    sync();
+    ring.barrier();
+    CUDA_CHECK(cudaMemcpy(&s0, ch.seq, sizeof s0, cudaMemcpyDeviceToHost));
+    const auto t0 = std::chrono::steady_clock::now();
+    sample(ch, dl.p, rank * VP, din.p, hctl, hout, dfb.p, dctr.p, g_s, nullptr, c.rb);
+    sync();
+    Got g;
+    g.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CUDA_CHECK(cudaMemcpy(&s1, ch.seq, sizeof s1, cudaMemcpyDeviceToHost));
+    const SampleOut& so = hout[step++ % kOutSlots];
+    const std::vector<int32_t> fb = host(dfb);
+    int flagged = 0;
+    for (int b = 0; b < rows; ++b) {
+      g.bad += so.row[b].token != want[b].token || fb[b] != want[b].token || !(std::fabs(so.row[b].logprob - lp[b]) < 1e-3);
+      flagged += so.row[b].flags == kSampWhole;
+    }
+    g.whole = (int)so.whole, g.counted = s1 - s0 == so.whole + 1u && flagged == (int)so.whole;
+    return g;
+  };
+  struct Kind {
+    const char* name;
+    int rb, rows, open;
+    StepSamp sp;
+  };
+  const Kind kinds[] = {{"top-p 0.95", model::kStdWideRows, 40, 12, {0, 1.f, 0.95f, 0, 0, 0.f}},
+                        {"top-k 20000", kLowRows, 5, 5, {0, 1.f, 1.f, 20000, 0, 0.f}},
+                        {"top-k 20000, top-p 0.9, Gumbel", model::kStdWideRows, 24, 7, {0, 1.f, 0.9f, 20000 | kSampGumbel, 0, 0.f}},
+                        {"top-p 0.95", model::kStdWideRows, 64, 64, {0, 1.f, 0.95f, 0, 0, 0.f}}};
+  for (const Kind& k : kinds) {
+    int bad = 0, whole = 0, bad_after = 0, samples = 0;
+    bool counted = true;
+    std::vector<double> ms, plain;
+    for (int round = 0; round < kRounds; ++round) {
+      SampCase c{"S6", {}, k.sp, k.rb}, after{"S6 after", {}, {0, 1.f, 1.f, 0, 0, 0.f}, k.rb};
+      c.sp.seed = 600 + 10 * step, after.sp.seed = 601 + 10 * step;
+      for (int q = 0; q < kRanks; ++q) {
+        c.logits.emplace_back(), after.logits.emplace_back();
+        for (int b = 0; b < k.rows; ++b) {
+          const bool wide = (b * 7) % k.rows < k.open;  // spread over the blocks
+          const uint64_t seed = 9000 + 4 * (b + 64 * (uint64_t)step) + q;
+          std::vector<float> l = gauss_row(wide ? 0.05f : 2.f, seed);
+          if (q == b % kRanks && !wide) l[b] = 40.f;
+          c.logits[q].insert(c.logits[q].end(), l.begin(), l.end());
+          l = gauss_row(2.f, seed + 1000003);
+          after.logits[q].insert(after.logits[q].end(), l.begin(), l.end());
+        }
+      }
+      const Got g = run(c), a = run(after);
+      bad += g.bad, whole += g.whole, bad_after += a.bad, samples += k.rows;
+      counted &= g.counted && a.counted && a.whole == 0;
+      ms.push_back(g.ms), plain.push_back(a.ms);
+    }
+    std::sort(ms.begin(), ms.end()), std::sort(plain.begin(), plain.end());
+    std::printf("S6 rank %d, %s: %d steps of %d rows, %d of them flat: %d of %d samples unlike the rule, %d rows from the whole vocabulary, %.2f ms each; the ordinary "
+                "step after each: %d of %d unlike it, %.2f ms\n", rank, k.name, kRounds, k.rows, k.open, bad, samples, whole,
+                (ms[kRounds / 2] - plain[kRounds / 2]) * kRounds / std::max(1, whole), bad_after, samples, plain[kRounds / 2]);
+    expect(bad == 0 && whole >= kRounds * (k.open - k.open / 4), "S6 every sample is the rule's, on every rank");
+    expect(bad_after == 0 && counted, "S6 and those of the ordinary step after it; one more collective for each row flagged as whole");
+  }
+  cudaFreeHost(hctl), cudaFreeHost(hout);
 }
 
 struct Outs {
@@ -1247,8 +1510,8 @@ int main(int argc, char** argv) {
       std::printf("resident: %s; least room %d (must be >= 0)%s; control: a grid of %d blocks of 1,024 threads has room %d (must be -1)\n",
                   what_s, judged, red ? " [RED: the over-large grid in the sampler's place]" : "", tight + 1, over);
     } else if (w == "sample") {
-      if (o.mode == comm::Options::kRing) die("sample runs in loop mode (one box)");
-      sample_test(o);
+      if (o.mode == comm::Options::kRing) sample_ring(o);  // engine/comm/run4.sh
+      else sample_test(o);
     } else if (w == "bench") {
       comm::Ring ring(o);
       bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);

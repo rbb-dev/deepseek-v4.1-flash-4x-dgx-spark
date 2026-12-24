@@ -131,7 +131,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `spill_test` | The disk tier's file writer with real files and its real thread, on a stand-in for the CUDA runtime (no GPU): the zone is made after the stream's event and before the write, in a reused slot, in merged writes, from the copy path and the staging path alike; a cut of the file waits for a stored result's write on the cut bytes. |
 | `record_test` | The bytes of a marker's record (`record.h`): every field comes back, every count that does not add up to the zone's length is refused, the most a record holds fits the pages. |
 | `row_attn_rule_test` | The prompt attention split by tokens (`DSGB10_PF_DP`): which layers and passes, the bytes. |
-| `samp_rule_test` | The sampler's shared rules (the Gumbel path, the certified head's row test, the noise), each with a wrong-rule control. |
+| `samp_rule_test` | The sampler's shared rules (the Gumbel path, the certified head's row test, the noise, the draw of a top-p or top-k row from the whole vocabulary against a full sort), each with a wrong-rule control. |
 | `scan_compare_test` | The start's rebuild of conversations from a file's blocks: a file made block by block as the store writes it; each defect put in alone must stop the marker it touches from being whole, and the older marker is then taken. |
 | `scan_recover_test` | The four ranks' files and the transport between them: a conversation is chosen alike on all four, the newest marker whole in every file; no call carries more than 65,536 bytes; a rank whose file lacks a piece makes every rank take the older marker. |
 | `spec_batch_test` | The batch speculative step's layout and verdicts against a host reference. |
@@ -225,7 +225,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | Test | Proves |
 |---|---|
 | `comm/ring_test` (through `engine/comm/run4.sh`) | The ring collectives across the four boxes: correctness, payload integrity, latency. Each rank prints `passed`. `DSGB10_RING_DIRECT` selects the direct mode. |
-| `model/coll_tests` | The fused collectives against the separate kernels they replace (`posted`: the FFN's posted mixes, bit for bit, at 1 to 16 rows), and their timing. |
+| `model/coll_tests` | The fused collectives against the separate kernels they replace (`posted`: the FFN's posted mixes, bit for bit, at 1 to 16 rows); `sample`: the sampler's candidates and draws against the rule on the host; and their timing. |
 | `vision/vit_ring_test` (through `engine/comm/run4-vit.sh`), `vit_ring_test_probe` | The split encoder over the ring against the unsplit run. |
 | `vision/tests/vision_weights_gpu.py` | The vision weight files' checks that need the four Sparks (reads logs of the commands it lists). |
 

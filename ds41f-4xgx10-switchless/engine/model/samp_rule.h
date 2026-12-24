@@ -73,6 +73,11 @@ SAMP_HD inline float gumbel_noise_at(uint64_t base, int id) {
 }
 SAMP_HD inline float gumbel_noise(uint64_t seed, int pos, int id) { return gumbel_noise_at(noise_base(seed, pos), id); }
 
+// the one uniform of a truncated row's walk over its kept tokens
+SAMP_HD inline float walk_unit(uint64_t seed, int pos) {
+  return unit(mix64(mix64(seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos));
+}
+
 // The Gumbel-max winner among the kept tokens uv[0 .. keep) (logits, ids ui): the index of the largest uv / T + noise, ties to
 // the lower id. Token i wins with probability exp(uv[i] / T) / sum over the kept: what the walk over one uniform draws.
 SAMP_HD inline int gumbel_pick(const float* uv, const int* ui, int keep, float invT, uint64_t base) {

@@ -12,6 +12,7 @@
 #include "common/check.h"
 #include "model/ops.h"
 #include "model/samp_rule.h"
+#include "model/samp_whole.h"
 #include "model/spec_batch.h"
 
 namespace model::ops {
@@ -126,6 +127,137 @@ __device__ __noinline__ float flat_cands(const float4* l4, float m, int vocab0, 
   }
   if (t == 0) *n = nc;
   return block_max(ex, sv);  // its barriers also publish *n and mine
+}
+
+// ---- a row the candidates do not settle (samp_whole.h) ----------------------------------------------------------------
+// Such a row is rare. What follows is functions of their own, as flat_cands is, so that the other rows take no register of it.
+
+// The token of a truncated row whose cut lies past the known candidates, as an index into the union; -1: only the whole row tells.
+// One thread. Z: the row's sum of exp((l - its best) / T); gi: the Gumbel-max winner over the vocabulary.
+__device__ __noinline__ int open_pick(const float* uv, const int* ui, int exact, float tx, float Z, const StepSamp& sp, int pos, int gi) {
+  const float invT = 1.f / sp.temperature;
+  const int top_k = samp_top_k(sp.top_k);
+  if (samp_gumbel(sp.top_k, sp.temperature)) return trunc_certain_gumbel(uv, ui, exact, tx, Z, top_k, sp.top_p, invT, gi);
+  return trunc_certain(uv, exact, tx, Z, top_k, sp.top_p, invT, walk_unit(sp.seed, pos));
+}
+
+// The whole row in the ring's buffers after its all-gather (collective s), shared by the block's threads (samp_whole.h's Row)
+struct GatheredRow {
+  const comm::DevChannel& ch;
+  uint64_t s;
+  float* sv;
+  int* si;
+  unsigned long long* bins;  // [kWholeBins]
+  WholeBin* hit;
+  template <class F>
+  __device__ __forceinline__ void each(F&& f) const {
+    for (int r = 0; r < kRanks; ++r) {
+      const uint8_t* p = comm::src(ch, s, r);
+      for (int i = threadIdx.x; i < kVec; i += kThreads) {
+        const uint4 q = comm::ld_cv16(p + 16 * (size_t)i);
+        const float e[4] = {__uint_as_float(q.x), __uint_as_float(q.y), __uint_as_float(q.z), __uint_as_float(q.w)};
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          if (e[c] == e[c]) f(e[c], r * kVocabPart + 4 * i + c);
+      }
+    }
+  }
+  __device__ void sum(uint64_t& v) const {
+    unsigned long long x = v;
+    for (int o = 16; o; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    clear();
+    if ((threadIdx.x & 31) == 0) add(0, x);
+    __syncthreads();
+    v = bins[0];
+    __syncthreads();
+  }
+  __device__ void clear() const {
+    __syncthreads();
+    if (threadIdx.x < kWholeBins) bins[threadIdx.x] = 0;
+    __syncthreads();
+  }
+  // two 32-bit adds, the carry by the thread whose add wrapped: a 64-bit add in shared memory is a retry loop, four times as slow here
+  __device__ __forceinline__ void add(int b, uint64_t w) const {
+    uint32_t* p = reinterpret_cast<uint32_t*>(&bins[b]);
+    const uint32_t lo = (uint32_t)w, was = atomicAdd(p, lo), hi = (uint32_t)(w >> 32) + (was + lo < was ? 1u : 0u);
+    if (hi) atomicAdd(p + 1, hi);
+  }
+  __device__ WholeBin find(uint64_t x, bool down) const {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint64_t cum = 0;
+      WholeBin f{down ? 0 : kWholeBins - 1, 0, 0};
+      bool found = false;
+      for (int k = 0; k < kWholeBins; ++k) {
+        const int b = down ? kWholeBins - 1 - k : k;
+        const uint64_t w = bins[b];
+        if (!found && w && cum + w >= x) f.bin = b, f.before = cum, found = true;
+        cum += w;
+      }
+      f.total = cum;
+      *hit = f;
+    }
+    __syncthreads();
+    const WholeBin f = *hit;
+    __syncthreads();
+    return f;
+  }
+  __device__ void best(float& v, int& id) const { block_argmax(v, id, sv, si); }
+};
+
+// The rows that wait for the whole vocabulary, one after the other: each an all-gather of its logits, posted and consumed by this one
+// block after every block has left collective s (the ranks agree on the rows: they read the same candidates). The step's tokens are
+// not read before it returns. Returns how many there were, in every thread.
+__device__ __noinline__ int whole_rows(const comm::DevChannel& ch, uint64_t s, const float* logits, const StepIn* in, SampleOut& o,
+                                        int32_t* fb, uint32_t* counter, float* sv, int* si) {
+  __shared__ unsigned long long bins[kWholeBins];
+  __shared__ WholeBin hit;
+  SampWait* wait = reinterpret_cast<SampWait*>(counter + 4);
+  const int t = threadIdx.x, R = in->rows;
+  int n = 0;
+  for (int b = 0; b < R; ++b) {
+    const uint32_t need = __ldcg(&wait[b].need);
+    if (!need) continue;
+    ++s, ++n;
+    float4* dst = reinterpret_cast<float4*>(comm::send_buf(ch, s));
+    const float4* l4 = reinterpret_cast<const float4*>(logits + (size_t)b * kVocabPart);
+    for (int i = t; i < kVec; i += kThreads) dst[i] = l4[i];
+    __threadfence_system();
+    __syncthreads();
+    if (t == 0) comm::ring_bell(ch, s, kVocabPart * sizeof(float));
+    if (t < 32) comm::poll_arrived(ch, s);
+    __syncthreads();
+    GatheredRow row{ch, s, sv, si, bins, &hit};
+    const StepSamp sp = in->samp[min(max(in->sess[b], 0), kMaxSess - 1)];
+    const float rT = __ldcg(&wait[b].rT), rZ = __ldcg(&wait[b].rZ);
+    if (need & kNeedToken) {
+      const int pos = in->pos[b];
+      const WholePick p = whole_draw(row, samp_top_k(sp.top_k), sp.top_p, 1.f / sp.temperature, samp_gumbel(sp.top_k, sp.temperature),
+                                     noise_base(sp.seed, pos), walk_unit(sp.seed, pos));
+      if (t == 0) {
+        o.row[b] = SampleRow{p.token, p.value * rT - rZ, p.value, 0};
+        fb[b] = p.token;
+      }
+    }
+    if (need & kNeedTop) {
+      const int n_top = min(max(sp.n_top, 0), kTopLogprobs);
+      float v = INFINITY;
+      int id = -1;
+      for (int i = 0; i < n_top; ++i) {
+        whole_next(row, v, id);
+        if (t == 0) o.top_id[b][i] = id, o.top_lp[b][i] = v * rT - rZ;
+      }
+    }
+    __syncthreads();
+    if (t == 0) {
+      o.row[b].flags = kSampWhole;
+      wait[b].need = 0;
+      *reinterpret_cast<volatile unsigned long long*>(ch.seq) = s;  // consumed: the next collective is s + 1
+    }
+    __syncthreads();
+  }
+  if (t == 0) counter[1] = 0;
+  return n;
 }
 
 // RB rows (the step's at most RB): the instance of kLowRows is the kernel of before B4, launch and bytes alike,
@@ -361,17 +493,16 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const float rZ = own ? M + logf(Z1) : logZ;
       int tok = Mi;
       float val = M, lp = M * rT - rZ;
-      uint32_t fl = 0;
+      uint32_t need = 0, fl = 0;
+      int exact = 0;  // of the union, the tokens known to be the row's best: no rank left out a larger logit
+      while (exact < nu && uv[exact] > tx) ++exact;
       if (!greedy && (!trunc || nu == 0)) {  // Gumbel-max over the whole vocabulary
         float g = -INFINITY, gl = 0.f;
         int gi = INT_MAX;
         for (int r = 0; r < kRanks; ++r)
           if (better(all_[r].gv, all_[r].gi, g, gi)) g = all_[r].gv, gi = all_[r].gi, gl = all_[r].gl;
         tok = gi, val = g, lp = gl * rT - rZ;
-        if (trunc) fl |= kSampApprox;
       } else if (trunc) {  // temperature -> top-k -> top-p over the union, one uniform from (seed, position)
-        int exact = 0;
-        while (exact < nu && uv[exact] > tx) ++exact;
         int K = nu;
         if (top_k > 0 && top_k < K) K = top_k;
         float lz = logZ;
@@ -389,9 +520,18 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
             break;
           }
         }
-        if (keep > exact) fl |= kSampApprox;
         int pick = keep - 1;
-        if (gum) {
+        bool summed = true;  // a rank with a NaN logit has no sum, and Z leaves it out
+        for (int r = 0; r < kRanks; ++r) summed &= !(all_[r].m > -INFINITY) || all_[r].z > 0.f;
+        if (!summed || !trunc_settled(keep, exact, cum, top_k, sp.top_p)) {
+          int gi = INT_MAX;
+          float g = -INFINITY;
+          for (int r = 0; r < kRanks; ++r)
+            if (better(all_[r].gv, all_[r].gi, g, gi)) g = all_[r].gv, gi = all_[r].gi;
+          pick = summed ? open_pick(uv, ui, exact, tx, Z, sp, pos, gi) : -1;
+          fl = kSampBounds;
+          if (pick < 0) need |= kNeedToken, pick = 0;
+        } else if (gum) {
           // the Gumbel-max winner among the kept tokens: token i wins with probability exp(uv[i] / T) / sum over the kept,
           // what the walk below draws. The noise is the untruncated sampler's g(seed, position, id), so a draft row and the
           // row that verifies it see the same noise.
@@ -399,7 +539,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         } else {
           float tot = 0.f;
           for (int i = 0; i < keep; ++i) tot += expf(uv[i] * invT - lz);
-          const float target = unit(mix64(mix64(sp.seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos)) * tot;
+          const float target = walk_unit(sp.seed, pos) * tot;
           float acc = 0.f;
           for (int i = 0; i < keep; ++i) {
             acc += expf(uv[i] * invT - lz);
@@ -421,6 +561,11 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           if (d != tok) tok = d, val = D, lp = D * invT - logZ;
         }
       }
+      if (n_top > exact && nu > 0) need |= kNeedTop;
+      if (need) {  // the last block completes the row before anything reads it (whole_rows)
+        reinterpret_cast<SampWait*>(counter + 4)[b] = SampWait{need, rT, rZ, 0};
+        reinterpret_cast<volatile uint32_t*>(counter)[1] = 1;
+      }
       o.row[b] = SampleRow{tok, lp, val, fl};
       fb[b] = tok;
       for (int i = 0; i < n_top; ++i) {
@@ -435,11 +580,17 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   // the last block to finish publishes the step
   __threadfence_system();
   __syncthreads();
-  if (t == 0 && atomicAdd(counter, 1u) == gridDim.x - 1) {
+  const bool last = t == 0 && atomicAdd(counter, 1u) == gridDim.x - 1;
+  if (last) __threadfence();  // after the count: what the other blocks wrote before theirs is read below
+  if (t == 0) s_b = last && __ldcg(counter + 1) != 0;
+  __syncthreads();
+  const int whole = s_b ? whole_rows(ch, s, logits, in, o, fb, counter, sv, si) : 0;
+  if (last) {
     *counter = 0;
     __threadfence_system();
     o.ctl = s_ctl;
     o.ctl_hi = s_ctl_hi;
+    o.whole = (uint32_t)whole;
     int nt = 0;  // the most of any session's
     for (int i = 0; i < min(in->nsess, kMaxSess); ++i) nt = max(nt, min(max(in->samp[i].n_top, 0), kTopLogprobs));
     o.n_top = nt;
@@ -543,7 +694,8 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g: greedy one-session drafts accepted near the max (lossy)\n", v, lpmin);
     return v;
   }();
-  if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
+  constexpr uint32_t most = kBytes<kMaxRows> > kVocabPart * sizeof(float) ? kBytes<kMaxRows> : (uint32_t)(kVocabPart * sizeof(float));  // the candidates, or a whole row
+  if (most > ch.cap) die("sample: %u bytes exceed the channel's %u", most, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
                  counter, ss, relax, lpmin);

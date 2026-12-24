@@ -527,7 +527,7 @@ struct Model::Impl {
   int32_t* fb;               // device [kMaxRows]: the last step's sampled tokens
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
   uint64_t* ctl_h;           // pinned: rank 0's control word (64 bits: server/ctl_word.h)
-  uint32_t* samp_ctr;        // device: the sampler's completion count
+  uint32_t* samp_ctr;        // device: the sampler's words (ops::kSamplerWords)
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows
@@ -537,6 +537,7 @@ struct Model::Impl {
   int route_shift = 0;       // Model::set_route_shift (bench)
   int route_group = 1;       // its rows per rotation
   uint64_t n_done = 0;       // known finished
+  uint64_t n_whole = 0, whole_upto = 0;  // SampleOut::whole summed over the steps waited for, and the first step not yet added
   uint64_t last_n = 0;       // the last step waited for
   cudaEvent_t ev_beg[ops::kOutSlots], ev_end[ops::kOutSlots];
   cudaEvent_t ev_pf[5];    // the last prefill chunk: begin, layers 0-19 done, replay done, head done, end

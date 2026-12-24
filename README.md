@@ -837,6 +837,8 @@ in `tools/vision/`. `engine/server/tests/bit_probe.py` compares two builds or se
   prefetch control (`DSGB10_L2PF_SKIP`).
 - **[tu95-dgx-ds4.1](https://github.com/tu95/tu95-dgx-ds4.1)** (MIT): the DeepSelect kernels, the all-gather under the shared
   expert and other kernel forms; [`NOTICE`](NOTICE) lists each.
+- **[deep-pico](https://github.com/aidendle94/deep-pico) by aidendle94** (MIT): the idea of the sampler's last block exchanging a whole row when the
+  candidates do not reach the cut.
 - **xCreate**: the idea behind Loop Repair, from the Inferencer app's "Thinking Detection", "to stop thinking loops and gracefully
   continue the response" (Inferencer 2.2.2).
 - **The coding agent pi** (MIT): its system prompt, tool definitions and tool texts in the agentic edit bench; `NOTICE` lists

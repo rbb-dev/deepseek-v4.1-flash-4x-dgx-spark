@@ -6312,6 +6312,11 @@ class Server {
                 f.decoded / std::max(1e-9, t_dec),
                 refusal::reason_name(why),
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl, gp);
+    if (const uint64_t w = m_.whole_rows(); w != whole_said_) {  // of every request since the last such line
+      std::printf("serve: %llu rows sampled from the whole vocabulary (%llu since the start): their top-p, top-k or top logprobs reached past the candidates\n",
+                  (unsigned long long)(w - whole_said_), (unsigned long long)w);
+      whole_said_ = w;
+    }
     const Turn& u = f.tu;
     if (g_log_detail)
       std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
@@ -7496,6 +7501,7 @@ class Server {
   bool extend_;  // --extend, changed live (CONFIG extend): a prompt is admitted, and a response crosses its window, under the setting of that moment
   int64_t ssd_pending_ = 0;  // a disk tier size the dashboard asked for (GiB), applied when nothing runs (resize_idle)
   int64_t ssd_chosen_ = 0;   // the size in force, asked for again (GiB): nothing to apply, its record goes when nothing runs (resize_idle)
+  uint64_t whole_said_ = 0;  // Model::whole_rows at the last line that reported it
   bool lossy_want_ = model::lossy_on();  // the expert re-route the dashboard asked for (CONFIG lossy), applied between two commands (lossy_apply)
   double ckpt_at_ = 0;      // when the last checkpoint was written (checkpoint())
   uint64_t ckpt_ver_ = 0;   // the store's version it saw (Model::state_version)

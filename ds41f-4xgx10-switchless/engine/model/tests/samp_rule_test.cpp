@@ -14,6 +14,11 @@
 //  H7  a rank's candidates (cand_select, the rule k_sample computes): with more than 64 logits within 0.25 of the rank's max, its 64
 //      best (logit descending, id ascending) and the cut at the next, never none, so the union and the top logprobs hold them;
 //      every row whose bin 0 holds 64 or fewer gets the old rule's candidates and cut bit for bit (300 rows, NaN and -inf among them)
+//  H8  a truncated row whose cut the candidates do not reach (samp_whole.h), 24,000 rows of 2,000 tokens over the spreads, temperatures,
+//      top-k and top-p of a request, both draws, ties, -inf and NaN among them, against a sort of the whole row in double: the walk over
+//      the union where trunc_settled holds, trunc_certain's token, and whole_draw's always, are the reference's; and whole_next's list
+//      is the sorted row's
+//  H9  whole_draw at the served size (129,280 tokens): flat rows, against the same reference
 // Every row has its control: the wrong rule compiled into this test must FAIL the same check (reported as "control rejected").
 // Command: samp_rule_test (exit 0 = all pass)
 #include <algorithm>
@@ -25,6 +30,7 @@
 
 #include "dspark/noise.h"
 #include "model/samp_rule.h"
+#include "model/samp_whole.h"
 
 using namespace model::ops;
 
@@ -236,6 +242,147 @@ std::vector<int> merged(const std::vector<std::vector<float>>& q, Select sel, fl
   return ids;
 }
 
+
+// ---- H8, H9 -----------------------------------------------------------------------------------------------------------
+struct HostRow {  // samp_whole.h's Row on the host: every token, no reduction
+  const std::vector<std::vector<float>>& q;
+  template <class F>
+  void each(F&& f) const {
+    int id = 0;
+    for (const auto& r : q)
+      for (float l : r) {
+        if (l == l) f(l, id);
+        ++id;
+      }
+  }
+  void sum(uint64_t&) const {}
+  void best(float&, int&) const {}
+  mutable std::vector<uint64_t> bins = std::vector<uint64_t>(model::ops::kWholeBins);
+  void clear() const { std::fill(bins.begin(), bins.end(), 0); }
+  void add(int b, uint64_t w) const { bins[b] += w; }
+  model::ops::WholeBin find(uint64_t x, bool down) const {
+    model::ops::WholeBin f{down ? 0 : model::ops::kWholeBins - 1, 0, 0};
+    bool found = false;
+    for (int k = 0; k < model::ops::kWholeBins; ++k) {
+      const int b = down ? model::ops::kWholeBins - 1 - k : k;
+      if (!found && bins[b] && f.total + bins[b] >= x) f.bin = b, f.before = f.total, found = true;
+      f.total += bins[b];
+    }
+    return f;
+  }
+};
+struct Req {
+  int top_k;
+  float top_p, T;
+  bool gum;
+  uint64_t seed;
+  int pos;
+};
+// the rule itself: the whole row sorted, its weights summed in double
+std::vector<std::pair<float, int>> sorted_row(const std::vector<std::vector<float>>& q) {
+  std::vector<std::pair<float, int>> u;
+  HostRow{q}.each([&](float l, int id) { u.push_back({l, id}); });
+  std::sort(u.begin(), u.end(), [](auto a, auto b) { return samp_better(a.first, a.second, b.first, b.second); });
+  return u;
+}
+int reference(const std::vector<std::pair<float, int>>& u, const Req& r) {
+  const float invT = 1.f / r.T;
+  const auto w = [&](size_t i) { return (double)expf((u[i].first - u[0].first) * invT); };
+  size_t k = r.top_k > 0 ? std::min<size_t>(r.top_k, u.size()) : u.size();
+  double norm = 0;
+  for (size_t i = 0; i < k; ++i) norm += w(i);
+  size_t keep = k;
+  double kept = norm;
+  if (r.top_p < 1.f) {
+    kept = 0;
+    for (size_t i = 0; i < k; ++i) {
+      kept += w(i);
+      if (kept >= (double)r.top_p * norm) { keep = i + 1; break; }
+    }
+  }
+  if (r.gum) {
+    float g = -INFINITY;
+    int gi = INT_MAX;
+    for (size_t i = 0; i < keep; ++i) {
+      const float v = u[i].first * invT + gumbel_noise(r.seed, r.pos, u[i].second);
+      if (samp_better(v, u[i].second, g, gi)) g = v, gi = u[i].second;
+    }
+    return gi;
+  }
+  const double target = (double)walk_unit(r.seed, r.pos) * kept;
+  double acc = 0;
+  for (size_t i = 0; i < keep; ++i)
+    if ((acc += w(i)) > target) return u[i].second;
+  return u[keep - 1].second;
+}
+// what k_sample's consumer half has of a row: the sorted union, tx, the sum over the row in float, the whole vocabulary's Gumbel winner
+struct Union {
+  std::vector<float> v;
+  std::vector<int> id;
+  int exact = 0;
+  float tx = -INFINITY, Z = 0.f;
+  int gi = INT_MAX;
+  bool summed = true;  // every rank's sum is a number: a NaN logit makes its rank's NaN, and k_sample's Z leaves that rank out
+};
+Union make_union(const std::vector<std::vector<float>>& q, int kcand, const Req& r) {
+  Union u;
+  std::vector<std::pair<float, int>> c;
+  int id0 = 0;
+  float M = -INFINITY, g = -INFINITY;
+  for (const auto& l : q) {
+    std::vector<float> v(kcand);
+    std::vector<int> id(kcand);
+    float t;
+    const int n = cand_select(l.data(), (int)l.size(), id0, kcand, v.data(), id.data(), &t);
+    for (int i = 0; i < n; ++i) c.push_back({v[i], id[i]});
+    u.tx = fmaxf(u.tx, t);
+    id0 += (int)l.size();
+  }
+  std::sort(c.begin(), c.end(), [](auto a, auto b) { return samp_better(a.first, a.second, b.first, b.second); });
+  for (auto& p : c) u.v.push_back(p.first), u.id.push_back(p.second), u.exact += p.first > u.tx;
+  M = u.v.empty() ? 0.f : u.v[0];
+  const float invT = 1.f / r.T;
+  for (const auto& l : q) {
+    float z = 0.f;
+    for (float x : l) z += expf((x - M) * invT);
+    if (z > 0.f) u.Z += z;
+    else u.summed = z == 0.f && u.summed;
+  }
+  HostRow{q}.each([&](float l, int id) {
+    const float x = l * invT + gumbel_noise(r.seed, r.pos, id);
+    if (x > g) g = x, u.gi = id;
+  });
+  return u;
+}
+// k_sample's walk over the union; *settled: samp_whole.h's test of it
+int union_walk(const Union& u, const Req& r, bool* settled, bool* old_flag) {
+  const float invT = 1.f / r.T, logZ = u.v[0] * invT + logf(u.Z);
+  const int nu = (int)u.v.size();
+  const int K = r.top_k > 0 && r.top_k < nu ? r.top_k : nu;
+  float lz = logZ;
+  if (r.top_k > 0) {
+    float zz = 0.f;
+    for (int i = 0; i < K; ++i) zz += expf((u.v[i] - u.v[0]) * invT);
+    lz = u.v[0] * invT + logf(zz);
+  }
+  int keep = K;
+  float cum = 0.f;
+  for (int i = 0; i < K; ++i) {
+    cum += expf(u.v[i] * invT - lz);
+    if (cum >= r.top_p) { keep = i + 1; break; }
+  }
+  *settled = trunc_settled(keep, u.exact, cum, r.top_k, r.top_p);
+  *old_flag = keep > u.exact;
+  if (r.gum) return u.id[gumbel_pick(u.v.data(), u.id.data(), keep, invT, noise_base(r.seed, r.pos))];
+  float tot = 0.f;
+  for (int i = 0; i < keep; ++i) tot += expf(u.v[i] * invT - lz);
+  const float target = walk_unit(r.seed, r.pos) * tot;
+  float acc = 0.f;
+  for (int i = 0; i < keep; ++i)
+    if ((acc += expf(u.v[i] * invT - lz)) > target) return u.id[i];
+  return u.id[keep - 1];
+}
+
 }  // namespace
 
 int main() {
@@ -426,6 +573,86 @@ int main() {
     check(!old20, "H7 control: the old rule's union misses them");
     std::printf("H7: union first id new %d (rank %d), old %d (rank %d); tx new %g old %g\n", un.empty() ? -1 : un[0],
                 un.empty() ? -1 : un[0] / kN, uo.empty() ? -1 : uo[0], uo.empty() ? -1 : uo[0] / kN, txn, txo);
+  }
+  // H8
+  {
+    const float sds[] = {0.1f, 0.5f, 1.f, 2.f, 4.f}, Ts[] = {0.3f, 1.f, 1.7f}, Ps[] = {1.f, 0.999f, 0.95f, 0.6f};
+    const int Ks[] = {0, 3, 40, 64, 100, 300, 1200, 5000};
+    long rows = 0, settled = 0, certain = 0, open = 0, bad_walk = 0, bad_certain = 0, bad_whole = 0, bad_list = 0, old_miss = 0, blind = 0, unflagged = 0, holes = 0, hole_miss = 0;
+    for (int n = 0; n < 24000; ++n) {
+      const float sd = sds[rnd64() % 5];
+      std::vector<std::vector<float>> q(4, std::vector<float>(500));
+      for (auto& l : q)
+        for (float& x : l) {
+          x = (float)(sd * std::sqrt(-2 * std::log(rnd01() + 1e-300)) * std::cos(6.283185307179586 * rnd01()));
+          if (n % 3 == 0) x = std::round(x * 16.f) / 16.f;  // ties
+          if (n % 5 == 0 && rnd64() % 50 == 0) x = rnd64() % 2 ? -INFINITY : NAN;
+          if (n % 7 == 0 && x == 0.f && rnd64() % 2) x = -0.f;
+        }
+      Req r{Ks[rnd64() % 8], Ps[rnd64() % 4], Ts[rnd64() % 3], rnd64() % 3 == 0, rnd64(), (int)(rnd64() % 3000000)};
+      if (r.top_k == 0 && !(r.top_p < 1.f)) r.top_p = 0.95f;  // not a truncated row
+      const auto all = sorted_row(q);
+      const int want = reference(all, r);
+      const Union u = make_union(q, 16, r);
+      if (u.v.empty()) continue;
+      ++rows;
+      const float invT = 1.f / r.T;
+      bool ok = false, flag = false;
+      const int walk = union_walk(u, r, &ok, &flag);
+      if (!u.summed) {  // a rank without a sum: always the whole row; control: taken as it is, the rule is missed
+        ++holes;
+        const int c = ok || r.gum ? -1 : trunc_certain(u.v.data(), u.exact, u.tx, u.Z, r.top_k, r.top_p, invT, walk_unit(r.seed, r.pos));
+        hole_miss += ok ? walk != want : c >= 0 && u.id[c] != want;
+      } else if (ok) ++settled, bad_walk += walk != want;
+      else {
+        old_miss += walk != want, unflagged += !flag;
+        const int c = r.gum ? trunc_certain_gumbel(u.v.data(), u.id.data(), u.exact, u.tx, u.Z, r.top_k, r.top_p, invT, u.gi)
+                            : trunc_certain(u.v.data(), u.exact, u.tx, u.Z, r.top_k, r.top_p, invT, walk_unit(r.seed, r.pos));
+        if (c >= 0) ++certain, bad_certain += u.id[c] != want;
+        else ++open;
+        if (!r.gum) {  // control: the bounds without the tokens left out
+          const int b = trunc_certain(u.v.data(), u.exact, -INFINITY, u.Z, r.top_k, r.top_p, invT, walk_unit(r.seed, r.pos));
+          blind += b >= 0 && u.id[b] != want;
+        }
+      }
+      HostRow row{q};
+      const WholePick p = whole_draw(row, r.top_k, r.top_p, invT, r.gum, noise_base(r.seed, r.pos), walk_unit(r.seed, r.pos));
+      float at = NAN;
+      row.each([&](float l, int id) { if (id == p.token) at = l; });
+      bad_whole += p.token != want || p.value != at;
+      if (n % 40 == 0) {
+        float v = INFINITY;
+        int id = -1;
+        for (int i = 0; i < 20; ++i) whole_next(row, v, id), bad_list += id != all[i].second || v != all[i].first;
+      }
+    }
+    check(bad_walk == 0, "H8 a settled row's walk is the rule", bad_walk, settled);
+    check(bad_certain == 0, "H8 a certain token is the rule's", bad_certain, certain);
+    check(bad_whole == 0, "H8 whole_draw is the rule", bad_whole, rows);
+    check(bad_list == 0, "H8 whole_next lists the sorted row", bad_list);
+    check(settled > 1000 && certain > 1000 && open > 1000, "H8 every case occurs", certain, open);
+    check(old_miss > 0 && unflagged > 0, "H8 control: the walk over an unsettled union must miss the rule", old_miss, unflagged);
+    check(holes > 100 && hole_miss > 0, "H8 control: a row with a rank left out of the sum, taken as it is, must miss the rule", holes, hole_miss);
+    check(blind > 0, "H8 control: bounds blind to the tokens left out must miss the rule", blind);
+    std::printf("H8: %ld rows: %ld settled, %ld certain, %ld open, wrong %ld / %ld / %ld; the old walk wrong on %ld unsettled rows (%ld of them it did not flag), blind bounds on %ld; %ld rows with a NaN, %ld of them wrong if taken as they are\n",
+                rows, settled, certain, open, bad_walk, bad_certain, bad_whole, old_miss, unflagged, blind, holes, hole_miss);
+  }
+  // H9
+  {
+    int bad = 0, n = 0;
+    for (float sd : {0.05f, 1.f, 2.5f})
+      for (int k : {0, 1000, 100000})
+        for (bool gum : {false, true}) {
+          std::vector<std::vector<float>> q(4, std::vector<float>(32320));
+          for (auto& l : q)
+            for (float& x : l) x = (float)(sd * std::sqrt(-2 * std::log(rnd01() + 1e-300)) * std::cos(6.283185307179586 * rnd01()));
+          const Req r{k, 0.95f, 1.f, gum, rnd64(), (int)(rnd64() % 3000000)};
+          HostRow row{q};
+          const WholePick p = whole_draw(row, k, r.top_p, 1.f, gum, noise_base(r.seed, r.pos), walk_unit(r.seed, r.pos));
+          ++n, bad += p.token != reference(sorted_row(q), r);
+        }
+    check(bad == 0, "H9 whole_draw at the served size", bad, n);
+    std::printf("H9: %d rows of 129,280 tokens, %d wrong\n", n, bad);
   }
   std::printf("samp_rule_test: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

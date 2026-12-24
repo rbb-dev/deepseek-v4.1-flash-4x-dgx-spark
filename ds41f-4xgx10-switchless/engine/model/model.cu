@@ -524,7 +524,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   emb_slot = dalloc<bf16>((size_t)kMaxRows * kDim);
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
   ctl_h = halloc<uint64_t>(1);
-  samp_ctr = dalloc<uint32_t>(1);
+  samp_ctr = dalloc<uint32_t>(ops::kSamplerWords);
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_pf) CUDA_CHECK(cudaEventCreate(&e));
@@ -1630,6 +1630,7 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
     if (naps) nap::once(&o.seq, s);
   }
   n_done = std::max(n_done, n + 1);
+  if (n >= whole_upto) n_whole += o.whole, whole_upto = n + 1;
   last_n = n;
   if (route_f) {
     RouteRec r;
@@ -2072,6 +2073,7 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
   d_->engram_late_rows(R, tokens, pos, slot);
 }
 const SampleOut& Model::wait(uint64_t n) { return d_->wait(n); }
+uint64_t Model::whole_rows() const { return d_->n_whole; }
 void Model::set_ctl(uint64_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }
 void Model::step(const Ctl& c, int32_t* sampled, Sink* sink) {
   Sampling sp;

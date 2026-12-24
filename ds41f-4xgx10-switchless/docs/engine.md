@@ -251,8 +251,13 @@ the same token from them in rank order:
 - for top-k / top-p / top logprobs, up to 64 candidates per rank: whole bins of width 0.25 below the
   rank's maximum (at most 64 units down), plus the largest logit left out. The union (≤ 256) is
   sorted; temperature, then top-k (renormalised), then top-p are applied over it, and one uniform from
-  (seed, position) picks. The result is exact whenever every kept token's logit is above the
-  largest one left out of the union; otherwise `SampleRow::flags` says approximate.
+  (seed, position) picks. That is exact when every kept token's logit is above the largest one left out
+  of the union (for a top-k, when all k are). Otherwise the bounds the left-out tokens put on the kept
+  sum usually still name the token the uniform falls on; when they do not, or when the list of top
+  logprobs reaches past the known tokens, the kernel's last block exchanges the row's whole logits
+  before anything reads the step's tokens, and every rank draws from those with integer weights
+  ([samp_whole.h](../engine/model/samp_whole.h); `SampleRow::flags` says so). The result is always the
+  whole vocabulary's.
 
 The step's `SampleOut` (token, log-probability, the value that won, up to 20 top ids and logprobs per
 row, rank 0's control word) lands in pinned memory on every rank, and the tokens also in device memory

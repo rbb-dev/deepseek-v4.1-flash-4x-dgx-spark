@@ -147,9 +147,21 @@ struct SampleRow {
   int32_t token;
   float logprob;   // of token under the model's own distribution (softmax of the logits at temperature 1), before top-k / top-p
   float value;     // what won: the logit (greedy, top-k / top-p) or the Gumbel-perturbed logit / T
-  uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones
+  uint32_t flags;  // how a truncated row, or its top logprobs, came about when the known candidates alone did not give it (0: they did)
 };
-enum : uint32_t { kSampApprox = 1 };
+enum : uint32_t {
+  kSampWhole = 1,   // from the row's whole logits, exchanged for it
+  kSampBounds = 2,  // the bounds on the tokens left out named the token (samp_whole.h trunc_certain)
+};
+// The sampler's device memory (sample's counter), zero before the first call: the blocks done, whether any row waits for the whole
+// vocabulary (samp_whole.h), then what each such row still needs
+struct SampWait {
+  uint32_t need;  // kNeedToken, kNeedTop; 0: nothing
+  float rT, rZ;   // a token's reported log-probability is its logit * rT - rZ
+  uint32_t pad;
+};
+enum : uint32_t { kNeedToken = 1, kNeedTop = 2 };
+constexpr size_t kSamplerWords = 4 + kMaxRows * (sizeof(SampWait) / 4);
 // One step's result in pinned memory (a ring of kOutSlots, by StepIn::step), the same on every rank. Its
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {
@@ -181,6 +193,7 @@ struct SampleOut {
   uint32_t copy_obs[kMaxSess];
   uint32_t copy_chance[4];
   uint32_t ctl_hi;  // the control word's high half (the entries' cancel bits, server/ctl_word.h); a new field goes at the end
+  uint32_t whole;   // the step's rows drawn, or their top logprobs listed, from the whole vocabulary (samp_whole.h)
 };
 // The device's side of speculative steps (spec.cu), in device memory: what a spec step's sampling
 // decided, and the rows of the verify step after it.
@@ -195,8 +208,11 @@ struct SpecState {
 // fused with its collective: every rank sends, per row, its max, partition sum, Gumbel winner and
 // (for top-k / top-p / top logprobs) its best <= kCand logits; every rank then picks the same token:
 // greedy (ties to the lowest id), Gumbel-max over the whole vocabulary (temperature only), or
-// temperature -> top-k -> top-p over the candidates' union with one uniform from (seed, position). Each
-// row by its own session's parameters, samp[sess[r]].
+// temperature -> top-k -> top-p with one uniform from (seed, position), over the candidates' union when that
+// settles the row and else over the whole vocabulary (samp_whole.h). Each row by its own session's
+// parameters, samp[sess[r]].
+// Collectives: one a step, and one more for each row drawn from the whole vocabulary (SampleOut::whole), all
+// consumed before the kernel ends: a kernel after it reads comm::next_seq once it depends on this one's end.
 // Rank 0 also sends *ctl (the 64-bit control word in host memory, read when the kernel runs), which comes back in SampleOut::ctl (low half)
 // and ::ctl_hi (high half).
 // Out: outs[in->step % kOutSlots] and the tokens in fb [kMaxRows] (device, the next step's feedback).

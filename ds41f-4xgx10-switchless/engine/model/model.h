@@ -493,6 +493,7 @@ class Model {
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
+  uint64_t whole_rows() const;  // the rows, of every step waited for, that needed the whole vocabulary (SampleOut::whole)
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
   void set_ctl(uint64_t v);
