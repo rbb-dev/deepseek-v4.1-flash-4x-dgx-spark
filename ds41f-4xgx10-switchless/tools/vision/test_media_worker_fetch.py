@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 
-from test_encoder_limits import load_media_worker
+from test_encoder_limits import load_encoder
 
 PUBLIC = "93.184.216.34"
 
@@ -20,7 +20,7 @@ def answer(ip):
 
 class FetchTests(unittest.TestCase):
     def setUp(self):
-        self.enc = load_media_worker(100)
+        self.enc = load_encoder(100)
         self.resolved = []  # every name asked of the resolver, with the answers it will give in turn
         self.answers = {}
         self.connects = []  # every address a socket was asked for
