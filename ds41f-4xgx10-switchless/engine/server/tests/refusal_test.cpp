@@ -140,6 +140,14 @@ int main() {
                            (uint32_t)fe::kError, (uint32_t)fe::kTooLarge, (uint32_t)fe::kPrefixGone})
     for (const uint32_t ver : {fe::kVersion, fe::kVersionPrefix, fe::kVersionWait, fe::kVersionRefuse})
       check(frames::done_reason(ver, r) == r, "every other reason is itself on every version");
+  for (const uint32_t r : {(uint32_t)fe::kRefused, (uint32_t)fe::kTooLong, (uint32_t)fe::kUnavailable, (uint32_t)fe::kTooLarge, (uint32_t)fe::kPrefixGone})
+    for (const uint32_t ver : {fe::kVersionPrefix, fe::kVersionWait, fe::kVersionRefuse, fe::kVersionKeys}) {
+      fe::DoneHeader d{};
+      d.reason = r;
+      const fe::DoneTail tail{5, 9, 0};
+      check(frames::done_frame(ver, d, &tail, "").size() == frames::done_frame(ver, d, nullptr, "").size(),
+            "a request that never ran has no tail on its DONE, whatever the caller gives (docs/protocol.md)");
+    }
   {  // version 7 gets what version 6 gets: the tail, kFlagPrefix, the kWait frame
     fe::DoneHeader d{};
     fe::DoneTail tail{5, 9, 0};

@@ -5025,7 +5025,8 @@ class Server {
     if (a == imgroom::Act::Refuse && !resume) {
       f.err = "the store has no memory for this request's images now (every conversation it could free is freed, and nothing in flight will free more)";
       std::printf("serve: req %llu: %s; refused\n", (unsigned long long)f.rq.h.req_id, f.err.c_str());
-      *out = ended_at_start(f, fe::kUnavailable);
+      finish(f, fe::kUnavailable, false);  // refused before it ran: its conversation is as it was
+      *out = Begin::Ended;
     } else {
       *out = begin_waits(f, what, s, need, keep, sid, base, pr);
     }
@@ -6218,7 +6219,7 @@ class Server {
 
   // DONE, then the session kept (its snapshots thinned) or freed, and the store held to its budget; the
   // requests held for the session go on.
-  // `ran` false: it ended in the queue, never begun: its conversation is as it was, so the DONE has no DoneTail (docs/protocol.md)
+  // `ran` false: it ended in the queue or was refused at its begin: its conversation is as it was, so the DONE has no DoneTail (docs/protocol.md)
   void finish(Flight& f, uint32_t why, bool ran = true) {
     const fe::SubmitHeader& h = f.rq.h;
     if (!f.done_sent) {

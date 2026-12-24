@@ -41,6 +41,11 @@ inline uint32_t done_reason(uint32_t ver, uint32_t reason) {
   return reason;
 }
 
+// Whether a DONE of reason `reason` may carry the DoneTail: not one of a request that never ran, whose conversation is as it was (docs/protocol.md)
+inline bool may_have_tail(uint32_t reason) {
+  return reason != fe::kRefused && reason != fe::kTooLong && reason != fe::kUnavailable && reason != fe::kTooLarge && reason != fe::kPrefixGone;
+}
+
 // The head of a SUBMIT payload `p` (n bytes) on a connection of version `ver`: the header, the SubmitPrefix (zeros without the flag),
 // and `*base`, the payload's size up to the end of the prompt ids (stop ids and prompt included; an image part follows). False: a
 // malformed frame: shorter than the header, kFlagPrefix on a connection that did not say kVersionPrefix or newer, kFlagPixelsPull on one that
@@ -70,8 +75,8 @@ inline bool parse_submit_head(const char* p, size_t n, uint32_t ver, fe::SubmitH
   return true;
 }
 
-// A DONE frame (its 8-byte header included) for a connection of version `ver`: `tail` goes in only on a connection of kVersionPrefix or newer;
-// the reason is the one that version reads (done_reason).
+// A DONE frame (its 8-byte header included) for a connection of version `ver`: `tail` goes in only on a connection of kVersionPrefix or newer
+// and only for a request that ran (may_have_tail); the reason is the one that version reads (done_reason).
 inline std::vector<char> done_frame(uint32_t ver, const fe::DoneHeader& d, const fe::DoneTail* tail, const std::string& err) {
   std::vector<char> b(sizeof(fe::FrameHeader));
   auto add = [&](const void* p, size_t n) {
@@ -82,7 +87,7 @@ inline std::vector<char> done_frame(uint32_t ver, const fe::DoneHeader& d, const
   dv.reason = done_reason(ver, d.reason);
   add(&dv, sizeof dv);
 #ifndef PICO_OLD_RULES
-  if (tail && has_prefix(ver)) add(tail, sizeof *tail);
+  if (tail && has_prefix(ver) && may_have_tail(d.reason)) add(tail, sizeof *tail);
 #else
   if (tail) add(tail, sizeof *tail), (void)ver;
 #endif
