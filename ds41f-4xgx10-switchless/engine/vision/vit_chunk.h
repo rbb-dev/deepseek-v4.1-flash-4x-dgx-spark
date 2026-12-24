@@ -26,7 +26,8 @@ struct ChunkPlan {
   int rows(int c) const { return start[(size_t)c + 1] - start[(size_t)c]; }
   int n() const { return start.back(); }
 };
-// forced 0: 2 chunks from kChunkMinPatches patches; forced >= 1: that many. The boundary is the multiple of
+// forced 0: 2 chunks from kChunkMinPatches patches; forced >= 1: that many, or as many as there are pieces of kChunkRows
+// patches (the last may be short; under 2 * kChunkRows patches: 1). The boundary of two is the multiple of
 // 128 nearest the middle; wave_aware picks the one within 0.35 n .. 0.65 n with the fewest waves.
 ChunkPlan chunk_plan(int patches, int forced = 0, bool wave_aware = false);
 

@@ -54,6 +54,14 @@ void test_plan() {
     const ChunkPlan p = chunk_plan(5476, forced);
     expect(p.chunks() == forced && covers(p, 5476) && interior_multiples(p), "plan at 5476 patches forced to " + std::to_string(forced) + " chunks: boundaries on multiples of 128");
   }
+  int few = 0, plans = 0;
+  for (int n = 1; n <= 9216; n++)
+    for (int forced : {1, 2, 3, 4, 8, 16, 72}) {
+      const ChunkPlan p = chunk_plan(n, forced);
+      const int most = n < 2 * kChunkRows ? 1 : (n + kChunkRows - 1) / kChunkRows;
+      ++plans, few += p.chunks() != std::min(forced, most) || !covers(p, n) || !interior_multiples(p);
+    }
+  expect(few == 0, "forced chunks at every size: as many as asked, or as there are pieces of 128 (" + std::to_string(few) + " of " + std::to_string(plans) + " plans not)");
   for (int n : {5476, 9216, 1521}) {
     const ChunkPlan p = chunk_plan(n);
     int mid = -1;
