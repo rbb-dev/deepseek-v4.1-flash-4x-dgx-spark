@@ -267,6 +267,18 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
   if (wide_exact_sh(sh, false) < 0) return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_SH=%s: 0 or 1", sh), 1;
   return 0;
 }
+// DSGB10_ROUNDS2=F,A,B: steps of at least F rows add up the experts' partial sums in two rounds, steps of A to B rows the attention's (ops.h allreduce_hc_rs; 0:
+// never). Measured back to back on four Sparks (coll_tests rounds), us: fp32 at 8 rows 35.8 in one round, 31.2 in two; 16: 60.1, 42.5; 40: 83.3 with the bulk
+// kernels, 73.1; bf16 at 12: 30.8, 31.7; 16: 37.0, 35.4; 24: 51.9, 48.8 (bulk 56.0); 40: bulk 67.5, 71.2
+struct Rounds2 {
+  int ffn = 8, attn = 16, attn_to = 32;
+};
+// Unset or empty: the defaults. False: not three row counts.
+inline bool rounds2(const char* e, Rounds2* v) {
+  *v = Rounds2{};
+  char end = 0;
+  return !e || !*e || (std::sscanf(e, "%d,%d,%d%c", &v->ffn, &v->attn, &v->attn_to, &end) == 3 && v->ffn >= 0 && v->attn >= 0 && v->attn_to >= 0);
+}
 inline int env_error(const char* norm, const char* wide, const char* mt, const char* gq, const char* r16, char* msg,
                      size_t n) {
   return env_error(norm, wide, mt, gq, r16, nullptr, msg, n);
@@ -279,6 +291,8 @@ inline int env_error(char* msg, size_t n) {
   if (dspark::rule::head4_batch(std::getenv("DSGB10_DRAFT_HEAD4_BATCH")) < 0)
     return std::snprintf(msg, n, "DSGB10_DRAFT_HEAD4_BATCH=%s: 0, or 1..%d (the most rows of a draft pass)",
                          std::getenv("DSGB10_DRAFT_HEAD4_BATCH"), dspark::rule::kMaxPassRows), 1;
+  if (Rounds2 r2; !rounds2(std::getenv("DSGB10_ROUNDS2"), &r2))
+    return std::snprintf(msg, n, "DSGB10_ROUNDS2=%s: three row counts, F,A,B (0: never)", std::getenv("DSGB10_ROUNDS2")), 1;
   if (pf_ovl_ffn(std::getenv("DSGB10_PF_OVL_FFN")) < 0)
     return std::snprintf(msg, n, "DSGB10_PF_OVL_FFN=%s: 0 or 1", std::getenv("DSGB10_PF_OVL_FFN")), 1;
   if (pf_wob_dist(std::getenv("DSGB10_PF_WOB_DIST")) < 0)

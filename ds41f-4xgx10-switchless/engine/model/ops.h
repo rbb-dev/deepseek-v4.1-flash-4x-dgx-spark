@@ -276,6 +276,11 @@ void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int
 // y = bf16(h + gate * value) from the gathered parts [4][R][kEngramPartBytes]; y may alias x.
 void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s);
 
+// allreduce_hc in two rounds (a reduce-scatter of the partials, an all-gather of the summed bf16 quarters): two collectives, about a third of the bytes with fp32
+// partials, one more trip. For steps of many rows. The same bits.
+void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post, const float* comb, const float* pre,
+                     bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
+
 // ---- collectives fused with their neighbours (fused.cu) ----
 // Each is a PDL launch: it waits (griddepcontrol.wait) for the kernel before it, posts its
 // contribution, lets the next launch start loading weights, then waits for the other ranks.

@@ -1275,7 +1275,9 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   ablit::rows_bf16(U(part), R, kDim, ab, L, in_d, st);  // this rank's partial: the all-reduce sums projected parts
   l2pf(4, L, R);
   join(sa);
-  if (R > kDecodeRows && wide_ar()) {  // bulk all-reduce + the separate kernels (same bits)
+  if (two_rounds(ch, false, R)) {  // two rounds (same bits)
+    ops::allreduce_hc_rs(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
+  } else if (R > kDecodeRows && wide_ar()) {  // bulk all-reduce + the separate kernels (same bits)
     ops::allreduce_hc_bulk(ch, part, false, wide_ar_mode(), R, x, a_post, a_comb, a_pre, mid, yraw, sub, nullptr, st);
   } else {
     ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
@@ -1455,7 +1457,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   l2pf(1, L + 1, R);
   join(sa);  // the mixes (posted: hc_project_post and mix_finish; nothing between takes a ring number)
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
-  if (R > kDecodeRows && wide_ar()) {  // bulk all-reduce + the separate kernels (same bits)
+  if (two_rounds(ch, true, R)) {  // two rounds (same bits)
+    ops::allreduce_hc_rs(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
+  } else if (R > kDecodeRows && wide_ar()) {  // bulk all-reduce + the separate kernels (same bits)
     ops::allreduce_hc_bulk(ch, ymoe, true, wide_ar_mode(), R, mid, f_post, f_comb, next_pm, x, yraw, sub, ymoe, st);
   } else {
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st,

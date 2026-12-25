@@ -478,6 +478,109 @@ __global__ void __launch_bounds__(kWideThreads)
   comm::finish_grid(ch, s);
 }
 
+// allreduce_hc in two rounds, for steps of more rows: each rank adds up a quarter of the columns (a reduce-scatter), rounds it to bf16 and sends it to the others (an
+// all-gather), so a link carries 0.75 of the partial sums and 0.75 of the bf16 rows (fp32 partials: 1.125 times the rows' fp32 bytes in place of 3 times). The sum of an
+// element is the same: the four ranks' in rank order, in fp32, rounded once. Then k_allreduce_hc's hc_post and collapse: the same bits.
+// Block b has columns [128 b, 128 b + 128) of every row, ten blocks a quarter; a contribution lies by quarters, [4][R][1280]. This rank's quarter is added up by all blocks.
+// kT: 32 + a step's items (one a thread) up to 16 rows, a loop over the items above.
+__device__ unsigned long long g_round1_seen;  // the first round's arrival, block 0's to the others: ch.ready keeps to the second's, which ends the step's prefetch (kernels/l2pf.cu)
+template <bool kF32, int kT>
+__global__ void __launch_bounds__(kT) k_allreduce_hc_rs(comm::DevChannel ch, const uint8_t* part, int R, const uint16_t* res, const float* pre, const float* post,
+                                                        const float* comb, uint16_t* stream, uint16_t* yraw, uint16_t* sub) {
+  constexpr int N = kF32 ? 4 : 8, ES = kF32 ? 4 : 2, kItems = kArCols / N, kQ = kDim / kRanks, kQBlocks = kArGrid / kRanks;
+  static_assert(kQBlocks * kArCols == kQ, "allreduce_hc_rs: a quarter is whole blocks");
+  using Vec = BfVec<N>;
+  const int t = threadIdx.x, b = blockIdx.x, nitems = R * kItems, first = t < 32 ? nitems : t - 32;
+  const int q = b / kQBlocks, cq = b % kQBlocks * kArCols, cb0 = b * kArCols;
+  const size_t qbytes = (size_t)R * kQ * ES;
+  wait_prev();
+  const uint64_t s0 = comm::next_seq(ch), s1 = s0 + 1;
+  uint8_t* const sb = comm::send_buf(ch, s0) + q * qbytes;
+  for (int i = first; i < nitems; i += kT - 32) {
+    const size_t r = i / kItems, d = (i % kItems) * N;
+    *reinterpret_cast<uint4*>(sb + (r * kQ + cq + d) * ES) = *reinterpret_cast<const uint4*>(part + (r * kDim + cb0 + d) * ES);
+  }
+  comm::post_grid(ch, s0, (uint32_t)(kRanks * qbytes), comm::kOpReduceScatter);
+  if (b == 0) {
+    if (t < 32) comm::poll_arrived(ch, s0);
+    __syncthreads();
+    if (t == 0) comm::st_release_gpu(&g_round1_seen, s0);
+  } else {
+    if (t == 0)
+      while (comm::ld_acquire_gpu(&g_round1_seen) != s0) {
+      }
+    __syncthreads();
+  }
+  // this rank's quarter, in units of 16 bytes of each contribution
+  uint8_t* const out = comm::send_buf(ch, s1);
+  const int units = (int)(qbytes / 16);
+  for (int j = b * kT + t; j < units; j += kArGrid * kT) {
+    float f[N];
+    const size_t off = ch.rank * qbytes + (size_t)j * 16;
+    if constexpr (kF32) {
+      const float4 a = comm::sum4_f32(ch, s0, off);
+      f[0] = a.x, f[1] = a.y, f[2] = a.z, f[3] = a.w;
+    } else {
+      comm::sum8_bf16(ch, s0, off, f);
+    }
+    reinterpret_cast<Vec*>(out)[j] = pack_bf16<N>(f);
+  }
+  comm::post_grid(ch, s1, (uint32_t)(R * kQ * 2));
+  launch_dependents();
+  struct In {
+    Vec x[kHc];
+    float po[kHc], pr[kHc], cb[kHc * kHc];
+  };
+  auto inputs = [&](In& in, int i) {  // the stream's four copies at an item and its row's mixes
+    const int r = i / kItems, d0 = cb0 + (i % kItems) * N;
+#pragma unroll
+    for (int c = 0; c < kHc; ++c) in.x[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+#pragma unroll
+    for (int j = 0; j < kHc; ++j) in.po[j] = post[r * kHc + j], in.pr[j] = yraw ? pre[r * kHc + j] : 0.f;
+#pragma unroll
+    for (int j = 0; j < kHc * kHc; ++j) in.cb[j] = comb[r * kHc * kHc + j];
+  };
+  In in;
+  if (first < nitems) inputs(in, first);  // while the second round travels
+  comm::wait_all(ch, s1);
+  const uint8_t* const got = comm::src(ch, s1, q);
+  for (int i = first; i < nitems; i += kT - 32) {
+    if (i != first) inputs(in, i);
+    const int r = i / kItems, d = (i % kItems) * N, d0 = cb0 + d;
+    const Vec w = __ldcv(reinterpret_cast<const Vec*>(got + ((size_t)r * kQ + cq + d) * 2));
+    if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = w;
+    float y[kHc][N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+      const float v = bf2f(reinterpret_cast<const uint16_t*>(&w)[j]);
+      float x[kHc];
+#pragma unroll
+      for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&in.x[c])[j]);
+#pragma unroll
+      for (int c = 0; c < kHc; ++c) {
+        float a = __fadd_rn(__fmul_rn(in.cb[c], x[0]), __fmul_rn(in.cb[4 + c], x[1]));
+        a = __fadd_rn(a, __fmul_rn(in.cb[8 + c], x[2]));
+        a = __fadd_rn(a, __fmul_rn(in.cb[12 + c], x[3]));
+        y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(in.po[c], v), a)));
+      }
+    }
+    uint16_t* so = stream + (size_t)r * kHcDim;
+#pragma unroll
+    for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
+    if (yraw) {
+      float a[N];
+#pragma unroll
+      for (int j = 0; j < N; ++j) {
+        float z = __fadd_rn(__fmul_rn(in.pr[0], y[0][j]), __fmul_rn(in.pr[1], y[1][j]));
+        z = __fadd_rn(z, __fmul_rn(in.pr[2], y[2][j]));
+        a[j] = __fadd_rn(z, __fmul_rn(in.pr[3], y[3][j]));
+      }
+      *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+    }
+  }
+  comm::finish_grid(ch, s1);
+}
+
 template <bool kF32, bool kMixes>
 void launch_allreduce_hc(const comm::DevChannel& ch, const void* part, int R, const float* chunks, int nchunks,
                          const float* scale, const float* base, const bf16* res, float* pre, float* post, float* comb,
@@ -518,6 +621,18 @@ void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R,
   float *pr = const_cast<float*>(pre), *po = const_cast<float*>(post), *cb = const_cast<float*>(comb);
   if (f32) launch_allreduce_hc<true, false>(ch, part, R, nullptr, 0, nullptr, nullptr, res, pr, po, cb, stream, yraw, sub, s, hide);
   else launch_allreduce_hc<false, false>(ch, part, R, nullptr, 0, nullptr, nullptr, res, pr, po, cb, stream, yraw, sub, s, hide);
+}
+
+void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post, const float* comb, const float* pre,
+                     bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s) {
+  if (R < 1 || R > kMaxRows || (size_t)R * kDim * (f32 ? 4 : 2) > ch.cap) die("allreduce_hc_rs: %d rows (cap %u)", R, ch.cap);
+  auto go = [&](auto* k, int threads) {
+    attn::launch(k, dim3(kArGrid), dim3(threads), 0, s, true, ch, static_cast<const uint8_t*>(part), R, reinterpret_cast<const uint16_t*>(res), pre, post, comb,
+                 reinterpret_cast<uint16_t*>(stream), reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+  };
+  constexpr int kF = 32 + kDecodeRows * (kArCols / 4), kB = 32 + kDecodeRows * (kArCols / 8);  // an item a thread
+  if (f32) R <= kDecodeRows ? go(k_allreduce_hc_rs<true, kF>, kF) : go(k_allreduce_hc_rs<true, kWideThreads>, kWideThreads);
+  else R <= kDecodeRows ? go(k_allreduce_hc_rs<false, kB>, kB) : go(k_allreduce_hc_rs<false, kWideThreads>, kWideThreads);
 }
 
 void allreduce_hc_mix(const comm::DevChannel& ch, const void* part, bool f32, int R, const float* chunks, int nchunks,

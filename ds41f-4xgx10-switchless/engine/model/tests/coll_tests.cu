@@ -18,6 +18,8 @@
 // collective of the wide step against the separate kernels, as at 1 to 8 rows; the ring is 4 MiB there, so that 128 rows of fp32 partials
 // (2.6 MiB) fit. A build stops a row count past its own at the collectives' own check ("allreduce_hc: 80 rows ..." in a 64 build,
 // "112 rows" in a 96 build): that is this test's RED.
+// rounds (four boxes, --mode ring; engine/comm/run4.sh build/model/coll_tests --mode ring rounds): the all-reduces in two rounds (ops::allreduce_hc_rs) against
+// ops::allreduce_hc, fp32 and bf16 partials, bit for bit and on every rank alike; then each form's time, back to back.
 // wide (four boxes, --mode ring; engine/comm/run4.sh build/model/coll_tests --mode ring --rows 17,32,64,80,96 wide): the wide steps'
 // all-reduce (DSGB10_WIDE_AR), ops::allreduce_hc_bulk at 17..kMaxRows rows (96 or 128 by the build), mode 1 (fp32 partials: allreduce_bulk_f32 and
 // f32_to_bf16, also in place as the engine runs it) and mode 2 (allreduce_bulk_f32_bf16), bf16 partials too, against
@@ -1377,6 +1379,79 @@ void wide(comm::Ring& ring, const std::vector<int>& rows) {
   }
 }
 
+// rounds: the sums in two rounds (ops::allreduce_hc_rs) against allreduce_hc, on the real ring, fp32 and bf16 partials: bit for bit, and the same bits on every rank;
+// then the forms back to back on the device, us each.
+void rounds_ring(comm::Ring& ring, const std::vector<int>& rows) {
+  const comm::DevChannel& ch = ring.dev();
+  const int rank = ring.rank();
+  for (int R : rows) {
+    const int f0 = g_fail, c0 = g_checks;
+    Inputs in(R);
+    Outs ref(R);
+    uint64_t hash = 1469598103934665603ull;
+    ring.barrier();
+    model::ops::allreduce_hc(ch, in.pf[rank].p, true, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(ref.stream.p), B(ref.yraw.p), B(ref.sub.p), g_s);
+    sync();
+    // two rounds, the experts' fp32 partials and the attention's bf16 ones
+    Outs refb(R);
+    ring.barrier();
+    model::ops::allreduce_hc(ch, in.part(rank, false), false, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(refb.stream.p), B(refb.yraw.p), B(refb.sub.p), g_s);
+    sync();
+    for (int round = 0; round < 6; ++round) {
+      const bool f32 = round % 2 == 0;
+      const std::string t = "R=" + std::to_string(R) + " rank " + std::to_string(rank) + (f32 ? " two rounds, fp32: " : " two rounds, bf16: ");
+      const Outs& want = f32 ? ref : refb;
+      Outs got(R);
+      const unsigned long long s0 = seq_of(ch);
+      ring.barrier();
+      model::ops::allreduce_hc_rs(ch, in.part(rank, f32), f32, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(got.stream.p), B(got.yraw.p), B(got.sub.p), g_s);
+      sync();
+      ++g_checks;
+      if (seq_of(ch) != s0 + 2) ++g_fail, std::printf("  %scollectives %llu\n", t.c_str(), seq_of(ch) - s0);
+      same(t + "stream", want.stream, got.stream);
+      same(t + "yraw", want.yraw, got.yraw);
+      same(t + "sub", want.sub, got.sub);
+      for (auto p : {&Outs::stream, &Outs::yraw, &Outs::sub}) {
+        const auto h = host(got.*p);
+        hash = fnv(h.data(), h.size() * 2, hash);
+      }
+    }
+    // back to back on the device, one form after the other: us each
+    std::string took;
+    if (R > 1)
+      for (const bool f32 : {true, false})
+        for (int form = 0; form < 3; ++form) {  // one round; the separate kernels in two; one kernel in two
+          if (form == 1 && R <= 16) continue;
+          std::vector<double> v;
+          for (int rep = 0; rep < 9; ++rep) {
+            sync();
+            ring.barrier();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 40; ++i) {
+              const void* p = in.part(rank, f32);
+              if (form == 0) model::ops::allreduce_hc(ch, p, f32, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(refb.stream.p), B(refb.yraw.p), nullptr, g_s);
+              else if (form == 1) model::ops::allreduce_hc_bulk(ch, p, f32, 2, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(refb.stream.p), B(refb.yraw.p), B(refb.sub.p), nullptr, g_s);
+              else model::ops::allreduce_hc_rs(ch, p, f32, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(refb.stream.p), B(refb.yraw.p), nullptr, g_s);
+            }
+            sync();
+            v.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 40);
+          }
+          std::sort(v.begin(), v.end());
+          char b[64];
+          std::snprintf(b, sizeof b, " %s %s %.1f", f32 ? "fp32" : "bf16", form == 0 ? "one round" : form == 1 ? "bulk" : "two rounds", v[4]);
+          took += b;
+        }
+    std::printf("rank %d rows %d, us each back to back:%s\n", rank, R, took.c_str());
+    std::vector<uint64_t> all(kRanks);
+    ring.allgather_host(&hash, all.data(), sizeof hash);
+    for (int k = 0; k < kRanks; ++k) {
+      ++g_checks;
+      if (all[k] != hash) ++g_fail, std::printf("  R=%d rank %d: the outputs differ from rank %d's\n", R, rank, k);
+    }
+    std::printf("rank %d rows %d: %d checks, %s\n", rank, R, g_checks - c0, g_fail == f0 ? "all identical" : "DIFFERENT");
+  }
+}
+
 // posted on the real ring: the two ways on the same inputs, bit for bit, and the same bits on every rank; rounds of both, so that each
 // meets every buffer set.
 void posted_ring(comm::Ring& ring, const std::vector<int>& rows) {
@@ -1485,6 +1560,14 @@ int main(int argc, char** argv) {
       if (model::kMaxRows >= 96) def.insert(def.end(), {80, 96});    // the 96 build's wide bodies
       if (model::kMaxRows >= 128) def.insert(def.end(), {112, 128});  // the 128 build's
       wide(ring, rows.empty() ? def : rows);
+    } else if (w == "rounds") {
+      if (o.mode != comm::Options::kRing) die("rounds runs on the four boxes (--mode ring: engine/comm/run4.sh)");
+      o.cap = std::max<size_t>(o.cap, 4u << 20);
+      comm::Ring ring(o);
+      std::vector<int> def = {1, 5, 8, 9, 12, 16, 17, 24, 28, 32, 40, 48, 64};
+      for (int r : {96, 128})
+        if (r <= model::kMaxRows) def.push_back(r);
+      rounds_ring(ring, rows.empty() ? def : rows);
     } else if (w == "posted") {
       const std::vector<int> r = rows.empty() ? std::vector<int>{1, 2, 7, 8, 9, 12, 16} : rows;
       if (o.mode == comm::Options::kRing) {

@@ -293,21 +293,23 @@ int main() {
     else unsetenv("DSGB10_DRAFT_HEAD4_BATCH");
   }
 
-  // H11 DSGB10_DRAFT_SPLITS
+  // H11 DSGB10_ROUNDS2
   {
-    using dspark::rule::draft_splits;
-    check(draft_splits(nullptr) == 0 && draft_splits("") == 0 && draft_splits("0") == 0 && draft_splits("1") == 1, "H11 unset, empty, 0 and 1");
-    for (const char* t : {"2", "10", "01x", "-1", "+1", " 1", "1 ", "on", "true"}) check(draft_splits(t) == -1, t);
-    check(dspark::rule::kOneSplitRows == 48, "H11 one split from 48 rows");
-    const char* old = std::getenv("DSGB10_DRAFT_SPLITS");
+    Rounds2 v;
+    check(rounds2(nullptr, &v) && v.ffn == 8 && v.attn == 16 && v.attn_to == 32, "H11 unset: the defaults");
+    check(rounds2("", &v) && v.ffn == 8, "H11 empty: the defaults");
+    check(rounds2("0,0,0", &v) && v.ffn == 0 && v.attn == 0 && v.attn_to == 0, "H11 none");
+    check(rounds2("9,12,40", &v) && v.ffn == 9 && v.attn == 12 && v.attn_to == 40, "H11 three counts");
+    for (const char* t : {"8", "8,16", "8,16,32,1", "8,16,32x", "-1,16,32", "8,-1,32", "8,16,-1", "x", "on"}) check(!rounds2(t, &v), t);
+    const char* old = std::getenv("DSGB10_ROUNDS2");
     const std::string keep = old ? old : "";
     char msg[200];
-    setenv("DSGB10_DRAFT_SPLITS", "2", 1);
-    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_DRAFT_SPLITS=2"), "H11 env_error names it");
-    setenv("DSGB10_DRAFT_SPLITS", "1", 1);
-    check(env_error(msg, sizeof msg) == 0, "H11 env_error: 1 is good");
-    if (old) setenv("DSGB10_DRAFT_SPLITS", keep.c_str(), 1);
-    else unsetenv("DSGB10_DRAFT_SPLITS");
+    setenv("DSGB10_ROUNDS2", "8,16", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_ROUNDS2=8,16"), "H11 env_error names it");
+    setenv("DSGB10_ROUNDS2", "0,0,0", 1);
+    check(env_error(msg, sizeof msg) == 0, "H11 env_error: 0,0,0 is good");
+    if (old) setenv("DSGB10_ROUNDS2", keep.c_str(), 1);
+    else unsetenv("DSGB10_ROUNDS2");
   }
 
   // H12 DSGB10_DRAFT_FP4
