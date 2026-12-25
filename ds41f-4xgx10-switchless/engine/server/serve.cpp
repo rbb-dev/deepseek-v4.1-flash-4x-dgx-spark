@@ -2648,8 +2648,12 @@ class Server {
           if (s.decoders && r != 2) owe(il::window_ms(st, 1e3 * (now_s() - t0)));
           break;
         }
-        // a brief third reader first, then the second reader, then the front; one whose pixels are pending reads nothing (pull_waits)
-        Long& P = burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : push_ && !pull_waits(*push_) ? *push_ : L);
+        // a brief third reader first, then of the second reader and the front the one with fewer rows left; one whose pixels are pending reads nothing (pull_waits)
+        const bool second = push_ && !pull_waits(*push_) && (pull_waits(L) || il::second_first(push_->r.n - push_->r.pos, L.r.n - L.r.pos));
+        Long& Q = burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : second ? *push_ : L);
+        // a paused pass keeps its rows in the lent set: another prompt that is read there waits for the pass's end, not for the prompt's
+        Long* const held = Q.r.rows_set == 1 ? paused_read() : nullptr;
+        Long& P = held ? *held : Q;
         Reader& r = P.r;
         const bool dec = !rot_.empty();
         const bool sliced = r.mid_rows > 0 || (dec && slices(r));
@@ -4257,7 +4261,7 @@ class Server {
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     r.S = S, r.s = s, r.n = n, r.q = q, r.ced = ced, r.pos = q;
-    r.rows_set = n - q > o_.prefill_rows ? pick_rows_set() : 0;  // a prompt that fits the standing buffers never holds the lent set
+    r.rows_set = n - q > o_.prefill_rows ? pick_rows_set(r) : 0;  // a prompt that fits the standing buffers never holds the lent set
     loan_used_ = loan_used_ || r.rows_set == 1;
     r.cap = m_.prefill_rows_cap(r.rows_set);
     return Begin::Began;
@@ -4286,7 +4290,46 @@ class Server {
 
   // The set of row-sized buffers a prompt that begins now is read on: the lent set when it is held whole on every rank and nobody has asked
   // it back, else the standing one. (Cmd::rows_set; the same value goes to every rank in the piece's command.)
-  int pick_rows_set() const { return loan_goal_ == 1 && m_.prefill_rows_cap(1) > 0 ? 1 : 0; }
+  // A paused pass keeps its rows in the lent set. A second long prompt takes the set all the same and is read between the first one's passes; a short one, which
+  // should not wait for a pass, is read on the standing set.
+  int pick_rows_set(const Reader& r) const {
+    if (loan_goal_ != 1 || m_.prefill_rows_cap(1) <= 0) return 0;
+    if (!slices_on() || !loan_in_use()) return 1;
+    for (const auto& q : pfq_)
+      if (&q->r == &r) return !q->brief;
+    return 0;
+  }
+  static bool slices_on() {  // DSGB10_PF_SLICE=0: pieces of few rows beside decoders, as without them
+    static const bool on = [] {
+      const char* e = std::getenv("DSGB10_PF_SLICE");
+      const bool v = !(e && *e && std::atoi(e) == 0);
+      if (!v) std::printf("serve: DSGB10_PF_SLICE=0: beside decoders a long prompt is read in pieces of few rows\n");
+      return v;
+    }();
+    return on;
+  }
+  il::SliceCost slice_cost_;
+  // il_pass's plan for the decoders' run it starts: the layers a step (0: none), the paused read's slot, the layers to go and the last one
+  int weave_rate_ = 0, weave_slot_ = -1, weave_from_ = 0, weave_to_ = 0;
+  bool weaving_ = false;  // the run in progress carries slices: it ends by its count, or for an arrival
+  bool wove_ = true;      // the last run that was to carry some did: it had drafts and nobody waited for a turn
+  Long* paused_read() {
+    for (const auto& q : pfq_)
+      if (q->begun && q->r.mid_rows > 0) return q.get();
+    return nullptr;
+  }
+  // Whether read r goes in full passes that pause between layers (beside decoders).
+  bool slices(const Reader& r) const {
+    return r.mid_rows > 0 || (slices_on() && r.ced && r.rows_set == 1 && r.f->rq.spans.empty() && r.n - r.pos >= il::kSliceMinRows);
+  }
+  // The plan into a run's command; the run then ends with the step behind its last slice.
+  void weave_into(Cmd& c) {
+    if (weave_rate_ < 1) return;
+    c.weave_slot = weave_slot_, c.weave_rate = weave_rate_, c.weave_to = weave_to_;
+    c.turn_steps = il::weave_steps(weave_rate_, weave_to_ - weave_from_) + 1;
+    c.ahead = 0;  // a step queued behind the next slice would keep an arrival waiting for both; the slice in front of a step hides the launch
+    weaving_ = true;
+  }
 
   // ---- the lent prefill row set (model/rows_lend.cu, rows_loan.h) ----
   // loan_goal_: 1 the set is wanted, 0 it is asked back, -1 not steered yet. A prompt being read on it holds it (loan_in_use).
@@ -7733,7 +7776,7 @@ class Server {
   }
   uint64_t wait_logged_ = 0;  // the request whose "waits at its start" line was printed last (0 once a start succeeds)
   il::JoinWait start_wait_;   // a request that waited at its start is asked again after its retry time
-  Long* push_ = nullptr;  // the second reader, a short long prompt read beside the front one, and first
+  Long* push_ = nullptr;  // the second reader, a short long prompt read beside the front one (il::second_first)
 
   // A new long prompt into the queue: a brief reader before the first long prompt that has not begun (il::queue_at, the gap rule), else last
   void enqueue_long(std::unique_ptr<Long> L) {

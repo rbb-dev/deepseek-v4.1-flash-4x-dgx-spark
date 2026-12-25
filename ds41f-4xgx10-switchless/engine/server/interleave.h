@@ -948,8 +948,8 @@ struct BurstReader {
 // Whether a burst is being read: a brief reader that can make progress now.
 inline bool burst_reads(const BurstReader& r) { return r.brief && (r.begun ? !r.waits : r.can_begin); }
 
-// What the scheduler does next (one decision a pass of its loop). With two readers, the second (at most push_rows rows to
-// compute) reads first: it is the short one, so it does not wait behind the long one
+// What the scheduler does next (one decision a pass of its loop). A second reader (at most push_rows rows to compute) starts beside the first: a
+// short one does not wait behind a long one (second_first)
 enum class Next { Admit, BeginReader, Piece, Decode, Idle };
 struct State {
   bool decoders = false;      // sessions are decoding (rot_ non-empty)
@@ -975,6 +975,8 @@ inline Next next(const State& s) {
   if (s.decoders) return Next::Decode;
   return Next::Idle;
 }
+// Of two long prompts being read the one with fewer rows left goes first (both first tokens come sooner than in turns); the front one when they are level.
+inline bool second_first(int second_left, int front_left) { return second_left < front_left; }
 // Whether this pass holds a burst's members out of the decoders' run: only while some reader reads.
 inline bool hold_members(bool burst_on, const State& s) { return burst_on && s.reader && !s.pending; }
 
