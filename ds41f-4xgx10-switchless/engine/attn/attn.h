@@ -177,11 +177,11 @@ void compressor_project(const uint16_t* x, const CompressorWeights& w, float* kv
 // KV entry (RoPE at entry*ratio, fp4/e4m3). Then records the rows' projections in the carry.
 // Tests can pass debug_latent to get each entry's normalised latent (pre-RoPE) at [entry - debug_base].
 // nrows (device, optional): rows r >= *nrows - row_base emit and carry nothing (wide64: a bucket's pad rows; row_base:
-// this call's first row in the step).
+// this call's first row in the step). keep false: the entries alone; compressor_carry has to follow before the sessions' next rows.
 void compressor_emit(const float* kv, const float* score, const int* pos, int rows, const CompressorWeights& w,
                      CompressorCarry carry, Rope table, Compressed ckv, IndexKeys ik,
                      uint16_t* debug_latent, int debug_base, cudaStream_t s, const int* nrows = nullptr,
-                     int row_base = 0);
+                     int row_base = 0, bool keep = true);
 
 // ---- indexer ------------------------------------------------------------------------------------
 // Full layers (2, 8, 14, 20) score every compressed position a row can see; layer 20 also picks the

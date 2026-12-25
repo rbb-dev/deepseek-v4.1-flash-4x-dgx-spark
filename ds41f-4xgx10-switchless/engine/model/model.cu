@@ -335,6 +335,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, sp.side));
   CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, sp.side));
   CUDA_CHECK(cudaStreamCreateWithPriority(&sr, cudaStreamNonBlocking, sp.side));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&sx, cudaStreamNonBlocking, sp.side));
   if (opt.l2pf) {
     CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, sp.side));
     l2s = dalloc<dsk::L2pfState>(1);
@@ -344,6 +345,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   }
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
   for (auto& e : ev_join) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_keys, cudaEventDisableTiming));
   c8k.tiled = c8.tiled = cqb2.tiled = true;
   const int R = kMaxRows;
   if (opt.slots < 1 || opt.slots > kMaxSlots) die("model: %d session slots (1..%d)", opt.slots, kMaxSlots);
@@ -575,6 +577,7 @@ Model::Impl::~Impl() {
   cudaStreamDestroy(sa);
   cudaStreamDestroy(sb);
   cudaStreamDestroy(sr);
+  cudaStreamDestroy(sx);
 }
 
 void Model::Impl::dump(Sink* sink, int L, const char* name, int pos0, int R, const void* dev, size_t row_bytes) {
@@ -1164,8 +1167,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                                     pcs + (size_t)r0 * kCompPart, std::min(kDecodeRows, R - r0), true, st);
   }
   if (idx_src(L)) {  // the indexer's head weights need only y
-    fork(sb);
-    attn::gemv_bf16(U(y), R, kDim, U(w.ix_wproj), nullptr, kIdxHeads, kIdxHeads, wproj, nullptr, true, sb);
+    fork(sx);
+    attn::gemv_bf16(U(y), R, kDim, U(w.ix_wproj), nullptr, kIdxHeads, kIdxHeads, wproj, nullptr, true, sx);
   }
   l2pf(2, L, R);
   join(sa);  // the mix partials
@@ -1175,23 +1178,23 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   // window KV and compressed KV on the side; q_norm + wq_b (+ the indexer's wq_b) in one launch
   const attn::Rope tab = L < 2 ? plain() : yarn_step(0);
   const attn::Window win = step_win(L);
+  // A layer with an index of its own needs the new entries first: its scan reads their keys. The window's rows (read by the attention behind the
+  // scan) and the carry (read by the next step) are written under the scan.
+  const int* const real = R > kDecodeRows ? &in_d->rows : nullptr;
+  const bool keys_first = ncomp && idx_src(L);
+  auto window = [&] { attn::kv_write(U(kvx), U(w.kv_norm), pos_d, tab, win, nullptr, R, sb, real); };
   fork(sb);
-  attn::kv_write(U(kvx), U(w.kv_norm), pos_d, tab, win, nullptr, R, sb, R > kDecodeRows ? &in_d->rows : nullptr);
+  if (!keys_first) window();
   if (ncomp) {
     const int k = kv_slot(L);
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    // the carry keeps a call's last 16 rows: wide64 steps emit in groups of kDecodeRows rows, in row order (a
-    // session split between two groups is two calls, as two steps)
-    for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
-      attn::CompressorCarry ca = step_carry(k);
-      attn::Compressed cc = step_ckv(k);
-      attn::IndexKeys ck = step_keys(k);
-      if (ca.slot) ca.slot += r0;
-      if (cc.slot) cc.slot += r0;
-      if (ck.slot) ck.slot += r0;
-      attn::compressor_emit(ckvf + (size_t)r0 * kHead, cscf + (size_t)r0 * kHead, pos_d + r0, std::min(kDecodeRows, R - r0),
-                            cw, ca, yarn_step(r0), cc, ck, nullptr, 0, sb, R > kDecodeRows ? &in_d->rows : nullptr, r0);
+    const attn::CompressorCarry ca = step_carry(k);
+    attn::compressor_emit(ckvf, cscf, pos_d, R, cw, ca, yarn_step(0), step_ckv(k), step_keys(k), nullptr, 0, sb, real, 0, false);
+    if (keys_first) {
+      CUDA_CHECK(cudaEventRecord(ev_keys, sb));
+      window();
     }
+    if (cw.ratio > 1) attn::compressor_carry(ckvf, cscf, pos_d, R, ca, sb, real);
     if (g_xbody && mh_on && ncomp == 2 && R > kDecodeRows) spec_copy_save(k, R, sb);  // long copy steps (spec.cu): the projections the carries are repaired from
   }
   const dsk::Fp8Seg qseg[2] = {{w.wqb, w.sqb, q, kQ}, {w.ix_wqb, w.ix_sqb, iqpre, kIdxQ}};
@@ -1231,7 +1234,9 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   if (keys_first) CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));
   else join(sb);
   if (idx_src(L)) {
+    after(st, sx);  // the head weights
     indexer(L, R, ctx);
+    if (keys_first) join(sb);
     if (dumps) dump(sink, L, "index_topk", pos0, R, topk[idx_slot(L)], kIdxTopk * 4);
     if (dumps && L == 20) dump(sink, L, "pool", pos0, R, pool, kPoolBlocks * 4);
   }

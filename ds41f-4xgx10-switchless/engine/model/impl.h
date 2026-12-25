@@ -550,7 +550,8 @@ struct Model::Impl {
   // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb); the YaRN
   // table's tail (sr, forward_rows)
   cudaStream_t sa = nullptr, sb = nullptr, sr = nullptr;
-  cudaEvent_t ev_fork, ev_join[2];
+  cudaStream_t sx = nullptr;  // the indexer's head weights, beside sb's compressed entries
+  cudaEvent_t ev_fork, ev_join[2], ev_keys;
   // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
   bool sc_live = false;  // this forward forked sc (an l2pf window ran): the forward's end joins it only then (DSGB10_L2PF_SKIP)
@@ -707,6 +708,10 @@ struct Model::Impl {
     cudaEvent_t e = ev_join[s == sb];
     CUDA_CHECK(cudaEventRecord(e, s));
     CUDA_CHECK(cudaStreamWaitEvent(st, e, 0));
+  }
+  void after(cudaStream_t s, cudaStream_t before) {  // s goes on once `before` has done its work so far
+    CUDA_CHECK(cudaEventRecord(ev_fork, before));
+    CUDA_CHECK(cudaStreamWaitEvent(s, ev_fork, 0));
   }
   void engram_prepare(int pos0, int R, const uint64_t seq[2], int pad_to);
   void engram_submit(int R, const uint64_t seq[2]);  // the store's requests for the rows' ids

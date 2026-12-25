@@ -120,7 +120,7 @@ struct Step {
       for (int r = 0; r < e.rows; ++r) hpos.push_back(e.last - e.rows + 1 + r), hslot.push_back(e.slot);
       rows += e.rows;
     }
-    if (rows > attn::kMaxDecodeRows) die("slot_tests: %d rows", rows);
+    if (rows > 128) die("slot_tests: %d rows", rows);  // more than kMaxDecodeRows: test_writes only
     pos = Dev<int>(hpos.data(), hpos.size());
     slot = Dev<int>(hslot.data(), hslot.size());
   }
@@ -721,6 +721,10 @@ int main(int argc, char** argv) {
     test_parts(*st, 1, true);
   }
   // P-scan: 16 one-row sessions (the most slots a step's rows can take), lengths from 40 to 70,000 keys, and 4 of 4 rows
+  // wide steps: every row in one call, sessions across what were groups of 16 rows, one with more rows than the carry has places
+  const Step wide40({{8, 70001, 1}, {5, 6002, 3}, {8, 25001, 2}, {8, 519, 0}, {8, 9002, 4}, {3, 40011, 5}});
+  const Step copy64({{64, 30030, 2}}), copy33({{2, 6002, 3}, {33, 30030, 2}, {8, 520, 0}});
+  for (const Step* st : {&wide40, &copy64, &copy33}) test_writes(*st);
   const Step sixteen({{1, 40011, 3}, {1, 517, 0}, {1, 9002, 4}, {1, 37, 1}, {1, 70001, 5}, {1, 255, 6}, {1, 256, 7}, {1, 1025, 8},
                       {1, 33000, 9}, {1, 4, 10}, {1, 60000, 11}, {1, 2049, 12}, {1, 12345, 13}, {1, 700, 14}, {1, 25001, 15},
                       {1, 64, 2}});
