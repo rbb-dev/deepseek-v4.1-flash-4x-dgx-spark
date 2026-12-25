@@ -253,6 +253,11 @@ struct WinBounds {
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, Rope table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
                  AttnScratch scratch, cudaStream_t s, bool pdl = false);
+// Decode steps of at least row_attn_min() rows (DSGB10_ATTN_ROW, 0: none) do each row in one CTA, without the partials and the second kernel: the same bits as with
+// a CTA a block. The setter is for tests.
+inline constexpr int kRowAttnMin = 9;
+int row_attn_min();
+void set_row_attn_min(int rows);
 
 // ---- mHC ----------------------------------------------------------------------------------------
 // The residual stream is x [rows][4][5120] bf16 (kHcDim = 20480 flattened). A sublayer's mixes are

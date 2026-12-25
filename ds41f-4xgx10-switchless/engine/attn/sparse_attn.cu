@@ -4,6 +4,7 @@
 // sink added to the denominator at the end. Keys are dequantised to bf16 in shared memory (exactly:
 // e4m3 x 2^k and e2m1 x e4m3 both fit bf16) and multiplied with bf16 mma.sync m16n8k16.
 #include <cmath>
+#include <cstdlib>
 
 #include "attn/attn.h"
 #include "attn/attn_common.cuh"
@@ -361,13 +362,328 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
   *reinterpret_cast<uint2*>(out + ((size_t)r * kHeads + h) * kHead + d) = make_uint2(w0, w1);
 }
 
+// ---- a whole row in one block (steps of many rows) ----
+// attn_kernel gives each of a row's blocks of 64 keys a CTA of its own, whose partial sums (32 KB a CTA) go through memory to attn_combine_kernel. That is short at
+// one row; at many rows the CTAs take turns, one an SM (its shared memory holds no second one), and the partials are most of the traffic. Here one CTA does a row:
+// it scores the keys block by block first, which gives the maximum over the row that the combine starts from, and then adds the blocks' sums in the combine's
+// order, in registers. Every operation on a value is attn_kernel's (one block a CTA) and attn_combine_kernel's, in their order: the same bits. Blocks without a
+// key add exact zeros there and are left out here. The keys are read twice, the second time from L2.
+// C: the CTAs of a row, a thread block cluster where SMs are left (row_attn_parts). Each scores every C-th block and gives the others its P, maxima and sums; then
+// each adds up its share of the output's dims, over all blocks, for which it reads that part of the keys only.
+#ifndef DSK_ROW_THREADS
+#define DSK_ROW_THREADS 512
+#endif
+constexpr int kRowThreads = DSK_ROW_THREADS, kRowWarps = kRowThreads / 32, kRowBlocks = 2 + 512 / kBlk;
+static_assert(kRowThreads == 256 || kRowThreads == 512, "attn_row_kernel: 8 or 16 warps");
+struct RowSmem {  // of the 99 KB a CTA may have
+  uint16_t ks[kBlk][kRowS];  // a block's keys, bf16
+  union {
+    struct {
+      uint16_t q[kHeads][kRowS];
+      float s[kHeads][kBlk];  // a block's scores
+    } a;                      // while the keys are scored, then
+    uint16_t p[kRowBlocks][kHeads][kPS];
+  };
+  uint4 lut[256];                 // by a scale byte: the bf16 values of the e2m1 magnitudes 0..7, their low bytes (x, y) and high bytes (z, w)
+  int kp[kRowBlocks][kBlk];       // the keys' positions or pool entries, -1: none
+  float m[kRowBlocks][kHeads], l[kRowBlocks][kHeads];  // each block's maximum and sum
+  int live[kRowBlocks], list[kRowBlocks];              // the blocks with a key, in order
+  float2 rope[kRope / 2];                              // the row's rotation (one place that computes it: it is much code)
+};
+static_assert(sizeof(RowSmem) <= 101376, "attn_row_kernel: an SM's shared memory");
+// every thread of the row's CTAs has come here, and sees what the others wrote before
+__device__ __forceinline__ void cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+__device__ __forceinline__ int cluster_rank() {
+  uint32_t r;
+  asm("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return (int)r;
+}
+template <class T>
+__device__ __forceinline__ T* cluster_at(T* p, int rank) {  // the same shared memory of another CTA of the cluster
+  uint64_t d;
+  asm("mapa.u64 %0, %1, %2;" : "=l"(d) : "l"(reinterpret_cast<uint64_t>(p)), "r"(rank));
+  return reinterpret_cast<T*>(d);
+}
+// 16 e2m1 codes x their scale, as bf16: the eight words attn_kernel makes with a table look-up and a product an element
+__device__ __forceinline__ void dec_e2m1(uint32_t (&w)[8], uint32_t x, uint32_t y, uint4 t) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t c = h ? y : x, c4 = c << 4;  // the even codes' signs are c4's bytes' top bits, the odd ones' c's
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      const uint32_t i = (q ? c >> 16 : c) & 0x7777u;
+      const uint32_t lo = __byte_perm(t.x, t.y, i), hi = __byte_perm(t.z, t.w, i) ^ (__byte_perm(c4, c, q ? 0x7362u : 0x5140u) & 0x80808080u);
+      w[4 * h + 2 * q] = __byte_perm(lo, hi, 0x5140u);
+      w[4 * h + 2 * q + 1] = __byte_perm(lo, hi, 0x7362u);
+    }
+  }
+}
+// 16 e4m3 codes x 2^(e - 127), as bf16: the exponents add up; codes with exponent 0 and far scales take the products
+__device__ __forceinline__ void dec_e4m3(uint32_t (&w)[8], uint4 v, uint32_t e) {
+  const uint32_t cw[4] = {v.x, v.y, v.z, v.w};
+  uint32_t zero = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t x = cw[i] & 0x78787878u;
+    zero |= (x - 0x01010101u) & ~x & 0x80808080u;
+  }
+  if (zero || e < 16u || e > 240u) {
+    const float s = ue8m0_to_f((uint8_t)e);
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t b = cw[j >> 1] >> (16 * (j & 1));
+      w[j] = pack_bf16(__fmul_rn(e4m3_to_f(b & 0xff), s), __fmul_rn(e4m3_to_f((b >> 8) & 0xff), s));
+    }
+    return;
+  }
+  const uint32_t add = ((e - 7u) << 7) * 0x00010001u;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const uint32_t q = __byte_perm(cw[j >> 1], 0u, j & 1 ? 0x4342u : 0x4140u);
+    w[j] = (((q << 4) & 0x07f007f0u) + add) | ((q << 8) & 0x80008000u);
+  }
+}
+template <int C>
+__global__ void __launch_bounds__(kRowThreads, 1) attn_row_kernel(AttnArgs a) {
+  extern __shared__ __align__(16) uint8_t smem_raw[];
+  RowSmem& sm = *reinterpret_cast<RowSmem*>(smem_raw);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, r = blockIdx.x / C, part = C > 1 ? cluster_rank() : 0;
+  pdl_trigger();
+  {
+    uint32_t w[4] = {0, 0, 0, 0};
+    const float s = e4m3_to_f((uint8_t)tid);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t v = f2bf(__fmul_rn(e2m1_to_f(i), s));
+      w[i >> 2] |= (v & 0xffu) << (8 * (i & 3)), w[2 + (i >> 2)] |= (v >> 8) << (8 * (i & 3));
+    }
+    if (tid < 256) sm.lut[tid] = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+  const float sk0 = a.sink[g], sk1 = a.sink[g + 8];
+  pdl_wait();
+  const int p = a.pos[r], whi = a.wb.hi ? a.wb.hi[r] : p, wlo = max(0, a.wb.lo ? a.wb.lo[r] : whi - (kWindow - 1));
+  const Window win = win_at(a.win, r);  // the row's session's
+  const Compressed ckv = ckv_at(a.ckv, r);
+  if (tid < kRope / 2) {
+    const RopeRow tb{a.table, p, rope_off(a.table, r)};
+    sm.rope[tid] = tb[tid];
+  }
+  for (int i = tid; i < a.nblocks * kBlk; i += kRowThreads)
+    sm.kp[i / kBlk][i % kBlk] = i < a.nwin * kBlk ? (wlo + i <= whi ? wlo + i : -1) : a.topk[(size_t)r * a.kmax + i - a.nwin * kBlk];
+  const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
+  uint4 qv[kHeads * kHead / 8 / kRowThreads];
+#pragma unroll
+  for (int it = 0; it < kHeads * kHead / 8 / kRowThreads; ++it) qv[it] = reinterpret_cast<const uint4*>(qrow)[tid + kRowThreads * it];
+  __syncthreads();  // the rotation
+#pragma unroll
+  for (int it = 0; it < kHeads * kHead / 8 / kRowThreads; ++it) {
+    const int i = tid + kRowThreads * it, h = i >> 6, c = (i & 63) * 8;
+    if (c >= kHead - kRope) {
+      uint32_t w[4] = {qv[it].x, qv[it].y, qv[it].z, qv[it].w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float x0 = __uint_as_float(w[j] << 16), x1 = __uint_as_float(w[j] & 0xffff0000u);
+        const float2 cs = sm.rope[((c - (kHead - kRope)) >> 1) + j];
+        rope_pair(x0, x1, cs.x, cs.y, false);
+        w[j] = pack_bf16(x0, x1);
+      }
+      qv[it] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+    *reinterpret_cast<uint4*>(&sm.a.q[h][c]) = qv[it];
+  }
+  __syncthreads();
+  for (int b = warp; b < a.nblocks; b += kRowWarps) {
+    const bool any = __any_sync(~0u, sm.kp[b][lane] >= 0 || sm.kp[b][lane + 32] >= 0);
+    if (lane == 0) sm.live[b] = any;
+  }
+  __syncthreads();
+  const bool mine = lane < a.nblocks && sm.live[min(lane, kRowBlocks - 1)];
+  const uint32_t mask = __ballot_sync(~0u, mine);
+  if (warp == 0 && mine) sm.list[__popc(mask & ((1u << lane) - 1u))] = lane;
+  __syncthreads();
+  const int n = __popc(mask);
+  // A thread holds 16 elements of kKeys / P keys of a block: of all 512 (P 1), or of this CTA's P-th of them. Their codes come a block ahead.
+  constexpr int kKeys = kBlk * kHead / 16 / kRowThreads, kPart = kHead / C;
+  uint4 kc[kKeys];
+  uint32_t ke[kKeys];
+  auto place = [&]<int P>(int j, int& key, int& eo) {
+    const int it = tid + kRowThreads * j;
+    key = it / (32 / P), eo = (P > 1 ? part * kPart : 0) + it % (32 / P) * 16;
+  };
+  auto fetch = [&]<int P>(int i) {
+    const int b = sm.list[i];
+    const bool window = b < a.nwin;
+#pragma unroll
+    for (int j = 0; j < kKeys / P; ++j) {
+      int key, eo;
+      place.template operator()<P>(j, key, eo);
+      const int k = sm.kp[b][key];
+      if (window) {
+        const int slot = (k - win.base) & win.mask;
+        kc[j] = k >= 0 ? *reinterpret_cast<const uint4*>(win.kv + (size_t)slot * kHead + eo) : make_uint4(0, 0, 0, 0);
+        ke[j] = k >= 0 ? win.sc[slot * 16 + eo / 32] : 127u;
+      } else {
+        const uint2 v = k >= 0 ? *reinterpret_cast<const uint2*>(ckv.kv + (size_t)k * (kHead / 2) + eo / 2) : make_uint2(0, 0);
+        kc[j] = make_uint4(v.x, v.y, 0u, 0u);
+        ke[j] = k >= 0 ? ckv.sc[(size_t)k * 32 + eo / 16] : 0u;
+      }
+    }
+  };
+  auto decode = [&]<int P>(int i) {
+    const bool window = sm.list[i] < a.nwin;
+#pragma unroll
+    for (int j = 0; j < kKeys / P; ++j) {
+      int key, eo;
+      place.template operator()<P>(j, key, eo);
+      uint32_t w[8];
+      if (window) dec_e4m3(w, kc[j], ke[j]);
+      else dec_e2m1(w, kc[j].x, kc[j].y, sm.lut[ke[j]]);
+      uint4* dst = reinterpret_cast<uint4*>(&sm.ks[key][eo]);
+      dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+      dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    }
+  };
+  // ---- the scores of every key, each block's maximum, sum and P; from the last block to the first, whose keys then stay for the sums
+  const int hd = warp + 8 * (lane >> 4), k0 = 16 * ((lane >> 2) & 3) + 2 * t;  // of the scores: a warp heads warp and warp + 8, a lane four keys of a head
+  uint2 pk[kRowBlocks];
+  const int last = n - 1 - part < 0 ? -1 : (n - 1 - part) / C * C + part;  // this CTA's blocks: part, part + C, ..
+  if (last >= 0) fetch.template operator()<1>(last);
+  for (int i = last; i >= 0; i -= C) {
+    __syncthreads();  // the block before is read
+    decode.template operator()<1>(i);
+    if (i >= C) fetch.template operator()<1>(i - C);
+    else if (C == 1 && n > 1) fetch.template operator()<1>(1);
+    __syncthreads();
+    if (warp < 8) {  // an MMA scores eight keys
+    float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 4
+    for (int kk = 0; kk < kHead / 16; kk += 2) {
+      uint32_t a0[4], a1[4], bf[4];
+      ldsm_x4(a0, sm.a.q[lane & 15] + kk * 16 + (lane >> 4) * 8);
+      ldsm_x4(bf, sm.ks[8 * warp + (lane & 7)] + kk * 16 + (lane >> 3) * 8);
+      ldsm_x4(a1, sm.a.q[lane & 15] + kk * 16 + 16 + (lane >> 4) * 8);
+      mma_bf16(s, a0, bf[0], bf[1]);
+      mma_bf16(s, a1, bf[2], bf[3]);
+    }
+    {
+      const int key = 8 * warp + 2 * t;
+      const int* kp = sm.kp[sm.list[i]] + key;
+      const bool v0 = kp[0] >= 0, v1 = kp[1] >= 0;
+      *reinterpret_cast<float2*>(&sm.a.s[g][key]) = make_float2(v0 ? __fmul_rn(s[0], a.scale) : -INFINITY, v1 ? __fmul_rn(s[1], a.scale) : -INFINITY);
+      *reinterpret_cast<float2*>(&sm.a.s[g + 8][key]) = make_float2(v0 ? __fmul_rn(s[2], a.scale) : -INFINITY, v1 ? __fmul_rn(s[3], a.scale) : -INFINITY);
+    }
+    }
+    __syncthreads();
+    if (warp >= 8) continue;
+    const float2 s0 = *reinterpret_cast<const float2*>(&sm.a.s[hd][k0]), s1 = *reinterpret_cast<const float2*>(&sm.a.s[hd][k0 + 8]);
+    float mx = fmaxf(fmaxf(s0.x, s0.y), fmaxf(s1.x, s1.y));
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    mx = fmaxf(-1e30f, mx);
+    const float p0 = expf(__fsub_rn(s0.x, mx)), p1 = expf(__fsub_rn(s0.y, mx)), p2 = expf(__fsub_rn(s1.x, mx)), p3 = expf(__fsub_rn(s1.y, mx));
+    float sum = __fadd_rn(__fadd_rn(__fadd_rn(p0, p1), p2), p3);
+    sum = __fadd_rn(sum, __shfl_xor_sync(~0u, sum, 1));
+    sum = __fadd_rn(sum, __shfl_xor_sync(~0u, sum, 2));
+    float bs = __shfl_sync(~0u, sum, lane & 16);
+#pragma unroll
+    for (int w = 1; w < 4; ++w) bs = __fadd_rn(bs, __shfl_sync(~0u, sum, (lane & 16) + 4 * w));
+    if ((lane & 15) == 0) sm.m[i][hd] = mx, sm.l[i][hd] = bs;
+    pk[i] = make_uint2(pack_bf16(p0, p1), pack_bf16(p2, p3));
+  }
+  if (C > 1 && n > 0) fetch.template operator()<C>(0);
+  if (C == 1) __syncthreads();  // q and the scores are read
+  else cluster_sync();          // in every CTA of the row
+  for (int i = part; i < n && warp < 8; i += C)
+#pragma unroll
+    for (int q = 0; q < C; ++q) {
+      RowSmem* const to = C > 1 ? cluster_at(&sm, q) : &sm;
+      *reinterpret_cast<uint32_t*>(&to->p[i][hd][k0]) = pk[i].x;
+      *reinterpret_cast<uint32_t*>(&to->p[i][hd][k0 + 8]) = pk[i].y;
+      if (C > 1 && q != part && (lane & 15) == 0) to->m[i][hd] = sm.m[i][hd], to->l[i][hd] = sm.l[i][hd];
+    }
+  if (C > 1) cluster_sync();
+  float m0 = -1e30f, m1 = -1e30f;
+  for (int i = 0; i < n; ++i) m0 = fmaxf(m0, sm.m[i][g]), m1 = fmaxf(m1, sm.m[i][g + 8]);
+  __syncthreads();
+  // ---- the sums, a warp kDims dims: a block's P V, then its share of the row, block after block
+  constexpr int kDims = kPart / kRowWarps < 16 ? 16 : kPart / kRowWarps, kT = kDims / 8;  // an MMA pair takes 16
+  const bool sums = warp < kPart / kDims;
+  float acc[kT][4], l0 = 0.f, l1 = 0.f;
+#pragma unroll
+  for (int k = 0; k < kT; ++k) acc[k][0] = acc[k][1] = acc[k][2] = acc[k][3] = 0.f;
+  for (int i = 0; i < n; ++i) {
+    if (C > 1 || i > 0) {
+      __syncthreads();
+      decode.template operator()<C>(i);
+      if (i + 1 < n) fetch.template operator()<C>(i + 1);
+      __syncthreads();
+    }
+    if (!sums) continue;
+    const float f0 = expf(__fsub_rn(sm.m[i][g], m0)), f1 = expf(__fsub_rn(sm.m[i][g + 8], m1));
+    l0 = __fadd_rn(l0, __fmul_rn(sm.l[i][g], f0));
+    l1 = __fadd_rn(l1, __fmul_rn(sm.l[i][g + 8], f1));
+    float v[kT][4];
+#pragma unroll
+    for (int k = 0; k < kT; ++k) v[k][0] = v[k][1] = v[k][2] = v[k][3] = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < kBlk / 16; ++kk) {
+      uint32_t af[4];
+      ldsm_x4(af, sm.p[i][lane & 15] + kk * 16 + (lane >> 4) * 8);
+#pragma unroll
+      for (int np = 0; np < kDims / 16; ++np) {
+        uint32_t bf[4];
+        ldsm_x4_t(bf, sm.ks[kk * 16 + (lane & 15)] + part * kPart + warp * kDims + np * 16 + (lane >> 4) * 8);
+        mma_bf16(v[2 * np], af, bf[0], bf[1]);
+        mma_bf16(v[2 * np + 1], af, bf[2], bf[3]);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kT; ++k) {
+      acc[k][0] = __fadd_rn(acc[k][0], __fmul_rn(v[k][0], f0));
+      acc[k][1] = __fadd_rn(acc[k][1], __fmul_rn(v[k][1], f0));
+      acc[k][2] = __fadd_rn(acc[k][2], __fmul_rn(v[k][2], f1));
+      acc[k][3] = __fadd_rn(acc[k][3], __fmul_rn(v[k][3], f1));
+    }
+  }
+  if (!sums) return;
+  l0 = __fadd_rn(l0, expf(__fsub_rn(sk0, m0)));
+  l1 = __fadd_rn(l1, expf(__fsub_rn(sk1, m1)));
+  uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
+#pragma unroll
+  for (int i = 0; i < kT; ++i) {
+    const int d = part * kPart + warp * kDims + i * 8 + 2 * t;
+    const bool turn = d >= kHead - kRope;
+    const float2 cs = turn ? sm.rope[(d - (kHead - kRope)) >> 1] : make_float2(0.f, 0.f);
+    *reinterpret_cast<uint32_t*>(orow + g * kHead + d) = finish_pair(__fdiv_rn(acc[i][0], l0), __fdiv_rn(acc[i][1], l0), turn, cs);
+    *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) = finish_pair(__fdiv_rn(acc[i][2], l1), __fdiv_rn(acc[i][3], l1), turn, cs);
+  }
+}
+
+int g_row_min = -1;  // steps of at least so many rows run attn_row_kernel (row_attn_min)
+
 }  // namespace
+
+int row_attn_min() {
+  if (g_row_min < 0) {
+    const char* e = getenv("DSGB10_ATTN_ROW");
+    g_row_min = e && *e ? atoi(e) : kRowAttnMin;
+    if (g_row_min < 0 || g_row_min > 1000) die("DSGB10_ATTN_ROW=%s: 0 (never) or a number of rows", e);
+  }
+  return g_row_min;
+}
+void set_row_attn_min(int rows) { g_row_min = rows; }
+// The CTAs a row: as many as leave one an SM (GB10: 48)
+static int row_attn_parts(int rows) { return rows <= 12 ? 4 : rows <= 24 ? 2 : 1; }
 
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, Rope table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
                  AttnScratch scratch, cudaStream_t s, bool pdl) {
   static bool once = [] {
     CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
     return true;
   }();
   (void)once;
@@ -394,6 +710,17 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
   a.out = out;
   a.po = scratch.o;
   a.pml = scratch.ml;
+  if (row_attn_min() && rows >= row_attn_min() && (a.per_split == 1 || wb.lo) && a.nblocks > 1 && a.nblocks <= kRowBlocks) {  // wb.lo: the drafter's, where the bits are free
+    const int c = row_attn_parts(rows);
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(rows * c), cfg.blockDim = dim3(kRowThreads), cfg.dynamicSmemBytes = sizeof(RowSmem), cfg.stream = s;
+    cudaLaunchAttribute attr[2];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization, attr[0].val.programmaticStreamSerializationAllowed = pdl;
+    attr[1].id = cudaLaunchAttributeClusterDimension, attr[1].val.clusterDim.x = c, attr[1].val.clusterDim.y = attr[1].val.clusterDim.z = 1;
+    cfg.attrs = attr, cfg.numAttrs = c > 1 ? 2 : 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, c == 4 ? attn_row_kernel<4> : c == 2 ? attn_row_kernel<2> : attn_row_kernel<1>, a));
+    return;
+  }
   launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
   CUDA_CHECK(cudaGetLastError());
   if (a.splits > 1) {
