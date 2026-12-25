@@ -71,13 +71,22 @@ inline int enter_from(const char* e) {
   }
   return x >= kOrder && x <= kEnterMax ? (int)x : -1;
 }
+// DSGB10_COPY_SHARE=0|1 (default 1; with long copy steps and DSGB10_ACCEPT_ALL): a copying session may take 16 rows of a shared step (copy_run.h). -1: another text
+inline int share_from(const char* e) { return !e || !*e ? 1 : (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] - '0' : -1; }
+inline bool copy_share() {
+  static const bool v = share_from(getenv("DSGB10_COPY_SHARE")) != 0 && getenv("DSGB10_ACCEPT_ALL") && getenv("DSGB10_ACCEPT_ALL")[0] == '1' && !getenv("DSGB10_ACCEPT_ALL")[1];  // as spec.cu's accept_all_on
+  return v;
+}
 // The first of the two settings outside its range, as "NAME=text: what it takes" in msg; 0 when both are fine.
 inline int run_env_error(const char* rows, const char* enter, char* msg, size_t n) {
   if (rows_from(rows) < 0) return std::snprintf(msg, n, "DSGB10_COPY_ROWS=%s: 8, 32 or 64", rows), 1;
   if (enter_from(enter) < 0) return std::snprintf(msg, n, "DSGB10_COPY_ENTER=%s: a match length %d..%d", enter, kOrder, kEnterMax), 1;
   return 0;
 }
-inline int run_env_error(char* msg, size_t n) { return run_env_error(getenv("DSGB10_COPY_ROWS"), getenv("DSGB10_COPY_ENTER"), msg, n); }
+inline int run_env_error(char* msg, size_t n) {
+  if (share_from(getenv("DSGB10_COPY_SHARE")) < 0) return std::snprintf(msg, n, "DSGB10_COPY_SHARE=%s: 0 or 1", getenv("DSGB10_COPY_SHARE")), 1;
+  return run_env_error(getenv("DSGB10_COPY_ROWS"), getenv("DSGB10_COPY_ENTER"), msg, n);
+}
 // The values the engine runs with (main.cpp has refused a bad text by the time these are read).
 inline int copy_rows() {
   static const int v = rows_from(getenv("DSGB10_COPY_ROWS")) > 0 ? rows_from(getenv("DSGB10_COPY_ROWS")) : kRowsDefault;
@@ -87,12 +96,13 @@ inline int copy_enter() {
   static const int v = enter_from(getenv("DSGB10_COPY_ENTER")) > 0 ? enter_from(getenv("DSGB10_COPY_ENTER")) : kEnterDefault;
   return v;
 }
-// Long steps' bits in StepIn::copy, beside the mode bits: the ladder's top (0 / 1 / 2) in bits 8-9, the entry length in bits 16-23.
+// Long steps' bits in StepIn::copy, beside the mode bits: the ladder's top (0 / 1 / 2) in bits 8-9, shared steps in bit 10, the entry length in bits 16-23.
 // 0 (DSGB10_COPY_ROWS unset or 8): no long step, the step as without them.
 inline int32_t long_bits() {
   const int top = copy_rows() >= 64 ? 2 : copy_rows() >= 32 ? 1 : 0;
-  return top ? (int32_t)(top << 8 | copy_enter() << 16) : 0;
+  return top ? (int32_t)(top << 8 | copy_enter() << 16 | (copy_share() ? 1 << 10 : 0)) : 0;
 }
+CPY_HD inline bool long_share(int32_t copy_word) { return (copy_word >> 10) & 1; }
 CPY_HD inline int long_top(int32_t copy_word) { return (copy_word >> 8) & 3; }
 CPY_HD inline int long_enter(int32_t copy_word) { return (copy_word >> 16) & 255; }
 
@@ -535,7 +545,7 @@ struct Settings {
   uint64_t table_hash;
 };
 inline Settings settings() {
-  Settings s{(uint32_t)mode(), (uint32_t)min_match(), (uint32_t)copy_rows(), (uint32_t)copy_enter(), 0};
+  Settings s{(uint32_t)mode() | (copy_share() ? 16u : 0u), (uint32_t)min_match(), (uint32_t)copy_rows(), (uint32_t)copy_enter(), 0};
   const char* f = getenv("DSGB10_COPY_TABLE");
   if (f && *f) {
     uint64_t h = 1469598103934665603ull;

@@ -1054,7 +1054,7 @@ int main(int argc, char** argv) {
     for (int r = 0; r < comm::kRanks; ++r)
       if (std::memcmp(&all[r], &mine, sizeof mine) != 0)
         refuse_start("rank %d: copy drafting settings differ between the ranks (mode bits %u %u %u %u, shortest match %u %u %u %u, table file hash "
-            "%016llx %016llx %016llx %016llx: a different or damaged file where they differ): set DSGB10_COPY, DSGB10_COPY_ADAPT, DSGB10_COPY_MIN and DSGB10_COPY_TABLE alike "
+            "%016llx %016llx %016llx %016llx: a different or damaged file where they differ): set DSGB10_COPY, DSGB10_COPY_ADAPT, DSGB10_COPY_SHARE, DSGB10_ACCEPT_ALL, DSGB10_COPY_MIN and DSGB10_COPY_TABLE alike "
             "on every Spark (and DSGB10_COPY_ROWS %u %u %u %u, DSGB10_COPY_ENTER %u %u %u %u)", a.rank, all[0].mode, all[1].mode, all[2].mode, all[3].mode, all[0].min_match, all[1].min_match, all[2].min_match,
             all[3].min_match, (unsigned long long)all[0].table_hash, (unsigned long long)all[1].table_hash, (unsigned long long)all[2].table_hash,
             (unsigned long long)all[3].table_hash, all[0].rows, all[1].rows, all[2].rows, all[3].rows, all[0].enter, all[1].enter,

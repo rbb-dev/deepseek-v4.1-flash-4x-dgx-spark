@@ -10,7 +10,7 @@
 
 namespace model::copy {
 
-static_assert(kMaxDrafts == ops::kCopyDrafts, "ops.h's kCopyDrafts is copy.h's");
+static_assert(kMaxDrafts == ops::kCopyDrafts && kShareDrafts == ops::kShareDrafts, "ops.h's kCopyDrafts and kShareDrafts are copy.h's and copy_run.h's");
 static_assert(kMaxUnitsCopy == 128, "config.h's kMaxUnits");
 
 // Device memory, one: every unit's view, the gate's table, the learner. A kernel takes a unit by its index.

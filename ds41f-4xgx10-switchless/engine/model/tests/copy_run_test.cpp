@@ -5,6 +5,8 @@
 //      comes back only after `enter << fails` matching tokens; a stream with no repeat never gets a long step
 //  H2  copy_fit: for every n and both settings the step is at most 8 rows or fills a bucket with an exact body, the result is the
 //      largest such n at most the asked one
+//  H6  a copying session in a shared step: 15 drafts at most, the source's tokens, the same ladder, the two longest matches of a step; the cursor goes on when
+//      steps of the two kinds alternate
 //  H4  the settings: the parsers, the range refusals, the bits in StepIn::copy
 //  H5  a long step's learner record is void (m = 0): outcome() takes nothing from it
 //  L8  the 7-draft block runs only when no cursor is live at the bonus
@@ -91,7 +93,7 @@ struct Result {
 // (position P + r) is truth(P + r + 1). rows: the DSGB10_COPY_ROWS value (8 = long steps off). ring: the mirror's cap (0: room for
 // the whole history, as before the ring); a smaller one holds the history's last `ring` positions.
 Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& edits, int rows, int enter, const Rules& rl,
-             bool present_rule, int ring = 0) {
+             bool present_rule, int ring = 0, int shared = 0) {  // shared: 1 every step a shared one, 2 every other one
   const int P0 = (int)text.size();
   Sim s(ring > 0 ? ring : P0 + L + 128);
   for (int i = 0; i < P0; ++i) s.tok[i % s.u.cap] = text[i];
@@ -130,9 +132,13 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
       (void)prev_idx;
       Run before = run;
       if (rl.no_walk && verify) run.cur = 0;  // the cursor was not kept
-      n = run_step(run, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, xb, drafts);
+      const bool sh = shared == 1 || (shared == 2 && R.steps % 2);
+      n = sh ? share_step(run, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, drafts)
+             : run_step(run, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, xb, drafts);
+      if (sh && n > kShareDrafts) ++R.bad_rows;
       int32_t refout[64];
-      run_step(ref, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, xb, refout);
+      if (sh) share_step(ref, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, refout);
+      else run_step(ref, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, xb, refout);
       if (rl.no_fails) run.fails = 0;
       (void)before;
       (void)prev_fails;
@@ -142,7 +148,7 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
     if (n > R.max_drafts) R.max_drafts = n;
     const bool is_long = n > kMaxDrafts;
     const int rws = 1 + n;
-    if (!(rws <= 8 || (rws >= 29 && rws <= 32 && rows >= 32) || (rws >= 57 && rws <= 64 && rows >= 64))) ++R.bad_rows;
+    if (!(rws <= 8 || (shared && rws <= 16) || (rws >= 29 && rws <= 32 && rows >= 32) || (rws >= 57 && rws <= 64 && rows >= 64))) ++R.bad_rows;
     if (is_long) ++R.long_steps;
     rowtok[0] = bonus;
     for (int j = 0; j < n; ++j) rowtok[1 + j] = drafts[j];
@@ -202,6 +208,49 @@ void h1_stream() {
     say(r.early_entry == 0, "H1: edits: a long step begins only after enter << fails matching tokens");
     say(r.bad_rows == 0 && r.bad_tokens == 0, "H1: edits: rows and tokens as allowed");
   }
+}
+
+// H6: a copying session in shared steps
+void h6_shared() {
+  const std::vector<int32_t> text = random_text(4096);
+  const Rules ok;
+  const Result r8 = drive(text, 4000, {}, 8, 32, ok, false), r = drive(text, 4000, {}, 64, 32, ok, false, 0, 1), m = drive(text, 4000, {}, 64, 32, ok, false, 0, 2);
+  say(r.max_drafts == kShareDrafts && r.bad_rows == 0 && r.bad_tokens == 0, "H6: a verbatim repeat reaches 15 drafts, the source's tokens");
+  say(r.partial_long == 0 && r.long_steps > 200 && r.steps * 8 < r8.steps, "H6: accepted whole, in far fewer steps");
+  say(m.max_drafts == 63 && m.bad_rows == 0 && m.bad_tokens == 0 && m.partial_long == 0 && m.steps < r.steps, "H6: steps of the two kinds in turn keep one cursor");
+  std::vector<int> all, edits;
+  for (int j = 0; j < 700; ++j) all.push_back(j);
+  for (int j = 300; j < 3900; j += 331) edits.push_back(j);
+  say(drive(text, 600, all, 64, 32, ok, false, 0, 1).long_steps == 0, "H6: a reply that repeats nothing never gets one");
+  const Result e = drive(text, 4000, edits, 64, 32, ok, false, 0, 1);
+  say(e.partial_long > 0 && e.early_entry == 0 && e.bad_rows == 0 && e.bad_tokens == 0, "H6: edits: rejected in part, and back only after enter << fails tokens");
+  control("H6: no walk reaches 15 drafts", [&] {
+    Rules rl;
+    rl.no_walk = true;
+    say(drive(text, 4000, {}, 64, 32, rl, false, 0, 1).max_drafts == kShareDrafts, "no walk");
+  });
+  bool falls = share_worth(0) == kShareHold && share_worth(6) > 0.89f && share_worth(7) == kShareTail && share_worth(kShareDrafts - 1) <= kShareTail;
+  for (int j = 1; j < kShareDrafts; ++j) falls = falls && share_worth(j) <= share_worth(j - 1) && share_worth(j) > 0.5f;
+  say(falls, "H6: what a copied row is taken for falls along the run, and the rows past the seventh are worth less than likely drafts");
+  const int len[6] = {0, 40, 90, 40, 33, 0};
+  const bool want[6] = {false, true, true, false, false, false};
+  for (int k = 0; k < 6; ++k) say(share_takes(len, 6, k) == want[k], "H6: the two longest matches of a step, the earlier entry on a tie");
+  const int one[3] = {0, 0, 32};
+  say(share_takes(one, 3, 2) && !share_takes(one, 3, 0), "H6: one alone");
+  Sim s(64);
+  Run q{};
+  q.idx = 1, q.cur = 10, s.u.len = 40;
+  for (int i = 0; i < 40; ++i) s.tok[i] = 100 + i;
+  int32_t out[64];
+  say(share_plan(q, s.u, 39, 100, out) == 15 && out[0] == 110 && out[14] == 124, "H6: from the cursor");
+  say(share_plan(q, s.u, 39, 9, out) == 9 && share_plan(q, s.u, 39, 7, out) == 0 && share_plan(q, s.u, 39, 0, out) == 0, "H6: within the room; 7 or fewer is the short proposal's");
+  say(share_plan(q, s.u, 20, 100, out) == 11, "H6: the source ends at the bonus");
+  s.tok[19] = -1;
+  say(share_plan(q, s.u, 39, 100, out) == 9, "H6: it stops at what is no token");
+  q.idx = 0;
+  say(share_plan(q, s.u, 39, 100, out) == 0, "H6: not on the first rung");
+  say(share_from(nullptr) == 1 && share_from("") == 1 && share_from("0") == 0 && share_from("1") == 1 && share_from("2") == -1 && share_from("on") == -1 && share_from("01") == -1,
+      "H6: DSGB10_COPY_SHARE");
 }
 
 // the present rule must fail the first check; the wrong rules must fail theirs
@@ -612,6 +661,7 @@ int main() {
   h1_ladder();
   h1_walk();
   h1_controls();
+  h6_shared();
   h2_fit();
   h4_settings();
   h5_learner();

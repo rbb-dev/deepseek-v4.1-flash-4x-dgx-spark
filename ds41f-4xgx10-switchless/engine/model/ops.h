@@ -51,8 +51,9 @@ constexpr int row_budget(int R) {
 }
 // Copy drafting (copy.h) appends rows to the chain's drafts: a session's drafts in a step, at most (copy::kMaxDrafts)
 constexpr int kCopyDrafts = 7;
-constexpr int kSessTok = 1 + kCopyDrafts;  // a session's rows in a spec step, at most: its bonus token and its drafts
-static_assert(kSessTok <= kMaxSessRows, "a session's spec rows fit its rows of a step");
+constexpr int kShareDrafts = kMaxShareRows - 1;  // a copying session's in a shared step (copy_run.h)
+constexpr int kSessTok = 1 + kShareDrafts;  // a session's rows in a spec step, at most: its bonus token and its drafts
+static_assert(kCopyDrafts + 1 <= kMaxSessRows && kSessTok <= kMaxShareRows, "a session's spec rows fit its rows of a step");
 static_assert(kCopyDrafts >= kDrafts, "the chain's drafts are among a session's");
 struct StepSamp {  // one session's sampling (model::Sampling)
   uint64_t seed;

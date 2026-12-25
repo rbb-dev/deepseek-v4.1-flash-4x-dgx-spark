@@ -304,7 +304,7 @@ Together, on an earlier build (checkpoint 1017), 16 / 24 / 32 users generated 41
 
 ## Long copy steps
 
-Copy drafting appends at most 7 drafts to the bonus token of a session's step (8 rows). A request that decodes alone and rewrites text
+Copy drafting appends at most 7 drafts to the bonus token of a session's step (8 rows) unless a copy holds for long. A request that decodes alone and rewrites text
 it holds can verify far more in one step. With `DSGB10_COPY_ROWS=32` or `64` (and `DSGB10_COPY=1`) the one-session step graph holds one
 more body for each of the buckets of 32 and 64 rows, captured with the exact kernels of [Exact shared steps](#exact-shared-steps) in
 force whatever `DSGB10_WIDE_EXACT` says, and a step of 29 to 32 or 57 to 64 rows takes its bucket's body; steps of 1 to 8 rows keep
@@ -324,7 +324,11 @@ fitted to a body that exists (`copy_fit`: never 9 to 16 rows, never a bucket wit
 long step is void, so its counts keep describing proposals of at most 7 rows. The cursor carries the position it was left at: a step
 run by another graph (the unit rode a batch step) does not match, and the cursor is dropped. A request's first step starts it over.
 
-Long steps run for a request that decodes alone; in shared steps copy rows are at most 7 as before. The host's bounds
+In shared steps a copying session takes up to 15 source tokens in place of its drafts (`share_step`; `DSGB10_COPY_SHARE=0`: at most 7 as before): the cursor and
+the ladder are the same, any number of rows fits a shared step's body, and at most two sessions of a step do, those with the longest matches, because the draft
+module has room for that many accepted rows. 16 rows of one session are the most whose rejected ones cannot take the place of the last accepted projection in the
+carry, so no repair is needed. The row budget (needed, as for all copy rows of a shared step) and the tokens-per-ms trim treat the first seven as drafts of a chance of 0.985 each and those past them as
+at most 0.6, so that they go first and push out no likely draft of another session. Copy rows of the other sessions are at most 7. The host's bounds
 (`verify_reach`) widen to 63 rows, and the draft rate and the step-cost model are not fed by long steps.
 
 Settings (on every Spark; a value outside its range stops the start): `DSGB10_COPY_ROWS` 8 (no long steps; the engine's own default),

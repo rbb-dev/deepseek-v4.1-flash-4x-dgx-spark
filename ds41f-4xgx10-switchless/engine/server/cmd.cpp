@@ -958,8 +958,14 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 // kCmdSpecBatch (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, const OnStep& step) {
-  constexpr int kD = model::ops::kBatchDrafts;
-  static const int kR = model::copy::verify_reach(kD, (model::copy::mode() & model::copy::kRows) != 0);
+  constexpr int kD = model::ops::kLongDrafts;  // at most: a step of few entries (Model::batch_drafts)
+  // kBlock: how far past a step's accepted rows the drafter's block writes. kR: how far the rows of a step queued ahead may reach, for the memory they need: a
+  // copying session's go further (copy_run.h). What such a step wrote is counted by its own rows when it is done: every step an entry is in is waited for here
+  // before the entry ends, so `written` takes kBlock, and an entry that copied nothing restarts where its history ends.
+  static const bool copy_rows_on = (model::copy::mode() & model::copy::kRows) != 0;
+  static const int kBlock = model::copy::verify_reach(kD, copy_rows_on);
+  static const int kR = copy_rows_on && model::copy::long_share(model::copy::long_bits()) ? model::copy::kShareDrafts : kBlock;
+  Weave weave(m, c);
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
   if (n < 1 || n > model::ops::kMaxSess || n > m.spec_batch_entries())
@@ -1157,7 +1163,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       const int p0 = o.sess_pos0[k], sr = o.sess_step_rows[k], er = o.sess_rows[k], r0 = o.sess_row0[k];
       if (sr < 1 || er < 1 || er > sr || r0 < 0 || r0 + sr > o.step_rows)
         die("spec batch: entry %d: rows %d (%d emitted) from row %d of %d", k, sr, er, r0, o.step_rows);
-      d.written = std::max(d.written, p0 + std::max(sr, er + kR));
+      d.written = std::max(d.written, p0 + std::max(sr, er + kBlock));
       if (ending[k]) {  // its rows behind its end: their KV counts, their tokens do not
         snaps(k, H[k] + 1);
         finish(k, H[k] + 1);
@@ -1168,7 +1174,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.vsteps, d.verified += sr - 1, d.accepted += er - 1;
         ++d.rows_hist[std::min(sr - 1, kD)];
       }
-      rate[k].add(c, er, sr);
+      if (sr <= model::copy::kStepRows) rate[k].add(c, er, sr);  // as a long step of a session alone: not the drafts' rate
       d.spec_tok = rate[k].tok, d.spec_ms = rate[k].ms;
       // the tokens it emits, until a stop
       bool stop = false;

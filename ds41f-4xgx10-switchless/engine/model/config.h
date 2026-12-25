@@ -43,6 +43,9 @@ constexpr int kMaxSlots = 64;
 // caller), and attn can check only steps without a table: the model checks every step it builds
 // (next_in, launch_batch). The one-session spec graph's switch has this many bodies.
 constexpr int kMaxSessRows = 8;
+// The same in a shared spec step, whose rows go through kv_write and compressor_emit alone: a copying session's bonus and 15 drafts (copy_run.h, shared steps). At
+// 17 a rejected row could take the carry's place of the last accepted one.
+constexpr int kMaxShareRows = 16;
 // Entries a drafted batch step (B3) takes at most, whatever the slots: its graph's if nodes and memory grow
 // with them, and past 8 sessions a step of kMaxRows rows leaves no room for a draft each.
 constexpr int kMaxSpecEnts = 8;

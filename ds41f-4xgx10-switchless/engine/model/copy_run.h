@@ -137,6 +137,49 @@ CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int ste
   return run_plan(r, u, P, room, xb, out);
 }
 
+// ---- a copying session in a shared step ----
+// The cursor and the ladder are the same, its unit's; a shared step's body holds any number of rows, so nothing is fitted. A session on rung 1 or 2 takes up to
+// kShareDrafts source tokens in place of its chain's drafts and the short proposal; kShareEnts sessions of a step do at most (the draft module's room for accepted
+// rows), those with the longest matches behind them.
+constexpr int kShareDrafts = 15, kShareEnts = 2;
+constexpr float kShareHold = 0.985f, kShareTail = 0.6f;
+// What the trims take copied token j for: 0.985 of the one before it (one that failed ends the run, so they rarely do), but at most 0.6 past the seventh: the rows
+// beyond the usual ones are the first to go, and push out no draft of another session that is likelier than not
+CPY_HD inline float share_worth(int j) {
+  float v = kShareHold;
+  for (int i = 0; i < j; ++i) v = v * kShareHold;
+  return j >= kMaxDrafts && v > kShareTail ? kShareTail : v;
+}
+CPY_HD inline int share_plan(const Run& r, const Unit& u, int P, int room, int32_t* out) {
+  if (r.idx <= 0 || r.cur <= 0) return 0;
+  int n = kShareDrafts;
+  if (n > P - r.cur + 1) n = P - r.cur + 1;
+  if (n > room) n = room;
+  int c = 0;
+  while (c < n && held(u, r.cur + c) && valid_token(tok_at(u, r.cur + c))) out[c] = tok_at(u, r.cur + c), ++c;
+  return c > kMaxDrafts ? c : 0;
+}
+// run_step for one session of a shared step
+CPY_HD inline int share_step(Run& r, const Unit& u, bool verify, int pos0, int step_rows, int count, const int32_t* rows, int32_t bonus, int P, int room, int cap, int enter,
+                             int32_t* out) {
+  if (!verify) {
+    run_reset(r);
+  } else {
+    run_walk(r, u, pos0, rows, count, bonus);
+    run_ladder(r, step_rows, count, cap, enter);
+  }
+  run_find(r, u, P);
+  r.pos = P;
+  return share_plan(r, u, P, room, out);
+}
+// Whether session k of n takes its long copy: len[] the matches of those that could (0: none)
+CPY_HD inline bool share_takes(const int* len, int n, int k) {
+  if (len[k] <= 0) return false;
+  int ahead = 0;
+  for (int q = 0; q < n; ++q) ahead += len[q] > len[k] || (len[q] == len[k] && q < k);
+  return ahead < kShareEnts;
+}
+
 // A request's long steps, counted on the host from each verify step's rows and emitted tokens: the drafts they verified (rows) and
 // those after the first rejected one (past), which a cut of the run could save. Observation only.
 struct LongRows {

@@ -981,7 +981,8 @@ struct Test {
       int R = 0, q = 0;
       for (int k = 0; k < K; ++k) {
         const bool off = K > n && (k == 1 || k == K - 2);
-        const int cnt = k == 2 ? kMaxAcc : 1 + (5 * k + n) % kMaxAcc;
+        const bool lng = n >= 4 && (k == 0 || k == 3);  // two copying sessions' accepts: 9 to 16 rows
+        const int cnt = lng ? kMaxAcc + 1 + (3 * k + n) % kMaxAcc : k == 2 ? kMaxAcc : 1 + (5 * k + n) % kMaxAcc;
         hs[kStride * k] = cnt, hs[kStride * k + 1] = 200 + (37 * k + 11 * n) % 300;  // rows past 255 wrap the ring
         hs[kStride * k + 2] = -1;
         hr[k] = R;
@@ -993,12 +994,20 @@ struct Test {
       if (q != n || R > kRows) die("A1: %d entries on of %d, %d rows", q, n, R);
       sst.up(hs.data(), hs.size()), row0.up(hr.data(), hr.size()), stab.up(ht.data(), ht.size()), on.up(ho.data(), ho.size());
       ent.up(he.data(), he.size());
-      // the accepts one an entry
+      // the accepts one an entry (more than kMaxAcc rows: two calls)
+      std::vector<int> h2(dspark::kMaxEnts * 6, 0);  // entry k's two calls: count, pos0, row0 each
+      for (int k = 0; k < K; ++k) {
+        const int c = hs[kStride * k], a = std::min(c, kMaxAcc);
+        int* e = h2.data() + 6 * k;
+        e[0] = a, e[1] = hs[kStride * k + 1], e[2] = hr[k], e[3] = c - a, e[4] = e[1] + a, e[5] = hr[k] + a;
+      }
+      Dev<int> parts(h2.size());
+      parts.up(h2.data(), h2.size());
       acc_clear();
       on_ranks([&](int r) {
         for (int k = 0; k < K; ++k)
-          if (ho[k])
-            drafts[r]->accept(amh.p, sst.p + kStride * k, sst.p + kStride * k + 1, st[r], stab.p + k * kMaxAcc, row0.p + k,
+          for (int c = 0; ho[k] && c < (hs[kStride * k] > kMaxAcc ? 2 : 1); ++c)
+            drafts[r]->accept(amh.p, parts.p + 6 * k + 3 * c, parts.p + 6 * k + 3 * c + 1, st[r], stab.p + k * kMaxAcc, parts.p + 6 * k + 3 * c + 2,
                               drafts[r]->batch_start() + k);
       });
       const std::vector<uint8_t> A = acc_state();

@@ -264,6 +264,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_COPY_TABLE=FILE` | the built-in table | A copy survival table: 4 lines of 7 numbers in (0, 1]. The same path on every rank. |
 | `DSGB10_COPY_MIN=N` | 8 | The shortest match copy drafting uses. |
 | `DSGB10_COPY_ENTER=N` | 32 | With `DSGB10_COPY_ROWS`: the match length (8 to 72) before the first long copy step. |
+| `DSGB10_COPY_SHARE=0\|1` | 1 | `0`: in shared steps a session that repeats text it holds verifies at most 7 copied tokens a step. By default (with `DSGB10_COPY_ROWS` above 8 and `DSGB10_ACCEPT_ALL=1`) up to two sessions of a step verify up to 15 each once a copy has held for `DSGB10_COPY_ENTER` tokens. Never changes a reply. Every rank. |
 | `DSGB10_COPY_DELTA=1\|2` | off | A request's prompt goes to the ranks from the first position their copy may not hold. `2` audits it against the whole prompt. Rank 0's environment is enough. |
 | `DSGB10_CF_TAIL=A,B` | 1,0 | The confidence of draft rows past 5: the head's logit scaled A c + B. Every rank. |
 | `DSGB10_BATCH_CAL=a1,b1,...,a5,b5` | none | A per-depth calibration of the batch draft survival. Every rank. |

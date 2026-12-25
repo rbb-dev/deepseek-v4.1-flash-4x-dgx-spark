@@ -469,8 +469,9 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   const int k = threadIdx.x;
   __shared__ int sn[ops::kMaxSess];
   __shared__ int snc[ops::kMaxSess];  // the chain's kept drafts of entry k (the copy rows follow them)
-  __shared__ float ssv[ops::kMaxSess][ops::kCopyDrafts];
-  __shared__ int32_t sctok[ops::kMaxSess][ops::kCopyDrafts];  // the copy tokens proposed, all of them (the trims keep a prefix)
+  __shared__ float ssv[ops::kMaxSess][ops::kShareDrafts];
+  __shared__ int32_t sctok[ops::kMaxSess][ops::kShareDrafts];  // the copy tokens proposed, all of them (the trims keep a prefix)
+  __shared__ int slen[ops::kMaxSess];  // the match behind entry k's cursor, when it has a long copy to offer (copy_run.h, shared steps)
   __shared__ copy::Taken stk[ops::kMaxSess];                   // the outcome each entry took from its last proposal
   __shared__ int8_t smm[ops::kMaxSess], sbk[ops::kMaxSess];    // the tokens proposed and their match bucket
   __shared__ float srho[ops::kMaxSess];                        // the entry's ratio
@@ -481,6 +482,27 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   }
   const bool on = k < ops::kMaxSess && k < in->nsess && in->sess_on[k];
   int n = 0, nchain = 0;
+  int32_t rtok[ops::kShareDrafts];
+  int nr = 0;  // the long copy entry k could take
+  if (cp.dev && copy::long_share(in->copy)) {
+    if (k < ops::kMaxSess) slen[k] = 0;
+    if (on) {
+      const int uidx = min(max(in->sess_slot[k], 0), copy::kMaxUnitsCopy - 1);
+      copy::Unit& u = cp.dev->unit[uidx];
+      if (u.cap > 0) {
+        const ops::SpecState& s = ss[k];
+        const int P = s.pos0 + s.count;
+        const int32_t* rows = in->tokens + cp.row0[k];
+        copy::append_step(u, s.pos0, s.count, rows, s.bonus);
+        copy::Run& r = cp.dev->run[uidx];
+        nr = copy::share_step(r, u, in->spec == ops::kSpecVerify, s.pos0, s.next_rows, s.count, rows, s.bonus, P, in->scap[k] > 0 ? in->spos_end[k] - 1 - P : 0,
+                              copy::long_top(in->copy), copy::long_enter(in->copy), rtok);
+        slen[k] = nr > 0 ? r.len : 0;
+      }
+    }
+    __syncthreads();
+    if (nr > 0 && (in->rbudget <= 0 || !copy::share_takes(slen, min(in->nsess, (int)ops::kMaxSess), k))) nr = 0;  // only the row budget trims a step's rows
+  }
   if (on) {
     const float* surv_in = surv0 + k * surv_stride;
     const int made = dd ? dd->now : ops::kBatchDrafts;  // the drafts this step's pass made an entry
@@ -518,8 +540,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     if (cp.dev && in->copy) {
       copy::Unit& u = cp.dev->unit[min(max(in->sess_slot[k], 0), copy::kMaxUnitsCopy - 1)];
       if (u.cap > 0) {
-        const int32_t* rows = in->tokens + cp.row0[k];
-        copy::append_step(u, s.pos0, s.count, rows, s.bonus);
+        if (!copy::long_share(in->copy)) copy::append_step(u, s.pos0, s.count, in->tokens + cp.row0[k], s.bonus);
         copy::UnitLearn* ul = adapt ? &cp.dev->ul[min(max(in->sess_slot[k], 0), copy::kMaxUnitsCopy - 1)] : nullptr;
         if (ul) {  // what came of the last proposal scores the conversation's counts before this step's gate reads them
           stk[k] = copy::outcome(ul->pend, in->spec == ops::kSpecVerify, in->force, s.pos0, s.count, s.bonus);
@@ -530,7 +551,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
         copy::Match mt;
         int32_t ctok[copy::kMaxDrafts] = {};
         const int maxm = min(copy::kMaxDrafts - n, in->spos_end[k] - 1 - (P + n));
-        if (in->scap[k] > 0 && maxm > 0) {
+        if (in->scap[k] > 0 && maxm > 0 && nr == 0) {
           int32_t d[ops::kDrafts];
           for (int j = 0; j < n; ++j) d[j] = tok0[k * tok_stride + j];
           m = copy::propose(u, P, d, n, maxm, in->copy_min, ctok, &mt);
@@ -557,6 +578,10 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
         }
       }
     }
+  }
+  if (nr > 0) {  // the source's tokens alone: no chain drafts, no short proposal (the learner's record of it is void, as a long step's)
+    n = nr, nchain = 0;
+    for (int j = 0; j < nr; ++j) ssv[k][j] = copy::share_worth(j), sctok[k][j] = rtok[j];
   }
   if (k < ops::kMaxSess) sn[k] = on ? n : -1, snc[k] = nchain;
   __syncthreads();

@@ -287,6 +287,8 @@ class Draft {
     const int* slot;   // device [kMaxEnts][kMaxAcc]: entry k's slot table
     const int* on;     // device [kMaxEnts] or null: entry k takes part (0: skipped)
   };
+  // More than kMaxAcc rows an entry: at most kAccLong entries of a step, up to twice as many each (a copying session, model/copy_run.h)
+  static constexpr int kAccLong = 2;
   static constexpr int kAccAllRows = kMaxAcc * kMaxEnts;  // rows of an accept_all at most
   static constexpr int kAccGatherRows = 48;         // main_proj outputs a gather carries: 48 x 2,560 B
   static constexpr int kAccKvGatherRows = 192;      // wkv outputs a gather carries: 192 x 3 x 256 B
