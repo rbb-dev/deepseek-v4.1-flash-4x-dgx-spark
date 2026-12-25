@@ -51,6 +51,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `held_test` | The held sessions' list at connect and the HELD-follows flag. |
 | `img_hold_test` | A request's image rows: taken once, held across resumes, freed at every end. |
 | `interleave_test` | Interleaved prefill's decisions against a table of cases. |
+| `coroutine_test` | The call a prompt pass pauses in: it keeps its locals, goes on where it stopped and can run again; two at a time do not mix. |
 | `join_wait_test` | A split conversation's return into a short pool waits beside the decoders, never in their way. |
 | `lease_table_test` | The image leases as one state machine: a randomized run over every event, the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends); the work areas follow the last image, stay for a request promoted to admission until it is admitted, and are not asked for by a pulling request whose read reaches no image. |
 | `lease_test` | Image memory lent per request (protocol 9), and the predicate that says a read has encoded every image (`encode_finished`: its boundaries and what leaves the work areas owed). |
@@ -171,6 +172,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `engram/engram_block_test` | The growable block under the row cache. |
 | `engram/engram_break_test` | A test break serves a changed value, never a NaN. |
 | `engram/engram_uring_resubmit_test` | Requests an io_uring call left in the ring go with the next call. |
+| `engram/engram_store_test` | Every record of requests of 1 to 16,384 positions over two small tables, steps behind prompts, with a full, a small and no cache; a prompt's last reads are rounded up once. |
 | `kernels/l2pf_plan_test` | The L2 prefetch's plan on known inputs. |
 | `alloc_audit` (target), `alloc_audit_test` | Every allocation site in the sources against `engine/alloc_sites.txt`; the build target fails when they differ. |
 | `sass_pdl_check` (target), `sass_pdl_check_test` | No kernel reads its PDL predecessor's output before its wait. The target checks the built kernels (needs `cuobjdump`); the test runs the checker on SASS excerpts. |
@@ -185,6 +187,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `attn/attn_tests` | The attention-side kernels against reference data (`gen_attn.py`). | |
 | `attn/fused_tests` | The fused decode path against the separate kernels, bit for bit. | |
 | `attn/slot_tests` | Steps of 2-4 sessions in shuffled slots against each session alone, bit for bit. | |
+| `attn/attn_row_test` | A row's sparse attention in one block against the blocks with partial sums, bit for bit: window and picks, windows given by their bounds, no picks; a control must differ. `time` prints both forms' times. | |
 | `attn/sel_tests` | The decode selection against a host top-k at 256K, 1M, 2M and 4M keys. | |
 | `attn/rope_factor_test` | The rotary tables per YaRN factor; the computed rotation equals the table. | |
 | `attn/rope_alias_test` | The drafter's rotary table can alias the model's. | |
@@ -215,7 +218,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 
 Benchmarks (timings, no pass or fail): `attn/bench_attn`, `attn/bench_step`, `attn/bench_index`, `kernels/bench_kernels` (`upws`
 compares the up kernel's shapes after checking the whole MoE bit for bit), `kernels/bench_pattn`, `kernels/bench_chain`,
-`kernels/bench_wcomp`, `kernels/bench_feed` (on request), `dspark/bench_dspark`, `vision/bench_vit`. Profile helpers:
+`kernels/bench_wcomp`, `kernels/bench_feed` (on request), `kernels/wq_time` (the projections of few rows, cold and from the L2; on request), `dspark/bench_dspark`, `vision/bench_vit`. Profile helpers:
 `kernels/tests/chainprof.py`, `sass_down.sh`, `wide_res_check.py`, `wide_sass_compare.sh`, `probe_router_sum.py`. Readers of the
 engine's dumps and traces: `engine/tools/route_rows.py` (a `DSGB10_ROUTE_DUMP` file), `engine/tools/store_trace_check.py` (`same`:
 the four ranks' store traces of one run agree; `coverage`: the entry and answer kinds they hold).
@@ -226,6 +229,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 |---|---|
 | `comm/ring_test` (through `engine/comm/run4.sh`) | The ring collectives across the four boxes: correctness, payload integrity, latency. Each rank prints `passed`. `DSGB10_RING_DIRECT` selects the direct mode. |
 | `model/coll_tests` | The fused collectives against the separate kernels they replace (`posted`: the FFN's posted mixes, bit for bit, at 1 to 16 rows); `sample`: the sampler's candidates and draws against the rule on the host; and their timing. |
+| `model/coll_tests` `rounds` | The sums in two rounds against one round on the real ring, fp32 and bf16, bit for bit on every rank, and their timing. |
 | `vision/vit_ring_test` (through `engine/comm/run4-vit.sh`), `vit_ring_test_probe` | The split encoder over the ring against the unsplit run. |
 | `vision/tests/vision_weights_gpu.py` | The vision weight files' checks that need the four Sparks (reads logs of the commands it lists). |
 

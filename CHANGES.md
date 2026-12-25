@@ -220,6 +220,32 @@ and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dg
 - Setting: `DSGB10_PF_DOWN_CS` (`1`; `0` turns it off).
 - Measured: PP +0.3 % on a 131K-token prompt. Bit-equal.
 
+**Two passes of a prompt at a time.** A piece of 6,144 rows or more runs as two passes through the 20 encoder layers together: while one
+calculates, the other's data travels between the Sparks, and the experts' weights are read from memory once for both. The experts' sums are
+added in the L2 cache, a band of 512 columns at a time, straight into the network's buffer. The method is ds41-fast's (knapcio, MIT).
+- Setting: `two=0` in `DSGB10_PF_TUNE` turns it off.
+- Measured: 29K tokens at 13,950 t/s instead of 11,476, 119K at 15,291 instead of 12,118, 251K at 15,409 instead of 12,073 (with the change below). Bit-equal.
+
+**Long prompts' attention with 64 heads in one block.** A row's 64 heads were spread over four blocks that each loaded the same keys. One block
+now keeps the keys for all of them.
+- Measured on one GPU: 4,096 rows 9.1 to 7.3 ms a layer. Bit-equal.
+
+**Long prompts pause between layers.** Beside decoding sessions a prompt was cut into small pieces, and nearly every expert's weights were read
+for each. A prompt with 8,192 rows or more to process now keeps its full passes; the pass stops between two layers, the sessions decode, and it
+goes on. The method is ds41-fast's.
+- Setting: `DSGB10_PF_SLICE=0` turns it off.
+- Measured: a 131K-token document beside 4 decoding sessions is read at 7,952 t/s instead of 4,998, beside 8 sessions at 7,807 instead of 4,501.
+
+**Of two long prompts, the one with less left goes first.** They were read in turns, so both first tokens came late.
+- Measured with 4 documents of 100K tokens at once: first tokens after 6.9, 13.6, 20.5 and 28.0 s instead of 9.7, 18.3, 27.8 and 35.3 s.
+
+**Requests that start together on the same text read it once.** Agents often start in groups with the same long beginning. The first request reads
+it, the others wait for that part and go on from the cache. The idea is ds41-fast's single-flight prefix sharing.
+- Measured: 5 requests at once on the same 42K tokens, first tokens after 3.2 to 5.5 s instead of 4.9 to 20.3 s. Every reply is the same as when asked alone.
+
+**A step's Engram rows are read before a prompt's.** A prompt pass asks the drive for tens of thousands of rows. The few hundred of a decode step
+no longer wait behind them.
+
 ## Weights and kernels
 
 All of these are bit-equal. [`docs/kernel-trims.md`](docs/kernel-trims.md), [`docs/batching.md`](docs/batching.md)
@@ -311,6 +337,29 @@ pico-dgx-ds4's `a40eeb8` and `f2bafa4` by Pico.
 dashboard's SPEED PROFILE switch. Replies then depend on who shares the step. Off by default.
 - Measured: code at 16 users 438.8 to 511.1 t/s, at 32 users 539.3 to 623.6.
 
+**The experts' two kernels hand over expert by expert.** The second kernel waited for the end of the first and made its own list of the experts in
+the step. It now starts on an expert as soon as the first kernel is done with it, reads that kernel's list, and the first kernel's blocks share
+the routing. The hand-over is ds41-fast's idea.
+- Setting: `DSGB10_MOE_HAND=0` turns it off.
+
+**A row's attention in one block.** From 9 rows on, one block of the kernel computes a row's whole sparse attention; it was cut into blocks whose
+partial sums went through memory.
+- Setting: `DSGB10_ATTN_ROW` (9; `0`: never).
+- Measured on one GPU: 48 rows 132 to 57 us a layer, 128 rows 493 to 167 us.
+
+**Weights fetched ahead by the step's size.** Steps of 9 rows and more also fetch the query projection, and up to 16 rows the shared expert's first
+matrices, while an exchange leaves the memory idle. Naming the shared expert's matrices in the plan is from pico-dgx-ds4's `a40eeb8`.
+
+**Sums over the network in two rounds.** From 8 rows on, the experts' partial sums travel in quarters and come back added up, in the kernel that also
+applies them; from 16 to 32 rows the attention's too.
+- Setting: `DSGB10_ROUNDS2` (`8,16,32`).
+- Measured back to back: 16 rows 60 to 42 us, 40 rows 132 to 73 us.
+
+**The compressed entries first.** In the four layers with an index of their own, the scan needs the step's new entries. They are now written before
+the window's rows and in one call, and the tables they need are fetched ahead.
+
+- Measured together, on recorded replies continued by the engine: 8 chat users 191.3 to 208.2 t/s, 8 code users 313.5 to 331.4, 4 chat users 147.0 to 154.4, 16 mixed 262.9 to 282.8. Every token is the same as before.
+
 ## Drafting
 
 The model checks every drafted token before it counts, so the output is the model's own. [`docs/batching.md`](docs/batching.md)
@@ -336,12 +385,30 @@ pico-dgx-ds4's `a40eeb8` by Pico.
 - Settings: `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=4`, `DSGB10_CF_TAIL`.
 - Measured: code at one user 3.7 % faster, chat equal.
 
+**A prompt's Engram rows, spread over the table.** The first pass of a cold prompt waits for some 98,000 reads. They now start at once instead of
+after all lookups, and go out in an order that keeps the reads in flight spread over the whole table.
+- Measured: the rows of 16,384 cold positions in 234 to 236 ms, before 245 to 254; cold prompts of 8.5K tokens 4 % faster, of 29K 3 to 6 %, of 119K 2 %. Bit-equal.
+
+**Longer copies in shared steps.** A request that repeats text it holds could check 63 copied tokens a step alone, but only 7 beside others. Up to two
+such requests of a shared step now take 15 each, and give way first when rows are short.
+- Setting: `DSGB10_COPY_SHARE` (`1`; `0`: at most 7).
+- Measured: 4 users who rewrite their text at once, 325.0 to 415.2 t/s; one beside 3 chat users, 163.0 to 172.6 in all; others equal. Bit-equal.
+
+**Seven drafts for up to eight users.** A shared draft pass over up to eight sessions also makes seven drafts instead of five while the last two pay for
+their time, and one over 4 to 16 sessions makes three while the fourth and fifth do not. Choosing the length by what drafts brought lately is
+ds41-fast's idea.
+- Settings: `DSGB10_DRAFT_LONG`, `DSGB10_DRAFT_SHORT` (`0` turns either off).
+- Measured: 2 code users 204.6 to 211.6 t/s, 4 code users 250.8 to 259.8, 8 code users 331.4 to 345.1; chat is equal.
+
+**The shared draft pass waits less.** Its exchanges go in quarters, a row's attention runs in one block, its weights are fetched ahead, and the
+sessions hand their accepted rows over in one packed call (after ajclark's `accept_wide`).
+- Settings: `DSGB10_ACCEPT_ALL` (`1`), `DSGB10_DRAFT_PF`.
+
 **Drafts chosen with the sampler's noise.** For sampled requests without a seed. Off by default: no speed difference was measured.
 - Settings: `DSGB10_GSAMPLE=1`, `DSGB10_GCOUPLE=0.8`.
 
-**Batch draft passes read less.** A draft pass of several sessions reads the 4-bit head once for all of them, and a pass of 48 rows or
-more attends in one split per row. The kernels are bonellisystems' (shan-krish/pico-dgx-ds4, `ae83a334`, `7ab9b68`).
-- Settings: `DSGB10_DRAFT_HEAD4_BATCH` (160; `0` turns it off), `DSGB10_DRAFT_SPLITS` (`1`; `0` turns it off); `DSGB10_DRAFT_FP4`
+**Batch draft passes read less.** A draft pass of several sessions reads the 4-bit head once for all of them. The kernels are bonellisystems' (shan-krish/pico-dgx-ds4, `ae83a334`, `7ab9b68`).
+- Settings: `DSGB10_DRAFT_HEAD4_BATCH` (160; `0` turns it off); `DSGB10_DRAFT_FP4`
   (off: 4-bit copies of the drafter's dense weights).
 - Measured: TG +0.3 to +1.0 % at 16 to 32 users. Only drafts change.
 
@@ -415,6 +482,9 @@ other sites.
 the requests. LONGEST PAUSE shows the longest time between two tokens of one reply in the last 15 minutes.
 
 **Sign-in.** Every data route needs the front-end's API key.
+
+**Smoother charts, and a prefill speed that counts.** PREFILL counts the time in which prompts are read, once for passes that overlap, and the charts'
+points are spread over the time the work took.
 
 **COOLING AND CLOCK.** One fan profile and one GPU clock limit for all Sparks. It needs the external tool `dgx-fan-fleet`
 (`--fan-tool`).
