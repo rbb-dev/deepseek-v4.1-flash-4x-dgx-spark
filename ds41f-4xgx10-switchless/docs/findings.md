@@ -445,6 +445,12 @@ also ours. A record can straddle a 4 KiB page.
   store keeps them awake with one read every 5 ms; rank 2's and rank 3's Samsung drives hold completions until
   8 are pending or 200 µs pass, so read bursts are padded to 8 there.
 
+- **The drive has no memory of its own** (ESL04TBTLCZ): the map of its blocks sits in 64 MiB of the Spark's memory. With 192 reads in
+  flight it answers 640,000 to 655,000 random reads a second out of one 25 GB table, 350,000 to 420,000 when two tables take turns,
+  no more to two threads than to one, and fewer from 256 in flight on. The order of a pass's reads changes the time, and the drive's
+  state (busy, or rested for half a minute) changes which order is best: strictly by place 190 ms when busy and 265 when rested,
+  as asked 240 to 250 in both. One read from each of 8,192 equal parts of the table in turn was never slower than as asked. Measure
+  a reader after a rest, not only in a loop.
 - **A job started with `nohup … &` inside one tool call was killed when the call returned** (the
   golden run's log ends `Terminated` after layer 0). Long jobs need `setsid … < /dev/null &` or the
   harness's background mode.

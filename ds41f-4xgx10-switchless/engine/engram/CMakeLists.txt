@@ -31,6 +31,11 @@ target_link_libraries(engram_break_test PRIVATE engram)
 add_executable(engram_uring_resubmit_test tools/uring_resubmit_test.cpp)
 target_link_libraries(engram_uring_resubmit_test PRIVATE engram)
 
+# Every record of requests of 1 to 16,384 positions over two small tables (tools/store_test.cpp;
+# host only, needs io_uring)
+add_executable(engram_store_test tools/store_test.cpp)
+target_link_libraries(engram_store_test PRIVATE engram)
+
 foreach(tool hashcheck iobench rowcheck storecheck gathercheck cachesim e2e pack)
   add_executable(engram_${tool} tools/${tool}.cpp)
   target_link_libraries(engram_${tool} PRIVATE engram)

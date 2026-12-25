@@ -66,6 +66,7 @@ struct Store::Impl {
   uint64_t last_io = 0;       // when the last read was issued
   bool ka_inflight = false;
   uint32_t unseen = 0;        // reads submitted whose completions have not been reaped
+  bool pad_due = false;       // reads went out and were not rounded up yet (issue)
   uint64_t ka_rnd = 0x9E3779B97F4A7C15ull;
 
   struct Slot {
@@ -80,11 +81,45 @@ struct Store::Impl {
   struct Miss {
     uint64_t key = kNoKey;
     uint32_t waiters = kNone;  // head of the waiter list
-    uint32_t next = kNone;     // pending FIFO link
+    uint32_t next = kNone, prev = kNone;  // its place in the line it waits in
+    int8_t line = -1;          // that line; -1: being read
   };
   std::vector<Miss> misses;
   std::vector<uint32_t> free_misses;
-  uint32_t pend_head = kNone, pend_tail = kNone;
+  // Misses not yet read, in two lines: a decode step's first (requests of at most kSmall positions), then a prompt's. A prompt's request also leaves kKeep misses and
+  // waiters free, so that a step's lookups never wait for the tens of thousands of a prompt's pass.
+  struct Line { uint32_t head = kNone, tail = kNone; };
+  Line pend[2];
+  uint32_t n_pend[2] = {0, 0};  // misses in each line
+  void line_push(int l, uint32_t mi) {
+    Miss& m = misses[mi];
+    m.line = int8_t(l), m.next = kNone, m.prev = pend[l].tail;
+    (m.prev == kNone ? pend[l].head : misses[m.prev].next) = mi;
+    pend[l].tail = mi;
+    n_pend[l]++;
+  }
+  void line_take(uint32_t mi) {
+    Miss& m = misses[mi];
+    (m.prev == kNone ? pend[m.line].head : misses[m.prev].next) = m.next;
+    (m.next == kNone ? pend[m.line].tail : misses[m.next].prev) = m.prev;
+    n_pend[m.line]--;
+    m.line = -1, m.next = m.prev = kNone;
+  }
+  static constexpr int kSmall = 256;
+  static constexpr size_t kKeep = 8192;
+  // A prompt's request is resolved in an order of its own, a slice a pass of the loop: until kAhead of its misses wait for a read, or kSlice cells are done
+  // (about 15 us: the drive answers some ten reads meanwhile). The order: by the rows' places in the table, one of each of kStrata equal parts in turn, so that the
+  // reads in flight are always spread over the whole table. A drive answers those evenly, whatever its state; read as asked, or strictly by place, it is slower
+  // in some (docs/findings.md). The slices: the first reads leave at once (all lookups of a full pass take some 20 ms), the tables in use stay small, and a
+  // step's lookups wait for a slice, not for the whole pass.
+  static constexpr uint32_t kAhead = 512, kSlice = 96, kFetch = 16;  // kFetch: cells ahead whose table lines are loaded
+  static constexpr int kPromptRows = 16384;                          // the most positions a request of the engine has
+  static constexpr uint32_t kStrata = 8192;
+  static constexpr int kPlaceShift = 14;                             // rows of one place: 16,384, 4.1 MiB
+  struct Cell { uint32_t row, k; };                                  // a row this rank owns, and its record's index in the request's output
+  std::vector<Cell> cells, sorted;                                   // of the prompt's request being resolved: as asked, and by place
+  std::vector<uint32_t> place;                                       // the counting sort's counters
+  uint32_t n_cells = 0;
   SlotTable inflight;  // key -> miss
   uint32_t n_inflight_reads = 0;
 
@@ -104,7 +139,7 @@ struct Store::Impl {
     Request r;
     int p = 0, c = 0;
     uint32_t k = 0, pending = 0;
-    bool scanned = false, complete = false;
+    bool scanned = false, complete = false, sorted = false;
   };
   Active q[kQ];
   std::atomic<uint32_t> q_tail{0}, q_head{0};
@@ -166,6 +201,10 @@ struct Store::Impl {
     inflight.init(max_miss * 2);
     waiters.resize(max_wait);
     for (size_t i = max_wait; i-- > 0;) free_waiters.push_back(uint32_t(i));
+    cells.resize(size_t(kPromptRows) * kCols), sorted.resize(size_t(kPromptRows) * kCols);
+    uint64_t rows = 0;
+    for (const Src& x : src) rows = std::max(rows, x.hi - x.lo);
+    place.resize(size_t(rows >> kPlaceShift) + 2);
     if (cfg.cache_max_bytes) {
       if (!cache.init_growable(cfg.cache_max_bytes, cfg.display_region, cfg.display_bytes))
         die("engram: cannot reserve address space for a cache of %zu MiB", cfg.cache_max_bytes >> 20);
@@ -243,7 +282,7 @@ struct Store::Impl {
     a.r = r;
     a.p = a.c = 0;
     a.k = a.pending = 0;
-    a.scanned = a.complete = false;
+    a.scanned = a.complete = a.sorted = false;
     q_tail.store(t + 1, std::memory_order_seq_cst);
     if (nap::on()) nap::signal();  // the worker may be napping on the completion ring's tail
     if (sleeping.load(std::memory_order_seq_cst)) wake();
@@ -260,75 +299,110 @@ struct Store::Impl {
     a.r.done->store(a.r.seq, std::memory_order_release);
   }
 
-  // Resolves the cells of requests in order until resources run out. Returns true on progress.
+  uint64_t lookups = 0, hits = 0, joined = 0;  // of the scan in progress
+  // Row `key` for `dest`, of request number `at`: from the cache, or its read is asked for in line `line` (or joined). False: out of misses or waiters (`keep` stay free)
+  bool take(uint32_t at, uint64_t key, uint8_t* dest, int line, size_t keep) {
+    if (const uint8_t* hit = cache.find(key)) {
+      std::memcpy(dest, hit, kRowBytes);
+#ifdef DSGB10_TEST_FAULTS
+      serve_break(key, dest);
+#endif
+      hits++;
+    } else {
+      if (free_waiters.size() <= keep) return false;
+      uint32_t mi = inflight.find(key, [this](uint32_t i) { return misses[i].key; });
+      if (mi == kNone) {
+        if (free_misses.size() <= keep) return false;
+        mi = free_misses.back();
+        free_misses.pop_back();
+        Miss& m = misses[mi];
+        m.key = key;
+        m.waiters = kNone;
+        inflight.insert(key, mi);
+        line_push(line, mi);
+      } else {
+        if (misses[mi].line > line) line_take(mi), line_push(line, mi);  // a step waits for it now, not only a prompt
+        joined++;
+      }
+      const uint32_t wi = free_waiters.back();
+      free_waiters.pop_back();
+      waiters[wi] = {dest, at, misses[mi].waiters};
+      misses[mi].waiters = wi;
+      q[at % kQ].pending++;
+    }
+    lookups++;
+    return true;
+  }
+  // Resolves the cells of a step's request, number `at`, until resources run out: true then. `did`: some cell was resolved.
+  bool scan_one(uint32_t at, bool& did) {
+    Active& a = q[at % kQ];
+    const Request& r = a.r;
+    for (; a.p < r.n_pos; a.p++, a.c = 0) {
+      const uint32_t* ids = r.ids + (size_t(a.p) * kLayers + r.layer) * kCols;
+      for (; a.c < kCols; a.c++) {
+        const uint32_t row = ids[a.c];
+        if (cfg.rank >= 0 && sp.owner(r.layer, row) != cfg.rank) continue;
+        if (!take(at, key_of(r.layer, row), r.out + size_t(cfg.rank >= 0 ? a.k : uint32_t(a.p) * kCols + a.c) * kRowBytes, 0, 0)) return true;
+        a.k++;
+        did = true;
+      }
+    }
+    a.scanned = true;
+    did = true;
+    if (a.pending == 0) complete(a);
+    return false;
+  }
+
+  // The cells of a prompt's request, by place (a counting sort over a full pass: 1 to 2 ms)
+  void sort_cells(const Request& r) {
+    const size_t most = size_t(r.n_pos) * kCols;
+    if (cells.size() < most) cells.resize(most), sorted.resize(most);  // made for kPromptRows positions at the start
+    std::fill(place.begin(), place.end(), 0u);
+    const uint32_t lo = uint32_t(src[r.layer].lo);
+    uint32_t n = 0;
+    for (int p = 0; p < r.n_pos; ++p) {
+      const uint32_t* ids = r.ids + (size_t(p) * kLayers + r.layer) * kCols;
+      for (int c = 0; c < kCols; ++c)
+        if (cfg.rank < 0 || sp.owner(r.layer, ids[c]) == cfg.rank) cells[n] = {ids[c], n}, ++place[((ids[c] - lo) >> kPlaceShift) + 1], ++n;
+    }
+    for (size_t i = 1; i < place.size(); ++i) place[i] += place[i - 1];
+    for (uint32_t i = 0; i < n; ++i) sorted[place[(cells[i].row - lo) >> kPlaceShift]++] = cells[i];
+    n_cells = n;
+  }
+  // The i-th cell to resolve: the sorted cells in kStrata equal parts, one of each part in turn
+  const Cell& nth(uint32_t i) const {
+    const uint32_t part = n_cells / kStrata, more = n_cells % kStrata;  // the first `more` parts have one cell more
+    const uint32_t round = i / kStrata, s = i % kStrata;                 // the last, short round goes over the first `more` parts
+    return sorted[s * part + std::min(s, more) + round];
+  }
+  // The next slice of prompt request number `at`: as scan_one
+  bool scan_prompt(uint32_t at, bool& did) {
+    Active& a = q[at % kQ];
+    const Request& r = a.r;
+    if (!a.sorted) sort_cells(r), a.sorted = true;  // requests are resolved one after the other: the cells are this one's until it is done
+    const uint32_t end = std::min(n_cells, a.k + kSlice);
+    for (; a.k < end; ++a.k) {
+      if (n_pend[1] >= kAhead) return true;
+      if (a.k + kFetch < n_cells) cache.idx.prefetch(key_of(r.layer, nth(a.k + kFetch).row));
+      const Cell& c = nth(a.k);
+      if (!take(at, key_of(r.layer, c.row), r.out + size_t(c.k) * kRowBytes, 1, kKeep)) return true;
+      did = true;
+    }
+    if (a.k < n_cells) return true;
+    a.scanned = did = true;
+    if (a.pending == 0) complete(a);
+    return false;
+  }
+
+  // The small requests first, whatever waits before them; then the others in order. Returns true on progress.
   bool scan() {
     bool did = false;
     const uint32_t tail = q_tail.load(std::memory_order_acquire);
-    uint64_t lookups = 0, hits = 0, joined = 0;
-    while (q_scan != tail) {
-      Active& a = q[q_scan % kQ];
-      const Request& r = a.r;
-      bool blocked = false;
-      for (; a.p < r.n_pos && !blocked; a.p++, a.c = 0) {
-        const uint32_t* ids = r.ids + (size_t(a.p) * kLayers + r.layer) * kCols;
-        for (; a.c < kCols; a.c++) {
-          const uint32_t row = ids[a.c];
-          uint8_t* dest;
-          if (cfg.rank >= 0) {
-            if (sp.owner(r.layer, row) != cfg.rank) continue;
-            dest = r.out + size_t(a.k) * kRowBytes;
-          } else {
-            dest = r.out + (size_t(a.p) * kCols + a.c) * kRowBytes;
-          }
-          const uint64_t key = key_of(r.layer, row);
-          if (const uint8_t* hit = cache.find(key)) {
-            std::memcpy(dest, hit, kRowBytes);
-#ifdef DSGB10_TEST_FAULTS
-            serve_break(key, dest);
-#endif
-            hits++;
-          } else {
-            if (free_waiters.empty()) {
-              blocked = true;
-              break;
-            }
-            uint32_t mi = inflight.find(key, [this](uint32_t i) { return misses[i].key; });
-            if (mi == kNone) {
-              if (free_misses.empty()) {
-                blocked = true;
-                break;
-              }
-              mi = free_misses.back();
-              free_misses.pop_back();
-              Miss& m = misses[mi];
-              m.key = key;
-              m.waiters = kNone;
-              m.next = kNone;
-              inflight.insert(key, mi);
-              if (pend_tail == kNone) pend_head = mi;
-              else misses[pend_tail].next = mi;
-              pend_tail = mi;
-            } else {
-              joined++;
-            }
-            const uint32_t wi = free_waiters.back();
-            free_waiters.pop_back();
-            waiters[wi] = {dest, q_scan, misses[mi].waiters};
-            misses[mi].waiters = wi;
-            a.pending++;
-          }
-          lookups++;
-          a.k++;
-          did = true;
-        }
-        if (blocked) break;
-      }
-      if (blocked) break;
-      a.scanned = true;
-      did = true;
-      if (a.pending == 0) complete(a);
-      q_scan++;
-    }
+    lookups = hits = joined = 0;
+    for (uint32_t i = q_scan; i != tail; ++i)
+      if (Active& a = q[i % kQ]; !a.scanned && a.r.n_pos <= kSmall && scan_one(i, did)) break;
+    for (; q_scan != tail; ++q_scan)
+      if (const Active& a = q[q_scan % kQ]; !a.scanned && (a.r.n_pos <= kSmall ? scan_one(q_scan, did) : scan_prompt(q_scan, did))) break;
     st_lookups.fetch_add(lookups, std::memory_order_relaxed);
     st_hits.fetch_add(hits, std::memory_order_relaxed);
     st_joined.fetch_add(joined, std::memory_order_relaxed);
@@ -345,10 +419,9 @@ struct Store::Impl {
   // Starts reads for pending misses while slots are free. Returns true if any were queued.
   bool issue() {
     bool did = false;
-    while (pend_head != kNone && !free_slots.empty()) {
-      const uint32_t mi = pend_head;
-      pend_head = misses[mi].next;
-      if (pend_head == kNone) pend_tail = kNone;
+    while ((pend[0].head != kNone || pend[1].head != kNone) && !free_slots.empty()) {
+      const uint32_t mi = pend[pend[0].head != kNone ? 0 : 1].head;
+      line_take(mi);
       const uint32_t si = free_slots.back();
       free_slots.pop_back();
       Slot& s = slots[si];
@@ -362,7 +435,7 @@ struct Store::Impl {
         io_uring_sqe* q = ring->sqe();
         if (!q) die("engram: submission ring full");
         ring->prep_read_fixed(q, file, buf + idx * kWin, unsigned(e - a), a, 0, (uint64_t(si) << 1) | unsigned(idx));
-        unseen++;
+        unseen++, pad_due = true;
         s.rec_off[idx] = uint16_t(off - a);
         s.need[idx] = uint16_t(off - a + len);
         st_bytes.fetch_add(e - a, std::memory_order_relaxed);
@@ -379,12 +452,14 @@ struct Store::Impl {
       st_reads.fetch_add(1, std::memory_order_relaxed);
       did = true;
     }
+    // With nothing more to issue, round the reads outstanding up to a multiple of read_batch, once, so the
+    // last completion trips the SSD's interrupt threshold instead of its timer. While misses are still
+    // pending, or a prompt's request is still being resolved, completions keep coming and no padding is needed.
+    if (cfg.read_batch > 1 && pad_due && pend[0].head == kNone && pend[1].head == kNone && q_scan == q_tail.load(std::memory_order_acquire)) {
+      pad_due = false;
+      while (unseen % unsigned(cfg.read_batch) && discard_read(kPad)) st_pads.fetch_add(1, std::memory_order_relaxed), did = true;
+    }
     if (!did) return false;
-    // With nothing more to issue, round the reads outstanding up to a multiple of read_batch, so the
-    // last completion trips the SSD's interrupt threshold instead of its timer. While misses are
-    // still pending (deep prefill queues) completions keep coming and no padding is needed.
-    if (cfg.read_batch > 1 && pend_head == kNone)
-      while (unseen % unsigned(cfg.read_batch) && discard_read(kPad)) st_pads.fetch_add(1, std::memory_order_relaxed);
     last_io = now_ns();
     return true;
   }
@@ -415,6 +490,18 @@ struct Store::Impl {
     const unsigned n = ring->cq_ready();
     if (!n) return false;
     bool did = false;
+    if (n > 1) {  // what finish() touches of each: the record, its miss and first waiter, the cache's table for the row that comes and the row that goes
+      for (unsigned i = 0; i < n; i++) {
+        const io_uring_cqe& c = ring->cqe(i);
+        if (c.user_data & kDiscard) continue;
+        const uint32_t si = uint32_t(c.user_data >> 1);
+        const Miss& m = misses[slots[si].miss];
+        __builtin_prefetch(bounce + size_t(si) * 2 * kWin + slots[si].rec_off[0]);
+        cache.idx.prefetch(m.key), cache.idx.prefetch_drop(i);
+        const uint8_t* d = waiters[m.waiters].dest;
+        for (unsigned k = 0; k < unsigned(kRowBytes); k += 64) __builtin_prefetch(d + k, 1);
+      }
+    }
     for (unsigned i = 0; i < n; i++) {
       const io_uring_cqe& c = ring->cqe(i);
       if (c.user_data & kDiscard) {

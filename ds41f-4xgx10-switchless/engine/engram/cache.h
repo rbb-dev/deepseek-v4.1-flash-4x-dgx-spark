@@ -132,6 +132,16 @@ class ClockIndex {
     hand_ = 0;
   }
   size_t slots() const { return cap_; }
+  // Loads the table's line for `key` ahead of its find or insert, and that of the row the insert `ahead` inserts from now is likely to drop
+  void prefetch(uint64_t key) const {
+    if (table_.t) __builtin_prefetch(&table_.t[mix64(key) & table_.mask]);
+  }
+  void prefetch_drop(size_t ahead) const {
+    if (!cap_ || !table_.t) return;
+    size_t s = hand_ + ahead;
+    if (s >= cap_) s -= cap_;
+    if (s < cap_ && keys_[s] != kNoKey) prefetch(keys_[s]);
+  }
 
   // The slot holding `key`, marked referenced, or kNoSlot.
   uint32_t find(uint64_t key) {
