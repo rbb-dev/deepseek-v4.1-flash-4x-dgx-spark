@@ -168,7 +168,7 @@ inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S", 
                                             "DSGB10_OEA",      "DSGB10_WIDE_OEA",  "DSGB10_NORM_EXACT", "DSGB10_WIDE_EXACT",
                                             "DSGB10_R16_EXACT", "DSGB10_CERT_SAMPLED"};
 inline constexpr int kAgreeEnvN = (int)(sizeof kAgreeEnv / sizeof kAgreeEnv[0]);
-// Not in it: the drafter's DSGB10_DRAFT_HEAD4_BATCH, DSGB10_DRAFT_FP4 and DSGB10_DRAFT_SPLITS (dspark/draft_rule.h). They change only the numbers a
+// Not in it: the drafter's DSGB10_DRAFT_HEAD4_BATCH and DSGB10_DRAFT_FP4 (dspark/draft_rule.h). They change only the numbers a
 // rank computes for its own share (its vocabulary slice's logits, its heads' attention, its share of the weights), and every rank takes the drafts and the
 // confidences from collectives (the argmax over the ranks' candidates, the all-gather of the logits' records, the all-reduces of
 // the layers' outputs), so ranks that differ still draft alike, make the same collective calls and verify the same rows. Set them
@@ -286,8 +286,6 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
 inline int env_error(char* msg, size_t n) {
   if (dspark::rule::draft_fp4(std::getenv("DSGB10_DRAFT_FP4")) < 0)
     return std::snprintf(msg, n, "DSGB10_DRAFT_FP4=%s: 0, or a sum of 1 (shared experts), 2 (wo_b), 4 (wo_a) and 8 (wq_b)", std::getenv("DSGB10_DRAFT_FP4")), 1;
-  if (dspark::rule::draft_splits(std::getenv("DSGB10_DRAFT_SPLITS")) < 0)
-    return std::snprintf(msg, n, "DSGB10_DRAFT_SPLITS=%s: 0 or 1", std::getenv("DSGB10_DRAFT_SPLITS")), 1;
   if (dspark::rule::head4_batch(std::getenv("DSGB10_DRAFT_HEAD4_BATCH")) < 0)
     return std::snprintf(msg, n, "DSGB10_DRAFT_HEAD4_BATCH=%s: 0, or 1..%d (the most rows of a draft pass)",
                          std::getenv("DSGB10_DRAFT_HEAD4_BATCH"), dspark::rule::kMaxPassRows), 1;

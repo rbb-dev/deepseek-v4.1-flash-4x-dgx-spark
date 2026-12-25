@@ -8,17 +8,12 @@
 //   DSGB10_DRAFT_FP4=BITS        0..15                 the draft model's own dense weights also as MXFP4 (made at the start from the FP8
 //                                                       ones, kept beside them), read by a batch pass of 2 or 3 sessions: 1 the shared
 //                                                       experts, 2 wo_b, 4 wo_a, 8 wq_b (when unset or 0, none)
-//   DSGB10_DRAFT_SPLITS=1        0 | 1                  a draft pass of kOneSplitRows rows or more runs sparse_attn in one split, so
-//                                                       it needs no merge pass (when unset or 0, it uses kSplits splits at every size)
 #pragma once
 
 namespace dspark::rule {
 
 // The most rows a draft pass has: kDraftModel rows per session, kWideEnts sessions (dspark.h; dspark.cu asserts they agree).
 constexpr int kMaxPassRows = 160;
-
-// The rows from which DSGB10_DRAFT_SPLITS=1 takes one split: one CTA per row is enough to fill the GPU from there.
-constexpr int kOneSplitRows = 48;
 
 // Parses a whole decimal number up to `max`, with no sign and no trailing text. Returns false if the text is not such a number.
 inline bool parse_rows(const char* e, int max, int* v) {
@@ -48,13 +43,6 @@ inline int draft_fp4(const char* e) {
   if (!e || !*e) return 0;
   int v;
   return parse_rows(e, kFp4Bits, &v) && !(v & ~kFp4Bits) ? v : -1;
-}
-
-// Unset or empty means 0 (off). Otherwise 0 or 1; -1 when the text is neither.
-inline int draft_splits(const char* e) {
-  if (!e || !*e) return 0;
-  int v;
-  return parse_rows(e, 1, &v) ? v : -1;
 }
 
 }  // namespace dspark::rule

@@ -15,7 +15,6 @@
 //      ratio is named (rank and both values). Its RED: built with -DPICO_OLD_RULES (no comparison) H9 fails
 //  H10 DSGB10_DRAFT_HEAD4_BATCH (dspark/draft_rule.h): unset, empty and 0 are off; 1..160 are values and return themselves; 161 and up,
 //      signs, spaces and text are refused; env_error names a value outside the range with its text
-//  H11 DSGB10_DRAFT_SPLITS: unset, empty and 0 are off, 1 is on; 2, signs, spaces and text are refused; env_error names it
 //  H12 DSGB10_DRAFT_FP4: unset, empty and 0 are none; 1..15 are values (a sum of 1, 2, 4 and 8); 16 and up, signs and text are refused;
 //      env_error names a value outside them with its text
 //  H13 DSGB10_PF_OVL_FFN: unset, empty and 0 are off, 1 is on; 2, signs, spaces and text are refused; env_error names it

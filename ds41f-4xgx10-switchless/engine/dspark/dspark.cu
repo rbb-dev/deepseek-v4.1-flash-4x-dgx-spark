@@ -1,4 +1,5 @@
 // DSpark draft module: kernels and host side (dspark.h, README.md).
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include "dspark/dspark.h"
@@ -30,17 +31,6 @@ constexpr float kRouteScale = 1.5f;  // route_scale
 constexpr int kHcChunks = 40;        // hc_chunks(0, 20480): each rank's 10, gathered in rank order
 constexpr int kChunkBytes = 10 * kDraft * 25 * 4;
 constexpr int kSplits = 3;           // sparse_attn CTAs per row: the window's 3 blocks of 64 keys
-// DSGB10_DRAFT_SPLITS=1: a batch pass of rule::kOneSplitRows rows or more runs sparse_attn in one split (one CTA per row, no merge pass);
-// the scratch stays sized for kSplits. Each row's attention then adds its keys in another order than at kSplits splits, so a pass's
-// drafts may differ in the last bits from the same rows' drafts in a smaller pass; the target verifies every draft.
-int pass_splits(int rows) {
-  static const int on = [] {
-    const int v = rule::draft_splits(getenv("DSGB10_DRAFT_SPLITS"));
-    if (v < 0) die("DSGB10_DRAFT_SPLITS=%s: 0 or 1", getenv("DSGB10_DRAFT_SPLITS"));
-    return v;
-  }();
-  return on && rows >= rule::kOneSplitRows ? 1 : kSplits;
-}
 constexpr int kMarkovCtas = kVocabRank / 64;  // 505 CTAs x 8 warps x 8 rows
 constexpr int kStreamBytes = kDraft * kHc * kDim * 2;
 constexpr int kTopKPad = dsk::kTopK;  // dsk::moe's picks per row
@@ -1594,7 +1584,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     if (fp4 && w.wq_b_4) dsk::gemv_mxf4(b.bqq, b.bqs, R, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.bqb), c4, s);
     else dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
-                      b.bo, pass_splits(R), {b.bso, b.bsml, kSplits}, s, true);
+                      b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
     if (fp4 && w.wo_a_4) {  // wq_b's output is spent, so its buffer takes the quantized activations (R rows of 8192 e4m3, then their scales)
       uint8_t* oq8 = reinterpret_cast<uint8_t*>(b.bqb);
       dsk::act_quant(bf(b.bo), R, 8192, oq8, oq8 + (size_t)R * 8192, s);
@@ -1698,6 +1688,20 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   c8k.tiled = cqb.tiled = cob.tiled = true;
   // DSGB10_DRAFT1_GEMM=0: wq_b, wo_a and wo_b as the narrow pass's GEMV calls too (only the MoE and head wide)
   static const bool gemm = !getenv("DSGB10_DRAFT1_GEMM") || atoi(getenv("DSGB10_DRAFT1_GEMM")) != 0;
+  // Its weights fetched ahead, as the one-session pass's (Comm::prefetch): a shared pass's exchanges and attention leave the memory idle longer, so more at a time.
+  // DSGB10_DRAFT_PF=A,B,C (us; 0: none, for measuring): before a block, under its attention, before its experts
+  static const std::array<float, 3> pf = [] {
+    std::array<float, 3> v{90, 60, 55};
+    const char* e = getenv("DSGB10_DRAFT_PF");
+    if (e && *e && sscanf(e, "%f,%f,%f", &v[0], &v[1], &v[2]) != 3) die("DSGB10_DRAFT_PF=%s: three times in us", e);
+    return v;
+  }();
+  auto pf_block = [&](int site, const BlockW& w) {  // wq_a and wkv start with the exchange's end: the block's larger weights
+    const void* const q[2] = {w.wq_b, w.wo_a};
+    const size_t n[2] = {(size_t)8192 * kQLora, (size_t)2048 * 4096};
+    if (pf[0] > 0) comm_->prefetch(site, q, n, 2, s, pf[0]);
+  };
+  pf_block(0, w_.b[0]);
   embed_exchange(p.ent, p.tok, p.tok_stride, p.n, b.bepart, b.besum, s);  // COLLECTIVE: all-reduce of the entries' token rows
   launch(draft_prep_batch_kernel, dim3(kDraftModel, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, (const uint16_t*)b.besum, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
@@ -1729,8 +1733,13 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
         dsk::gemv_fp8(b.bqq + (size_t)r0 * kQLora, b.bqs + (size_t)r0 * (kQLora / 32), std::min(brows, R - r0),
                       w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb) + (size_t)r0 * 8192, cqb, s);
     }
+    if (pf[1] > 0) {
+      const void* const q[1] = {w.wo_b};
+      const size_t n[1] = {(size_t)2048 * kDim};
+      comm_->prefetch(4, q, n, 1, s, pf[1]);
+    }
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
-                      b.bo, pass_splits(R), {b.bso, b.bsml, kSplits}, s, true);
+                      b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
     if (gemm) {
       dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
       const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
@@ -1744,6 +1753,11 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                       bf(b.bpart) + (size_t)r0 * kDim, cob, s);
       }
     }
+    if (pf[2] > 0) {
+      const void* const q[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
+      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim, (size_t)kDim * 576};
+      comm_->prefetch(1, q, n, 4, s, pf[2]);
+    }
     comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
@@ -1754,10 +1768,12 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
            b.bwts, true);
     dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
+    if (i + 1 < kBlocks) pf_block(2, w_.b[i + 1]);
     comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }
   draft_batch_head(p, R, s);
+  comm_->prefetch_join(s);
 }
 
 // ---- EXPERIMENT, bench only: the probe --------------------------------------------------------------------------

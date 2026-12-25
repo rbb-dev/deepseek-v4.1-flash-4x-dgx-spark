@@ -815,13 +815,13 @@ class RingComm final : public dspark::Comm {
     CUDA_CHECK(cudaEventCreateWithFlags(&pf_fork_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&pf_join_, cudaEventDisableTiming));
   }
-  void prefetch(int site, const void* const* p, const size_t* n, int count, cudaStream_t s) override {
+  void prefetch(int site, const void* const* p, const size_t* n, int count, cudaStream_t s, float us) override {
     if (!pf_s_ || !dsk::hide2_on(dsk::kHide2Draft, 0)) return;
     dsk::L2pfPlan plan;
-    if (!dsk::l2pf_draft_plan(p, n, count, site, &plan)) return;
+    if (!dsk::l2pf_draft_plan(p, n, count, site, &plan, us)) return;
     CUDA_CHECK(cudaEventRecord(pf_fork_, s));
     CUDA_CHECK(cudaStreamWaitEvent(pf_s_, pf_fork_, 0));
-    dsk::l2pf_draft(p, n, count, site, pf_s_);
+    dsk::l2pf_draft(p, n, count, site, pf_s_, us);
     pf_used_ = true;
   }
   void prefetch_join(cudaStream_t s) override {
@@ -860,7 +860,10 @@ class RingComm final : public dspark::Comm {
   }
   void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) override {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
-    if (!f32) {
+    if (n >= (size_t)16 * dspark::kDim) {  // a shared pass: each quarter summed on one rank, 0.875 of the payload a link in place of 1.5; the same sums
+      if (f32) comm::allreduce_bulk_f32_bf16(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
+      else comm::allreduce_bulk_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+    } else if (!f32) {
       comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else {
       comm::allreduce_f32(ch_, static_cast<const float*>(src), f32_, n, s);
