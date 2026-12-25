@@ -13,6 +13,7 @@ add_library(dsk_kernels STATIC
   norm_router.cu
   prefill.cu
   prefill_attn.cu
+  prefill_attn64.cu
   prefill_index.cu
   prefill_comp.cu
   prefill_mhc.cu

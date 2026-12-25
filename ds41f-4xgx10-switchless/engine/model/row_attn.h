@@ -43,10 +43,12 @@ inline void queries(const Weights& w, const __nv_bfloat16* norm, int n, int q, c
   }
 }
 
-// Sparse attention of the n rows at pos, a launch a group: qo [4][q][8192] -> o [4][q][8192]. topk [n][kmax].
+// Sparse attention of the n rows at pos (consecutive), qo [4][q][8192] -> o [4][q][8192]: all 64 heads of a row in one launch with `wide`, scratch of
+// dsk::sparse_attn_p64_scratch(n) bytes; without it a launch a group of 16 heads. topk [n][kmax].
 inline void attend(const Weights& w, int n, int q, const __nv_bfloat16* qo, const int* pos, attn::Rope tab, attn::Window win,
-                   attn::Compressed ckv, const int* topk, int kmax, __nv_bfloat16* o, cudaStream_t st) {
+                   attn::Compressed ckv, const int* topk, int kmax, __nv_bfloat16* o, cudaStream_t st, uint8_t* wide = nullptr) {
   if (n <= 0) return;
+  if (wide) return dsk::sparse_attn_p64(u16(qo), (size_t)q * kQ, pos, n, tab, win, ckv, topk, kmax, w.sink, wide, u16(o), st);
   for (int k = 0; k < kRanks; ++k)
     dsk::sparse_attn_p(u16(qo + (size_t)k * q * kQ), pos, n, tab, win, ckv, topk, kmax, w.sink + k * kHeads,
                        u16(o + (size_t)k * q * kQ), st);
@@ -57,6 +59,14 @@ inline void attend(const Weights& w, int n, int q, const __nv_bfloat16* qo, cons
 inline void output(const Weights& w, int n, int q, const __nv_bfloat16* o, uint8_t* oqa, uint8_t* osa, __nv_bfloat16* part,
                    __nv_bfloat16* sub, cudaStream_t st) {
   if (n <= 0) return;
+  if (n > 1024) {  // a launch for all four groups, wo_b's four parts added as they are made
+    dsk::GemmGroups ga, gb;  // the groups' strides: wo_a's, wo_b's
+    ga.n = kRanks, ga.x = (size_t)q * kQ, ga.W = kOa, ga.S = kOaS, ga.y = (size_t)q * kOPart, ga.ys = (size_t)q * (kOPart / 32);
+    gb.n = kRanks, gb.x = (size_t)q * kOPart, gb.xs = (size_t)q * (kOPart / 32), gb.W = kOb, gb.S = kObS, gb.y = (size_t)q * kDim;
+    dsk::gemm_woa_p(o, n, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oqa, osa, st, ga);
+    dsk::gemm_fp8_sum4_p(oqa, osa, n, dsk::Fp8Seg{w.wob, w.sob, sub, kDim}, kOPart, gb, reinterpret_cast<float*>(part), st);
+    return;
+  }
   for (int k = 0; k < kRanks; ++k)
     dsk::gemm_woa_p(o + (size_t)k * q * kQ, n, w.woa + k * kOa, w.soa + k * kOaS, kOPart, kWoaK, kOGroupRows, nullptr,
                     oqa + (size_t)k * q * kOPart, osa + (size_t)k * q * (kOPart / 32), st);

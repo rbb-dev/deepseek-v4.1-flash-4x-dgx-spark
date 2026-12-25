@@ -169,6 +169,70 @@ void bench_attn(Timer& T, int R, int ctx, bool ref, const std::vector<int>& kmax
   }
 }
 
+// ---- a row's 64 heads in one pass (sparse_attn_p64) against four calls of sparse_attn_p: every output bit, then the time ----
+int bench_attn64(Timer& T, int R, int ctx) {
+  const int cap = ctx / 2 + 64;
+  std::vector<int> ph(R);
+  for (int r = 0; r < R; ++r) ph[r] = ctx - R + r;
+  Dev<int> pos(ph.data(), R);
+  Dev<float2> tab((size_t)(ctx + 16) * 32);
+  attn::rope_table_build(tab.p, ctx + 16, true, 0);
+  const size_t S = (size_t)R * 16 * 512, S1 = S + 4096;  // the groups of the second form lie further apart than their size
+  Dev<uint16_t> q(4 * S1), o4(4 * S1), o1(4 * S1);
+  Dev<uint8_t> wkv((size_t)(R + 128) * 512), wsc((size_t)(R + 128) * 16), ckv((size_t)cap * 256), csc((size_t)cap * 32);
+  Dev<float> sink(64);
+  Dev<int> topk((size_t)R * 512);
+  Dev<uint8_t> wide(dsk::sparse_attn_p64_scratch(R));
+  rnd_u8(wkv, 0x77, 0), rnd_u8(wsc, 7, 120), rnd_u8(ckv, 0xFF, 0), rnd_u8(csc, 0x1F, 0x28), rnd_f32(sink, 1.0f);
+  attn::Window win{wkv.p, wsc.p, -1, ctx - R - 128};
+  const attn::Compressed cc = listed(attn::Compressed{ckv.p, csc.p, cap}, cap);
+  fill_topk<<<R, 256>>>(topk.p, R, 512, pos.p, 2, 0, 77);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  int fails = 0;
+  for (const float qs : {1.0f, 8.0f})  // small scores, and scores that move the running maximum in later blocks too
+    for (const int kmax : {0, 512})
+      for (const int rows : {1, 47, 48, 49, 1000, R})
+        for (const int lo : {0, ph[0] + rows / 2 - 60}) {
+          if (rows > R || lo < 0) continue;
+          rnd_bf16(q, qs);
+          CUDA_CHECK(cudaMemset(o4.p, 0xAB, o4.n * 2));
+          CUDA_CHECK(cudaMemset(o1.p, 0xAB, o1.n * 2));
+          CUDA_CHECK(cudaDeviceSynchronize());  // T.s does not wait for the default stream
+          const attn::Rope rope = rows == 47 ? attn::Rope(attn::rope_params(true, 16)) : attn::Rope(tab.p);
+          for (int k = 0; k < 4; ++k)
+            dsk::sparse_attn_p(q.p + k * S1, pos.p, rows, rope, win, cc, topk.p, kmax, sink.p + 16 * k, o4.p + k * S1, T.s, lo);
+          dsk::sparse_attn_p64(q.p, S1, pos.p, rows, rope, win, cc, topk.p, kmax, sink.p, wide.p, o1.p, T.s, lo);
+          CUDA_CHECK(cudaStreamSynchronize(T.s));
+          std::vector<uint16_t> h4(o4.n), h1(o1.n);
+          CUDA_CHECK(cudaMemcpy(h4.data(), o4.p, o4.n * 2, cudaMemcpyDeviceToHost));
+          CUDA_CHECK(cudaMemcpy(h1.data(), o1.p, o1.n * 2, cudaMemcpyDeviceToHost));
+          size_t d = 0, set = 0, first = 0;
+          for (size_t i = 0; i < h4.size(); ++i) {
+            if (h4[i] != h1[i] && !d++) first = i;
+            set += h4[i] != 0xABAB;
+          }
+          const bool bad = d || set < (size_t)rows * 64 * 512 * 9 / 10;
+          if (bad || rows == R)
+            std::printf("  bits: q x%.0f window+%d rows %d win_lo %d: %s (%zu of %zu differ, first at group %zu row %zu head %zu dim %zu)\n", qs, kmax, rows, lo,
+                        d ? "DIFFER" : set < (size_t)rows * 64 * 512 * 9 / 10 ? "BLIND" : "same", d, set, first / S1, first % S1 / 8192, first % S1 % 8192 / 512,
+                        first % 512);
+          fails += bad;
+        }
+  rnd_bf16(q, 1.0f);
+  for (const int kmax : {0, 512}) {
+    auto four = [&] {
+      for (int k = 0; k < 4; ++k) dsk::sparse_attn_p(q.p + k * S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p + 16 * k, o4.p + k * S1, T.s);
+    };
+    auto one = [&] { dsk::sparse_attn_p64(q.p, S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, wide.p, o1.p, T.s); };
+    const float a = T.us(four), b = T.us(one), a2 = T.us(four), b2 = T.us(one);
+    const double gf = 2.0 * 2 * 64 * 512 * (128.0 + kmax) * R * 1e-9;
+    std::printf("attn64 ctx %d rows %d window+%d: four calls %.1f, %.1f us (%.1f TFLOPS); one pass %.1f, %.1f us (%.1f TFLOPS): %+.1f %%\n", ctx, R, kmax, a, a2,
+                gf / a * 1e3, b, b2, gf / b * 1e3, 100 * ((b + b2) / (a + a2) - 1));
+  }
+  std::printf("attn64: %s\n", fails ? "FAILED" : "every output has the bits of the four calls");
+  return fails;
+}
+
 // ---- indexer ----------------------------------------------------------------------------------------
 // head weights as index_q_prep makes them: bf16 values times 2^-6
 __global__ void fill_w(float* p, size_t n, uint32_t seed) {
@@ -286,6 +350,59 @@ void bench_comp(Timer& T, int R, bool ref) {
     }
 }
 
+// A pass's entries made by quarters, each packed and unpacked into a second pool (what the ranks do with prefill_local), against one emit of all rows: the pools and
+// the carry, byte for byte; the control must see a pool without one of the pieces.
+int bench_comp_local(const std::vector<int>& rowsv) {
+  int fails = 0;
+  for (int rows : rowsv) {
+    const int p0 = 24576, maxpos = p0 + rows + 1, cap = maxpos / 2 + 1, q = rows / 4;
+    Dev<float2> table((size_t)maxpos * 32);
+    attn::rope_table_build(table.p, maxpos, true, 0);
+    Dev<uint16_t> norm(512), wk(128 * 512), knorm(128);
+    rnd_bf16(wk, 0.08f), rnd_bf16(norm, 1.0f), rnd_bf16(knorm, 1.0f);
+    attn::CompressorWeights w{2, nullptr, nullptr, norm.p, wk.p, knorm.p};
+    std::vector<int> ph(rows);
+    for (int r = 0; r < rows; ++r) ph[r] = p0 + r;
+    Dev<int> pos(ph.data(), rows);
+    Dev<float> kv((size_t)rows * 512), score((size_t)rows * 512), ck0(16 * 512), cs0(16 * 512), ck1(16 * 512), cs1(16 * 512);
+    rnd_f32(kv, 1.0f), rnd_f32(score, 2.0f);
+    const size_t n = cap;
+    Dev<uint8_t> kv0(n * 256), sc0(n * 32), ik0(n * 64), is0(n * 4), kv1(n * 256), sc1(n * 32), ik1(n * 64), is1(n * 4), piece(n * attn::kCompEntryBytes);
+    for (auto* d : {&kv0, &sc0, &ik0, &is0, &kv1, &sc1, &ik1, &is1}) CUDA_CHECK(cudaMemset(d->p, 0x5A, d->n));
+    const attn::Compressed c0 = listed(attn::Compressed{kv0.p, sc0.p, cap}, cap), c1 = listed(attn::Compressed{kv1.p, sc1.p, cap}, cap);
+    const attn::IndexKeys i0 = listed(attn::IndexKeys{ik0.p, is0.p, cap}, cap), i1 = listed(attn::IndexKeys{ik1.p, is1.p, cap}, cap);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    attn::compressor_emit(kv.p, score.p, pos.p, rows, w, {ck0.p, cs0.p}, table.p, c0, i0, nullptr, 0, 0);
+    auto diff = [&](const void* p, const void* r, size_t b) {
+      std::vector<uint8_t> u(b), v(b);
+      CUDA_CHECK(cudaMemcpy(u.data(), p, b, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(v.data(), r, b, cudaMemcpyDeviceToHost));
+      size_t d = 0;
+      for (size_t i = 0; i < b; ++i) d += u[i] != v[i];
+      return d;
+    };
+    auto all = [&] { return diff(kv0.p, kv1.p, n * 256) + diff(sc0.p, sc1.p, n * 32) + diff(ik0.p, ik1.p, n * 64) + diff(is0.p, is1.p, n * 4); };
+    size_t control = 0;
+    for (int k = 0; k < 4; ++k) {
+      Dev<uint8_t> tk(n * 256), ts(n * 32), ti(n * 64), tz(n * 4);  // this rank's own pool
+      Dev<float> a(16 * 512), b(16 * 512);
+      const attn::Compressed ct = listed(attn::Compressed{tk.p, ts.p, cap}, cap);
+      const attn::IndexKeys it = listed(attn::IndexKeys{ti.p, tz.p, cap}, cap);
+      attn::compressor_emit(kv.p + (size_t)k * q * 512, score.p + (size_t)k * q * 512, pos.p + k * q, q, w, {a.p, b.p}, table.p, ct, it, nullptr, 0, 0);
+      attn::compressor_piece(ct, it, (uint32_t)(p0 + k * q) / 2, q / 2, piece.p, true, 0);
+      if (k == 3) control = all();
+      attn::compressor_piece(c1, i1, (uint32_t)(p0 + k * q) / 2, q / 2, piece.p, false, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    attn::compressor_carry(kv.p + (size_t)(rows - 16) * 512, score.p + (size_t)(rows - 16) * 512, pos.p + rows - 16, 16, {ck1.p, cs1.p}, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const size_t d = all(), dc = diff(ck0.p, ck1.p, 16 * 512 * 4) + diff(cs0.p, cs1.p, 16 * 512 * 4);
+    fails += d || dc || !control;
+    std::printf("comploc rows %5d: %zu bytes of the pools differ, %zu of the carry (control, a piece missing: %zu)  %s\n", rows, d, dc, control, d || dc || !control ? "FAILED" : "ok");
+  }
+  return fails ? 1 : 0;
+}
+
 // ---- mHC --------------------------------------------------------------------------------------------
 // One sublayer boundary (hc_post, projection + Sinkhorn, hc_pre + norm, act_quant) on this rank's quarter
 // of the rows and on all of them.
@@ -379,6 +496,73 @@ void bench_mhc_rows(Timer& T, const std::vector<int>& rowsv) {
     std::printf("\n");
   }
   dsk::hc_boundary_tuning(0, -1);
+}
+
+// A layer's two boundaries: the attention's writing the stream and the experts' reading it, against the attention's without and the experts' with sub0, in place
+// (y = res, the mixes over post0 / comb0): every output bit for bit, and the times.
+int bench_mhc_skip(Timer& T, const std::vector<int>& rowsv) {
+  Dev<float> fn(24 * 20480), scale(3), base(24);
+  rnd_f32(fn, 0.01f), rnd_f32(scale, 0.5f), rnd_f32(base, 1.0f);
+  Dev<uint32_t> parts(dsk::hc_fn_parts_bytes() / 4);
+  dsk::hc_fn_parts(fn.p, parts.p, 0);
+  int fails = 0;
+  for (int rows : rowsv) {
+    const size_t R = rows;
+    Dev<uint16_t> x(R * 20480), x2(R * 20480), mid(R * 20480), y(R * 20480), sa(R * 5120), sf(R * 5120), nw(5120), h1(R * 5120), h2(R * 5120), xo0(R * 5120), xo1(R * 5120);
+    Dev<uint8_t> xq0(R * 5120), xq1(R * 5120), xs0(R * 160), xs1(R * 160), q(R * 5120), qs(R * 160);
+    Dev<float> pre(R * 4), post(R * 4), comb(R * 16), fpre(R * 4), fpost(R * 4), fcomb(R * 16), po0(R * 4), po1(R * 4), qo0(R * 4), qo1(R * 4), co0(R * 16), co1(R * 16);
+    rnd_bf16(x, 4.0f), rnd_bf16(sa, 1.0f), rnd_bf16(sf, 1.0f), rnd_bf16(nw, 1.0f), rnd_f32(pre, 0.5f), rnd_f32(post, 1.0f), rnd_f32(comb, 0.5f);
+    CUDA_CHECK(cudaMemcpy(x2.p, x.p, R * 40960, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaDeviceSynchronize());  // the fills ran on the default stream
+    dsk::HcBoundary a;  // the attention's
+    a.sub = sa.p, a.res = x.p, a.pre = pre.p, a.post = post.p, a.comb = comb.p, a.fn_parts = parts.p, a.scale = scale.p, a.base = base.p, a.norm_w = nw.p, a.y = mid.p;
+    a.x_out = h1.p, a.xq = q.p, a.xs = qs.p, a.pre_out = fpre.p, a.post_out = fpost.p, a.comb_out = fcomb.p;
+    dsk::hc_boundary_p(a, rows, T.s);
+    dsk::HcBoundary f = a;  // the experts'
+    f.sub = sf.p, f.res = mid.p, f.pre = fpre.p, f.post = fpost.p, f.comb = fcomb.p, f.y = y.p, f.x_out = xo0.p, f.xq = xq0.p, f.xs = xs0.p;
+    f.pre_out = po0.p, f.post_out = qo0.p, f.comb_out = co0.p;
+    dsk::hc_boundary_p(f, rows, T.s);
+    CUDA_CHECK(cudaMemcpy(qo1.p, post.p, R * 16, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(co1.p, comb.p, R * 64, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    dsk::HcBoundary a2 = a, f2 = f;
+    a2.y = nullptr, a2.x_out = h2.p;
+    f2.res = f2.y = x2.p, f2.y = x2.p, f2.sub0 = sa.p, f2.post0 = qo1.p, f2.comb0 = co1.p, f2.x_out = xo1.p, f2.xq = xq1.p, f2.xs = xs1.p;
+    f2.pre_out = po1.p, f2.post_out = qo1.p, f2.comb_out = co1.p;
+    dsk::hc_boundary_p(a2, rows, T.s);
+    dsk::hc_boundary_p(f2, rows, T.s);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto diff = [&](const void* p, const void* r, size_t n) {
+      std::vector<uint8_t> u(n), v(n);
+      CUDA_CHECK(cudaMemcpy(u.data(), p, n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(v.data(), r, n, cudaMemcpyDeviceToHost));
+      size_t d = 0;
+      for (size_t i = 0; i < n; ++i) d += u[i] != v[i];
+      return d;
+    };
+    const size_t d = diff(y.p, x2.p, R * 40960) + diff(h1.p, h2.p, R * 10240) + diff(xo0.p, xo1.p, R * 10240) + diff(xq0.p, xq1.p, R * 5120) + diff(xs0.p, xs1.p, R * 160) +
+                     diff(po0.p, po1.p, R * 16) + diff(qo0.p, qo1.p, R * 16) + diff(co0.p, co1.p, R * 64);
+    {  // x as scratch: everything else as before
+      CUDA_CHECK(cudaMemcpy(x2.p, x.p, R * 40960, cudaMemcpyDeviceToDevice));
+      CUDA_CHECK(cudaMemcpy(qo1.p, post.p, R * 16, cudaMemcpyDeviceToDevice));
+      CUDA_CHECK(cudaMemcpy(co1.p, comb.p, R * 64, cudaMemcpyDeviceToDevice));
+      CUDA_CHECK(cudaMemset(xq1.p, 0x11, R * 5120));
+      CUDA_CHECK(cudaDeviceSynchronize());
+      f2.x_dead = true;
+      dsk::hc_boundary_p(f2, rows, T.s);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      const size_t e = diff(y.p, x2.p, R * 40960) + diff(xq0.p, xq1.p, R * 5120) + diff(xs0.p, xs1.p, R * 160) + diff(po0.p, po1.p, R * 16) + diff(qo0.p, qo1.p, R * 16) + diff(co0.p, co1.p, R * 64);
+      std::printf("mhcskip rows %5d, x dropped: %zu bytes differ  %s\n", rows, e, e ? "FAILED" : "ok");
+      fails += e != 0;
+    }
+    const size_t moved = diff(y.p, x.p, R * 40960);  // the test can see a stream that was not updated
+    fails += d != 0 || !moved;
+    const float t1 = T.us([&] { dsk::hc_boundary_p(a, rows, T.s); }), t2 = T.us([&] { dsk::hc_boundary_p(f, rows, T.s); });
+    f2.post_out = qo0.p, f2.comb_out = co0.p;
+    const float t3 = T.us([&] { dsk::hc_boundary_p(a2, rows, T.s); }), t4 = T.us([&] { dsk::hc_boundary_p(f2, rows, T.s); });
+    std::printf("mhcskip rows %5d: %zu bytes differ (%zu moved)  written %.0f + %.0f us, calculated again %.0f + %.0f us  %s\n", rows, d, moved, t1, t2, t3, t4, d || !moved ? "FAILED" : "ok");
+  }
+  return fails ? 1 : 0;
 }
 
 // the split boundary (hc_boundary_split) against the default and the by-chunk tuning: a whole boundary as
@@ -615,6 +799,11 @@ int main(int argc, char** argv) {
   std::printf("%s, %d SMs, L2 %d MB; chunk of %d rows ending at the context, median of %d replays after an L2 flush\n",
               prop.name, prop.multiProcessorCount, prop.l2CacheSize >> 20, rows, iters);
   Timer T(iters);
+  if (only == "attn64") {
+    int f = 0;
+    for (int ctx : ctxs) f += bench_attn64(T, rows, ctx);
+    return f ? 1 : 0;
+  }
   const bool layer = only.empty() || only == "layer";
   if (layer) kmaxs = {0, 512};
   for (int ctx : ctxs) {
@@ -623,6 +812,8 @@ int main(int argc, char** argv) {
   }
   if (layer || only == "comp") bench_comp(T, rows, ref);
   if (layer || only == "mhc") bench_mhc(T, {rows / 4, rows}, ref);
+  if (only == "comploc") return bench_comp_local({16384, 12928, 1024, 64});
+  if (only == "mhck") return bench_mhc_skip(T, {4096, 4095, 1119, 33});
   if (only == "mhcr") bench_mhc_rows(T, {32, 50, 128, 500, 2000, 2048, 8192});
   if (only == "mhcs") bench_mhc_split(T, {8, 16, 32, 56, 88, 128, 184, 344, 512});
   if (layer) {

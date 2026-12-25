@@ -20,6 +20,12 @@ namespace dsk {
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, attn::Rope table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
                    int win_lo = 0);
+// The same for a rank that holds its rows whole: all 64 heads of a row in one pass, its keys read and widened once (prefill_attn64.cu). q_pre and
+// out are four arrays [rows][16][512], `stride` elements apart, sink [64]: the bits of four sparse_attn_p calls, one a group of 16 heads. The rows
+// are consecutive positions; wide: scratch of sparse_attn_p64_scratch(rows) bytes.
+inline size_t sparse_attn_p64_scratch(int rows) { return ((size_t)rows + 127) * 1024; }
+void sparse_attn_p64(const uint16_t* q_pre, size_t stride, const int* pos, int rows, attn::Rope table, attn::Window win, attn::Compressed ckv,
+                     const int* topk, int kmax, const float* sink, uint8_t* wide, uint16_t* out, cudaStream_t s, int win_lo = 0);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
@@ -73,12 +79,18 @@ struct HcBoundary {
   const uint16_t* sub = nullptr;      // [rows][5120] the sublayer's output
   const uint16_t* res = nullptr;      // [rows][4][5120] the stream before it
   const float *pre = nullptr, *post = nullptr, *comb = nullptr;  // [rows][4], [rows][4], [rows][16]
+  // The sublayer before that one, when its boundary did not write its y (y = null): its output and mixes, res then the stream before it. y is calculated again
+  // from them, rounded to bf16 as it would have been stored: the same bits, a write of 40 KB a row less. y may be res, post_out / comb_out may be post0 / comb0.
+  // 32 rows a CTA only. (ds41-fast's skip_h4b, MIT.)
+  const uint16_t* sub0 = nullptr;
+  const float *post0 = nullptr, *comb0 = nullptr;
   const uint32_t* fn_parts = nullptr; // the next sublayer's hc_fn (hc_fn_parts), with its scale [3], base [24]
   const float *scale = nullptr, *base = nullptr;
   const uint16_t* norm_w = nullptr;   // [5120] the next sublayer's attn_norm / ffn_norm
   uint16_t* y = nullptr;              // [rows][4][5120]; null: not written (layer 20's projection of
                                       // the rows before the CED replay needs only x)
   uint16_t* x_out = nullptr;          // [rows][5120]
+  bool x_dead = false;                // with xq: nobody reads x_out; it is scratch, and its lines are dropped, not written back
   uint8_t *xq = nullptr, *xs = nullptr;  // e4m3 [rows][5120], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)

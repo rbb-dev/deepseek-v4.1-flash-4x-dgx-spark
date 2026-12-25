@@ -92,12 +92,13 @@ constexpr int kA = 8192;
 struct Pass {
   int M, Q, kmax, ncap;
   Dev<uint16_t> qa, qr, q, o, part, heads, rows;
-  Dev<uint8_t> wkv, wsc, ckv, csc, qq, qs, oq, os, oqa, osa;
+  Dev<uint8_t> wkv, wsc, ckv, csc, qq, qs, oq, os, oqa, osa, wide;
   Dev<int> pos, topk;
 
   Pass(int M_, int kmax_) : M(M_), Q(model::detail::q_rows(M_)), kmax(kmax_), ncap((kA + M_) / 2 + 1) {
     const size_t m = M, m4 = (size_t)kRanks * Q, mm = std::max(m, m4);
     qa = Dev<uint16_t>(m * kQLora), qr = Dev<uint16_t>(m * kQLora);
+    wide = Dev<uint8_t>(dsk::sparse_attn_p64_scratch(Q));
     q = Dev<uint16_t>(mm * kQ), o = Dev<uint16_t>(mm * kQ);
     part = Dev<uint16_t>(m4 * kDim), heads = Dev<uint16_t>(m * kDim), rows = Dev<uint16_t>(m * kDim);
     qq = Dev<uint8_t>(m * kQLora), qs = Dev<uint8_t>(m * kQLora / 32);
@@ -166,7 +167,7 @@ struct Pass {
     if (n == 0) return;
     ra::queries(w, B(norm), n, Q, B(qa.p) + (size_t)r0 * kQLora, B(qr.p) + (size_t)r0 * kQLora, qq.p + (size_t)r0 * kQLora,
                 qs.p + (size_t)r0 * (kQLora / 32), B(q.p), 0);
-    ra::attend(w, n, Q, B(q.p), pos.p + (at0 ? 0 : r0), tab(), win(), comp(), tk(r0), kmax, B(o.p), 0);
+    ra::attend(w, n, Q, B(q.p), pos.p + (at0 ? 0 : r0), tab(), win(), comp(), tk(r0), kmax, B(o.p), 0, wide.p);
     ra::output(w, n, Q, B(o.p), oqa.p, osa.p, B(part.p), B(rows.p) + (size_t)r0 * kDim, 0);
   }
   void by_rows(const ra::Weights& w, const uint16_t* norm, bool at0 = false) {
@@ -225,7 +226,7 @@ void time_pass(const Layer& l, int M, int kmax) {
   const float r_q = ms_of([&] {
     ra::queries(w, B(l.norm.p), n, Q, B(p.qa.p), B(p.qr.p), p.qq.p, p.qs.p, B(p.q.p), 0);
   });
-  const float r_att = ms_of([&] { ra::attend(w, n, Q, B(p.q.p), p.pos.p, p.tab(), p.win(), p.comp(), p.tk(0), p.kmax, B(p.o.p), 0); });
+  const float r_att = ms_of([&] { ra::attend(w, n, Q, B(p.q.p), p.pos.p, p.tab(), p.win(), p.comp(), p.tk(0), p.kmax, B(p.o.p), 0, p.wide.p); });
   const float r_out = ms_of([&] { ra::output(w, n, Q, B(p.o.p), p.oqa.p, p.osa.p, B(p.part.p), B(p.rows.p), 0); });
   const float qb4 = ms_of([&] {
     for (int k = 0; k < kRanks; ++k) {
