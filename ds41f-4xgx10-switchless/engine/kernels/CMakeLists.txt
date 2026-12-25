@@ -93,3 +93,5 @@ target_link_libraries(rope_kernels_test dsk_kernels dsattn)
 # the L2 prefetch's plan on known inputs (l2pf_plan, l2pf_draft_plan); host only, no GPU
 add_executable(l2pf_plan_test tests/l2pf_plan_test.cu)
 target_link_libraries(l2pf_plan_test dsk_kernels)
+add_executable(wq_time EXCLUDE_FROM_ALL tests/wq_time.cu)
+target_link_libraries(wq_time dsk_kernels)

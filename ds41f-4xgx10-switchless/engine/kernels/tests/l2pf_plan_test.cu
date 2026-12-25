@@ -38,9 +38,12 @@ int main() {
                                       target(1, 10485760, 10240),
                                       target(2, 8388608, 8192),
                                       target(3, 5242880, 5120),
-                                      target(4, 3932160, 0)};
+                                      target(4, 3932160, 0),
+                                      target(5, 2949120, 2880, 2949120, 2880),
+                                      target(6, 0, 0)};
   auto chunks = [](size_t n) { return (uint32_t)(((n & ~(size_t)15) + kChunk - 1) / kChunk); };
   const uint32_t woa = chunks(8388608) + chunks(8192), wob = chunks(5242880) + chunks(5120), gate = chunks(3932160);
+  const uint32_t wqb = chunks(10485760) + chunks(10240), sh13 = 2 * (chunks(2949120) + chunks(2880));
   check(gate == 480, "the gate is 480 chunks", gate);
 
   auto plan = [&](int window, int R) {
@@ -58,16 +61,38 @@ int main() {
     check(w4.first == woa + wob, "window 4 starts at the gate", w4.first);
     check(w4.budget == 400, "window 4 at 3 rows is 400 chunks", w4.budget);
     check(w1.budget == 687, "window 1 at 3 rows is 687 chunks", w1.budget);
+    // from nine rows on wq_b joins, to sixteen the shared expert's w1 and w3 behind the gate as well
+    const L2pfPlan w8 = plan(1, 8), w9 = plan(1, 9), w17 = plan(1, 17), w3 = plan(3, 9), w49 = plan(4, 9);
+    check(w8.end[w8.count - 1] == woa + wob + gate, "eight rows: wo_a, wo_b, the gate", w8.end[w8.count - 1]);
+    check(w9.end[w9.count - 1] == wqb + woa + wob + gate + sh13 && w9.first == 0, "nine rows: wq_b first, the shared expert last", w9.end[w9.count - 1], w9.first);
+    check(w17.end[w17.count - 1] == wqb + woa + wob + gate && w17.first == 0, "seventeen rows: wq_b, no shared expert", w17.end[w17.count - 1], w17.first);
+    check(w3.first == wqb && w49.first == wqb + woa + wob, "window 3 starts behind wq_b, window 4 at the gate", w3.first, w49.first);
+    check(!l2pf_early(8) && l2pf_early(9) && l2pf_early(16) && !l2pf_early(17), "window 3 starts with wq_b from nine rows to sixteen");
     check(plan(4, 2).budget == 370 && plan(4, 8).budget == 546, "window 4 at 2 and 8 rows is 370 and 546 chunks", plan(4, 2).budget,
           plan(4, 8).budget);
     check(plan(1, 2).budget == 563 && plan(1, 8).budget == 1309, "window 1 at 2 and 8 rows is 563 and 1309 chunks", plan(1, 2).budget,
           plan(1, 8).budget);
   }
-  // the windows' queues are the same at every row count from 2 up: wo_a, wo_b and the gate (wq_b joins at one row)
-  for (int w = 1; w <= 4; ++w)
-    for (int R : {2, 5, 8, 9, 16, 24}) {
-      const L2pfPlan p = plan(w, R);
-      check(p.count == 5 && p.end[p.count - 1] == woa + wob + gate, "windows plan wo_a, wo_b and the gate", w, R);
+  // a layer with an index of its own: its small tables first, in window 1 alone
+  {
+    L2pfTarget k[kL2pfTargets];
+    for (int i = 0; i < kL2pfTargets; ++i) k[i] = t[i];
+    k[kL2pfKeys] = target(6, 131072, 327680);
+    const uint32_t keys = chunks(131072) + chunks(327680);
+    for (int R : {1, 3, 9, 24}) {
+      L2pfPlan a{}, b{}, a0 = plan(1, R), b0 = plan(3, R);
+      check(l2pf_plan(k, 1, R, &a) && l2pf_plan(k, 3, R, &b), "a plan exists", R);
+      check(a.first == 0 && a.p[0] == fake(24) && a.end[1] == keys && a.end[a.count - 1] == a0.end[a0.count - 1] + keys && a.budget == a0.budget, "the keys' tables come first", R, a.end[1]);
+      check(b.first == b0.first + keys && b.budget == b0.budget, "a later window starts where it did, behind them", R, b.first);
+      L2pfPlan w2{};
+      check(l2pf_plan(k, 2, R, &w2) && w2.first == keys, "window 2 leaves them out", R, w2.first);
+    }
+  }
+  // a step's windows share one queue, or a window's start would mean another chunk to the next
+  for (int R : {1, 2, 5, 8, 9, 16, 17, 24})
+    for (int w = 2; w <= 4; ++w) {
+      const L2pfPlan p = plan(w, R), q = plan(1, R);
+      check(p.count == q.count && p.end[p.count - 1] == q.end[q.count - 1], "one queue for a step's windows", w, R);
     }
 
   // the draft pass's sites: ranges in reading order, the chunk ends, the site's budget (32 us at the pace)

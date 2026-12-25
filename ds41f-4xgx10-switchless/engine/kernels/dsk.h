@@ -52,8 +52,8 @@ struct GemvCfg {
   // ring: steps of 512 bytes each warp keeps in flight (4, 8, 12 or 16; 0: the deepest that fits;
   // -1: the one-tile-per-CTA kernel), ctas: its grid (0: one CTA per SM)
   int ring = -1, ctas = 0;
-  // gemv_fp8_rows (17..64 rows): 0 = the row-group kernel; 4, 8 or 16 = the activation tile and the slice-serial kernel with
-  // this many warps a block (DSGB10_WIDE_EXACT_RS): the same bits, no split-K reduction. Not usable (wk > K / 64, K > 8192,
+  // gemv_fp8_rows: 0 = the row-group kernel (17 rows and more; below, gemv_fp8_multi); 4, 8 or 16 = the activation tile and the slice-serial kernel with
+  // this many warps a block (DSGB10_WIDE_EXACT_RS, DSGB10_RS_FEW): the same bits, no split-K reduction. Not usable (wk > K / 64, K > 8192,
   // N % 8): the row-group kernel.
   int rs = 0;
 };
@@ -246,7 +246,7 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
               uint8_t* qs = nullptr);
 // exact wide steps (docs/copy.md): the row-group kernels of an exact wide step. M <= kWideRows rows (64, 96 or 128 by the build); the weights are read once
 // for every group of 16 rows and each row's outputs are those of a call of at most 16 rows (so of an 8-row call), bit
-// for bit. M <= 16: that call. gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
+// for bit. M <= 16: that call (gemv_fp8_rows with cfg.rs: the slice-serial kernel, the same bits). gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
 // mt 1); gemv_woa_rows = gemv_woa (mt 1). In a 128 build a call of 97 to 128 rows: gemv_fp8_rows' slice-serial path (cfg.rs) takes
 // 7 and 8 groups in one launch, its passes over the weight tile of 3 groups (DSK_RS_PASS=3, the default) or 4 (DSK_RS_PASS=4); the
 // other row-group calls (gemv_fp8_rows without cfg.rs, gemv_bf16_rows, gemv_woa_rows, gemv_bf16_norm_rows) run rows 0..95 and then
@@ -634,8 +634,9 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
 // While a collective, or the attention, leaves DRAM idle, a side stream prefetches into L2 the weights the
 // step reads next (model::Options::l2pf, on by default). It writes nothing the model reads.
 // A layer's weights the plan may prefetch, in the order its step reads them: wq_a + wkv, wq_b (+ the indexer's
-// wq_b), wo_a, wo_b, the router gate; each up to four tensors (weights, scales; n 0: none).
-enum { kL2pfWqa, kL2pfWqb, kL2pfWoa, kL2pfWob, kL2pfGate, kL2pfTargets };
+// wq_b), wo_a, wo_b, the router gate, the shared expert's w1 and w3 (the experts' first kernel starts with them), and, taken before all of them in window 1, the small
+// tables of a layer with an index of its own (the key projection and the head weights); each up to four tensors (weights, scales; n 0: none).
+enum { kL2pfWqa, kL2pfWqb, kL2pfWoa, kL2pfWob, kL2pfGate, kL2pfSh13, kL2pfKeys, kL2pfTargets };
 struct L2pfTarget {
   const void* p[4];
   size_t n[4];
@@ -654,7 +655,7 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
 // What a window prefetches: the ranges of its queue in the order the step reads them (chunks of 8 KiB; end[i] = the
 // chunks up to and including range i), the chunk it starts at, and its budget in chunks (the window's time at the pace).
 // l2pf_window launches exactly this. False: nothing to prefetch.
-constexpr int kL2pfRanges = 16;
+constexpr int kL2pfRanges = 22;
 struct L2pfPlan {
   int count;
   const uint8_t* p[kL2pfRanges];
@@ -663,13 +664,14 @@ struct L2pfPlan {
   uint32_t first, budget, ns_chunk;
 };
 bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan* plan);
+bool l2pf_early(int R);  // window 3 starts with wq_b in place of the attention
 
 // The draft pass's prefetch (DSK_HIDE2 bit 8), which has no collective's arrival to stop on: at `site` (0 the pass's
 // start, 1 under the attention all-reduce and the FFN's mHC front, 2 under the MoE all-reduce and the next mHC front,
 // 3 the same at the last block) the pass names the ranges it reads next, in reading order; one warp on s prefetches
-// them at the pace for the site's time. False: nothing launched.
-constexpr int kL2pfDraftSites = 4;
-bool l2pf_draft_plan(const void* const* p, const size_t* n, int count, int site, L2pfPlan* plan);
-bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s);
+// them at the pace for the site's time (us; 0: a one-session pass's). False: nothing launched.
+constexpr int kL2pfDraftSites = 5;  // 4, a shared pass's: under the attention
+bool l2pf_draft_plan(const void* const* p, const size_t* n, int count, int site, L2pfPlan* plan, float us = 0);
+bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s, float us = 0);
 
 }  // namespace dsk

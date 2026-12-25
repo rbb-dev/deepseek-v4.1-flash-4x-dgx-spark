@@ -4,6 +4,9 @@
 // (TensorFold's paced one-block prefetch, as sudoingX/dgx-spark-deepseek-v41's exl3_l2pf.cu runs it;
 // Apache-2.0, this code is ours). It writes nothing the model reads, so no output changes.
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
 
 #include "common/check.h"
 #include "kernels/dsk.h"
@@ -108,17 +111,44 @@ __global__ void __launch_bounds__(32) k_l2pf_d(const __grid_constant__ Queue q, 
   }
 }
 
+// What the windows fetch, and for how long, in steps of 2 to 8 rows ([0]), of 9 to 16 ([1]) and of more ([2]): targets, a bit each (kL2pfWqb ..), and the four budgets in us
+// (0: the formula of l2pf_plan). A collective's window ends with its arrival anyway; the attention's goes on under the output projections, whose own weights are
+// in the L2 by then; with 256 in the targets it starts with wq_b in place of the attention. DSGB10_L2PF_T=TARGETS,W1,W2,W3,W4 sets [1], DSGB10_L2PF_S [0] and DSGB10_L2PF_W [2], for measuring.
+struct PfTune {
+  unsigned targets;
+  int w[5];
+};
+constexpr unsigned kPfEarly = 256;  // window 3 starts with wq_b
+constexpr unsigned kOut = 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate | 1u << kL2pfKeys;
+const PfTune& pf_tune(int R) {
+  static const std::array<PfTune, 3> t = [] {
+    std::array<PfTune, 3> v{PfTune{kOut, {0, 0, 0, 0, 0}}, PfTune{kOut | 1u << kL2pfWqb | 1u << kL2pfSh13 | kPfEarly, {0, 120, 60, 120, 60}},
+                            PfTune{kOut | 1u << kL2pfWqb, {0, 90, 35, 35, 40}}};
+    for (int i = 0; i < 3; ++i) {
+      const char* n = i == 0 ? "DSGB10_L2PF_S" : i == 1 ? "DSGB10_L2PF_T" : "DSGB10_L2PF_W";
+      const char* e = getenv(n);
+      if (e && *e && sscanf(e, "%u,%d,%d,%d,%d", &v[i].targets, &v[i].w[1], &v[i].w[2], &v[i].w[3], &v[i].w[4]) != 5) die("%s=%s: five numbers", n, e);
+    }
+    return v;
+  }();
+  return t[(R > kLowRows) + (R > kMaxRows)];
+}
+
 }  // namespace
+
+bool l2pf_early(int R) { return R > 1 && (pf_tune(R).targets & kPfEarly) != 0; }
 
 bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan* plan) {
   if (window < 1 || window > 4) die("l2pf_window: window %d", window);
-  // the plan: wo_a, wo_b and the router gate; at one row wq_b too, whose persistent kernel gains from L2 (the
-  // classic one, from two rows, does not)
-  const unsigned targets = (R == 1 ? 1u << kL2pfWqb : 0u) | 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate;
+  // the plan: wo_a, wo_b and the router gate; at one row and from nine wq_b too, whose kernels there start once and gain from L2 (the
+  // one between starts a block for every eight weight rows and does not)
+  const PfTune& pt = pf_tune(R);
+  const unsigned targets = R == 1 ? kOut | 1u << kL2pfWqb : pt.targets;
   static const int kFrom[5] = {0, kL2pfWqa, kL2pfWqb, kL2pfWoa, kL2pfGate};  // a window's first target not read
   L2pfPlan q{};
   uint32_t c = 0, first = 0;
-  for (int i = 0; i < kL2pfTargets; ++i) {
+  for (int k = 0; k < kL2pfTargets; ++k) {
+    const int i = k ? k - 1 : kL2pfKeys;  // the keys' tables, then the rest in reading order
     if (!(targets >> i & 1)) continue;
     for (int j = 0; j < 4; ++j) {
       const size_t n = t[i].n[j] & ~(size_t)15;
@@ -129,14 +159,15 @@ bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan*
       c += (uint32_t)((n + kChunk - 1) / kChunk);
       q.end[q.count++] = c;
     }
-    if (i < kFrom[window]) first = c;
+    if (i == kL2pfKeys ? window > 1 : i < kFrom[window]) first = c;
   }
   if (first >= c) return false;
   // the budget: the window's time at the pace. The collectives' at about their 75th percentile on rank 0 of the
   // engine's 1k decode (a stop ends them earlier); the attention's at about its 5th (nothing does).
   const int r = std::min(R, 8);
   const bool idx = t[kL2pfWqb].n[2] > 0;
-  const float us = window == 1   ? 18 + 5.1f * (r - 1)
+  const float us = R > 1 && pt.w[window] ? (float)pt.w[window]
+                   : window == 1   ? 18 + 5.1f * (r - 1)
                    : window == 2 ? 18
                    : window == 3 ? (idx ? 30 : 11)
                                  : 14 + 1.2f * (r - 1);
@@ -159,7 +190,7 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
   CUDA_CHECK(cudaGetLastError());
 }
 
-bool l2pf_draft_plan(const void* const* p, const size_t* n, int count, int site, L2pfPlan* plan) {
+bool l2pf_draft_plan(const void* const* p, const size_t* n, int count, int site, L2pfPlan* plan, float us) {
   if (site < 0 || site >= kL2pfDraftSites) return false;
   L2pfPlan q{};
   uint32_t c = 0;
@@ -177,14 +208,14 @@ bool l2pf_draft_plan(const void* const* p, const size_t* n, int count, int site,
   // a site's time at the pace: a collective's share of the stretch of the draft pass in which no weight kernel runs
   // (every site is a collective and the mHC front or kernels around it)
   q.ns_chunk = (uint32_t)(kChunk / kGbps + 0.5f);
-  q.budget = (uint32_t)(kDraftUs * 1000 / q.ns_chunk);
+  q.budget = (uint32_t)((us > 0 ? us : kDraftUs) * 1000 / q.ns_chunk);
   *plan = q;
   return true;
 }
 
-bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s) {
+bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s, float us) {
   L2pfPlan pl;
-  if (!l2pf_draft_plan(p, n, count, site, &pl)) return false;
+  if (!l2pf_draft_plan(p, n, count, site, &pl, us)) return false;
   Queue q{};
   q.count = pl.count;
   for (int i = 0; i < pl.count; ++i) q.p[i] = pl.p[i], q.n[i] = pl.n[i], q.end[i] = pl.end[i];

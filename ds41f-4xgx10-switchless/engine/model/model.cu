@@ -178,6 +178,28 @@ bool unfused16() {
   static const bool u = !(getenv("DSGB10_FUSED16") && atoi(getenv("DSGB10_FUSED16")));
   return u;
 }
+// DSGB10_RS_FEW: steps of up to 16 rows, wo_b (1), from 9 rows on wq_b too (2) or from 2 rows on (3, the default) on the slice-serial kernel, which starts 128 blocks where the other starts
+// one for each tile of 8 weight rows: the same bits, less time once the weights are in the L2. 0: neither
+static int rs_few() {
+  static const int v = [] {
+    const char* e = getenv("DSGB10_RS_FEW");
+    if (e && *e && (e[0] < '0' || e[0] > '3' || e[1])) die("DSGB10_RS_FEW=%s: 0, 1, 2 or 3", e);
+    return e && *e ? e[0] - '0' : 3;
+  }();
+  return v;
+}
+
+// DSGB10_ROUNDS2 (exact_rule.h): whether a step of R rows adds up the experts' (ffn) or the attention's partial sums in two rounds; one that does not fit the ring's buffers goes the
+// other ways, which cut it into pieces
+static bool two_rounds(const comm::DevChannel& ch, bool ffn, int R) {
+  static const exact::Rounds2 v = [] {
+    exact::Rounds2 r;
+    if (!exact::rounds2(getenv("DSGB10_ROUNDS2"), &r)) die("DSGB10_ROUNDS2=%s: three row counts", getenv("DSGB10_ROUNDS2"));
+    return r;
+  }();
+  if ((size_t)R * kDim * (ffn ? 4 : 2) > ch.cap) return false;
+  return ffn ? v.ffn && R >= v.ffn : v.attn && R >= v.attn && R <= v.attn_to;
+}
 
 // Exact shared steps (docs/batching.md): a row of a 9..64-row step computes with the arithmetic of the 1..8-row kernels, so a
 // greedy or seeded request gets beside others the bits it gets alone. Every setting defaults to the kernels and bodies of
@@ -428,7 +450,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   if (rank == 0) {
     const int m = dsk::hide2_mask();
     if (m)
-      std::printf("model: DSK_HIDE2=%d:%s%s\n", m, m & dsk::kHide2Wqb ? " in steps of 2..8 rows wq_b on two MMA tiles a warp;" : "",
+      std::printf("model: DSK_HIDE2=%d:%s%s\n", m, m & dsk::kHide2Wqb && rs_few() < 3 ? " in steps of 2..8 rows wq_b on two MMA tiles a warp;" : "",
                   m & dsk::kHide2Draft ? " the draft pass's L2 prefetch" : "");
     else
       std::printf("model: DSK_HIDE2=0: wq_b on one MMA tile a warp at every row count; no L2 prefetch in the draft pass\n");
@@ -1173,6 +1195,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     if (g_xbody && mh_on && ncomp == 2 && R > kDecodeRows) spec_copy_save(k, R, sb);  // long copy steps (spec.cu): the projections the carries are repaired from
   }
   const dsk::Fp8Seg qseg[2] = {{w.wqb, w.sqb, q, kQ}, {w.ix_wqb, w.ix_sqb, iqpre, kIdxQ}};
+  if (dsk::l2pf_early(R)) l2pf(3, L, R);
   if (lx & 1) {  // exact: the fused kernels of a step of at most 8 rows, in two groups
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
@@ -1194,16 +1217,19 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
-  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
+  } else if ((R > dsk::kLowRows && unfused16()) || (R > 1 && rs_few() >= 3)) {  // night: wq_b's input normed once (oq/os are free until wo_a)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
-    dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    dsk::GemvCfg cq = c8k;
+    cq.rs = rs_few() >= 2 ? 8 : 0;
+    dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
   } else {
     // DSK_HIDE2 bit 2: wq_b (+ the indexer's) on two MMA tiles a warp at 2..8 rows, the same bits
     dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora,
                        dsk::hide2_on(dsk::kHide2Wqb, R) ? cqb2 : c8k, st);
   }
-  l2pf(3, L, R);
-  join(sb);
+  if (!dsk::l2pf_early(R)) l2pf(3, L, R);
+  if (keys_first) CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));
+  else join(sb);
   if (idx_src(L)) {
     indexer(L, R, ctx);
     if (dumps) dump(sink, L, "index_topk", pos0, R, topk[idx_slot(L)], kIdxTopk * 4);
@@ -1241,7 +1267,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
   } else {
     dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
-    dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
+    const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
+    dsk::GemvCfg cb = c8;
+    cb.rs = rs_few() >= 1 ? 8 : 0;
+    dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);
   }
   ablit::rows_bf16(U(part), R, kDim, ab, L, in_d, st);  // this rank's partial: the all-reduce sums projected parts
   l2pf(4, L, R);
@@ -1278,7 +1307,10 @@ void Model::Impl::l2pf(int win, int L, int R) {
       {{w.wqb, w.sqb, w.ix_wqb, w.ix_sqb}, {(size_t)kQ * kQLora, s8(kQ, kQLora), ix, ix ? s8(kIdxQ, kQLora) : 0}},
       {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}},
       {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},
-      {{w.gate}, {(size_t)kExperts * kDim * 2}}};
+      {{w.gate}, {(size_t)kExperts * kDim * 2}},
+      {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},
+       {(size_t)kInterPart * kDim, s8(kInterPart, kDim), (size_t)kInterPart * kDim, s8(kInterPart, kDim)}},
+      {{w.c_wk, w.ix_wproj}, {w.c_wk ? (size_t)attn::kIdxDim * attn::kHead * 2 : 0, w.ix_wproj ? (size_t)kIdxHeads * kDim * 2 : 0}}};
   fork(sc);
   sc_live = true;
   const bool coll = win != 3;  // the attention's window has no collective to stop it

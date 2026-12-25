@@ -1043,13 +1043,13 @@ static bool rs_usable(const Segs& segs, int K, const GemvCfg& cfg) {
 
 void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st,
                  int ctl) {
-  if (M <= kMaxRows || M > kWideRows || nseg < 1 || nseg > kMaxSegs) die("gemv_fp8_rs: unsupported call M=%d nseg=%d", M, nseg);
+  if (M < 1 || M > kWideRows || nseg < 1 || nseg > kMaxSegs) die("gemv_fp8_rs: unsupported call M=%d nseg=%d", M, nseg);
   Segs segs{};
   segs.n = nseg;
   segs.row0[0] = 0;
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
   if (!rs_usable(segs, K, cfg)) die("gemv_fp8_rs: unsupported call K=%d wk=%d rs=%d", K, cfg.wk, cfg.rs);
-  const int w = cfg.rs, G = (M + kMaxRows - 1) / kMaxRows;
+  const int G = (M + kMaxRows - 1) / kMaxRows, w = cfg.rs;
 #if DSK_WIDE_ROWS > 96
   if (G > 6) {
     if (ctl != 0 && (!cfg.tiled || cfg.wk > 16 || (ctl != 1 && ctl != 2))) die("gemv_fp8_rs: control %d needs tiled weights, wk <= 16", ctl);
@@ -1058,6 +1058,8 @@ void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* seg,
 #endif
   if (ctl == 0) {
     switch (G * 2 + cfg.tiled) {
+      case 2: launch_fp8_rs<false, 1, 0>(at, sc, M, segs, K, cfg, w, st); break;
+      case 3: launch_fp8_rs<true, 1, 0>(at, sc, M, segs, K, cfg, w, st); break;
       case 4: launch_fp8_rs<false, 2, 0>(at, sc, M, segs, K, cfg, w, st); break;
       case 5: launch_fp8_rs<true, 2, 0>(at, sc, M, segs, K, cfg, w, st); break;
       case 6: launch_fp8_rs<false, 3, 0>(at, sc, M, segs, K, cfg, w, st); break;
@@ -1092,7 +1094,7 @@ void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* seg,
 
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st) {
-  if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st);
+  if (M <= kMaxRows && !cfg.rs) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st);
   if (M > kWideRows || K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16)
     die("gemv_fp8_rows: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
   Segs segs{};
@@ -1112,6 +1114,7 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
     atile_fp8(xq, xs, M, K, sr.at, sr.sc, cfg.pdl, st);
     return gemv_fp8_rs(sr.at, sr.sc, M, seg, nseg, K, cfg, st, 0);
   }
+  if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st);
 #if DSK_WIDE_ROWS > 96
   if (M > kMidWideRows) {  // 7 and 8 groups without the slice-serial kernel: rows 0..95, then the rest, each a call of the 96-row forms
     Fp8Seg hi[kMaxSegs];
@@ -1145,6 +1148,28 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
     case 24: case 25: launch_fp8_rg<false, 6, 1>(xq, xs, M, segs, K, cfg, st); break;
     case 26: case 27: launch_fp8_rg<true, 6, 1>(xq, xs, M, segs, K, cfg, st); break;
 #endif
+  }
+}
+
+void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, const int* live, cudaStream_t st) {
+  if (M < 1 || K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16 || !cfg.tiled || !live)
+    die("gemv_fp8_rows_live: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
+  for (int r0 = 0; r0 < M; r0 += kMidWideRows) {
+    const int m = std::min(kMidWideRows, M - r0);
+    Segs segs{};
+    segs.n = nseg;
+    segs.row0[0] = 0;
+    for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.s[i].y = seg[i].y + (size_t)r0 * seg[i].N, segs.row0[i + 1] = segs.row0[i] + seg[i].N;
+    const uint8_t *q = xq + (size_t)r0 * K, *qs = xs + (size_t)r0 * (K / 32);
+    switch ((m + kMaxRows - 1) / kMaxRows) {
+      case 1: case 2: launch_fp8_rg<true, 2, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
+      case 3: launch_fp8_rg<true, 3, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
+      case 4: launch_fp8_rg<true, 4, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
+#if DSK_WIDE_ROWS > 64
+      case 5: launch_fp8_rg<true, 5, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
+      case 6: launch_fp8_rg<true, 6, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
+#endif
+    }
   }
 }
 
