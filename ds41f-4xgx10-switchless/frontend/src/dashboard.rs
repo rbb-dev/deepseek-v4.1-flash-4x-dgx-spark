@@ -1,6 +1,7 @@
 //! The dashboard's data: what the front-end sees of the engine (requests, token and prefill counters, the STATS frame)
 //! and what the samplers report, served under /dashboard (docs/dashboard.md). The token path only bumps atomics or
-//! takes a lock for a few instructions; rates, series and JSON are made by the 1 Hz task or a handler.
+//! takes a lock for a few instructions; rates, series and JSON are made by the 1 Hz task or a handler (the prefill rate and its
+//! series also at each progress report).
 
 use crate::protocol::{ConfigFrame, Done, EngineStats};
 use crate::server::App;
@@ -34,9 +35,9 @@ fn font_file(name: &str) -> Option<&'static [u8]> {
     FONTS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
 }
 
-/// The rates are taken over this long.
+/// The decode rate is taken over this long; the prefill rate over the passes that ended within this long of the newest one.
 const RATE_WINDOW: Duration = Duration::from_secs(3);
-/// The series keep this many buckets of `BUCKET_S` seconds (15 minutes).
+/// The series cover this many buckets of `BUCKET_S` seconds (15 minutes); the two rate series keep a bucket a second over it.
 const BUCKETS: u64 = 90;
 const BUCKET_S: u64 = 10;
 /// The CACHE series keeps twice the other series' window: the chart's running lines look back a whole window from each point it draws.
@@ -90,6 +91,9 @@ pub struct ReqLive {
     longest_pause_us: AtomicU64,
     /// what the engine says the request waits for (WAIT frames): kind, reason and when the wait began; none while it does not wait
     wait: Mutex<Option<WaitNote>>,
+    /// the earliest its prompt's read can have started (submitted, or its last wait ended), and the pace it is read at
+    read_from: Mutex<Instant>,
+    read_rate: Mutex<ReadRate>,
 }
 
 /// A request's wait as the engine last said it: the kind (a `WAIT_*`), the reason in words, and the moment the wait began here (the time
@@ -117,7 +121,15 @@ impl ReqLive {
             last_token_us: AtomicU64::new(0),
             longest_pause_us: AtomicU64::new(0),
             wait: Mutex::new(None),
+            read_from: Mutex::new(Instant::now()),
+            read_rate: Mutex::new(ReadRate::default()),
         }
+    }
+
+    /// Whether a long prompt of it is being read, as far as the reports tell: no token yet, nothing it waits for, much left to compute
+    fn reads_long(&self) -> bool {
+        let of = if self.progressed.load(Ordering::Relaxed) { self.total.load(Ordering::Relaxed) as u64 } else { self.meta.prompt_tokens as u64 };
+        self.first_token_s().is_none() && self.wait.lock().unwrap().is_none() && of.saturating_sub(self.computed.load(Ordering::Relaxed) as u64) > LONG_READ
     }
 
     /// `waiting` while the engine says the request waits for memory (WAIT), else `decode` once a token has come, `prefill` once the engine
@@ -182,40 +194,86 @@ pub struct Recent {
 struct Bucket {
     idx: u64,
     sum: f64,
-    n: u32,
+    /// the weight of `sum`: readings, or seconds of prompt reading
+    n: f64,
     peak: f64,
 }
 
-/// Fixed buckets of `BUCKET_S` seconds with their mean and peak, `BUCKETS` of them.
-#[derive(Default)]
+/// Fixed buckets of `width` seconds with their mean and peak, over the last `BUCKETS * BUCKET_S` seconds.
 pub struct Buckets {
     b: VecDeque<Bucket>,
+    width: u64,
 }
 
-/// A series' answer: the mean and the peak of each point (None: no reading), and the end of the last
-/// point in Unix milliseconds.
+impl Default for Buckets {
+    fn default() -> Buckets {
+        Buckets { b: VecDeque::new(), width: BUCKET_S }
+    }
+}
+
+/// A series' answer: the mean and the peak of each point (None: no reading), the weight of each mean
+/// (PREFILL: its seconds of prompt reading), the seconds a point covers and the end of the last point in
+/// Unix milliseconds.
 #[derive(Debug, PartialEq)]
 pub struct SeriesAnswer {
     pub points: Vec<Option<f64>>,
     pub peaks: Vec<Option<f64>>,
+    pub secs: Vec<f64>,
+    pub step_s: u64,
     pub last_ms: u64,
 }
 
 impl Buckets {
-    /// A reading `v` at `t_ms`: into the bucket that holds the time; buckets older than the window go.
-    pub fn add(&mut self, t_ms: u64, v: f64) {
-        let idx = t_ms / (BUCKET_S * 1000);
-        match self.b.back_mut() {
-            Some(last) if last.idx == idx => {
-                last.sum += v;
-                last.n += 1;
-                last.peak = last.peak.max(v);
-            }
-            Some(last) if last.idx > idx => return, // the clock went back: that reading is lost
-            _ => self.b.push_back(Bucket { idx, sum: v, n: 1, peak: v }),
+    /// A bucket a second: the rate series.
+    fn every_second() -> Buckets {
+        Buckets { width: 1, ..Default::default() }
+    }
+
+    /// How many buckets the window holds.
+    fn kept(&self) -> u64 {
+        BUCKETS * BUCKET_S / self.width
+    }
+
+    /// The bucket that holds `t_ms`, made when it is new; None when the clock went back. Buckets older than the window go.
+    fn at(&mut self, t_ms: u64) -> Option<&mut Bucket> {
+        let (idx, kept) = (t_ms / (self.width * 1000), self.kept());
+        match self.b.back() {
+            Some(last) if last.idx > idx => return None,
+            Some(last) if last.idx == idx => {}
+            _ => self.b.push_back(Bucket { idx, ..Default::default() }),
         }
-        while self.b.front().is_some_and(|f| f.idx + BUCKETS <= idx) {
+        while self.b.front().is_some_and(|f| f.idx + kept <= idx) {
             self.b.pop_front();
+        }
+        self.b.back_mut()
+    }
+
+    /// A reading `v` at `t_ms`: into the bucket that holds the time (lost when the clock went back).
+    pub fn add(&mut self, t_ms: u64, v: f64) {
+        if let Some(b) = self.at(t_ms) {
+            b.sum += v;
+            b.n += 1.0;
+            b.peak = b.peak.max(v);
+        }
+    }
+
+    /// A pass of prompt reading that ended at `end_ms` after `secs`: its tokens spread over that time, and the seconds of reading it
+    /// adds, `fresh` (from, to: seconds before its end): the time no other pass had covered. So a point is the pace prompts were read
+    /// at, also where a short prompt was read in the middle of a long one's pass, and time without reading adds nothing. `peak` is the
+    /// PREFILL figure at that moment.
+    fn add_pass(&mut self, end_ms: u64, secs: f64, tokens: u64, fresh: &[(f64, f64)], peak: f64) {
+        let secs = secs.max(1e-6);
+        self.at(end_ms);
+        let width_ms = self.width * 1000;
+        for b in self.b.iter_mut() {
+            let lo = ((b.idx * width_ms) as f64 - end_ms as f64) / 1000.0; // the bucket's start, seconds from the pass's end
+            let within = |from: f64, to: f64| ((lo + self.width as f64).min(-to) - lo.max(-from)).max(0.0);
+            let s = within(secs, 0.0);
+            if s > 0.0 {
+                b.sum += tokens as f64 * s / secs;
+                b.n += fresh.iter().map(|&(from, to)| within(from, to)).sum::<f64>();
+                b.peak = b.peak.max(peak);
+            }
         }
     }
 
@@ -223,50 +281,140 @@ impl Buckets {
     /// window), the last point ending with the bucket that holds `now_ms`. A point with no reading in
     /// it is None.
     pub fn query(&self, now_ms: u64, seconds: u64, step: u64) -> SeriesAnswer {
-        let k = (step.max(BUCKET_S) / BUCKET_S).min(BUCKETS);
-        let n = ((seconds / BUCKET_S).clamp(1, BUCKETS) / k).max(1);
-        let last = now_ms / (BUCKET_S * 1000);
-        let (mut points, mut peaks) = (Vec::new(), Vec::new());
-        for g in 0..n {
-            let end = last as i64 - ((n - 1 - g) * k) as i64;
-            let start = end - k as i64 + 1;
-            let (mut sum, mut cnt, mut peak) = (0.0, 0u32, f64::MIN);
-            for x in self.b.iter().filter(|x| (x.idx as i64) >= start && (x.idx as i64) <= end) {
-                sum += x.sum;
-                cnt += x.n;
-                peak = peak.max(x.peak);
-            }
-            if cnt > 0 {
-                points.push(Some(sum / cnt as f64));
-                peaks.push(Some(peak));
-            } else {
-                points.push(None);
-                peaks.push(None);
+        let (width, kept) = (self.width, self.kept());
+        let k = (step.max(width) / width).min(kept);
+        let n = ((seconds / width).clamp(1, kept) / k).max(1);
+        let last = now_ms / (width * 1000);
+        let first = last as i64 - (n * k) as i64 + 1; // the oldest bucket of the first point
+        let mut sums = vec![None::<(f64, f64, f64)>; n as usize];
+        for x in &self.b {
+            let at = x.idx as i64 - first;
+            if at >= 0 && (at as u64) < n * k {
+                let p = sums[(at as u64 / k) as usize].get_or_insert((0.0, 0.0, 0.0));
+                *p = (p.0 + x.sum, p.1 + x.n, p.2.max(x.peak));
             }
         }
-        SeriesAnswer { points, peaks, last_ms: (last + 1) * BUCKET_S * 1000 }
+        SeriesAnswer {
+            // a bucket that was recorded with nothing in it reads 0
+            points: sums.iter().map(|p| p.map(|(sum, cnt, _)| if cnt > 0.0 { sum / cnt } else { 0.0 })).collect(),
+            peaks: sums.iter().map(|p| p.map(|p| p.2)).collect(),
+            secs: sums.iter().map(|p| p.map_or(0.0, |p| p.1)).collect(),
+            step_s: k * width,
+            last_ms: (last + 1) * width * 1000,
+        }
     }
 }
 
 /// Counter samples over the rate window: the rate is the change from the oldest sample inside it.
 #[derive(Default)]
 struct Window {
-    s: VecDeque<(Instant, u64, u64)>,
+    s: VecDeque<(Instant, u64)>,
 }
 
 impl Window {
-    /// Add a reading of the two counters and return (decode, prefill) per second.
-    fn push(&mut self, now: Instant, decode: u64, prefill: u64) -> (f64, f64) {
-        self.s.push_back((now, decode, prefill));
+    /// Add a reading of the counter and return its change per second.
+    fn push(&mut self, now: Instant, count: u64) -> f64 {
+        self.s.push_back((now, count));
         while self.s.len() > 2 && now.duration_since(self.s[1].0) >= RATE_WINDOW {
             self.s.pop_front();
         }
-        let (t0, d0, p0) = self.s[0];
+        let (t0, c0) = self.s[0];
         let dt = now.duration_since(t0).as_secs_f64();
         if dt <= 0.0 {
-            return (0.0, 0.0);
+            return 0.0;
         }
-        (decode.saturating_sub(d0) as f64 / dt, prefill.saturating_sub(p0) as f64 / dt)
+        count.saturating_sub(c0) as f64 / dt
+    }
+}
+
+/// The pace one request's prompt is read at (its row): the tokens of its finished passes over the time they took. A progress report
+/// ends a pass; the pass began at the request's report before it, or where its read began.
+#[derive(Default)]
+struct ReadRate {
+    /// the passes that ended within `RATE_WINDOW` of the newest one: end, tokens, seconds
+    passes: VecDeque<(Instant, u64, f64)>,
+}
+
+impl ReadRate {
+    fn pass(&mut self, from: Instant, end: Instant, tokens: u64) {
+        while self.passes.front().is_some_and(|p| end.saturating_duration_since(p.0) >= RATE_WINDOW) {
+            self.passes.pop_front();
+        }
+        self.passes.push_back((end, tokens, end.saturating_duration_since(from).as_secs_f64()));
+    }
+
+    /// Tokens a second over those passes: it does not change until the next report
+    fn per_second(&self) -> f64 {
+        let (tokens, secs) = self.passes.iter().fold((0u64, 0.0f64), |(t, s), p| (t + p.1, s + p.2));
+        if secs > 0.0 { tokens as f64 / secs } else { 0.0 }
+    }
+}
+
+/// A prompt with more tokens than this to read is a long one: its passes run one after the other, and between two layers of one the
+/// engine may read a short prompt.
+const LONG_READ: u64 = 8192;
+/// How long the finished passes are remembered (a pass beside many writers takes some seconds).
+const READ_MEMORY: Duration = Duration::from_secs(60);
+
+/// The speed prompts are really read at, all together (the header and the chart): the tokens of the finished passes over the time in
+/// which any was read. The passes of two prompts can overlap: a short one is read in the middle of a long one's pass.
+#[derive(Default)]
+struct Reading {
+    /// finished passes: end, where the request's read could begin, tokens, seconds no earlier report had covered
+    passes: VecDeque<(Instant, Instant, u64, f64)>,
+    /// the time covered so far: apart, in order
+    covered: VecDeque<(Instant, Instant)>,
+    /// tokens of short prompts read while a long one's pass went on: they count with that pass
+    side: u64,
+    shown: f64,
+}
+
+impl Reading {
+    /// Where the first pass of a request that could begin at `start` began: after the last pass of a long prompt that came before it
+    fn began(&self, start: Instant) -> Instant {
+        self.passes.iter().filter(|p| p.1 < start && p.2 >= LONG_READ).map(|p| p.0).fold(start, Instant::max)
+    }
+
+    /// `tokens` read from `from` to `end` for a request whose read could begin at `start`: the seconds of it (from, to: before `end`)
+    /// nothing else had covered
+    fn pass(&mut self, start: Instant, from: Instant, end: Instant, tokens: u64) -> Vec<(f64, f64)> {
+        let old = |t: Instant| end.saturating_duration_since(t) >= READ_MEMORY;
+        while self.passes.front().is_some_and(|p| old(p.0)) {
+            self.passes.pop_front();
+        }
+        while self.covered.front().is_some_and(|c| old(c.1)) {
+            self.covered.pop_front();
+        }
+        let (mut fresh, mut at) = (Vec::new(), from);
+        for &(a, b) in &self.covered {
+            if a > at {
+                fresh.push((at, a.min(end)));
+            }
+            at = at.max(b);
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            fresh.push((at, end));
+        }
+        fresh.retain(|(a, b)| b > a);
+        self.covered.extend(fresh.iter().copied());
+        self.covered.make_contiguous().sort();
+        let back = |t: Instant| end.saturating_duration_since(t).as_secs_f64();
+        let fresh: Vec<(f64, f64)> = fresh.iter().map(|&(a, b)| (back(a), back(b))).collect();
+        let tokens = tokens + std::mem::take(&mut self.side);
+        self.passes.push_back((end, start, tokens, fresh.iter().map(|f| f.0 - f.1).sum()));
+        // over the passes that ended in the last `RATE_WINDOW`, or since this one began when it is longer
+        let since = end.checked_sub(RATE_WINDOW).map_or(from, |t| t.min(from));
+        let (t, s) = self.passes.iter().filter(|p| p.0 > since).fold((0u64, 0.0f64), |(t, s), p| (t + p.2, s + p.3));
+        self.shown = if s > 0.0 { t as f64 / s } else { 0.0 };
+        fresh
+    }
+
+    /// Whether the newest pass ended less than `RATE_WINDOW` ago
+    fn recent(&self, now: Instant) -> bool {
+        self.passes.back().is_some_and(|p| now.saturating_duration_since(p.0) < RATE_WINDOW)
     }
 }
 
@@ -314,7 +462,7 @@ pub struct Telemetry {
     started: Instant,
     connected_ms: AtomicU64,
     decode_ids: AtomicU64,
-    prefill_tokens: AtomicU64,
+    reading: Mutex<Reading>,
     watched_ms: AtomicU64,
     live: Mutex<HashMap<u64, Arc<ReqLive>>>,
     recent: Mutex<VecDeque<Recent>>,
@@ -348,14 +496,14 @@ impl Telemetry {
             started: Instant::now(),
             connected_ms: AtomicU64::new(0),
             decode_ids: AtomicU64::new(0),
-            prefill_tokens: AtomicU64::new(0),
+            reading: Mutex::new(Reading::default()),
             watched_ms: AtomicU64::new(0),
             live: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             window: Mutex::new(Window::default()),
             rates: Mutex::new((0.0, 0.0)),
-            decode_series: Mutex::new(Buckets::default()),
-            prefill_series: Mutex::new(Buckets::default()),
+            decode_series: Mutex::new(Buckets::every_second()),
+            prefill_series: Mutex::new(Buckets::every_second()),
             stats: Mutex::new(None),
             engram_hits: Mutex::new(HitWindow::default()),
             cache: Mutex::new(CacheSeries::default()),
@@ -411,19 +559,54 @@ impl Telemetry {
         self.cache_cached_tokens.fetch_add(cached as u64, Ordering::Relaxed);
     }
 
-    /// A prefill chunk of a request finished: `computed` of `total` prompt tokens. Atomics only.
+    /// A prefill chunk of a request finished: `computed` of `total` prompt tokens. Takes each lock for a few instructions.
     pub fn progress(&self, live: &ReqLive, computed: u32, total: u32) {
+        self.progress_at(Instant::now(), unix_ms(), live, computed, total);
+    }
+
+    /// The same for a report that arrived at `now` (`now_ms` on the wall clock).
+    fn progress_at(&self, now: Instant, now_ms: u64, live: &ReqLive, computed: u32, total: u32) {
         let before = live.computed.swap(computed, Ordering::Relaxed);
         live.total.store(total, Ordering::Relaxed);
         live.progressed.store(true, Ordering::Relaxed);
-        self.prefill_tokens.fetch_add(computed.saturating_sub(before) as u64, Ordering::Relaxed);
         self.count_prompt(live);
+        let tokens = computed.saturating_sub(before) as u64;
+        if tokens == 0 {
+            return;
+        }
+        let start = *live.read_from.lock().unwrap();
+        let last = live.read_rate.lock().unwrap().passes.back().map(|p| p.0);
+        // a short prompt read while a long one is: the figure waits for that one's pass
+        let beside = tokens < LONG_READ && self.live_requests().iter().any(|x| !std::ptr::eq(&**x, live) && x.reads_long());
+        let mut all = self.reading.lock().unwrap();
+        let from = last.map_or_else(|| all.began(start), |t| t.max(start)).min(now);
+        live.read_rate.lock().unwrap().pass(from, now, tokens);
+        if beside {
+            all.side += tokens;
+            return;
+        }
+        let read = tokens + all.side;
+        let fresh = all.pass(start, from, now, tokens);
+        let shown = all.shown;
+        drop(all);
+        self.prefill_series.lock().unwrap().add_pass(now_ms, now.saturating_duration_since(from).as_secs_f64(), read, &fresh, shown);
+    }
+
+    /// The PREFILL figure at `now`: the pace of the passes just read while a request is being read or the newest report is recent,
+    /// else 0.
+    fn prefill_rate(&self, now: Instant) -> f64 {
+        let busy = self.live_requests().iter().any(|l| l.state() == "prefill");
+        let r = self.reading.lock().unwrap();
+        if busy || r.recent(now) { r.shown } else { 0.0 }
     }
 
     /// The engine says what a request waits for (`kind` a `WAIT_*`, the reason in `text`, `seconds` the wait so far), or that it goes on
     /// (`WAIT_NONE`). The row's clock runs from here: it counts on between two frames.
     pub fn wait(&self, live: &ReqLive, kind: u32, seconds: u32, text: String) {
         let mut w = live.wait.lock().unwrap();
+        if kind == crate::protocol::WAIT_NONE && w.is_some() {
+            *live.read_from.lock().unwrap() = Instant::now(); // the time it waited is not reading time
+        }
         *w = if kind == crate::protocol::WAIT_NONE {
             None
         } else {
@@ -550,10 +733,15 @@ impl Telemetry {
 
     /// The 1 Hz step: the rates over the window, and a reading into each series.
     pub fn tick(&self, now: Instant, now_ms: u64) {
-        let r = self.window.lock().unwrap().push(now, self.decode_ids.load(Ordering::Relaxed), self.prefill_tokens.load(Ordering::Relaxed));
-        *self.rates.lock().unwrap() = r;
-        self.decode_series.lock().unwrap().add(now_ms, r.0);
-        self.prefill_series.lock().unwrap().add(now_ms, r.1);
+        let decode = self.window.lock().unwrap().push(now, self.decode_ids.load(Ordering::Relaxed));
+        let prefill = self.prefill_rate(now);
+        *self.rates.lock().unwrap() = (decode, prefill);
+        // nothing is recorded while no engine is connected: a restart is a gap in the rate series, not a line at 0
+        if self.connected_ms.load(Ordering::Relaxed) != 0 {
+            self.decode_series.lock().unwrap().add(now_ms, decode);
+            // the second is on record in the PREFILL series; the passes put their tokens into it
+            self.prefill_series.lock().unwrap().at(now_ms);
+        }
         // every second the front-end runs is recorded in the CACHE series, so a quiet bucket is a zero bucket
         self.cache.lock().unwrap().touch(now_ms);
         // the requests counted since the last second, into the CACHE series
@@ -938,6 +1126,7 @@ pub fn requests_json(t: &Telemetry) -> Value {
                    "age_s": now.duration_since(l.t_submit).as_secs_f64(), "first_token_s": l.first_token_s(), "kv_tokens": l.kv_tokens(),
                    "computed": l.computed.load(Ordering::Relaxed), "to_compute": l.total.load(Ordering::Relaxed),
                    "cached_tokens": l.cached_tokens(),
+                   "prefill_tokens_per_second": r1(l.read_rate.lock().unwrap().per_second()),
                    "endpoint": l.meta.endpoint, "priority": l.meta.priority, "ablit": l.meta.ablit,
                    "wait": l.wait.lock().unwrap().as_ref().map_or(Value::Null, |w| json!({
                        "kind": crate::protocol::wait_kind_name(w.kind), "reason": w.reason,
@@ -1458,12 +1647,22 @@ async fn series(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Re
         return json_response(StatusCode::OK, cache_answer_json(&t.cache_series(unix_ms(), seconds, step), step_s));
     }
     match t.series(name, unix_ms(), seconds, step) {
-        Some(a) => {
-            let step_s = (step.max(BUCKET_S) / BUCKET_S).min(BUCKETS) * BUCKET_S;
-            json_response(StatusCode::OK, json!({"points": a.points, "peaks": a.peaks, "step_s": step_s, "last_ms": a.last_ms}))
-        }
+        Some(a) => json_response(StatusCode::OK, series_json(&a)),
         None => failure(StatusCode::BAD_REQUEST, "name is decode_tps, prefill_tps or cache"),
     }
+}
+
+/// A rate series as the route sends it: the points to a tenth; at 1 s steps each point's seconds of prompt reading (PREFILL's pace is
+/// weighted by them), else the peaks.
+fn series_json(a: &SeriesAnswer) -> Value {
+    let tenth = |v: &Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
+    let mut j = json!({"points": a.points.iter().map(tenth).collect::<Vec<_>>(), "step_s": a.step_s, "last_ms": a.last_ms});
+    if a.step_s == 1 {
+        j["secs"] = json!(a.secs.iter().map(|s| (s * 1000.0).round() / 1000.0).collect::<Vec<_>>());
+    } else {
+        j["peaks"] = json!(a.peaks);
+    }
+    j
 }
 
 // ------------------------------------------------------------------ background
@@ -1805,24 +2004,134 @@ mod tests {
     }
 
     #[test]
+    fn the_rate_series_keep_a_second_a_point_and_nothing_without_an_engine() {
+        let t = Telemetry::new();
+        t.connected(true);
+        t.tick(Instant::now(), 1000 * S);
+        t.connected(false);
+        t.tick(Instant::now(), 1001 * S);
+        t.connected(true);
+        t.tick(Instant::now(), 1002 * S);
+        for name in ["decode_tps", "prefill_tps"] {
+            let a = t.series(name, 1002 * S, 900, 1).unwrap();
+            assert_eq!((a.points.len(), a.step_s, a.last_ms), (900, 1, 1003 * S), "{name}");
+            assert_eq!(a.points[897..], [Some(0.0), None, Some(0.0)], "{name}: the second without an engine has no point");
+            let j = series_json(&a);
+            assert_eq!(j["secs"].as_array().map(Vec::len), Some(900), "{name}");
+            assert!(j.get("peaks").is_none(), "{name}");
+            // the 10 s points of the same buckets, with their peaks
+            let j = series_json(&t.series(name, 1002 * S, 900, 10).unwrap());
+            assert_eq!((j["step_s"].as_u64(), j["points"].as_array().map(Vec::len), j["peaks"].as_array().map(Vec::len)), (Some(10), Some(90), Some(90)), "{name}");
+        }
+    }
+
+    #[test]
     fn rates_are_taken_over_three_seconds() {
         let mut w = Window::default();
         let t0 = Instant::now();
         let at = |s: f64| t0 + Duration::from_secs_f64(s);
-        assert_eq!(w.push(at(0.0), 0, 0), (0.0, 0.0));
-        let (d, p) = w.push(at(1.0), 100, 4096);
-        assert_eq!((d, p), (100.0, 4096.0));
-        w.push(at(2.0), 200, 4096);
-        w.push(at(3.0), 300, 4096);
+        assert_eq!(w.push(at(0.0), 0), 0.0);
+        assert_eq!(w.push(at(1.0), 100), 100.0);
+        w.push(at(2.0), 200);
+        w.push(at(3.0), 300);
         // at 4 s the window starts at 1 s: (400 - 100) / 3
-        let (d, p) = w.push(at(4.0), 400, 4096);
+        let d = w.push(at(4.0), 400);
         assert!((d - 100.0).abs() < 1e-9, "{d}");
-        assert_eq!(p, 0.0, "the prefill burst left the window");
         // idle: no change, so zero
         for s in 5..9 {
-            w.push(at(s as f64), 400, 4096);
+            w.push(at(s as f64), 400);
         }
-        assert_eq!(w.push(at(9.0), 400, 4096), (0.0, 0.0));
+        assert_eq!(w.push(at(9.0), 400), 0.0);
+    }
+
+    #[test]
+    fn the_prefill_rate_is_the_tokens_of_finished_passes_over_their_time() {
+        const P: u32 = 32_768;
+        let meta = ReqMeta { key_label: "api".into(), ablit: false, prompt_tokens: 1_000_000, endpoint: "/v1/chat/completions", priority: "normal" };
+        let t = Telemetry::new();
+        t.connected(true);
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let ms = |s: f64| 1000 * S + (s * 1000.0).round() as u64;
+        // a request submitted at `s`
+        let submit = |id: u64, s: f64| {
+            let l = t.register(id, meta.clone());
+            *l.read_from.lock().unwrap() = at(s);
+            l
+        };
+        let report = |l: &ReqLive, s: f64, computed: u32| t.progress_at(at(s), ms(s), l, computed, 1_000_000);
+        // the header figure as the 1 Hz task makes it at `s`
+        let head = |s: f64| {
+            t.tick(at(s), ms(s));
+            t.rates().1.round()
+        };
+        let row = |l: &ReqLive| l.read_rate.lock().unwrap().per_second().round();
+
+        // passes of 32,768 tokens, 2.14 s each: one figure at every moment between two reports
+        let a = submit(1, 0.0);
+        assert_eq!(head(1.0), 0.0, "no pass has finished");
+        for i in 1..=5u32 {
+            let end = 2.14 * i as f64;
+            report(&a, end, i * P);
+            for k in 0..9 {
+                assert_eq!((head(end + 0.25 * k as f64), row(&a)), (15312.0, 15312.0), "after pass {i}");
+            }
+        }
+        // a short last pass
+        report(&a, 10.70 + 0.093, 5 * P + 1_417);
+        assert!((head(10.8) - 15300.0).abs() < 100.0, "{}", head(10.8));
+        t.tokens(&a, 1);
+        assert!(head(13.0) > 15000.0, "recent: it still shows");
+        assert_eq!(head(14.0), 0.0, "no prompt is being read");
+
+        // idle time before a read is no part of it; two prompts in turn: the header is the engine's pace, a row its own
+        let (b, c) = (submit(2, 101.0), submit(3, 101.5));
+        report(&b, 103.14, P);
+        assert_eq!((head(103.5), row(&b)), (15312.0, 15312.0), "idle before the read");
+        report(&c, 105.28, P);
+        report(&b, 107.42, 2 * P);
+        report(&c, 109.56, 2 * P);
+        assert_eq!((head(109.8), row(&b), row(&c)), (15312.0, 7656.0, 7656.0));
+
+        // the chart: the same pace, and time with nothing read adds nothing (the buckets are the 10 s from `from`)
+        let point = |from: f64| t.series("prefill_tps", ms(from + 9.9), 10, 10).unwrap().points[0].map(f64::round);
+        assert_eq!(point(0.0), Some(15312.0));
+        assert_eq!(point(100.0), Some(15312.0), "the second before the read does not lower it");
+
+        // a pause of 1 s between two passes is part of the pace
+        report(&b, 109.56 + 3.14, 3 * P);
+        assert_eq!(head(113.0), 12412.0, "65,536 tokens in the 5.28 s since this pass's request was read last");
+        head(130.0);
+        assert_eq!(point(130.0), Some(0.0), "a quiet bucket reads 0");
+
+        // a long prompt beside writers, a pass of 4 s (it pauses between layers), and short prompts read in the middle of its passes, also of its
+        // first one: one pace, in the header and in every second of the chart
+        let long = submit(10, 200.0);
+        for i in 0..5u32 {
+            for k in 0..3 {
+                let at_s = 200.0 + 4.0 * i as f64 + 1.0 + 1.2 * k as f64;
+                let q = t.register(100 + 10 * i as u64 + k as u64, ReqMeta { prompt_tokens: 20, ..meta.clone() });
+                *q.read_from.lock().unwrap() = at(at_s);
+                let before = head(at_s);
+                t.progress_at(at(at_s + 0.15), ms(at_s + 0.15), &q, 20, 20);
+                t.tokens(&q, 1);
+                if i > 0 {
+                    assert_eq!(head(at_s + 0.2), before, "a short prompt inside a pass leaves the figure alone");
+                }
+            }
+            report(&long, 200.0 + 4.0 * (i + 1) as f64, (i + 1) * P);
+            assert!((head(200.0 + 4.0 * (i + 1) as f64) - 8207.0).abs() < 1.0, "pass {i}: {}", head(200.0 + 4.0 * (i + 1) as f64));
+        }
+        let a = t.series("prefill_tps", ms(219.5), 20, 1).unwrap();
+        assert!(a.points.iter().flatten().all(|v| (v - 8207.0).abs() < 2.0), "{:?}", a.points);
+
+        // the time a request waits for memory is no part of its read
+        let d = t.register(4, meta.clone());
+        let submitted = *d.read_from.lock().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        t.wait(&d, crate::protocol::WAIT_POOL, 0, "no numbers".into());
+        t.wait(&d, crate::protocol::WAIT_NONE, 0, String::new());
+        assert!(*d.read_from.lock().unwrap() >= submitted + Duration::from_millis(5), "the wait's end is the new start");
     }
 
     #[test]
@@ -2252,9 +2561,10 @@ mod tests {
         // the zones' trip is said on Hot only
         assert_eq!(page.matches("The zones trip at ${TEMP_TRIP_C} °C.").count(), 2, "the Hot column's head tip and its cell tip");
         assert!(!page.contains("bright red at 90 and over; the zones trip"));
-        // chart hover: idle seconds count as 0, the peak is the best 3 s rate; local time
-        has("averaged over ${state.step} s (idle seconds count as 0)");
-        has("best 3 s rate ${fmt(pk)} ${unit}");
+        // chart hover: what a point is, and a gap told apart from a 0; local time
+        has("over the last 3 s"); has("pace over up to 3 s of reading");
+        has("no reading: engine not connected"); has("no prompt was being read");
+        gone("averaged over ${state.step} s");
         has("Times are local time.");
         // one spelling of the rate unit, no internal names, no KV jargon
         has("text: 'tok/s'");
@@ -3030,6 +3340,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_series_is_drawn_as_it_was_measured_on_round_even_times() {
+        // one missing second is bridged; two are a gap (shaded only after a reading); PREFILL is time-weighted, a gap when nothing was read
+        let fns: String = ["const AXIS_MS =", "const sampleAt ="].iter().map(|p| page_line(p) + "\n").collect::<String>()
+            + &["valueRuns", "gapRuns", "rateSeries", "timeTicks", "niceTop"].iter().map(|f| page_function(f) + "\n").collect::<String>();
+        let script = r#"
+process.env.TZ = 'UTC';
+const d = rateSeries([null, null, 200, 200, null, 200, 0, 67, null, null, 200, null], null, false);
+const p = rateSeries([1000, 3000, 0, 9000], [1, 3, 0, 1], true);
+const t = timeTicks(Date.UTC(2026, 0, 1, 22, 44, 5), 2).map((x) => new Date(x).getMinutes());
+console.log(JSON.stringify([d.v, gapRuns(d.down), p.v, t, niceTop(220), sampleAt(9000, 10000, 1, 10)]));
+"#;
+        let Some(out) = node(&(fns + script)) else { eprintln!("no node here"); return };
+        assert_eq!(out, "[[null,null,200,200,200,200,0,67,null,null,200,null],[[8,9]],[1000,2500,null,9000],[30,32,34,36,38,40,42,44],250,8]");
+    }
+
+    #[test]
     fn the_scale_columns_fit_their_labels_and_the_legend_ends_where_the_plot_ends() {
         // the scale column is as wide as its widest label, not a fixed width, and the legend ends at the right column
         let page = include_str!("dashboard.html");
@@ -3170,7 +3496,7 @@ mod tests {
         assert_eq!(j["in_flight"][0]["state"], "queued");
         t.progress(&a, 4096, 9000);
         t.progress(&a, 8192, 9000);
-        assert_eq!(t.prefill_tokens.load(Ordering::Relaxed), 8192, "progress counts the change");
+        assert_eq!(a.computed.load(Ordering::Relaxed), 8192, "progress keeps the newest count");
         assert_eq!((a.state(), a.kv_tokens(), b.state()), ("prefill", 8192, "queued"));
         t.tokens(&a, 3);
         t.tokens(&a, 2);

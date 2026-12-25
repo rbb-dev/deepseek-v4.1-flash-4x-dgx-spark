@@ -42,7 +42,7 @@ every 10 s only (the CACHE chart's history) and polls no sampler.
 |---|---|
 | `GET status` | `{at_ms, model_name, ablit: {variants: [{slot, suffix, name, loaded}]}, engine: {connected, connected_s, name, uptime_s, max_context}, health, sessions, interleave, node_health, engram, memory, cache, loop_repair: {loop_repair, repaired, still_looped, cleaned}}` |
 | `GET requests` | `{in_flight: [{id, state, prompt_tokens, generated_tokens, key_label, age_s, kv_tokens, computed, to_compute, cached_tokens, endpoint, priority, ablit}], recent: [{ttft_s, prompt_tokens, cached_tokens, ablit}]}` |
-| `GET series?name=decode_tps\|prefill_tps&seconds=900&step=10` | `{points, peaks, step_s, last_ms}` |
+| `GET series?name=decode_tps\|prefill_tps&seconds=900&step=10` | `{points, peaks, step_s, last_ms}`; with `step=1` `secs` in place of `peaks` |
 | `GET series?name=cache&seconds=1800&step=10` | the CACHE chart's buckets: `{points, step_s, last_ms, before}`, a point per bucket holding the prompt tokens that arrived in it split into memory, SSD and computed, the SSD pieces read and the time requests waited, and `before` the buckets ahead of the first point, so the first running rate has its whole window |
 | `GET ledger` | `{ranks: [{rank, device_bytes}], entries: [{rank, feature_id: weights\|store\|work, device_bytes}]}` |
 | `GET settings` | `{on, whole_rows, push_rows, gap_ms, share, burst_max_ms, reading, queued, ssd_gib, ssd_choices, keep_days, extend, engram_mib, lossy, lossy_pending}`: the settings the engine runs and its long prompts being processed and waiting (from `STATS`); null before the first `STATS` or from an engine without interleaved prefill |
@@ -57,7 +57,9 @@ every 10 s only (the CACHE chart's history) and polls no sampler.
   restores_begun, disk_hits, restored_tokens, restore_waits, restore_wait_ns, restore_wait_max_ns}}`.
   `connections` is the requests in flight, `waiting` those that have not started decoding. `generated_tokens` is every token id
   received since the front-end started (thinking included; a running request's as they arrive). The decode rate is the token ids
-  received over the last 3 s, the prefill rate the `PROGRESS` change over the same window. `prompt_pass` is the
+  received over the last 3 s. The prefill rate is the prompt tokens of the finished passes, all prompts together, over the time
+  those passes took, for the passes that ended within 3 s of the newest one (pauses while others write included). It holds between two reports, and is 0
+  when no prompt is being read. `prompt_pass` is the
   oldest request that has reported prefill progress (`seconds` since it was submitted). `prompt_cache` is
   null, and `spill.state` `unknown`, until the first `STATS` arrives.
 - `status.sessions` (null until the first `STATS`): the chunk pool every conversation's caches live in, and the
@@ -84,13 +86,15 @@ every 10 s only (the CACHE chart's history) and polls no sampler.
   `kind` is `window`, `pool`, `slot`, `parked` or `lease` (image memory), `seconds` whole seconds): LINES shows WAITING with the seconds, and the reason in the
   row's tip. `computed` and `to_compute` are its last `PROGRESS` (0 before one); `cached_tokens` is
   `prompt_tokens - to_compute` once a `PROGRESS` came, all of `prompt_tokens` when it decodes without one (the whole
-  prompt reused), null while it is queued. LINES shows each request's own state, progress and prefill rate: two long
-  prompts can be processed at once. `key_label` is the request's `user` field, or without one `metadata.user_id` (32 printable characters at most), else `api`.
+  prompt reused), null while it is queued. LINES shows each request's own state, progress and prefill rate
+  (its own tokens over its own time, so two long prompts read in turn each show about half of the total). `key_label` is the request's `user` field, or without one `metadata.user_id` (32 printable characters at most), else `api`.
   `kv_tokens` is the prompt plus output while decoding, the tokens computed so far while prefilling, 0
   while queued. `endpoint` is `/v1/chat/completions`, `priority` `normal`. `recent` holds the last 200 requests
   that did not end in an error, newest first; `ttft_s = (queue_us + prefill_us) / 1e6` from `DONE`.
-- Series: 90 buckets of 10 s with the mean and peak of the once-a-second readings; `step` is rounded to a
-  multiple of 10 s; a point with no reading is null; `last_ms` is the end of the newest bucket.
+- Series: the last 15 minutes. `decode_tps` and `prefill_tps` keep a point a second; `step` is any number of whole seconds. With `step=1`
+  the answer has `points` and `secs` (the weight of each point; for PREFILL its seconds of reading), with a longer step `points` (the
+  means) and `peaks`. `cache` keeps buckets of 10 s, and its `step` is rounded down to a multiple of 10. A point with no reading is null:
+  nothing is recorded while no engine is connected. `last_ms` is the end of the newest point.
 - `status.interleave`: the same object as `GET settings`, with `ssd_gib` (the disk tier's current size), `keep_days`, `extend` (true or false), `engram_mib` (the Engram cache's size now), `lossy` (the lossy MoE re-route asked for) and `lossy_pending` (true while it waits to be applied) (the ENGINE SETTINGS box, and the header's two switches read it with the status).
 - `status.engram` (null from an engine that sends no Engram fields): `{cache_bytes, size_mib, groups, pending_mib (the size a change under way goes to, 0 none), lookups, hits, hit_rate_1m (hits over lookups in the last 60 s of STATS, null without lookups), evictions, lend_ok, lend_failed, owed_groups, huge_pct, wait_s, wait_why, wait_marker}` (the last three for a size change that waits: the seconds, the reason's code, and whether the tile shows the wait); `status.sessions.pool.image_numbers` is the chunks the running requests' images hold. The ENGRAM CACHE tile of the ENGINE strip reads them.
 - `status.node_health`: `{ranks: [sample + {rank, age_ms, at_ms}], zone_names}`, one entry per `--node-stats`
@@ -125,8 +129,12 @@ stepped and dashed in its own colour on the same scale: per cent of the store ta
 bars on the right scale are each bucket's prompt tokens split into memory, SSD and computed. The right ends of the memory and
 SSD lines are the CACHE HITS tile's two figures.
 
-On the three charts a hover box shows the bucket's values and stays inside its plot: to the right of the hairline when it fits,
-else to its left. DECODE and PREFILL show the bucket's average and peak (idle seconds count as 0); CACHE shows the three rates,
+DECODE and PREFILL draw one point a second, joined by straight lines, so nothing is drawn that was not measured. DECODE's point is the
+rate over the 3 s before it, 0 when nothing was generated. PREFILL's is the pace prompts were read at over up to 3 s of reading; where no prompt was read the line has a
+gap. A shaded stretch is a time without an engine. The three charts share one time axis.
+
+On the three charts a hover box shows the point's values and stays inside its plot: to the right of the hairline when it fits,
+else to its left. CACHE shows the three rates,
 the fill with its bytes, when the last request was, the bucket's prompt tokens, and what was read from the SSDs and how long
 requests waited. Tests: `frontend/tools/dashboard_smoke.py` and the front-end's cargo tests.
 
