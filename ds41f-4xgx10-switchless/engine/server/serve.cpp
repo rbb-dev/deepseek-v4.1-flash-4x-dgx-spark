@@ -2357,6 +2357,28 @@ class Server {
     b.can_begin = beside && !x.start_waited && il::begin_fits(pick_slot(keep, need_long(x), x.f.rq.h.session_id, bkf(x.f), ask_of(x.f.rq)) >= 0, x.jw, now_s());
     return b;
   }
+  // Whether queued prompt q waits because its base's own prompt is still being read, or is queued before it (il::waits_for_base). Asked again at
+  // every pass: once the base's read has ended, or the base is gone, q begins as any fork does, or cold.
+  bool base_reads(Long& q) {
+    const uint64_t b = q.f.rq.h.base_session_id;
+    if (!b || q.begun || q.joining || q.resume) return false;
+    for (const auto& x : pfq_) {
+      if (x.get() == &q) return false;
+      const Request& rq = x->f.rq;
+      if (rq.h.session_id != b) continue;
+      if (x->begun ? x->r.pending >= 0 && (x->r.room || pull_waits(*x)) : x->start_waited) return false;  // the base itself waits, for pixels, room or a line: nobody waits behind it
+      if (q.base_req != rq.h.req_id) {
+        const std::vector<int32_t>&a = q.f.rq.prompt, &c = rq.prompt;
+        size_t n = std::min(a.size(), c.size());
+        for (const std::vector<fe::ImageSpan>* spans : {&std::as_const(q.f.rq.spans), &rq.spans})  // ids alone do not tell one image from another
+          for (const fe::ImageSpan& sp : *spans) n = std::min(n, (size_t)sp.start);
+        q.base_shared = (int)(std::mismatch(a.begin(), a.begin() + (std::ptrdiff_t)n, c.begin()).first - a.begin());
+        q.base_req = rq.h.req_id;
+      }
+      return il::waits_for_base(q.base_shared, x->begun ? x->r.pos : 0, (int)rq.prompt.size());
+    }
+    return false;
+  }
   // The reader of the next piece under the gap's budget: the begun brief reader with the fewest rows left.
   Long& burst_reader(Long& def) {
     if (!il_.burst_gap || rot_.empty()) return def;
@@ -2389,7 +2411,7 @@ class Server {
     int read = 0;
     for (size_t i = 0; i < pfq_.size();) {
       Long& q = *pfq_[i];
-      if (!il::counts_in_burst(q.brief, q.begun, q.joining, q.resume, q.start_waited, q.ahead) || &q == push_ || &q == brief_) {
+      if (!il::counts_in_burst(q.brief, q.begun, q.joining, q.resume, q.start_waited, q.ahead) || &q == push_ || &q == brief_ || base_reads(q)) {
         ++i;
         continue;
       }
@@ -2448,7 +2470,7 @@ class Server {
         const bool beside = may_read_beside(W, q);
         const std::set<uint64_t> keep{W.f.rq.h.session_id};
         if (!il::front_yields(true, w_waits, push_ != nullptr, q.begun, q.joining, beside, !q.begun && !q.joining && beside &&
-                              il::begin_fits(pick_slot(keep, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s())))
+                              il::begin_fits(pick_slot(keep, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()) && !base_reads(q)))
           continue;
         const double t0 = now_s();
         if (!q.resume) q.f.t_start = t0;  // its prefill starts here: its wait in the queue is queue time, as BeginReader counts it
@@ -2486,7 +2508,7 @@ class Server {
       for (size_t i = 0; i < pfq_.size() && i < 8; ++i) {
         Long& q = *pfq_[i];
         const bool picked = !q.begun && !q.joining && pick_slot({}, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0;
-        fits.push_back(!q.begun && !q.joining && il::begin_fits(picked, q.jw, now_s()));
+        fits.push_back(!q.begun && !q.joining && il::begin_fits(picked, q.jw, now_s()) && !base_reads(q));
         // a queued prompt the pool cannot give a line now is not begun at all: it waits, and its client hears so, as for a request in wait_
         // (a begin that was tried and waits says it in BeginReader): for a line when none fits it now, else for the pool's numbers. It
         // counts as one whose start waited, so a burst does not read it whole behind the note's back
@@ -2536,7 +2558,7 @@ class Server {
         Long& q = *pfq_[i];
         if (!q.begun && q.rows <= st.push_rows && (!third || q.brief) && may_read_beside(L, q) &&
             (!third || may_read_beside(*push_, q)) &&
-            il::begin_fits(pick_slot(beside, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()))
+            il::begin_fits(pick_slot(beside, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()) && !base_reads(q))
           ok.push_back(&q), v.push_back({q.rows, q.arrival, q.passed, false});
       }
       if (!ok.empty()) {
@@ -7696,6 +7718,8 @@ class Server {
     bool wait_said = false;     // the line of that wait was printed
     long long arrival = 0;
     int passed = 0;
+    uint64_t base_req = 0;  // base_reads: the request of its base it was compared with, and the ids they share
+    int base_shared = 0;
   };
   // Whether a prompt counts as an image request (image_read): a queued one by its count, a begun one from where its read stands
   bool reads_images(const Long& x) const {

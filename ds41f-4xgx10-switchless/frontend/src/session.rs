@@ -23,6 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bytes of shared text below which a match is not worth a session (a BOS and a few tokens).
 const MIN_SHARED: usize = 64;
+/// The least text a prompt shares with a conversation still in its first turn to name it as its base, and by how much that must beat the best
+/// finished one: the engine lets such a request wait while the base's prompt is read (engine/server/interleave.h `waits_for_base`).
+const MIN_READING: usize = 16 << 10;
 /// A request continues a session in place when the shared text reaches this close to the end of
 /// the session's prompt; the encoding may rewrite the tail of the prompt (`<think>` → `</think>`).
 const PROMPT_SLACK: usize = 16;
@@ -1085,14 +1088,24 @@ impl SessionTable {
     /// shared with the prompt; a session that shares a long text with no special token in it is still worth naming as a base (the engine
     /// finds the ids it has in common itself), though no cut of it can be named. Of sessions that share as much, one that can be continued
     /// in place (nothing to read again), then one that was itself forked there (it has a restart point there, `Session::born`; another may
-    /// have none so far back), then the most recently used.
+    /// have none so far back), then the most recently used. A session in its first turn (no history the engine reported yet) is named only when it
+    /// shares `MIN_READING` more than any of those: requests that start together on the same text then read it once.
     fn pick(&self, p: &Prompt, only: Option<u32>) -> Found {
         // (session, its latest shared cut or `Cut::START`, the bytes it shares at least)
         let mut top: Option<(u64, Cut, usize)> = None;
+        // the one that shares the most of those in their first turn (the first of them: its read is the furthest), and that length
+        let mut first: Option<(u64, usize)> = None;
         for level in (0..p.keys.len()).rev() {
             for &id in self.index.get(&p.keys[level]).map_or(&[][..], |v| &v[..]) {
                 let s = &self.sessions[&id];
-                if s.ablit != p.ablit || only.is_some_and(|f| s.factor != f) || !s.ready() || self.dropped.contains(&id) {
+                if s.ablit != p.ablit || only.is_some_and(|f| s.factor != f) || self.dropped.contains(&id) {
+                    continue;
+                }
+                if !s.ready() {
+                    let len = level_len(level);
+                    if s.busy && len >= MIN_READING && first.is_none_or(|(f, sh)| sh == len && s.last_used < self.sessions[&f].last_used) && images_agree(&s.images, p.images, len) {
+                        first = Some((id, len));
+                    }
                     continue;
                 }
                 let cut = shared_cut(s, p);
@@ -1112,6 +1125,9 @@ impl SessionTable {
             if top.is_some_and(|(_, _, sh)| sh >= level_len(level)) {
                 break;
             }
+        }
+        if let Some((id, sh)) = first.filter(|&(_, sh)| sh >= top.map_or(0, |t| t.2) + MIN_READING) {
+            top = Some((id, Cut::START, sh));
         }
         let best = top.filter(|&(_, _, sh)| sh >= MIN_SHARED).map(|(sid, cut, shared)| {
             let s = &self.sessions[&sid];
@@ -1137,7 +1153,7 @@ impl SessionTable {
         };
         let clock = self.clock;
         if base_session_id != 0 && !self.sessions.contains_key(&session_id) {
-            // the fork's own record starts with the cuts it continues; it is no candidate until its first turn finishes
+            // the fork's own record starts with the cuts it continues
             let src = &self.sessions[&base_session_id];
             let cuts: Vec<Cut> = src.cuts.iter().copied().filter(|c| c.bytes <= from.bytes).collect();
             let levels = (0..).take_while(|&l| level_len(l) <= from.bytes).count();
@@ -1149,6 +1165,12 @@ impl SessionTable {
         s.busy = true;
         s.last_used = clock;
         s.t_used = unix_now();
+        if !s.ready() {
+            // in the index from now on: another request may name it while it is in its first turn (`finish` replaces the keys)
+            s.keys = p.keys.clone();
+            s.images = p.images.to_vec();
+            self.enter(session_id);
+        }
         if base_session_id != 0 {
             self.pin(session_id, base_session_id);
         }
@@ -3647,6 +3669,41 @@ mod tests {
         assert!(t.len() < 13, "only the byte limit can have dropped any: sessions, ids and positions are far from theirs");
         assert!(t.sessions.contains_key(&busy.session_id), "a session in a request stays");
         assert!(!t.sessions.contains_key(&made[0]) && t.sessions.contains_key(made.last().unwrap()), "the oldest goes first");
+    }
+
+    /// Requests that start together on the same text: each after the first names the first as its base while that is in its first turn, with
+    /// its whole prompt and no cut (the engine finds the ids in common). A finished conversation that shares as much is taken instead; a
+    /// short common text, or another weights path, names none; a first turn given up is named by nobody.
+    #[test]
+    fn requests_that_start_together_name_the_first_as_their_base() {
+        let tok = syn();
+        let sys = |kib: usize| "Read files, run commands and edit the code with care.\n".repeat(kib * 1024 / 54 + 1);
+        let conv = |body: &str, msg: &str| format!("<｜begin▁of▁sentence｜><｜System｜>{body}<｜User｜>{msg}<｜Assistant｜></think>");
+        let long = sys(70);
+        let mut t = SessionTable::new(64, 1 << 24);
+        let (a, _) = t.plan_text(&conv(&long, "one"), &tok, 1, false);
+        assert_eq!(a.base_session_id, 0, "the first has no base");
+        for msg in ["two", "three"] {
+            let (b, _) = t.plan_text(&conv(&long, msg), &tok, 1, false);
+            assert_eq!((b.base_session_id, b.from.ids, b.epoch), (a.session_id, 0, 0), "{msg}: the first, by its whole prompt");
+            assert!(!b.prefix_mode(crate::protocol::VERSION_PREFIX, false));
+        }
+        let (other, _) = t.plan_text(&conv(&long, "four"), &tok, 1, true);
+        assert_eq!(other.base_session_id, 0, "never across the weights path");
+        // the first one finished: it is a base like any, with a cut
+        finish_plan(&mut t, &tok, &a, &conv(&long, "one"), &reply(&tok, "Done."), &[]);
+        let (d, _) = t.plan_text(&conv(&long, "five"), &tok, 1, false);
+        assert!(d.base_session_id == a.session_id && d.from.ids > 0 && d.epoch != 0, "a finished one that shares as much comes first");
+        // a short common text is read again
+        let mut t = SessionTable::new(64, 1 << 24);
+        t.plan_text(&conv(&sys(8), "one"), &tok, 1, false);
+        assert_eq!(t.plan_text(&conv(&sys(8), "two"), &tok, 1, false).0.base_session_id, 0, "8 KiB is under MIN_READING");
+        // the first gives up: nobody names it, and nothing of it stays in the index
+        let mut t = SessionTable::new(64, 1 << 24);
+        let (a, _) = t.plan_text(&conv(&long, "one"), &tok, 1, false);
+        assert!(t.give_up(a.session_id));
+        assert!(t.index.is_empty(), "its keys left the index");
+        assert_eq!(t.plan_text(&conv(&long, "two"), &tok, 1, false).0.base_session_id, 0);
     }
 
     /// A fork's base is not evicted while the fork's request is in flight: neither by the fork's own plan (its RELEASE would

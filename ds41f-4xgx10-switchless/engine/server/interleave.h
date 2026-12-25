@@ -654,6 +654,13 @@ inline bool decodes(bool parked, bool waits) {
 #endif
 }
 
+// Requests that start together on the same text (Adapted from knapcio/ds41-fast's single-flight prefix sharing, MIT): a queued prompt whose base
+// is still being read, or queued before it, waits for the shared part when that is at least kShareMin ids, the base has not read them all yet (base_at: how
+// far it has) and has no more left to read than that: then waiting costs no more than reading the shared part again. It then forks as from any running
+// conversation. A base was named before the fork existed, so waits never form a circle.
+inline constexpr int kShareMin = 8192;
+inline bool waits_for_base(int shared, int base_at, int base_n) { return shared >= kShareMin && base_at < shared && base_n - base_at <= shared; }
+
 // Whether a queued prompt may be begun now: a slot and memory for it (`picked`), and its retry time reached when its start waited
 // (`jw`, the same wait a join unit has). PICO_OLD_RULES: `picked` (a start that found no slot ended the engine).
 inline bool begin_fits(bool picked, const JoinWait& jw, double now) {
