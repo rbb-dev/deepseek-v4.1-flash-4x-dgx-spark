@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include "attn/launch.h"
 #include "common/check.h"
 #include "kernels/common.cuh"
 
@@ -65,11 +66,19 @@ struct ShexpArg {
   int n;
 };
 
+// A step's edits sit between two kernels that hand over early (PDL), and most steps have no row for them: they come early too, look, and only wait for the kernel in
+// front. The one behind them is let in at once; it waits for these, which end behind the front one, so its inputs are there.
+__device__ __forceinline__ void hand_through() {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+
 // y[r] = R_v * (y[r] - s_v Q_v (Q_v^T y[r])) over the first 5120 elements of row r (a block a row).
 // in: step input carrying each session's 1-based slot index (0 = stock untouched); nullptr: slot_all for every row.
 template <class T>
 __global__ void k_rows(T* y, int ld, RowsArg a, const ops::StepIn* in, int slot_all) {
   const int r = blockIdx.x;
+  hand_through();
   const int slot = in ? row_slot(in, r) : slot_all;
   if (slot < 1 || slot > a.n) return;
   const float* Q = nullptr;
@@ -114,6 +123,7 @@ __device__ __forceinline__ void dots_g(const uint8_t* hq, const uint8_t* hs, con
 __global__ void k_shexp(float* y, int ld, const uint8_t* hq, size_t hq_row, const uint8_t* hs, size_t hs_row,
                         ShexpArg a, const ops::StepIn* in) {
   const int r = blockIdx.x;
+  hand_through();
   const int slot = row_slot(in, r);
   if (slot < 1 || slot > a.n) return;
   const float* G = nullptr;
@@ -248,8 +258,7 @@ void rows_bf16(uint16_t* y, int R, int ld, const Pack& p, int L, const ops::Step
   RowsArg a{};
   a.n = p.n_slots;
   for (int i = 0; i < p.n_slots; ++i) a.Q[i] = p.slots[i].Q[L], a.R[i] = p.slots[i].R[L], a.s[i] = p.slots[i].s[L][0];
-  k_rows<__nv_bfloat16><<<R, kThreads, 0, st>>>(reinterpret_cast<__nv_bfloat16*>(y), ld, a, in, 0);
-  CUDA_CHECK(cudaGetLastError());
+  attn::launch(k_rows<__nv_bfloat16>, dim3(R), dim3(kThreads), 0, st, true, reinterpret_cast<__nv_bfloat16*>(y), ld, a, in, 0);
 }
 
 void shexp(float* y, int R, int ld, const uint8_t* hq, size_t hq_row, const uint8_t* hs, size_t hs_row, const Pack& p,
@@ -262,8 +271,7 @@ void shexp(float* y, int R, int ld, const uint8_t* hq, size_t hq_row, const uint
     a.Q[i] = p.slots[i].Q[L];
     a.s[i] = p.slots[i].ffn_all ? 0.f : p.slots[i].s[L][1];
   }
-  k_shexp<<<R, kThreads, 0, st>>>(y, ld, hq, hq_row, hs, hs_row, a, in);
-  CUDA_CHECK(cudaGetLastError());
+  attn::launch(k_shexp, dim3(R), dim3(kThreads), 0, st, true, y, ld, hq, hq_row, hs, hs_row, a, in);
 }
 
 void ffn_rows_f32(float* y, int R, int ld, const Pack& p, int L, const ops::StepIn* in, cudaStream_t st) {
@@ -275,8 +283,7 @@ void ffn_rows_f32(float* y, int R, int ld, const Pack& p, int L, const ops::Step
     a.R[i] = nullptr;
     a.s[i] = p.slots[i].ffn_all ? p.slots[i].s[L][1] : 0.f;
   }
-  k_rows<float><<<R, kThreads, 0, st>>>(y, ld, a, in, 0);
-  CUDA_CHECK(cudaGetLastError());
+  attn::launch(k_rows<float>, dim3(R), dim3(kThreads), 0, st, true, y, ld, a, in, 0);
 }
 
 void rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit, cudaStream_t st) {
