@@ -4,6 +4,7 @@
 #include <thread>
 #include <vector>
 
+#include "model/coroutine.h"
 #include "model/impl.h"
 
 namespace model::detail {
@@ -27,6 +28,7 @@ inline int q_rows(int M) { return ((M + 3) / 4 + 7) & ~7; }
 // the encoder left it, kept per position (slot = position mod kReplay) in records of kCedRow bytes: the
 // stream x, the normed input y with its act_quant (yq, ys) and layer 20's attention mixes.
 constexpr int kReplay = 128;
+constexpr int kEncoderLayers = 20;
 // The dense index scans' rows per batch (dsk::index_topk_p: a batch's keys are selected while in L2).
 constexpr int kIdxBatch = 128;
 constexpr size_t kCedX = 0, kCedY = kCedX + (size_t)kHcDim * 2, kCedYq = kCedY + (size_t)kDim * 2,
@@ -91,8 +93,10 @@ struct Prefill {
     int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
     int e_unit[2] = {-1, -1};                    // and the unit and token epoch they were hashed from: a chunk takes a
     uint64_t e_ep[2] = {0, 0};                   // set only for its own unit's current tokens
+    bool e_over[2] = {false, false};  // its rows need more of e_send than a pass of a pair may use
     int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
     std::vector<uint32_t> ids[2];
+    std::vector<std::pair<char*, size_t>> blocks;  // every array rows_alloc made, in its order
   };
   Rows rows;           // the standing set
   Rows* rs = &rows;    // the set the command in progress runs on (Model::Impl::prefill_use)
@@ -130,6 +134,44 @@ struct Prefill {
   // while that tenant holds its groups and no change of it is in flight (Model::Impl::pf_big_ready); the loan's body makes and drops
   // it on a thread of its own.
   Rows big;
+  // The second of two passes that go through the encoder together (prefill_two.cu): its set, and each pass's events
+  Rows two;
+  // one array for both passes' rows (A's first) of what the experts' first half reads, and one workspace: a read of its weights serves both
+  struct Joint {
+    uint8_t *yq = nullptr, *ys = nullptr;
+    int* ridx = nullptr;
+    float* rwts = nullptr;
+    void* ws = nullptr;
+    uint8_t* comp[2] = {};  // each pass's compressed entries as they travel (a rank's: its entries, then its last 16 rows' projections)
+  } joint;
+  dsk::BandRun band;
+  // Two passes of half the size in the lent set's own memory (prefill_two.cu halves_ready): views of its arrays, a half each, and the few that do not halve
+  struct Halves {
+    Rows h[2];
+    const void* of = nullptr;  // the lent set they are views of (its first array)
+    std::vector<std::pair<char*, size_t>> spare[2];
+    uint8_t* comp[2] = {};
+  } hv;
+  // Two whole passes in the lent set (prefill_two.cu pair_ready): `two` is the second one's set. What each pass keeps while the other calculates lies in the lent
+  // set's MoE workspace, of which passes in bands need little; the rest is the lent set's own, used by one pass after the other.
+  struct Pair {
+    const void* of = nullptr;  // the lent set it lies in (its first array)
+    std::vector<std::pair<char*, size_t>> spare;
+    bool refused = false;      // it does not fit
+  } pair;
+  cudaEvent_t ev_two[2][3] = {};
+  // A chunk paused between two encoder layers (Model::prefill_slice): the call itself stands on a stack of its own, its rows in the set's buffers
+  struct Slice {
+    Coroutine co;
+    int cut = 0;        // the chunk in progress pauses before this layer (0: it runs to its end)
+    int layer = 0;      // paused before this layer (0: not paused)
+    int base = 0;       // the layers of the chunk's parts before the one in progress (a chunk that had to be read as two passes, one after the other, has 40)
+    int layers = kEncoderLayers;  // the chunk's
+    bool inside = false;          // the call in progress is the chunk's (else: another chunk's, while it is paused)
+    bool was = false;             // it paused
+    uint64_t n = ~0ull; // what the call returned
+  } slice;
+  bool split_ok = false;  // the part times (ev_pf) are the last chunk's alone: not those of one that paused, which hold what ran meanwhile
   struct Loan {
     std::thread th;
     std::atomic<int> st{0};  // 0 idle, 1 running, 2 done, 3 failed
@@ -146,7 +188,18 @@ struct Prefill {
 // allocator `a` (a.d<T>(n) device, a.h<T>(n) pinned host; a.ok false: a call failed, the rest are skipped and the set is not whole).
 // The standing set, the lent set and the count of its bytes (rows_bytes) are this one function, so they cannot differ.
 template <class A>
-void rows_alloc(Prefill::Rows& r, int M, A& a) {
+struct RecordAlloc {
+  A& a;
+  std::vector<std::pair<char*, size_t>>& at;
+  template <class T>
+  T* d(size_t n) { T* p = a.template d<T>(n); return at.emplace_back(reinterpret_cast<char*>(p), n * sizeof(T)), p; }
+  template <class T>
+  T* h(size_t n) { T* p = a.template h<T>(n); return at.emplace_back(reinterpret_cast<char*>(p), n * sizeof(T)), p; }
+};
+template <class A>
+void rows_alloc(Prefill::Rows& r, int M, A& made) {
+  r.blocks.clear();
+  RecordAlloc<A> a{made, r.blocks};
   M = std::max(M, kReplay);
   const int Q = q_rows(M), M4 = 4 * Q;
   r.cap = M, r.Q = Q;
@@ -227,5 +280,9 @@ inline uint64_t rows_bytes(int M) {
   rows_alloc(r, M, c);
   return c.dev + c.host;
 }
+// What two passes in a lent set of M rows hold beside it (prefill_two.cu pair_ready, halves_ready), made once and kept: the second pass's host arrays, the arrays
+// that do not halve, the entries as they travel. The store lends the room for it with the set.
+uint64_t two_own_bytes(int M);
+inline uint64_t lent_bytes(int M) { return rows_bytes(M) + (dsk::prefill_two() ? two_own_bytes(M) : 0); }
 
 }  // namespace model::detail

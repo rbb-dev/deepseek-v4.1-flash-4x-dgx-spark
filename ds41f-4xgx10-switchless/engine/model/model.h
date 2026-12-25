@@ -592,6 +592,15 @@ class Model {
   // ablit: the chunk's session's Sampling::ablit (every chunk carries it; sp only the one that samples)
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, float ablit = 0.f, int rows_set = 0);
+  // The same chunk in slices of layers: it pauses before encoder layer `cut` (1 to 19; 0: it runs to its end) and returns ~0; prefill_paused() is then
+  // that layer. prefill_resume goes on, to the next cut or the end, with the chunk's slot in use again. Between them decode steps may run.
+  uint64_t prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut);
+  uint64_t prefill_resume(int cut);
+  int prefill_paused() const;
+  // The layers of the chunk in slices: 20, or 40 when its rows had to go as two passes one after the other (known once it has begun)
+  int prefill_layers() const;
+  // `f` is called about every 0.5 ms while wait() waits for a step, until it returns true; {}: nothing is called.
+  void set_wait_hook(std::function<bool()> f);
   // The last prefill chunk's GPU time in ms by part (waits for the chunk): the encoder (layers 0-19; every
   // layer without ced), CED's projection, keep and replay, the head and the sampling, the draft module's windows
   // (prefill_profile.h).

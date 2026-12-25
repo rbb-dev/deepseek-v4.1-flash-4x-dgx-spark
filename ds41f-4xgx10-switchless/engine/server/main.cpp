@@ -513,7 +513,7 @@ struct Args {
   int window_idle_s = reclaim::kWindowIdleS;  // serve past 1M: a factor's window freed after this many seconds with no request of it (0: not by time)
   il::Settings il;  // serve: interleaved prefill's settings (--interleave-*)
   bool snap_all = false;
-  size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill's bulk collectives post cap / 4)
+  size_t ring_cap = 16u << 20;  // the ring's per-rank collective size: a band of the experts' sums (dsk::moe_band_fits); the bulk collectives cut theirs to 4 MiB
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
   bool head_raw = false, no_l2pf = false;
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
@@ -755,6 +755,8 @@ Args parse(int argc, char** argv) {
   if (!a.prefill_rows) a.prefill_rows = a.mode == "serve" && !a.exact ? 8192 : 4096;
   if (a.prefill_rows_max < 0 || (a.prefill_rows_max > 0 && a.prefill_rows_max < a.prefill_rows))
     refuse_start("--prefill-rows-max takes 0 or a number of rows of at least --prefill-rows (%d)", a.prefill_rows);
+  if (a.prefill_rows_max > 16384 || a.prefill_rows_max % 64)  // the ring holds the sums of so many rows; the set's arrays are used in halves
+    refuse_start("--prefill-rows-max takes a multiple of 64 up to 16384");
   if (a.prefill_rows_max == a.prefill_rows || a.mode != "serve" || a.exact) a.prefill_rows_max = 0;  // no second set: the engine as it is
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
     refuse_start("--disk-tag: at most 32 of a-z, 0-9, _ and -");
@@ -985,7 +987,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<comm::Ring> vring;
   if (a.mode == "serve" && !a.vision_weights.empty() && a.vit_beside_sms > 0) {
     comm::Options rv = ro;
-    rv.port = ro.port + 2, rv.proxy_cpu = 7;
+    rv.port = ro.port + 2, rv.proxy_cpu = 7, rv.cap = std::min<size_t>(ro.cap, 4u << 20);
     vring = std::make_unique<comm::Ring>(rv);
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);

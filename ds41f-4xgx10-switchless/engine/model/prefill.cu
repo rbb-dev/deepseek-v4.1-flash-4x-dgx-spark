@@ -83,6 +83,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   const int Q = p.rows.Q;
   if (opt.prefill_rows_max > p.rows.cap && !tenants.find(lend::kTenantPrefill))
     tenants.add(lend::kTenantPrefill, lend::kKindDevice, lend::kOnDemand);  // the lent set (rows_lend.cu): never evicts, the first to give way
+  if (dsk::prefill_two() && opt.prefill_rows_max > p.rows.cap) p.band.make(st);
+  if (!p.slice.co.reserve()) die("model: no address space for a prompt pass's stack");
   int mf = M;  // the largest chunk whose MoE fuses its combine: only those use ymoe and ysum
   while (mf > 1 && !dsk::moe_prefill_fuses(mf)) --mf;
   p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
@@ -308,11 +310,12 @@ static void feat_write(const Prefill& p, const comm::DevChannel& ch, int a, int 
 
 // ---- Engram ---------------------------------------------------------------------------------------
 
-void Model::Impl::prefill_engram(int a, int M, int set) {
+void Model::Impl::prefill_engram(int a, int M, int set, std::vector<engram::Request>* later) {
   Prefill& p = *pf;
   p.rs->e_pos0[set] = a, p.rs->e_n[set] = M;
   p.rs->e_unit[set] = cur_unit, p.rs->e_ep[set] = hist_ep[cur_unit];
   if (!store) return;
+  lookups_overlap(a, set);
   // a lookup no chunk used (a cancelled request's) may still be writing the set's buffers
   for (int i = 2 * set; i < 2 * set + 2; ++i)
     while (__atomic_load_n(&p.rs->e_done[i], __ATOMIC_ACQUIRE) < p.rs->e_wait[i]) {
@@ -321,11 +324,22 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
   if (hist.base > 0 && a < hist.base + 3) die("prefill: Engram lookups from %d, history held from %d", a, hist.base);
   p.rs->ids[set].resize((size_t)M * 2 * kEngramCols);
   engram::hash_positions(*emap, hist.data(), nullptr, a, M, p.rs->ids[set].data(), hist.base);
+  bool over = false;
   for (int e = 0; e < 2; ++e) {
     engram::CellMap cm;
     cm.build(store->split(), e, p.rs->ids[set].data(), M);
     cm.offsets(p.rs->e_off[set][e]);
     p.rs->e_seg[set][e] = cm.seg_bytes();
+    over |= cm.seg_bytes() > (size_t)p.rs->cap * kEngramCols * kEngramRow / 2;
+  }
+  // The two passes of a pair have half of every send buffer each. It is made for the case that one rank owns every row of a pass; with more than half of them the
+  // piece runs as one pass after the other (pair_lookups; the same on every rank: the same ids).
+  p.rs->e_over[set] = over;
+  if (p.rs == &p.two && (over || p.big.e_over[set])) {
+    p.two.e_over[set] = true, p.two.e_pos0[set] = -1;
+    return;
+  }
+  for (int e = 0; e < 2; ++e) {
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.rs->ids[set].data();
@@ -333,7 +347,8 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
     rq.out = p.rs->e_send[set][e];
     rq.done = reinterpret_cast<std::atomic<uint64_t>*>(&p.rs->e_done[2 * set + e]);
     rq.seq = p.rs->e_wait[2 * set + e] = ++e_seq;
-    store->submit(rq);
+    if (later && e > 0) later->push_back(rq);  // the store works its requests off in order: two passes' first layer comes before either's second
+    else store->submit(rq);
   }
 }
 
@@ -378,17 +393,21 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
 // takes yraw = hc_pre(out, pre) without a norm).
 void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb,
                              const float* pre, bf16* out, int nL, int nh, float* pre_out, float* post_out,
-                             float* comb_out) {
+                             float* comb_out, const Before* before, int off) {
   Prefill& p = *pf;
   dsk::HcBoundary b;
+  if (before) b.sub0 = U(before->sub), b.post0 = before->post, b.comb0 = before->comb;
+  const bool x_dead = before && before->x_dead;
   b.sub = U(sub), b.res = U(res), b.post = post, b.comb = comb, b.pre = pre, b.y = U(out);
   b.x_out = U(p.rs->yraw);
   if (nL >= 0) {
     const LayerW& w = lw[nL];
     b.fn_parts = w.p_hcfn[nh], b.scale = w.hc_scale[nh], b.base = w.hc_base[nh];
     b.norm_w = U(nh ? w.ffn_norm : w.attn_norm);
-    b.x_out = U(p.rs->y), b.xq = p.rs->yq + (size_t)p.r0 * kDim, b.xs = p.rs->ys + (size_t)p.r0 * (kDim / 32);
+    // off: the rows are this rank's from row off on
+    b.x_out = U(p.rs->y + (size_t)off * kDim), b.xq = p.rs->yq + (size_t)(p.r0 + off) * kDim, b.xs = p.rs->ys + (size_t)(p.r0 + off) * (kDim / 32);
     b.pre_out = pre_out, b.post_out = post_out, b.comb_out = comb_out;
+    b.x_dead = x_dead;
   }
   dsk::hc_boundary_p(b, M, st);
 }
@@ -532,9 +551,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : p.rs->topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
-  if (rows)
-    rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->o, st);
-  else
+  if (rows) {
+    // the widened window keys, in the place of another rank's rows of qa (by rows only this rank's are made): Q x 2,560 bytes hold (Q + 127) x 1,024 from 85 rows on
+    uint8_t* wide = Q >= 128 ? reinterpret_cast<uint8_t*>(p.rs->qa + (rank == 0 ? (size_t)Q * kQLora : 0)) : nullptr;
+    rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->o, st, wide);
+  } else
     dsk::sparse_attn_p(U(p.rs->q), p.rs->pos, M, tab, win, ckv, tk, kmax, w.sink, U(p.rs->o), st, std::max(win_lo, 0));
   // the window's last 256 positions back into the ring; snapshots of it inside the chunk
   ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
@@ -719,10 +740,22 @@ void Model::Impl::ced_project(int M) {
     dsk::gemm_bf16_p(p.rs->y, p.n, p.pl[L].ckv, kHead, kDim, p.rs->ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.rs->ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16
   }
-  const comm::AgSeg ag{p.rs->ckvf + (size_t)p.r0 * kHead, p.rs->ckvf, (size_t)p.rq * kHead * 4};
-  comm::allgather_multi(ch, &ag, 1, st);
   const KvSrc& k = kvs[kv_slot(L)];
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
+  if (M == kRanks * p.rq) {  // each rank makes its own rows' entries (one a row) and sends those
+    attn::compressor_emit(p.rs->ckvf + (size_t)p.r0 * kHead, nullptr, p.rs->pos + p.r0, p.n, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(),
+                          k.compressed(), k.keys(), nullptr, 0, st);
+    uint8_t* const all = reinterpret_cast<uint8_t*>(p.rs->cscf);  // no scores at this layer
+    const size_t piece = (size_t)p.rq * attn::kCompEntryBytes;
+    attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(p.a_cur + p.r0), p.n, all + rank * piece, true, st);
+    const comm::AgSeg own{all + rank * piece, all, piece};
+    comm::allgather_multi(ch, &own, 1, st);
+    for (int j = 0; j < kRanks; ++j)
+      if (j != rank) attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(p.a_cur + j * p.rq), p.rq, all + j * piece, false, st);
+    return;
+  }
+  const comm::AgSeg ag{p.rs->ckvf + (size_t)p.r0 * kHead, p.rs->ckvf, (size_t)p.rq * kHead * 4};
+  comm::allgather_multi(ch, &ag, 1, st);
   attn::compressor_emit(p.rs->ckvf, p.rs->cscf, p.rs->pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(),
                         k.compressed(), k.keys(), nullptr, 0, st);
 }
@@ -785,51 +818,22 @@ void Model::Impl::prefill_use(int rows_set) {
   }
 }
 
-uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos,
-                              bool ced, float ablit, int rows_set) {
-  NVTX_RANGE("chunk a=%d M=%d%s%s", a, M, ced ? " ced" : "", sp ? " sample" : "");
-  if (!bound) die("model: prefill before bind");
-  sf = slot_fac[cur_slot];  // a batch step before it may have left another factor
-  pf_ablit = ab.on ? ablit : 0.f;  // every rank gets the same command, so every rank takes the same branches
-  if (pf_ablit != 0.f) ablit::reserve(ab, M);
-  prefill_alloc();
-  prefill_use(rows_set);
+// this chunk's Engram lookups, unless prefill_lookup() started them
+int Model::Impl::prefill_set(int a, int M, std::vector<engram::Request>* later) {
   Prefill& p = *pf;
-  if (M < 1 || M > p.rs->cap || a < 0 || a + M > slot_ctx_[cur_slot]) die("model: bad prefill [%d, +%d) in slot %d", a, M, cur_slot);
-  ensure_mapped(cur_slot, a + M - 1);  // the chunk's entries and the Reindex layers' over-read, before any work is queued
-  if (hist.end() < a + M) die("model: prefill [%d, %d) with %d tokens", a, a + M, hist.end());
-  if (a < hist.base) die("model: prefill [%d, %d), history held from %d", a, a + M, hist.base);
-  if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
-  if (ced && sp && a + M < kReplay) die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, kReplay);
-  drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
-  dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
-  // this chunk's Engram lookups, unless prefill_lookup() started them
   int set = -1;
   for (int k = 0; k < 2; ++k)
     if (p.rs->e_pos0[k] == a && p.rs->e_n[k] == M && p.rs->e_unit[k] == cur_unit && p.rs->e_ep[k] == hist_ep[cur_unit]) set = k;
   if (set < 0) {  // after the drain either set is free on the device
     set = 1 - p.rs->e_last;
-    prefill_engram(a, M, set);
+    prefill_engram(a, M, set, later);
   }
   p.rs->e_last = set;
-  std::vector<std::pair<int, const std::vector<uint32_t>*>> snaps;
-  for (int s : snap_pos) {
-    if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
-    if (const std::vector<uint32_t>* b = state_snap_buf(handle, s)) {  // none: no room
-      // a pass of the encoder writes layers 0-19 of it: the rest reads as zero on every rank, whatever its numbers held
-      if (ced && !(sp && s == a + M)) bk_zero(*b, core->snap_bytes());
-      snaps.emplace_back(s, b);
-    }
-  }
-  p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
-  const int slot = (int)(n_steps % ops::kOutSlots);
-  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
-  CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
-  p.jn_n = 0, p.jn_on = p.stall;
-  if (p.stall) {  // the pair's own cost: two records with nothing between them
-    CUDA_CHECK(cudaEventRecord(p.ev_fl[0], st));
-    CUDA_CHECK(cudaEventRecord(p.ev_fl[1], st));
-  }
+  return set;
+}
+
+void Model::Impl::rows_in(int a, int M) {
+  Prefill& p = *pf;
   std::memcpy(p.rs->tok_h, hist.data() + (a - hist.base), (size_t)M * 4);
   p.a_cur = a;
   if (!img_span.empty())  // vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
@@ -871,12 +875,94 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
         ops::inject_quarters(p.rs->mid, p.rq, i0, i1 - i0, p.rs->x + (size_t)i0 * kHcDim, st);
       });
   }
+}
+
+// Before encoder layer L: when the command asks for a pause here, the call returns to the command loop and goes on from this line at the next
+// prefill_resume, whose command has put the chunk's session back in use. What other work may change meanwhile is kept here: a chunk on the standing
+// set (a short prompt) and the decode steps run between; the chunk's rows are in the lent set, where no other pass runs while one is paused.
+void Model::Impl::pause_at(int L) {
+  Prefill& p = *pf;
+  if (p.slice.cut <= 0 || p.slice.cut != p.slice.base + L) return;
+  comm_join();
+  Prefill::Rows* const rs = p.rs;
+  const int rq = p.rq, r0 = p.r0, n = p.n, a = p.a_cur, end = p.ced_end, slot = cur_slot;
+  const float ablit = pf_ablit;
+  p.slice.cut = 0, p.slice.layer = p.slice.base + L, p.slice.was = true;
+  p.slice.co.pause();
+  if (cur_slot != slot) die("model: a paused chunk of slot %d resumed in slot %d", slot, cur_slot);
+  p.slice.layer = 0;
+  p.rs = rs, p.rq = rq, p.r0 = r0, p.n = n, p.a_cur = a;
+  if (p.ced_end != end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1), p.ced_end = end;  // another chunk ran: its kept rows are not this prompt's
+  pf_ablit = ablit, sf = slot_fac[cur_slot];
+  comm_after();  // the comm stream starts behind the steps queued since: its first kernel may read the ring's next number (k_band_mark)
+}
+
+uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos,
+                              bool ced, float ablit, int rows_set) {
+  NVTX_RANGE("chunk a=%d M=%d%s%s", a, M, ced ? " ced" : "", sp ? " sample" : "");
+  if (!bound) die("model: prefill before bind");
+  sf = slot_fac[cur_slot];  // a batch step before it may have left another factor
+  pf_ablit = ab.on ? ablit : 0.f;  // every rank gets the same command, so every rank takes the same branches
+  if (pf_ablit != 0.f) ablit::reserve(ab, M);
+  prefill_alloc();
+  prefill_use(rows_set);
+  Prefill& p = *pf;
+  dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE: every rank reads it before it chooses
+  bool two = false;  // more rows than one set holds: two passes together, or one after the other
+  if (rows_set == 1 && M > p.rs->cap && two_ready() && M <= p.big.cap + p.two.cap) {
+    two = two_fits(M, ced);
+    if (two) {
+      drain();  // before the lookups: either set is free
+      two = pair_lookups(a, M);
+    }
+    if (!two) {
+      // not all the set holds when the second part would be shorter than the replay, whose rows must be its own: a chunk read while it is paused drops the first part's
+      const int first = M - p.big.cap < kReplay ? p.big.cap - 1024 : p.big.cap;
+      std::vector<int> s0, s1;
+      for (const int s : snap_pos) (s <= a + first ? s0 : s1).push_back(s);
+      p.slice.layers = p.slice.base + 2 * kEncoderLayers;
+      prefill(a, first, nullptr, handle, s0, ced, ablit, rows_set);
+      p.slice.base += kEncoderLayers;
+      return prefill(a + first, M - first, sp, handle, s1, ced, ablit, rows_set);
+    }
+  }
+  const int half = rows_set == 1 && !two && M <= p.rs->cap ? halves_first(M, ced) : 0;  // one piece as two passes in the same set
+  two |= half > 0;
+  if (M < 1 || (M > p.rs->cap && !two) || a < 0 || a + M > slot_ctx_[cur_slot]) die("model: bad prefill [%d, +%d) in slot %d", a, M, cur_slot);
+  ensure_mapped(cur_slot, a + M - 1);  // the chunk's entries and the Reindex layers' over-read, before any work is queued
+  if (hist.end() < a + M) die("model: prefill [%d, %d) with %d tokens", a, a + M, hist.end());
+  if (a < hist.base) die("model: prefill [%d, %d), history held from %d", a, a + M, hist.base);
+  if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
+  if (ced && sp && a + M < kReplay) die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, kReplay);
+  drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
+  const int set = two ? -1 : prefill_set(a, M);
+  std::vector<std::pair<int, const std::vector<uint32_t>*>> snaps;
+  for (int s : snap_pos) {
+    if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
+    if (const std::vector<uint32_t>* b = state_snap_buf(handle, s)) {  // none: no room
+      // a pass of the encoder writes layers 0-19 of it: the rest reads as zero on every rank, whatever its numbers held
+      if (ced && !(sp && s == a + M)) bk_zero(*b, core->snap_bytes());
+      snaps.emplace_back(s, b);
+    }
+  }
+  p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+  int slot = (int)(n_steps % ops::kOutSlots);
+  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+  CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
+  p.jn_n = 0, p.jn_on = p.stall;
+  if (p.stall) {  // the pair's own cost: two records with nothing between them
+    CUDA_CHECK(cudaEventRecord(p.ev_fl[0], st));
+    CUDA_CHECK(cudaEventRecord(p.ev_fl[1], st));
+  }
+  if (!two) rows_in(a, M);
   if (ced && a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);  // a new run of positions
   p.ced_end = ced ? a + M : -1;
 #ifdef DSGB10_NVTX
   g_dump_a = a;
 #endif
-  for (int L = 0; L < (ced ? 20 : kLayers); ++L) {
+  if (two) two_encode(a, M, snaps, half);
+  for (int L = 0; L < (two ? 0 : ced ? 20 : kLayers); ++L) {
+    if (ced) pause_at(L);
     NVTX_RANGE("%s L%02d", ced ? "enc" : "ex", L);
     bool fresh = L == 0;
     if (engram_layer(L) && store) {
@@ -891,13 +977,16 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
     ffn_p(L, M);
   }
-  p.rs->e_pos0[set] = -1;  // used
+  if (const int now = (int)(n_steps % ops::kOutSlots); now != slot) {  // steps ran while it was paused
+    slot = now;
+    CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+  }
+  if (!two) p.rs->e_pos0[set] = -1;  // used
   p.jn_on = false;     // the replay's layers are not the join clock's
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!ced && !feat_dir().empty()) feat_write(p, ch, a, M, rank, hist.data() + (a - hist.base), st);  // drafter2: feature dump
   if (ced) {
-    ced_project(M);
-    ced_keep(a, M);
+    if (!two) ced_project(M), ced_keep(a, M);
     if (sp) {  // the replay; of the snapshots only one at its end covers the decoder layers
       std::vector<std::pair<int, const std::vector<uint32_t>*>> at_end;
       for (const auto& sn : snaps)
@@ -927,6 +1016,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (spec) spec_prefill_accept(a, M, handle, snap_pos, ced, sp);  // into the draft module's windows
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
+  p.split_ok = !(p.slice.inside && p.slice.was);
   hist.prefilled(a + M);  // the prompt's last chunk: the history may be trimmed (Model::trim_history)
   return n;
 }
@@ -959,7 +1049,10 @@ size_t Model::prefill_init(comm::Ring& ring) {
 
 int Model::prefill_rows_cap(int rows_set) const {
   if (!d_->pf) return rows_set == 0 ? std::max(d_->opt.prefill_rows, detail::kReplay) : 0;
-  if (rows_set == 1) return d_->pf_big_ready() ? d_->pf->big.cap : 0;
+  if (rows_set == 1) {  // two passes' rows only where they run together: one after the other they are two pieces, and the sessions that decode get a turn between them
+    const int one = d_->pf_big_ready() ? d_->pf->big.cap : 0, both = one && d_->two_ready() ? one + d_->pf->two.cap : 0;
+    return both && d_->two_fits(both, true) ? both : one;
+  }
   return rows_set == 0 ? d_->pf->rows.cap : 0;
 }
 
@@ -967,13 +1060,65 @@ void Model::prefill_lookup(int a, int M, int rows_set) {
   d_->prefill_alloc();
   d_->prefill_use(rows_set);
   Prefill& p = *d_->pf;
+  if (const int half = rows_set == 1 && M <= p.rs->cap ? d_->halves_first(M, true) : 0) {
+    std::vector<engram::Request> later;
+    d_->same_set();
+    for (int k = 0; k < 2; ++k) {
+      p.rs = &p.hv.h[k];
+      d_->prefill_engram(k ? a + half : a, k ? M - half : half, 1 - p.rs->e_last, &later);
+    }
+    d_->prefill_use(rows_set);
+    for (const engram::Request& rq : later) d_->store->submit(rq);
+    return;
+  }
   // not the set of the chunk in flight; the other one's chunk has finished (prefill() drains first)
-  d_->prefill_engram(a, M, 1 - p.rs->e_last);
+  const int first = std::min(M, p.rs->cap);
+  std::vector<engram::Request> later;
+  if (M > first) d_->same_set();
+  d_->prefill_engram(a, first, 1 - p.rs->e_last, &later);
+  if (M > first) {  // two passes: the second's on its own set
+    p.rs = &p.two;
+    d_->prefill_engram(a + first, M - first, 1 - p.rs->e_last, &later);
+    d_->prefill_use(rows_set);
+  }
+  for (const engram::Request& rq : later) d_->store->submit(rq);
 }
 
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
                         float ablit, int rows_set) {
+  if (rows_set == 1 && prefill_paused()) die("model: a chunk on the lent set beside the paused one");
   return d_->prefill(a, M, sp, handle, snaps, ced, ablit, rows_set);
 }
+
+uint64_t Model::prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut) {
+  d_->prefill_alloc();
+  Prefill::Slice& s = d_->pf->slice;
+  if (!s.co.paused()) s.base = 0, s.layers = kEncoderLayers;
+  if (cut <= 0 || !ced) return prefill(a, M, sp, handle, snaps, ced, ablit, rows_set);
+  if (s.co.paused()) die("model: two chunks paused at once");
+  s.cut = cut, s.n = ~0ull, s.was = false;
+  const Sampling keep = sp ? *sp : Sampling{};
+  const bool sample = sp != nullptr;
+  s.inside = true;
+  if (!s.co.start([=, this] { d_->pf->slice.n = d_->prefill(a, M, sample ? &keep : nullptr, handle, snaps, ced, ablit, rows_set); }))
+    die("model: no stack for a chunk that can pause");
+  s.inside = false;
+  if (!s.co.paused()) s.cut = 0;
+  return s.co.paused() ? ~0ull : s.n;
+}
+
+uint64_t Model::prefill_resume(int cut) {
+  if (!prefill_paused()) die("model: no paused chunk to resume");
+  Prefill::Slice& s = d_->pf->slice;
+  s.cut = cut;
+  s.inside = true;
+  s.co.resume();
+  s.inside = false;
+  if (!s.co.paused()) s.cut = 0;
+  return s.co.paused() ? ~0ull : s.n;
+}
+
+int Model::prefill_paused() const { return d_->pf && d_->pf->slice.co.paused() ? d_->pf->slice.layer : 0; }
+int Model::prefill_layers() const { return d_->pf ? d_->pf->slice.layers : detail::kEncoderLayers; }
 
 }  // namespace model

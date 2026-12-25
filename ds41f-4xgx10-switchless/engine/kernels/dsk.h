@@ -174,6 +174,13 @@ struct Fp8Seg {
   int ld = 0;
 };
 constexpr int kMaxSegs = 4;
+// n products of one shape in one launch, group after group (all row tiles of a group, then the next group's): a group's arrays lie this far
+// after the group's before it, in elements (x, xs the inputs and their scales, W, S the weights and theirs, y, ys the outputs and theirs). The same
+// bits as n launches, without the SMs that stand idle at the end of each.
+struct GemmGroups {
+  int n = 1;
+  size_t x = 0, xs = 0, W = 0, S = 0, y = 0, ys = 0;
+};
 
 // Re-lay an FP8 weight [N][K] for the GEMV: [N/8][K/64][8 rows][64 bytes] (a byte permutation;
 // scales are unchanged). src and dst must not overlap.
@@ -496,6 +503,10 @@ void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs,
 // out = bf16(((p0 + p1) + p2) + p3), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
+// Four products of one shape whose bf16 outputs are added in order and rounded once, y = bf16(((p0 + p1) + p2) + p3), in one kernel: part k's arrays lie
+// grp's strides after the part before's (seg: part 0's weights, y the sum). The bits of gemm_fp8_p a part and sum4_bf16_p, without the parts' trip through
+// memory: a tile runs through the four parts and keeps its running total in `total`, [M][N] fp32 of scratch, in the L2. N a multiple of 128, K of 128.
+void gemm_fp8_sum4_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg& seg, int K, const GemmGroups& grp, float* total, cudaStream_t st);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
@@ -510,7 +521,7 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 // wo_a as in gemv_woa (FP8 widened exactly to bf16, block-diagonal, bf16 MMA): y bf16 [M][N] and/or
 // act_quant(y) into q/qs. N and group_rows multiples of 128.
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
-                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
+                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st, const GemmGroups& grp = {});
 
 // wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
 // up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.
@@ -520,8 +531,8 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
 // Routed experts (E <= 1024 stacked as in MoeWeights) plus the shared expert for a chunk of M rows,
 // with the same result as moe(): picks bucketed by expert, grouped GEMMs per 64-row tile, each
 // pick's output rounded to bf16, then per row summed in expert-id order in fp32, shared expert last.
-// ws: moe_prefill_workspace_bytes(M, E) bytes (no initialisation needed).
-size_t moe_prefill_workspace_bytes(int M, int E);
+// ws: moe_prefill_workspace_bytes(M, E) bytes (no initialisation needed); bands: of moe_band_up / moe_band_down (M: the rows of both passes).
+size_t moe_prefill_workspace_bytes(int M, int E, bool bands = false);
 // Benchmark hook: tile-configuration variants of the prefill kernels (0 = the defaults; down: 1 =
 // separate combine kernel, 2 = combine fused into the down kernel, 0 = by size; l2: the MoE's L2
 // eviction priorities as bits, see MoePArgs::l2 in prefill.cu, -1 = the default).
@@ -534,23 +545,25 @@ struct PrefillTuning {
   int tord = -1;  // tile order: k > 0 one tile of the most-picked experts, then k of the fewest (0: descending; -1: the default)
   int upf = -1;  // up: weights prefetched into L2 this many chunks of 256 k ahead (0: none; -1: the default)
   int dgrp = -1, dring = 3;  // down: column blocks per CTA (0: one, k_moe_down_p; -1: the default), weight steps in flight (3 or 9)
-  int upk = -1;  // up: 0 k_moe_up_p; 1.. k_moe_up_ws's shapes (up_ws_shape); -1 the default (shape 1)
+  int upk = -1;  // up: 0 k_moe_up_p; 1.. k_moe_up_ws's shapes (up_ws_shape); 7 k_moe_up_pipe; -1 the default (k_moe_up_pipe from 14,336 rows and in bands, else shape 1)
   int dwk = -1;  // down (separate combine, one column block a CTA): 0 k_moe_down_p; 1.. k_moe_down_ws's shapes (down_ws_shape); -1 the default (shape 1 for chunks of kDownWsRows rows or more, see DSGB10_PF_DWS)
   // DSGB10_PF_TUNE (all 0 = off = the default tiles; each gives the default tiles' bits):
   int gate_m = 0;  // the router gate (gemm_bf16_p with N = 384) in 32x32 tiles for calls of up to gate_m rows
   int sh_m = 0;    // the shared expert's w1/w3 in 32x64 tiles for calls of up to sh_m rows
   int down_m = 0;  // the down kernel by column groups (dgrp 10) and tile order 1 for chunks of down_m rows or more
   int sf = 0;      // 1: the dense FP8 GEMMs' default tile gets its scales ahead of each stage (the same bits) where that is faster; 2: always
+  int two = 1;     // 1: pieces of 6,144 rows or more run as two passes through the encoder together (model/prefill_two.cu); 0: as one pass, or one after the other
   int slab = -1;   // with sf: row tiles a slab (gemm_slab); -1: by size, 0: none
-  int rs = 8, comb = 32;  // blocks of the prompt's exchanges beside the kernels, and of the MoE's combine fused into its reduce-scatter (1 to 48)
+  int rs = 8, comb = 8;  // blocks of the prompt's exchanges beside the kernels, and of the MoE's combine fused into its reduce-scatter (1 to 48)
 };
 void prefill_tuning(const PrefillTuning& t);
 int prefill_rs_blocks();
 int prefill_comb_blocks();
+bool prefill_two();
 // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M],sf[=1|2] (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
 // for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096); sf: PrefillTuning's. rs=N, comb=N: PrefillTuning's blocks (8,
-// 32); hcr=R: the whole mHC boundary with R rows per block (4, 8, 16 or 32, the default).
+// 8); two=0|1: PrefillTuning's; hcr=R: the whole mHC boundary with R rows per block (4, 8, 16 or 32, the default).
 // DSGB10_PF_TUNE=@FILE (tests): the same text read from FILE, re-read by prefill_tune_poll() when the file changes.
 void prefill_tune_env(int rank);
 void prefill_tune_poll();
@@ -576,7 +589,25 @@ void moe_prefill_shared(void* ws, int M, int E, const uint8_t** hq, const uint8_
 // with no split of K and nothing shared between rows; the tile shape only says which warp holds which outputs), so launches that
 // cover [0, M) between them leave the workspace as one launch of all M rows (cfg.phases & 2) does, bit for bit.
 void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, int M, int E, const MoeWeights& w, void* ws,
-                     cudaStream_t st);
+                     cudaStream_t st, bool first = false);  // first: only the first half (its second one runs in moe_band_down)
+// Two chunks of MA and MB rows (MB may be 0) at the same layer: rows [0, MA) and [MA, MA + MB) of xq, xs, idx, wts; ws of moe_prefill_workspace_bytes(MA + MB, E, true).
+// The experts' first half runs over all their rows in one read of its weights, the second half, the sums and the reduce-scatters a chunk at a time in bands of 512
+// columns (ds41-fast's prefill, MIT). QA, QB: rows a rank owns of each chunk. An expert's picks lie chunk by chunk, and in each those of the first half of every
+// rank's rows before the rest: a band's sums over half of the rows fit the L2. The order: the shared expert's rows (moe_shared_rows with M = MA + MB and `first`);
+// BandRun::begin; moe_band_up; moe_band_down for chunk 0, then 1, with no other collective on the channel between. out: this rank's rows of the chunk. The bits of
+// moe_prefill and moe_combine_rs. More than 16,384 rows: a workspace for bands alone.
+bool moe_band_fits(const comm::DevChannel& ch, int QA, int QB);
+void moe_band_up(const uint8_t* xq, const uint8_t* xs, int MA, int MB, int QA, int QB, const int* idx, const float* wts, int E, const MoeWeights& w, void* ws, cudaStream_t st);
+struct BandRun {
+  cudaEvent_t st_ev[4], cs_ev[4];
+  uint32_t* turn = nullptr;
+  int nth = 0;
+  bool made = false;
+  void make(cudaStream_t st);  // its events and the counters' memory (at the start; begin() does it if nobody has)
+  void begin(const comm::DevChannel& ch, void* ws, int M, int E, cudaStream_t st, cudaStream_t cs);
+};
+void moe_band_down(const comm::DevChannel& ch, BandRun& run, int which, int MA, int MB, int QA, int QB, int E, const MoeWeights& w, void* ws, __nv_bfloat16* out, size_t ld_out,
+                   cudaStream_t st, cudaStream_t cs, int blocks);
 // The shared expert's output rows [M][5120] (bf16) in the workspace (the combine adds them last; tests read them).
 const __nv_bfloat16* moe_prefill_shared_out(void* ws, int M, int E);
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;

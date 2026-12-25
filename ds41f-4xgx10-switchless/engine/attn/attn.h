@@ -162,6 +162,12 @@ struct CompressorCarry {     // ratio 2: the last 16 positions' projections, slo
   const int* slot = nullptr;  // session slots (above), stride in floats (kv and score alike)
   size_t stride = 0;
 };
+// The entries e0 .. e0 + n - 1 (n a multiple of 4) as one piece of n * kCompEntryBytes: out of the pool (pack) or into it. A rank that made its own rows' entries
+// sends those, not its rows' projections (4 KB a row), as ds41-fast does (MIT). compressor_carry: compressor_emit's carry by itself.
+inline constexpr int kCompEntryBytes = 256 + 32 + 64 + 4;
+void compressor_piece(const Compressed& ckv, const IndexKeys& ik, uint32_t e0, int n, void* piece, bool pack, cudaStream_t s);
+void compressor_carry(const float* kv, const float* score, const int* pos, int rows, const CompressorCarry& carry, cudaStream_t s,
+                      const int* nrows = nullptr);
 // Projections of `rows` consecutive positions: kv (and score for ratio 2) in fp32, [rows][512] each.
 // For ratio 1, kv holds the bf16-rounded projection (model.py runs that one in bf16).
 void compressor_project(const uint16_t* x, const CompressorWeights& w, float* kv, float* score, int rows,

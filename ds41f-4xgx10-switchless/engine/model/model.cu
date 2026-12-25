@@ -1623,9 +1623,15 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
   const bool naps = nap::on();
+  auto asked = std::chrono::steady_clock::now();
   for (;;) {
     const uint32_t s = __atomic_load_n(&o.seq, __ATOMIC_ACQUIRE);
     if (s == want) break;
+    if (wait_hook)
+      if (const auto t = std::chrono::steady_clock::now(); t - asked > std::chrono::microseconds(500)) {
+        asked = t;
+        if (wait_hook()) wait_hook = nullptr;
+      }
     if ((int32_t)(s - want) > 0) die("model: the sample of step %llu was overwritten", (unsigned long long)n);
     if (naps) nap::once(&o.seq, s);
   }
@@ -2015,6 +2021,7 @@ void Model::aliased(size_t* tensors, size_t* bytes) const { *tensors = d_->alias
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
 size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
 void Model::use_slot(int s) { d_->use_slot(s); }
+void Model::set_wait_hook(std::function<bool()> f) { d_->wait_hook = std::move(f); }
 void Model::set_slot_factor(int s, int factor) {
   if (s < 0 || s >= d_->nslots) die("model: set_slot_factor: slot %d of %d", s, d_->nslots);
   if (factor != 16 && factor != 32 && factor != 64) die("model: set_slot_factor: YaRN factor %d (16, 32 or 64)", factor);
@@ -2142,6 +2149,7 @@ float Model::last_gpu_ms() const {
   return ms;
 }
 void Model::prefill_split(PrefillSplit* ms) const {
+  if (!d_->pf || !d_->pf->split_ok) return void(*ms = {});
   CUDA_CHECK(cudaEventSynchronize(d_->ev_pf[4]));
   for (int i = 0; i < PrefillSplit::kParts; ++i) CUDA_CHECK(cudaEventElapsedTime(ms->part(i), d_->ev_pf[i], d_->ev_pf[i + 1]));
 }

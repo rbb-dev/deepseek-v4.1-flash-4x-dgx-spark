@@ -62,6 +62,7 @@ struct AgSeg {
   const void* in;
   void* out;
   size_t bytes;
+  size_t step = 0;  // from one rank's part of out to the next (0: bytes, end to end)
 };
 constexpr int kMaxAgSegs = 6;
 // chunk_bytes: the ring piece (comm/ag_chunk.h): 0 = the ring's own, the cap; else smaller

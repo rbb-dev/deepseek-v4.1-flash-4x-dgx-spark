@@ -335,7 +335,7 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChanne
 struct AgArgs {
   const uint8_t* in[kMaxAgSegs];
   uint8_t* out[kMaxAgSegs];
-  size_t bytes[kMaxAgSegs];
+  size_t step[kMaxAgSegs];
   size_t off[kMaxAgSegs + 1];  // stream offset of each segment; off[nseg] = total
   int nseg;
 };
@@ -442,7 +442,7 @@ __device__ __forceinline__ void allgather_multi_body(const DevChannel& ch, const
         for (uint32_t i = t0; i < units; i += stride) {
           const size_t x = j * chunk + (size_t)i * 16;
           const int g = seg_of(x);
-          *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+          *(uint4*)(a.out[g] + k * a.step[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
         }
       } else {
         for (uint32_t i = t0; i < units; i += stride * kUnroll) {
@@ -458,7 +458,7 @@ __device__ __forceinline__ void allgather_multi_body(const DevChannel& ch, const
             if (ii < units) {
               const size_t x = j * chunk + (size_t)ii * 16;
               const int g = seg_of(x);
-              *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = v[u];
+              *(uint4*)(a.out[g] + k * a.step[g] + (x - a.off[g])) = v[u];
             }
           }
         }
@@ -609,7 +609,7 @@ void check_size(const DevChannel& ch, size_t bytes, size_t align = 16) {
 template <bool kBf16>
 void bulk(const DevChannel& ch, const void* in, void* out, size_t bytes, cudaStream_t st, int blocks) {
   if (bytes % 64 || !bytes) die("comm: bulk all-reduce of %zu bytes (a multiple of 64)", bytes);
-  const uint32_t chunk = ch.cap & ~63u;
+  const uint32_t chunk = piece_cap(ch) & ~63u;
   blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   allreduce_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
@@ -621,7 +621,7 @@ void rs_bulk(const DevChannel& ch, const void* in, size_t ld_in, void* out, size
              cudaStream_t st, int blocks) {
   if (rb % 16 || !rb || !rows || rows * rb > 0xffffffffull * 16 || rb > 0xffffffffu || rows > 0xffffffffu)
     die("comm: bulk reduce-scatter of %zu rows of %zu bytes per quarter (a multiple of 16)", rows, rb);
-  const uint32_t piece = (ch.cap / 4) & ~63u;
+  const uint32_t piece = (piece_cap(ch) / 4) & ~63u;
   blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   reduce_scatter_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint8_t*)in, ld_in, (uint8_t*)out, ld_out,
                                                                   (uint32_t)rows, (uint32_t)rb, piece);
@@ -669,9 +669,9 @@ void allreduce_f32(const DevChannel& ch, const float* in, float* out, size_t n, 
 }
 
 void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, cudaStream_t st) {
-  if (nbytes > ch.cap) {
+  if (nbytes > piece_cap(ch)) {
     if (nbytes % 16) die("comm: all-gather of %zu bytes (a multiple of 16)", nbytes);
-    allgather_bulk_kernel<<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
+    allgather_bulk_kernel<<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, piece_cap(ch) & ~63u);
   } else {
     check_size(ch, nbytes);
     allgather_kernel<<<grid_for(nbytes, st), block_for(nbytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)nbytes);
@@ -706,7 +706,7 @@ void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat1
   const size_t bytes = n * 4;
   // every chunk's quarter must be whole 16-byte units of bf16: chunks of a multiple of 128 bytes
   if (bytes % 128 || !bytes) die("comm: bulk all-reduce to bf16 of %zu bytes (a multiple of 128)", bytes);
-  const uint32_t chunk = ch.cap & ~127u;
+  const uint32_t chunk = piece_cap(ch) & ~127u;
   blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   allreduce_bulk_f32_bf16_kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint2*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
@@ -740,7 +740,8 @@ AgArgs ag_args(const AgSeg* segs, int nseg) {
   a.nseg = nseg;
   for (int g = 0; g < nseg; ++g) {
     if (segs[g].bytes % 16 || !segs[g].bytes) die("comm: all-gather segment of %zu bytes (a multiple of 16)", segs[g].bytes);
-    a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.bytes[g] = segs[g].bytes;
+    a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.step[g] = segs[g].step ? segs[g].step : segs[g].bytes;
+    if (a.step[g] % 16 || a.step[g] < segs[g].bytes) die("comm: all-gather segment of %zu bytes every %zu", segs[g].bytes, a.step[g]);
     a.off[g + 1] = a.off[g] + segs[g].bytes;
   }
   return a;
@@ -757,8 +758,8 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
     }();
     (void)carveout;
   }
-  if (shape != AgShape::Wide) allgather_multi_thin_kernel<<<blocks, kAgThinThreads, 0, st>>>(ch, a, ag_chunk_bytes(ch.cap, chunk_bytes));
-  else allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ag_chunk_bytes(ch.cap, chunk_bytes));
+  if (shape != AgShape::Wide) allgather_multi_thin_kernel<<<blocks, kAgThinThreads, 0, st>>>(ch, a, ag_chunk_bytes(piece_cap(ch), chunk_bytes));
+  else allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ag_chunk_bytes(piece_cap(ch), chunk_bytes));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -776,7 +777,7 @@ void allgather_multi_quiet(const DevChannel& ch, const AgSeg* segs, int nseg, cu
   (void)carveout;
   const AgArgs a = ag_args(segs, nseg);
   blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
-  allgather_multi_quiet_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u, sleep_ns);
+  allgather_multi_quiet_kernel<<<blocks, kThreads, 0, st>>>(ch, a, piece_cap(ch) & ~63u, sleep_ns);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -793,7 +794,7 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
     a.off[g + 1] = a.off[g] + (size_t)rows * e.rb;
   }
   blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
-  alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
+  alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (piece_cap(ch) / 4) & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }
 

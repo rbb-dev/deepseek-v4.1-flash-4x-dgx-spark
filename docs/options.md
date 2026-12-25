@@ -125,7 +125,7 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 | Option | Served | Bare | What it does |
 |---|---|---|---|
 | `--prefill-rows N` | 8192 | 4096 | Rows a prefill pass takes on the standing buffers. |
-| `--prefill-rows-max N` | 16384 | 0 | Rows a pass takes on the second set of buffers the store lends. 0, or equal to `--prefill-rows`: no second set. Serve only. |
+| `--prefill-rows-max N` | 16384 | 0 | Rows a pass takes on the second set of buffers the store lends: a multiple of 64, at most 16384. 0, or equal to `--prefill-rows`: no second set. Serve only. |
 | `--interleave`, `--no-interleave` | on | on | Process long prompts in pieces between decode steps. When off, every prompt whole. |
 | `--interleave-whole-rows N` | 32768 | 32768 | With nobody decoding, a prompt of at most N rows to compute is processed whole. |
 | `--interleave-gap-ms N` | 600 | 600 | The longest a decoder waits between steps; the piece size follows from it (at least 100). |
@@ -176,7 +176,7 @@ The switch, the share, the gap and the two row limits change live from the dashb
 | `--node-stats-port N` | 9760 | 9760 | The dashboard's node sampler on this rank's first link address. 0 means none. |
 | `--step-timeout S` | 120 | 120 | Seconds a step may take before the rank stops. |
 | `--threads N` | 4 | 4 | Host threads. |
-| `--ring-cap BYTES` | 4194304 | 4194304 | The ring's collective buffer per rank. |
+| `--ring-cap BYTES` | 16777216 | 16777216 | The ring's collective buffer per rank. Under 16 MiB long prompts are read a pass at a time, not two together. |
 | `--profile-from-req N` | 0 | 0 | Request N's first command opens nsys's capture range on every rank. |
 
 nsys's graph-node trace (`--cuda-graph-trace=node`) on an engine with 8 or more users generating has ended it with a GPU memory fault
@@ -240,7 +240,8 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_REUSE_EXACT` | 1 | off | A reused prompt's remainder of at most `--small-rows` positions takes the prefill path, so a regenerate equals the first reply bit for bit. |
 | `DSGB10_CERT` | 1 | off | The certified LM head. Every rank. |
 | `DSGB10_PF_DP` | 1 | off | PP passes of `DSGB10_PF_DP_ROWS` tokens or more (1,024) split attention by tokens over the ranks. Same bits. Holds 1,081 MiB more weights per rank, taken from the store. |
-| `DSGB10_PF_TUNE` | hc,small,down,sf | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows per rank, small-row passes, the column-group down kernel from 4,096 rows, and `sf`: the dense 8-bit multiplications' default tile with its scales copied ahead of each stage at the sizes where that is faster (`sf=2`: at every size), and the Engram's multiplication in slabs of rows that stay in the L2 (the same bits). Also `rs=N` (8) and `comb=N` (32), the blocks of the exchange kernels, and `hcr=R` (32), the rows a block of the whole hyper-connection kernel. `@FILE` reads the text from a file again whenever it changes. Same bits. |
+| `DSGB10_PF_TUNE` | hc,small,down,sf | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows per rank, small-row passes, the column-group down kernel from 4,096 rows, and `sf`: the dense 8-bit multiplications' default tile with its scales copied ahead of each stage at the sizes where that is faster (`sf=2`: at every size), and the Engram's multiplication in slabs of rows that stay in the L2 (the same bits). Also `rs=N` (8) and `comb=N` (8), the blocks of the exchange kernels, and `hcr=R` (32), the rows a block of the whole hyper-connection kernel. `@FILE` reads the text from a file again whenever it changes. Same bits. `two=0`: pieces of 6,144 rows or more run as one pass at a time, not as two together; read once, at the start, and the same on every rank. |
+| `DSGB10_PF_SLICE` | 1 | 1 | Beside decoding sessions a text prompt with 8,192 rows or more to process keeps its full passes, which pause between layers ([interleave.md](interleave.md)). 0: pieces of few rows, as other prompts. Read by rank 0. Same bits. |
 | `DSGB10_RING_DIRECT` | 2 | 0 | 1: on one switch every rank writes to every other directly; 2: also merged. Set 0 on a cabled ring; the served settings put 2 in force when it is missing. |
 | `DSGB10_RING_RSBAL` | 1 | 0 | The prefill reduce-scatter spreads each neighbour's share over the card's two PCIe functions. Every rank. |
 | `DSGB10_MOVE_CHECK` | 1 | off | Each pair of chunks the store moves is summed on the device; a mismatch stops the rank. Costs time only inside a move. |

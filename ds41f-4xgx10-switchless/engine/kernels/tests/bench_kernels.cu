@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "comm/ring.h"
 #include "common/check.h"
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
@@ -725,7 +726,6 @@ static void bench_prefill() {
   CUDA_CHECK(cudaDeviceSynchronize());
   const double routed_bytes = (double)E * (2 * (w13 + s13) + w2b + s2b);
   cudaStream_t side;
-  CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
 
   if (getenv("PF_SWEEP")) {  // tile variants of the dense GEMMs, interleaved per shape
     for (const int M : Ms)
@@ -1615,6 +1615,7 @@ static int bench_ws(bool down) {
     return std::string(b);
   };
   int fails = 0;
+  const int* const tix = getenv("PF_SKEW") ? idx_s : idx_u;  // the routes of the times
   for (const int M : Ms) {
     const size_t ny = (size_t)M * kD;
     std::vector<float> ref(ny), y(ny);
@@ -1662,7 +1663,7 @@ static int bench_ws(bool down) {
     use(0);
     dsk::MoePCfg b1;
     b1.phases = down ? 5 : 1;  // bucketing (and the up kernel's h rows, for the down kernel) once: the kernels below read them
-    dsk::moe_prefill(xq, xs, M, idx_u, wts, E, mwc, ws, yf, st, b1);
+    dsk::moe_prefill(xq, xs, M, tix, wts, E, mwc, ws, yf, st, b1);
     CUDA_CHECK(cudaStreamSynchronize(st));
     std::vector<std::function<void(cudaStream_t)>> fns;
     for (int v : vs)
@@ -1670,12 +1671,12 @@ static int bench_ws(bool down) {
         use(v);
         dsk::MoePCfg c4;
         c4.phases = down ? 8 : 4;
-        dsk::moe_prefill(xq, xs, M, idx_u, wts, E, mwc, ws, yf, s, c4);
+        dsk::moe_prefill(xq, xs, M, tix, wts, E, mwc, ws, yf, s, c4);
         use(0);
       });
     const auto ts = time_interleaved(fns, rounds);
     const double fl = 2.0 * M * 6 * (down ? 1.0 : 2.0) * kI * kD, t0 = ts[0][ts[0].size() / 2];
-    printf("M=%d: the %s kernel alone (code, uniform), median of %d interleaved rounds\n", M, down ? "down" : "up", rounds);
+    printf("M=%d: the %s kernel alone (code, %s), median of %d interleaved rounds\n", M, down ? "down" : "up", tix == idx_s ? "skewed" : "uniform", rounds);
     printf("  %3s %-18s %10s %10s %8s %8s\n", "v", "kernel", "us", "(min)", "TFLOPS", "vs 0");
     for (size_t k = 0; k < vs.size(); ++k) {
       const double us = ts[k][ts[k].size() / 2];
@@ -1862,10 +1863,164 @@ static int bench_downg() {
   return fails ? 1 : 0;
 }
 
+// ---- band: moe_band_up / moe_band_down against moe_prefill a chunk, on one box: the ring's proxy answers each post itself and the other ranks' parts are zeros.
+// The last line's control, w2's scale code with a wrong base, must differ. DSGB10_PF_DOWN_CS=1 required; PF_MA the first chunk's rows, PF_M the second's.
+static int bench_band() {
+  const char* sw = getenv("DSGB10_PF_DOWN_CS");
+  if (!sw || strcmp(sw, "1")) die("band: run with DSGB10_PF_DOWN_CS=1 (the switch is read once by the engine's library)");
+  std::vector<int> Ms = env_ints("PF_M");
+  const int MA = getenv("PF_MA") ? atoi(getenv("PF_MA")) : 16384;
+  if (Ms.empty()) Ms = {16384, 12915, 4475, 1024};
+  const int kD = 5120, kI = 576, E = 384, Mmax = MA + *std::max_element(Ms.begin(), Ms.end());
+  const size_t w13 = (size_t)kI * kD / 2, s13 = (size_t)kI * kD / 32, w2b = (size_t)kD * kI / 2, s2b = (size_t)kD * kI / 32;
+  dsk::MoeWeights mw{};
+  mw.w1 = dev_fill(E * w13, 1), mw.w3 = dev_fill(E * w13, 3), mw.w2 = dev_fill(E * w2b, 5);
+  k_sign<<<512, 256>>>((uint8_t*)mw.w1, E * w13, 31, 0x88);
+  k_sign<<<512, 256>>>((uint8_t*)mw.w3, E * w13, 33, 0x88);
+  k_sign<<<512, 256>>>((uint8_t*)mw.w2, E * w2b, 35, 0x88);
+  {
+    uint8_t* z[3];
+    const size_t zn[3] = {(size_t)kI * kD, (size_t)kI * kD, (size_t)kD * kI};
+    for (int i = 0; i < 3; ++i) {
+      CUDA_CHECK(cudaMalloc(&z[i], zn[i]));
+      CUDA_CHECK(cudaMemset(z[i], 0, zn[i]));
+    }
+    mw.sh_w1 = z[0], mw.sh_w3 = z[1], mw.sh_w2 = z[2];
+  }
+  mw.sh_s1 = dev_fill((size_t)kI / 32 * (kD / 32), 8, 120, 2), mw.sh_s3 = dev_fill((size_t)kI / 32 * (kD / 32), 10, 120, 2);
+  mw.sh_s2 = dev_fill((size_t)kD / 32 * (kI / 32), 12, 120, 2);
+  std::vector<uint8_t> hsc[3] = {std::vector<uint8_t>(E * s13), std::vector<uint8_t>(E * s13), std::vector<uint8_t>(E * s2b)};
+  uint8_t* ds[3];
+  for (int i = 0; i < 3; ++i) {
+    synth_scales(hsc[i], E, 21 + i);
+    CUDA_CHECK(cudaMalloc(&ds[i], hsc[i].size()));
+    CUDA_CHECK(cudaMemcpy(ds[i], hsc[i].data(), hsc[i].size(), cudaMemcpyHostToDevice));
+  }
+  mw.s1 = ds[0], mw.s3 = ds[1], mw.s2 = ds[2];
+  dsk::MoeWeights mwc = mw, mwb = mw;  // w2's code (mwc); the same with the code's base shifted by one (mwb, the control)
+  {
+    const size_t nc2 = dsk::scale_code_words(E, kD, kI / 32);
+    uint32_t* dc;
+    CUDA_CHECK(cudaMalloc(&dc, nc2 * 4));
+    int b2;
+    const double f2 = dsk::scale_code(mw.s2, E, kD, kI / 32, dc, &b2, 0);
+    mwc.c2 = {dc, (uint32_t)b2 * 0x01010101u};
+    mwb.c2 = {dc, (uint32_t)(b2 + 1) * 0x01010101u};
+    std::vector<uint32_t> hc(nc2);
+    std::vector<int> raw;
+    CUDA_CHECK(cudaMemcpy(hc.data(), dc, nc2 * 4, cudaMemcpyDeviceToHost));
+    const size_t bad = check_code(hsc[2], hc, E, kD, kI / 32, b2, raw);
+    size_t nraw = 0;
+    for (int v : raw) nraw += v;
+    printf("band: w2's scales coded %.2f %% (%zu groups raw); the code decodes %s\n", 100 * f2, nraw, bad ? "WRONG" : "exact");
+    if (bad) return 1;
+  }
+  uint8_t* xq = dev_fill((size_t)Mmax * kD, 13);
+  k_sign<<<512, 256>>>(xq, (size_t)Mmax * kD, 37, 0x80);
+  uint8_t* xs = dev_fill((size_t)Mmax * kD / 32, 14, 119, 4);
+  int *idx_u, *idx_s;
+  float *wts, *yf;
+  CUDA_CHECK(cudaMalloc(&idx_u, (size_t)Mmax * 24));
+  CUDA_CHECK(cudaMalloc(&idx_s, (size_t)Mmax * 24));
+  CUDA_CHECK(cudaMalloc(&wts, (size_t)Mmax * 24));
+  CUDA_CHECK(cudaMalloc(&yf, (size_t)Mmax * kD * 4));
+  {
+    auto hu = make_routing(Mmax, E, false, 1), hsk = make_routing(Mmax, E, true, 2);
+    std::vector<float> hw((size_t)Mmax * 6);
+    for (size_t i = 0; i < hw.size(); ++i) hw[i] = 0.05f + 0.0007f * (float)(((uint32_t)i * 2654435761u >> 7) % 1031);
+    CUDA_CHECK(cudaMemcpy(idx_u, hu.data(), hu.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(idx_s, hsk.data(), hsk.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(wts, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+  }
+  void* ws;
+  CUDA_CHECK(cudaMalloc(&ws, std::max(dsk::moe_prefill_workspace_bytes(Mmax, E), dsk::moe_prefill_workspace_bytes(16384, E))));
+  cudaStream_t st;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  int fails = 0;
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  comm::Options o;
+  o.mode = comm::Options::kLoopProxy, o.rank = 1, o.cap = 16u << 20, o.proxy_cpu = 7;
+  comm::Ring ring(o);
+  const comm::DevChannel ch = ring.dev();
+  cudaStream_t cs;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
+  __nv_bfloat16* out;
+  CUDA_CHECK(cudaMalloc(&out, (size_t)(Mmax / 4 + 8) * kD * 2));
+  cudaEvent_t ev, e0, e1, e2;
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreate(&e0));
+  CUDA_CHECK(cudaEventCreate(&e1));
+  CUDA_CHECK(cudaEventCreate(&e2));
+  dsk::BandRun run;
+  for (const int MB : Ms) {
+    const int M = MA + MB, q[2] = {MA / 4, ((MB + 3) / 4 + 7) & ~7}, m[2] = {MA, MB}, r0[2] = {0, MA};
+    for (int sk = 0; sk < 2; ++sk) {
+      const int* idx = sk ? idx_s : idx_u;
+      dsk::PrefillTuning t;
+      t.down_m = 4096;
+      dsk::prefill_tuning(t);
+      std::vector<float> ref((size_t)M * kD);
+      for (int k = 0; k < 2; ++k) {
+        dsk::moe_prefill(xq + (size_t)r0[k] * kD, xs + (size_t)r0[k] * (kD / 32), m[k], idx + (size_t)r0[k] * 6, wts + (size_t)r0[k] * 6, E, mwc, ws, yf, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(cudaMemcpy(ref.data() + (size_t)r0[k] * kD, yf, (size_t)m[k] * kD * 4, cudaMemcpyDeviceToHost));
+      }
+      for (const bool wrong : {false, true}) {
+        if (wrong && (sk || MB != Ms[0])) continue;
+        const dsk::MoeWeights& w2 = wrong ? mwb : mwc;
+        if (!dsk::moe_band_fits(ch, q[0], q[1])) die("band: does not fit the ring");
+        size_t worst = 0, all = 0;
+        double ms = 0, up = 0;
+        for (int r = 0; r < 5; ++r) {
+          CUDA_CHECK(cudaMemsetAsync(out, 0xFF, (size_t)(q[0] + q[1]) * kD * 2, st));
+          CUDA_CHECK(cudaMemsetAsync(ws, 0xFF, dsk::moe_prefill_workspace_bytes(M, E), st));  // whatever lay there before
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          CUDA_CHECK(cudaEventRecord(e0, st));
+          dsk::moe_shared_rows(xq, xs, 0, M, M, E, w2, ws, st, true);
+          dsk::moe_band_up(xq, xs, MA, MB, q[0], q[1], idx, wts, E, w2, ws, st);
+          CUDA_CHECK(cudaEventRecord(e1, st));
+          run.begin(ch, ws, M, E, st, cs);
+          for (int k = 0; k < 2; ++k) dsk::moe_band_down(ch, run, k, MA, MB, q[0], q[1], E, w2, ws, out + (k ? (size_t)q[0] * kD : 0), kD, st, cs, 8);
+          CUDA_CHECK(cudaEventRecord(e2, cs));
+          for (int w8 = 0; cudaStreamQuery(st) != cudaSuccess || cudaStreamQuery(cs) != cudaSuccess; ++w8) {
+            if (w8 > 10000) printf("band: %d + %d rows HANGS\n%s\n", MA, MB, ring.describe().c_str()), fflush(stdout), _exit(3);
+            usleep(1000);
+          }
+          float f;
+          CUDA_CHECK(cudaEventElapsedTime(&f, e1, e2));
+          ms += f / 5;
+          CUDA_CHECK(cudaEventElapsedTime(&f, e0, e1));
+          up += f / 5;
+          std::vector<uint16_t> got((size_t)(q[0] + q[1]) * kD);
+          CUDA_CHECK(cudaMemcpy(got.data(), out, got.size() * 2, cudaMemcpyDeviceToHost));
+          size_t d = 0;
+          all = 0;
+          for (int k = 0; k < 2; ++k)
+            for (int row = 0; row < q[k] && q[k] + row < m[k]; ++row)
+              for (int col = 0; col < kD; ++col, ++all) {
+                const float y = 0.f + ref[(size_t)(r0[k] + q[k] + row) * kD + col];  // rank 1's quarter; the other ranks' parts are zeros in this mode
+                uint32_t u;
+                memcpy(&u, &y, 4);
+                u += 0x7FFF + ((u >> 16) & 1);
+                d += (uint16_t)(u >> 16) != got[((size_t)(k ? q[0] : 0) + row) * kD + col];
+              }
+          worst = std::max(worst, d);
+        }
+        fails += (worst != 0) != wrong;
+        printf("band: %d + %d rows, %s routes%s: %zu of %zu values differ in the worst of 5 runs; first half with the shared expert %.2f ms, second half to received sums %.2f ms %s\n", MA, MB,
+               sk ? "skewed" : "even", wrong ? ", CONTROL (a wrong scale base)" : "", worst, all, up, ms, (worst != 0) != wrong ? "FAILED" : "ok");
+      }
+    }
+  }
+  printf("\nband: %s\n", fails ? "FAILED" : "every received sum has the served kernels' bits");
+  return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   std::string filter = argc > 1 ? argv[1] : "";
   if (filter == "upws") return bench_ws(false);  // PF_UPK="1 2 3", PF_M, PF_ROUNDS
   if (filter == "downws") return bench_ws(true);  // PF_DWK="1 2 3", PF_M, PF_ROUNDS
+  if (filter == "band") return bench_band();
   if (filter == "downg") return bench_downg();  // DSGB10_PF_DOWN_CS=1 required; PF_M, PF_ROUNDS, PF_RED
   bool sweep = getenv("SWEEP") != nullptr;
   const Shape fp8_shapes[] = {

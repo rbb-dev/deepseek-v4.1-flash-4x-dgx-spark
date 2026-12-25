@@ -55,6 +55,12 @@ with its licence:
 - `ds41f-4xgx10-switchless/engine/kernels/moe.cu` (`k_moe_down_v2_54`, the third build of `k_moe_up_r16`, `k_moe_fused_r16`: the decode experts'
   kernels of the third form, `DSGB10_MOE_DN54`, `DSGB10_MOE_UP_R16B` and `DSGB10_MOE_FUSED16`): adapted from the repository
   tu95/tu95-dgx-ds4.1 (MIT, the same LICENSE as this tree).
+- Adapted from the repository knapcio/ds41-fast (MIT, Copyright (c) 2026 ds41-fast contributors), all in `ds41f-4xgx10-switchless/engine`:
+  `kernels/up_pipe.cuh` (the prompt experts' first half with threads of its own for the weights, the inputs and the arithmetic),
+  `kernels/down_band.cuh` (their second half in bands of columns, each band's sums added in the L2 cache and sent as it ends),
+  `kernels/prefill_mhc.cu` (`sub0`: a sublayer's stream calculated again in place of a trip to memory), `model/prefill_two.cu` (two passes of a
+  prompt that take turns, one read of the experts for both), `model/coroutine.h` and the slices of layers in `server/interleave.h` (a pass that
+  pauses between layers).
 - Not vendored, fetched at build or run time under their own licences: the Rust crates of
   `frontend/Cargo.lock`; MiaAI-Lab's sparkDash (Apache-2.0), which `bench/sparkdash` drives from a
   separate checkout.

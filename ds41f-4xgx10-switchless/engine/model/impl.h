@@ -739,6 +739,7 @@ struct Model::Impl {
   ops::StepIn& next_in(uint64_t n, int R, int pos0, const int32_t* tokens, const Sampling& sp);
   void engram_late(int pos0, int R, const int32_t* tokens);
   const ops::SampleOut& wait(uint64_t n);
+  std::function<bool()> wait_hook;  // Model::set_wait_hook
   void wait_done(uint64_t n) {  // step n has finished (its StepIn slot and Engram buffers are free)
     if (n < n_done) return;
     wait(n);
@@ -751,18 +752,41 @@ struct Model::Impl {
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_use(int rows_set);  // the set of row-sized buffers the next command runs on (stops when this rank holds none)
-  void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
+  void prefill_engram(int a, int M, int set, std::vector<engram::Request>* later = nullptr);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set);
+  struct Before { const bf16* sub; const float *post, *comb; bool x_dead = false; };  // the sublayer before, whose boundary wrote no stream (HcBoundary::sub0)
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
-                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
+                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, const Before* before = nullptr, int off = 0);
   void index_p(int L, int a, int M, bool own);  // own: this rank's rows of the top-k only (the attention by rows)
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo = -1);
   void ffn_p(int L, int M);
   void wave_probe(int L, int a, int M);
+  // two passes through the encoder together (prefill_two.cu)
+  struct Half;
+  bool two_ready();                       // both sets of row buffers of a pair of passes are whole
+  bool pair_lookups(int a, int M);        // both passes' Engram lookups are under way; false: they do not fit side by side
+  void same_set();                        // every view of the lent set takes the set of lookups the lent set takes next
+  bool two_fits(int M, bool ced) const;   // a piece of M rows (more than one set holds) may run as two passes
+  bool pair_ready();                      // the lent set is whole and p.two is a second set in its memory
+  bool halves_ready();                    // the lent set is whole and p.hv views it as two sets of half its rows
+  int halves_first(int M, bool ced);      // the first pass's rows of a piece of M that runs as two passes in the lent set; 0: it runs as one
+  void lookups_overlap(int a, int set);          // before lookups into set `set` of the lent set or of a half: what else may still write there is waited for and forgotten
+  void two_encode(int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int half = 0);  // half: halves_first's
+  void half_use(const Half& h);
+  void half_pre(Half& h, int L);
+  void half_rest(Half& h, int L);
+  void ablit_ffn(int L, bf16* y, int n, int row, int rows);
+  void both_up(Half& A, Half& B, int L);
+  void both_down(Half& A, Half& B, int L);
+  void comm_after();
+  void comm_join();
+  int prefill_set(int a, int M, std::vector<engram::Request>* later = nullptr);          // the Engram lookups of [a, a + M) on the row set in use: those started before, else started now
+  void rows_in(int a, int M);             // a pass's tokens, positions, embeddings and image rows into the row set in use
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin);
+  void pause_at(int L);  // the end of a slice of the chunk in progress, when its command asked for one before layer L
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit,
                    int rows_set);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last

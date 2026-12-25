@@ -67,7 +67,7 @@ required|cache|on demand): G groups of 178 MiB`).
 | 1, Engram cache | host | cache | `--engram-cache-mib`, between `--engram-cache-min-mib` and `--engram-cache-max-mib`; live from the dashboard |
 | 2, image staging | outside the engine (the front-end, rank 0's request frames, the media workers) | on demand | the open image leases: what each image request needs outside the store (`--lease-max-mib` at most), lent when its lease is granted and given back when the request ends; groups no lease uses go back at once |
 | 3, work area | device | on demand | the image encoder's two image areas and 16 output slots (472 MiB): taken when a read reaches an image and given back as soon as the last image of every request is encoded |
-| 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (about 4,065 MiB per Spark), taken at the start and kept |
+| 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (4,083 MiB per Spark with what two passes hold beside the set), taken at the start and kept |
 
 No tenant keeps room aside for images, and no size is cut for them: every tenant (the prefill rows, a window, the Engram cache, image
 staging, the work areas, a run-time model) leaves one conversation of the longest window and nothing more, and the Engram cache

@@ -111,7 +111,7 @@ GB10's 128 GB of LPDDR5X is shared by CPU and GPU (121 GiB visible). With `--max
 | step buffers | ~12 MB | R ≤ 8: activations, split-K partials, gathered logits (4.1 MB) |
 | Engram row cache | 4 GiB by default, 2,032 MiB as served (1 GiB in the runs below) | host memory (as served, the display reservation), plus pinned staging |
 | prefill buffers and gathered weights | 3.76 GiB (4096-row chunks), 4.89 GiB (8192) | made at startup (serve, `--big`); wo_b's slices are 1.68 GB of it. The dense index scans' key scratch is one batch of rows since 2026-10-12, not every row: about 0.2 GiB less at 65536; at 266240 (8192) 4.69 GiB, from 5.77 |
-| ring region | 48 MiB | pinned host memory, 12 × `--ring-cap` (default 4 MiB) |
+| ring region | 192 MiB | pinned host memory, 12 × `--ring-cap` (default 16 MiB) |
 | DSpark blocks `mtp.*` | 2.0 GB | with drafts (serve's default; [Drafts](#drafts-dspark)); plus 16 MB for their mHC projections and router rows whole, and 165 MB for the FP8 copy of the head (serve's default) |
 | spec step graph | 0.24 GiB | one for every context (index_dense reads the scan's length from the positions), captured at startup: its conditional bodies (8 row counts) live in device memory. It was one per 4096-position context bucket, ~210 MiB each: 3.33 GiB at 65536, about 13 GiB at 262144 |
 | session store | set by `--pool-free-gib` | serve: a chunk pool made at startup, the same size on every rank (or by `--pool-tokens`; [Serving](#serving)) |

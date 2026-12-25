@@ -1,4 +1,4 @@
-add_library(dsmodel STATIC model.cu ablit.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu window.cu tenant.cu wave_probe.cu spill.cpp disk_file.cpp vmm.cpp vmm.cu chunks.cpp copy.cu mirror_state.cpp store_trace.cpp store_core.cpp quarter.cu vit_area.cu vit_cmd.cu rows_lend.cu)
+add_library(dsmodel STATIC model.cu ablit.cu ops.cu fused.cu sample.cu prefill.cu prefill_two.cu state.cu spec.cu window.cu tenant.cu wave_probe.cu spill.cpp disk_file.cpp vmm.cpp vmm.cu chunks.cpp copy.cu mirror_state.cpp store_trace.cpp store_core.cpp quarter.cu vit_area.cu vit_cmd.cu rows_lend.cu)
 # an old-rules build (CMAKE_CXX_FLAGS holds -DPICO_OLD_RULES) gives the kernels' sources the same definition, which nvcc does not take from it
 if(CMAKE_CXX_FLAGS MATCHES "-DPICO_OLD_RULES")
   target_compile_definitions(dsmodel PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:PICO_OLD_RULES>)
@@ -53,6 +53,9 @@ target_link_libraries(row_attn_test dsmodel)
 add_executable(copy_match_test tests/copy_match_test.cpp)
 target_include_directories(copy_match_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# A call that pauses in the middle (coroutine.h). No CUDA.
+add_executable(coroutine_test tests/coroutine_test.cpp)
+target_include_directories(coroutine_test PRIVATE ${CMAKE_SOURCE_DIR})
 # Long copy steps (copy_run.h: the cursor, the ladder, copy_fit, DSGB10_COPY_ROWS / _ENTER, the 7-draft block's rule) against a plain
 # reference on planted streams, each rule with its wrong-rule control; host only, no GPU
 add_executable(copy_run_test tests/copy_run_test.cpp)

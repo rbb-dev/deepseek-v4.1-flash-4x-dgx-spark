@@ -3559,7 +3559,50 @@ static void test_rg() {
                 const size_t l0 = dsk::moe_down_f_launches(f & 3);
                 down(*PF[pi], m, yf1);
                 const bool ran = dsk::moe_down_f_launches(f & 3) == l0 + 1;
-                const size_t d = diffd(yf0, yf1, (size_t)m * D);
+                size_t d = diffd(yf0, yf1, (size_t)m * D);
+                if (f == 3) {  // served: an expert at a time from the up kernel (dsk.h moe_hand); without it, and with counts that never come out, the same
+                  d += !dsk::moe_hand_zero();
+                  dsk::moe_hand_miscount();
+                  down(*PF[pi], m, yf1);
+                  d += diffd(yf0, yf1, (size_t)m * D) + !dsk::moe_hand_zero();
+                  dsk::set_moe_hand(false);
+                  down(*PF[pi], m, yf1);
+                  d += diffd(yf0, yf1, (size_t)m * D);
+                  dsk::set_moe_hand(true);
+                  // from the logits: the up kernel's blocks do the routing between them, against the router's kernel before it; without the re-route, with it
+                  // for rows of two sessions (other picks: the control), and with it for one session's (its own picks)
+                  static float *rl = dev_alloc<float>((size_t)kRgMax * 384), *rb = dev_alloc<float>(384), *rw = dev_alloc<float>((size_t)kRgMax * 6);
+                  static int *ri = dev_alloc<int>((size_t)kRgMax * 6), *rs = dev_alloc<int>(kRgMax), *rn = dev_alloc<int>(1);
+                  std::vector<float> hl((size_t)kRgMax * 384);
+                  for (size_t i = 0; i < hl.size(); ++i) hl[i] = -3.f + 0.01f * (float)((i * 7919) % 211);
+                  for (int q = 0; q < kRgMax * 6; ++q) hl[(size_t)(q / 6) * 384 + hi[q]] = 1.4f + 0.3f * (float)((q % 6 * 5 + q / 6) % 6) + 0.013f * (float)(q / 6);
+                  for (size_t i = 0; i < hl.size(); ++i)
+                    if (i % 384 >= (size_t)kPoolE) hl[i] = -30.f;
+                  CUDA_CHECK(cudaMemset(rb, 0, 384 * 4));
+                  CUDA_CHECK(cudaMemcpy(rl, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice));
+                  CUDA_CHECK(cudaMemcpy(rn, &m, 4, cudaMemcpyHostToDevice));
+                  std::vector<int> picks[3];
+                  for (int way = 0; way < 3; ++way) {
+                    std::vector<int> se(kRgMax, 0);
+                    for (int q = 0; q < kRgMax; ++q) se[q] = way == 1 ? q / 5 : 0;
+                    CUDA_CHECK(cudaMemcpy(rs, se.data(), kRgMax * 4, cudaMemcpyHostToDevice));
+                    dsk::oea_set(way > 0);
+                    std::vector<int> pi2[2];
+                    std::vector<float> pw2[2], py[2];
+                    for (int on = 0; on < 2; ++on) {
+                      dsk::set_moe_hand(on);
+                      CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+                      CUDA_CHECK(cudaMemset(ri, 0xFF, (size_t)kRgMax * 24));
+                      dsk::moe_rows_routed(rl, rb, 384, 1.5f, rs, rn, ri, rw, dq, dqs, m, *PF[pi], wsr, yf1, 0, 0);
+                      CUDA_CHECK(cudaDeviceSynchronize());
+                      pi2[on] = host(ri, (size_t)m * 6), pw2[on] = host(rw, (size_t)m * 6), py[on] = host(yf1, (size_t)m * D);
+                    }
+                    d += pi2[0] != pi2[1] || memcmp(pw2[0].data(), pw2[1].data(), pw2[0].size() * 4) || memcmp(py[0].data(), py[1].data(), py[0].size() * 4) || !dsk::moe_hand_zero();
+                    picks[way] = pi2[1];
+                  }
+                  dsk::oea_set(false);
+                  d += picks[2] != picks[0] || (m > 16 && m < 60 && routing == 0 && picks[1] == picks[0]);  // from 60 rows on these routes use every expert: nothing to re-route
+                }
                 char what[112];
                 snprintf(what, sizeof what, "%s (union %zu) NCH 4 + %s %s%s", rname[routing], nun,
                          f == 1 ? "F2" : f == 2 ? "F3" : f == 3 ? "F2 + F3" : f == 5 ? "F2 CONTROL" : "F3 CONTROL", pfn[pi],

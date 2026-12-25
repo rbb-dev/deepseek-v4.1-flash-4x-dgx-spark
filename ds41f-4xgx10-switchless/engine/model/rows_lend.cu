@@ -81,7 +81,7 @@ void free_owned(std::vector<std::pair<void*, bool>>& owned) {
 struct RowsBody {
   Model::Impl& m;
   uint64_t gb() const { return (uint64_t)lend::kGroupNums * m.chunk_image(); }
-  int groups_needed() const { return (int)((rows_bytes(m.opt.prefill_rows_max) + gb() - 1) / gb()); }
+  int groups_needed() const { return (int)((lent_bytes(m.opt.prefill_rows_max) + gb() - 1) / gb()); }
   // the set is taken whole or not at all: a part of it holds no chunk, and groups held for nothing are memory lost
   tenant::BodyPlan plan(uint64_t want, int room) {
     tenant::BodyPlan p;
@@ -117,9 +117,13 @@ struct RowsBody {
       // on it); the waits are for the lookups a cancelled request left in flight.
       const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       Prefill::Rows& r = P.big;
-      if (r.cap > 0 && r.e_done)
-        for (int i = 0; i < 4; ++i)
-          while (__atomic_load_n(&r.e_done[i], __ATOMIC_ACQUIRE) < r.e_wait[i]) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      for (Prefill::Rows* v : {&r, &P.two, &P.hv.h[0], &P.hv.h[1]}) {  // the views of the set write into its buffers too
+        if (v->cap > 0 && v->e_done)
+          for (int i = 0; i < 4; ++i)
+            while (__atomic_load_n(&v->e_done[i], __ATOMIC_ACQUIRE) < v->e_wait[i]) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (v != &r) *v = Prefill::Rows{};
+      }
+      P.hv.of = P.pair.of = nullptr;
       cudaDeviceSynchronize();
       free_owned(L.owned);
       r = Prefill::Rows{};
@@ -218,14 +222,14 @@ bool Model::Impl::pf_big_ready() const {
 int64_t Model::prefill_loan_mib() const {
   const Impl& I = *d_;
   if (I.opt.prefill_rows_max <= std::max(I.opt.prefill_rows, kReplay)) return 0;
-  return (int64_t)((rows_bytes(I.opt.prefill_rows_max) + (1 << 20) - 1) >> 20);
+  return (int64_t)((lent_bytes(I.opt.prefill_rows_max) + (1 << 20) - 1) >> 20);
 }
 
 int Model::prefill_loan_groups() const {
   const Impl& I = *d_;
   if (prefill_loan_mib() == 0) return 0;
   const uint64_t gb = group_bytes();
-  return (int)((rows_bytes(I.opt.prefill_rows_max) + gb - 1) / gb);
+  return (int)((lent_bytes(I.opt.prefill_rows_max) + gb - 1) / gb);
 }
 
 }  // namespace model

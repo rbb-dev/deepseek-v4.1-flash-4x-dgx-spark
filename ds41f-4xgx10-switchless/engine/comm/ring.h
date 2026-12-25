@@ -59,6 +59,11 @@ struct DevChannel {
   unsigned int* depart;                // device memory: grid departure counter for finish_grid
 };
 
+// The bulk collectives cut their streams into pieces for a contribution of 4 MiB, however much larger the ring's cap is (a larger one is for collectives that
+// must go in one piece, kernels' moe_down_rs).
+constexpr uint32_t kPieceCap = 4u << 20;
+inline uint32_t piece_cap(const DevChannel& ch) { return ch.cap < kPieceCap ? ch.cap : kPieceCap; }
+
 struct Options {
   std::string fleet;                   // the fleet file (ring_config.h); "": fleet.conf beside the executable
   int rank = -1;                       // -1: from the hostname (the fleet's RANK<r>_HOSTNAME)

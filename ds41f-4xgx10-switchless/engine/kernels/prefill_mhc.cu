@@ -39,13 +39,13 @@ constexpr int kFnU4 = kFnU32 / 4;
 static_assert(32 * kEPerRow == kBThreads && 4 * kBCols == 32 * (kBThreads / 32), "a pair of k16 steps per warp");
 static_assert(kBCols == 64 && kNBlk % 4 == 0, "the norm's column classes (below)");
 
-template <int R>
+template <int R, bool TWO = false>
 struct BSmem {
   static constexpr int S = R >= 32 ? 3 : R == 16 ? 6 : 12;  // stages: 60 KB of the stream in flight (R >= 8)
   static constexpr int MT = (R + 15) / 16;                   // m16 tiles of the projection
-  uint8_t stage[S][5 * R * kBCols * 2];  // sub + the 4 copies of res; reused for the warps' projection partials
+  uint8_t stage[S][(TWO ? 6 : 5) * R * kBCols * 2];  // sub + the 4 copies of res (+ sub0); reused for the warps' projection partials
   uint8_t ytile[16 * MT * kYStride];
-  float mix[R][24];                      // pre, post, comb of the previous boundary
+  float mix[R][TWO ? 44 : 24];           // pre, post, comb of the previous boundary (+ post0, comb0)
   float raw[R][25];                      // projection, sum of squares
   static_assert(sizeof(float) * 8 * 16 * MT * 24 <= sizeof(stage), "partials alias");
 };
@@ -108,12 +108,14 @@ __global__ void hc_fn_parts_kernel(const float* __restrict__ fn, uint32_t* __res
   }
 }
 
-template <int R, bool POST>
+template <int R, bool POST, bool TWO = false>
 __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, int rows, int pfd) {
-  constexpr int kBRows = R, kBStages = BSmem<R>::S, kMT = BSmem<R>::MT, kRowsP = 16 * kMT;
+  static_assert(POST || !TWO);
+  using SM = BSmem<R, TWO>;
+  constexpr int kBRows = R, kBStages = SM::S, kMT = SM::MT, kRowsP = 16 * kMT;
   constexpr int kSubBytes = kBRows * kBCols * 2;  // sub per block
   extern __shared__ __align__(16) uint8_t smem_raw[];
-  BSmem<R>& sm = *reinterpret_cast<BSmem<R>*>(smem_raw);
+  SM& sm = *reinterpret_cast<SM*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int r0 = blockIdx.x * kBRows, nr = min(kBRows, rows - r0);
   const bool proj = a.fn_parts != nullptr;
@@ -123,6 +125,11 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
     if (rr < nr) v = k < 4 ? a.pre[r * 4 + k] : !POST ? 0.f : k < 8 ? a.post[r * 4 + k - 4] : a.comb[r * 16 + k - 8];
     sm.mix[rr][k] = v;
   }
+  if constexpr (TWO)
+    for (int i = tid; i < kBRows * 20; i += kBThreads) {
+      const int rr = i / 20, k = i % 20, r = r0 + rr;
+      sm.mix[rr][24 + k] = rr >= nr ? 0.f : k < 4 ? a.post0[r * 4 + k] : a.comb0[r * 16 + k - 4];
+    }
   if constexpr (kBRows < kRowsP)  // the m16 tile's rows past R: zeros, never read back
     for (int i = tid; i < (kRowsP - kBRows) * kYStride / 16; i += kBThreads)
       reinterpret_cast<uint4*>(sm.ytile + kBRows * kYStride)[i] = make_uint4(0, 0, 0, 0);
@@ -131,8 +138,12 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
     uint8_t* s0 = sm.stage[st];
     constexpr int kSubChunks = kBRows * kEPerRow;
 #pragma unroll
-    for (int i = POST ? tid : tid + kSubChunks; i < 5 * kSubChunks; i += kBThreads) {
-      if (i < kSubChunks) {
+    for (int i = POST ? tid : tid + kSubChunks; i < (TWO ? 6 : 5) * kSubChunks; i += kBThreads) {
+      if (TWO && i >= 5 * kSubChunks) {
+        const int i2 = i - 5 * kSubChunks, rr = i2 / kEPerRow, c = i2 % kEPerRow;
+        const bool ok = rr < nr;
+        cp16_pol(s0 + 5 * kSubBytes + rr * (kBCols * 2) + c * 16, a.sub0 + (size_t)(ok ? r0 + rr : 0) * kDim + cb * kBCols + c * 8, ok, pol_stream);
+      } else if (i < kSubChunks) {
         const int rr = i / kEPerRow, c = i % kEPerRow;
         const bool ok = rr < nr;
         cp16_pol(s0 + rr * (kBCols * 2) + c * 16, a.sub + (size_t)(ok ? r0 + rr : 0) * kDim + cb * kBCols + c * 8, ok,
@@ -194,21 +205,23 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
 #pragma unroll
       for (int j = 0; j < 4; ++j)
         unpack8(*reinterpret_cast<const uint4*>(s0 + kSubBytes + (er * 4 + j) * (kBCols * 2) + ec * 16), y[j]);
-      if constexpr (POST) {  // y[j] = bf16(post[j] sub + (((c0j x0 + c1j x1) + c2j x2) + c3j x3)), attn::hc_post
+      auto post = [&](const uint8_t* sub, const float* m) {  // y[j] = bf16(post[j] sub + (((c0j x0 + c1j x1) + c2j x2) + c3j x3)), attn::hc_post
         float sf[8];
-        unpack8(*reinterpret_cast<const uint4*>(s0 + er * (kBCols * 2) + ec * 16), sf);
+        unpack8(*reinterpret_cast<const uint4*>(sub + er * (kBCols * 2) + ec * 16), sf);
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
           const float x0 = y[0][e], x1 = y[1][e], x2 = y[2][e], x3 = y[3][e];
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            float v = __fadd_rn(__fmul_rn(m[8 + j], x0), __fmul_rn(m[12 + j], x1));
-            v = __fadd_rn(v, __fmul_rn(m[16 + j], x2));
-            v = __fadd_rn(v, __fmul_rn(m[20 + j], x3));
-            y[j][e] = attn::bfround(__fadd_rn(__fmul_rn(m[4 + j], sf[e]), v));
+            float v = __fadd_rn(__fmul_rn(m[4 + j], x0), __fmul_rn(m[8 + j], x1));
+            v = __fadd_rn(v, __fmul_rn(m[12 + j], x2));
+            v = __fadd_rn(v, __fmul_rn(m[16 + j], x3));
+            y[j][e] = attn::bfround(__fadd_rn(__fmul_rn(m[j], sf[e]), v));
           }
         }
-      }
+      };
+      if constexpr (TWO) post(s0 + 5 * kSubBytes, m + 24);
+      if constexpr (POST) post(s0, m + 4);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const uint4 pk = pack8(y[j]);
@@ -387,7 +400,7 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
         unpack8(__ldg(nw + c), w);
 #pragma unroll
         for (int e = 0; e < 8; ++e) o[e] = attn::bf2f(attn::f2bf(__fmul_rn(w[e], __fmul_rn(v[e], rs))));
-        xr[c] = pack8(o);
+        if (!a.x_dead) xr[c] = pack8(o);
         if (a.xq) {
           float mx = 0.f;
 #pragma unroll
@@ -401,6 +414,12 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
           *reinterpret_cast<uint2*>(a.xq + ro + 8 * c) = qv;
           if ((lane & 3) == 0) a.xs[(size_t)(r0 + rr) * (kDim / 32) + c / 4] = (uint8_t)sb;
         }
+      }
+      if (a.x_dead) {
+        __syncwarp();  // every lane has read the row
+        if ((lane & 7) == 0)
+#pragma unroll
+          for (int i = 0; i < kDim / 256; ++i) asm volatile("discard.global.L2 [%0], 128;" ::"l"(xr + lane + 32 * i) : "memory");
       }
     }
   }
@@ -750,6 +769,17 @@ void launch_boundary(const HcBoundary& a, int rows, int pfd, cudaStream_t s) {
     attr = true;
   }
   const dim3 grid((rows + R - 1) / R);
+  if constexpr (R == 32)
+    if (a.sub0) {
+      constexpr size_t smem2 = sizeof(BSmem<R, true>);
+      static_assert(smem2 <= 99 * 1024);
+      static bool attr2 = false;
+      if (!attr2) CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2));
+      attr2 = true;
+      hc_boundary_kernel<R, true, true><<<grid, kBThreads, smem2, s>>>(a, rows, pfd);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
   if (a.sub)
     hc_boundary_kernel<R, true><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
   else
@@ -794,8 +824,10 @@ void hc_boundary_tuning(int rows_per_cta, int prefetch_blocks) { g_hc_rows = row
 
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s) {
   if (rows < 1 || !a.res || !a.pre || !a.x_out || (a.sub && (!a.post || !a.comb)) ||
-      (a.fn_parts && (!a.scale || !a.base || !a.pre_out || !a.post_out || !a.comb_out)) || (a.xq && !a.norm_w))
+      (a.fn_parts && (!a.scale || !a.base || !a.pre_out || !a.post_out || !a.comb_out)) || (a.xq && !a.norm_w) ||
+      (a.sub0 && (!a.sub || !a.post0 || !a.comb0)) || (a.x_dead && !a.xq))
     die("hc_boundary_p: bad arguments (rows %d)", rows);
+  if (a.sub0) return launch_boundary<32>(a, rows, g_hc_pf >= 0 ? g_hc_pf : kHcPrefetch, s);
   if (g_split_max > 0 && rows <= g_split_max) {  // the split kernel: rows per CTA by the chunk's rows
     const int r = g_split_rows ? g_split_rows : rows <= 32 ? 4 : rows <= 128 ? 8 : 16;
     if (r == 4) launch_bsplit<4>(a, rows, s);
