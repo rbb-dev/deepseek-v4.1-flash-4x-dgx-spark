@@ -62,13 +62,14 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   sets neither bit. A value other than 0 to 3 is named at the start, and the default runs.
 - **Nobody decoding: `--interleave-whole-rows` (32,768).** A prompt with at most that many rows to compute is processed
   whole; above it, it is a long prompt.
-- **Nobody decoding: the same speed.** A long prompt with no session decoding is processed in pieces of 16,384 rows
-  while the prefill's lent set of buffers is held (8,192 rows otherwise; see [the README](../README.md#long-prompts)), back to
+- **Nobody decoding: the same speed.** A long prompt with no session decoding is processed in pieces of up to 32,768 rows
+  (two passes of 16,384 together) while the prefill's lent set of buffers is held (8,192 rows otherwise; see [the README](../README.md#long-prompts)), back to
   back, as fast as processed whole (measured below); a session decoding with no long prompt waiting is unaffected.
 - **A queued prompt holds nothing.** Long prompts wait in a queue, first come first served, with no slot and no
   memory; the front one begins when a slot can take it. A cancel ends a queued prompt at once.
 - **A second reader.** A queued prompt with at most `--interleave-push-rows` (131,072) rows to compute starts beside
-  the one being processed and processes its pieces first, so a 60K prompt does not wait behind a 1M one.
+  the one being processed, so a 60K prompt does not wait behind a 1M one: of the two, the one with fewer rows left is read first. A second
+  text prompt of at most 32,768 rows is read on the standing set of buffers, a longer one on the lent set, where its passes run between the first one's.
   So at most two long prompts are read at once; a brief reader may start beside them as a third. The GPU runs one pass at a time
   and a pass keeps it busy, so a third long prompt would not be read faster, only delay every prompt in flight, and each reader
   holds a line while it is read.
@@ -84,6 +85,27 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   sessions and judges that its resume was read in pieces as a brief reader (rank 0's log: `resumes in pieces: R rows`).
 - **Images.** Each conversation's images (their spans and rows) are kept with its slot and switched in with it, so the
   pieces of two image prompts processed in turns each see their own images only.
+
+## Full passes that pause between layers
+
+A pass of few rows is slow for its size: the weights of nearly every expert are read for it all the same. So beside decoding sessions a text
+prompt with 8,192 rows or more to process, read on the lent set of buffers, keeps its full passes (up to 32,768 rows) and pauses
+*between two layers* of the encoder (`DSGB10_PF_SLICE=0` turns this off: pieces, as below).
+
+- **The pass is a call that pauses.** `Model::prefill_slice` runs the pass on a stack of its own (`model/coroutine.h`); before the layer the
+  command names it returns to the command loop, and `Model::prefill_resume` goes on from that line. Its rows stay in the lent set, where no
+  other pass runs while it is paused; a short prompt that arrives is read on the standing set.
+- **Its layers run inside the decoders' own run.** The run's command carries a rate, layers per step (`Cmd::weave_rate`, from the share, the
+  measured time of a step on the device and of a layer): before step k the pass is brought to rate x k layers past where the run found it, queued
+  ahead of the step. The count of steps decides, never a clock, so every rank queues the same layers before the same step. The run ends with
+  the step behind the pass's last layer; the next pass, or the prompt's end with its first token, starts between two runs.
+- **An arrival ends the run at the step in progress.** No step is queued behind the next layers, and rank 0 looks for arrivals while it waits.
+- **When a run cannot carry layers** (no drafts, or requests waiting for a turn), the pass pauses for a whole run instead, after as many
+  layers as the gap leaves.
+- **The lookups of a step go first.** A pass asks the Engram table for tens of thousands of rows; a step's few hundred are read before
+  them (`engram/store.cpp`).
+
+The bits are those of the prompt read alone. The method is ds41-fast's (MIT), which stops its decoders' loop at every slice.
 
 ## How the time is shared
 

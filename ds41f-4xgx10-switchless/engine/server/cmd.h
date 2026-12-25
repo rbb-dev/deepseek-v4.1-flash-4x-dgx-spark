@@ -63,7 +63,7 @@ MemWatchView mem_watch_view();
 // What rank 0 tells every rank to do next (Ring::allgather_host on the bootstrap sockets, ~0.1-2 ms:
 // once per request or chunk, never per decode step).
 constexpr int kMaxStop = 32;
-constexpr int kMaxSnaps = 16;
+constexpr int kMaxSnaps = 32;
 enum : int32_t {
   kCmdStop = 0,     // leave the command loop
   kCmdStep = 1,     // a golden-mode step (model::Ctl)
@@ -111,7 +111,8 @@ enum : int32_t {
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfWatch: after queuing the chunk every rank runs the memory watch's reading and
 // joins its one host all-gather while the device computes (run_prefill; rank 0 asks for it when the period has passed: mem_watch.h chunk_ride_due).
-enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfWatch = 4 };
+// kPfResume: the paused chunk goes on (nothing of it but `cut`, `next`, `rows_set` and its positions is read).
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfWatch = 4, kPfResume = 8 };
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position
@@ -131,6 +132,7 @@ struct Cmd {
   int32_t ahead = 1;       // kCmdDecode: queue the next step before the current one ends (0: diagnostics)
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
+  int32_t cut = 0;         // kCmdPrefill: pause before this encoder layer (Model::prefill_slice; 0: the pass runs to its end)
   // kCmdPrefill: the set of row-sized buffers the chunk and its look-ahead run on: 0 the standing set (--prefill-rows), 1 the
   // set lent by the pool (--prefill-rows-max). One value for a request's every piece, the same on every rank.
   int32_t rows_set = 0;
@@ -169,6 +171,10 @@ struct Cmd {
   // when the run is formed, from the entries and the row limit, and the command carries it, so every rank takes the same entries in the same
   // step. Entry k is in group k % groups. The run's first step (a given step, one row each) takes every entry.
   int32_t groups = 1;
+  // kCmdDecode with drafts, kCmdSpecBatch: a long prompt's paused pass (slot weave_slot) goes on inside the run. Before the run's step number k the pass is
+  // brought k x weave_rate / 1024 layers past where the run found it, weave_to at most (20: its end), queued ahead of the step. The count of steps decides, so
+  // every rank queues the same layers before the same step. weave_rate 0: none.
+  int32_t weave_slot = -1, weave_rate = 0, weave_to = 0;
   // kCmdTokens under copy drafting with DSGB10_COPY_DELTA (pmirror.h; all 0: the tokens as ever). mir_gen: the number of this set
   // of the slot's tokens, which every rank records with the slot. mir_base != 0: the payload is the prompt's tail from pos0,
   // meant for mirrors that hold set mir_base's tokens below pos0: every rank first says whether its record of the slot agrees

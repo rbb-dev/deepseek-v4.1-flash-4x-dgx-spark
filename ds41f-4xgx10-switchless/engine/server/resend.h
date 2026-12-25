@@ -60,7 +60,8 @@ inline Point point(int n, int q, bool ced_run, bool ced_on, int lo, int w, int d
 // the save, so it would put E's rings and carries (and S->lo/clo/w = the base's end_*, overwritten too) over a cache cut at
 // q <= end_pos: a state no read gives. Then the base keeps its bookmark; its live state past it is not kept (its next turn restarts
 // from the bookmark or a window snapshot, exact, reading again what follows).
-inline bool save_moves_end(int end_pos, int E, bool fork_restores_end) { return end_pos != E && !fork_restores_end; }
+// mid_pass: a pass of the conversation is paused between two layers: the rings are no longer those of E in the layers it has done.
+inline bool save_moves_end(int end_pos, int E, bool fork_restores_end, bool mid_pass = false) { return end_pos != E && !fork_restores_end && !mid_pass; }
 // The end bookmark the fork's kStRestoreEnd finds after the base's save (the store's one bookmark through the command)
 inline int restored_end(int end_pos, int E, bool fork_restores_end) { return save_moves_end(end_pos, E, fork_restores_end) ? E : end_pos; }
 

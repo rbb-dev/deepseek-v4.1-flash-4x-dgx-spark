@@ -735,6 +735,47 @@ inline int adjust_piece(int R, int pos, int n, bool ced, int prefill_rows, int l
   return R;
 }
 
+// ---- a prompt's pass in slices of layers (DSGB10_PF_SLICE=0: off) ----
+// Beside decoders a pass keeps its full size and pauses between encoder layers, where a piece of few rows would keep the gap by reading slowly. The idea and
+// the rule (as many layers as the gap leaves, planned again at every resume) are ds41-fast's (include/ds41_prefill_slice.hpp, MIT).
+constexpr int kSliceLayers = 20;     // the encoder's
+constexpr int kSliceMinRows = 8192;  // fewer rows left: pieces of few rows
+constexpr double kSliceMs = 110.0;   // a slice between two runs, when the runs carry slices themselves
+struct SliceCost {
+  double layer_ms = 53.0;  // one encoder layer of 16,384 rows
+  double start_ms = 130.0; // a pass's first slice beyond its layers: the embedding and the first Engram rows
+  double end_ms = 100.0;   // a prompt's last slice beyond its layers: the replay, the head
+  double layers_ms(int rows, int layers) const { return layer_ms * layers * rows / 16384.0; }
+};
+// The layer the slice that starts at layer `from` pauses before; 0: it runs to the pass's end.
+// `layers`: the pass's (Model::prefill_layers).
+inline int slice_cut(const SliceCost& c, int rows, int from, bool last, double room_ms, int layers = kSliceLayers) {
+  const double one = c.layers_ms(rows, 1), start = from == 0 ? c.start_ms : 0.0;
+  if (start + (layers - from) * one + (last ? c.end_ms : 0.0) <= room_ms) return 0;
+  const int k = std::max(1, (int)((room_ms - start) / one));
+  return std::min(from + k, layers - 1) > from ? std::min(from + k, layers - 1) : 0;
+}
+// Slices inside the decoders' own run (Cmd::weave_*): layers a step, in 1/1024, so that the steps have `share` % of the time. A slice is then as long as
+// (100 - share) / share steps, or one layer, whichever is longer.
+inline int weave_rate(const SliceCost& c, int rows, int share, double step_ms) {
+  const int sh = std::clamp(share, 1, 99);
+  const double layers = std::max(1.0, step_ms) * (100.0 - sh) / sh / std::max(1.0, c.layers_ms(rows, 1));
+  return std::clamp((int)std::lround(1024.0 * layers), 32, 1024 * kSliceLayers);
+}
+inline int weave_layers(int rate, int steps) { return (int)((int64_t)rate * steps / 1024); }
+// The first step before which `layers` layers are queued.
+inline int weave_steps(int rate, int layers) { return (int)((1024 * (int64_t)layers + rate - 1) / rate); }
+// The layers of a slice between two runs: about `ms`, at least one.
+inline int slice_layers(const SliceCost& c, int rows, double ms) { return std::clamp((int)std::lround(ms / std::max(1.0, c.layers_ms(rows, 1))), 1, kSliceLayers - 1); }
+// Learns from a slice of `layers` layers that took ms.
+inline void observe_slice(SliceCost& c, int rows, int from, int layers, bool end, bool last, double ms) {
+  if (rows <= 0 || layers <= 0) return;
+  auto blend = [](double& v, double x, double lo, double hi) { v = std::clamp(0.8 * v + 0.2 * std::clamp(x, lo, 3.0 * v + 10.0), lo, hi); };
+  if (from == 0) return blend(c.start_ms, ms - c.layers_ms(rows, layers), 0.0, 1000.0);
+  if (end && last) return blend(c.end_ms, ms - c.layers_ms(rows, layers), 0.0, 1000.0);
+  blend(c.layer_ms, ms / layers * 16384.0 / rows, 5.0, 400.0);
+}
+
 // Whether a test control's value is one it takes; any other value runs the default and the start says so.
 inline bool control_taken(const char* name, const char* value);
 // The engine's defaults for DSGB10_BURST_GAP and DSGB10_RUN_EDGE, set at the server's start.

@@ -191,6 +191,8 @@ int main() {
     expect(old_rule(E0, E, true), E, "control: the old save moves it to the base's end first [red before: the fork got E's rings over a cut at 5,283]");
     expect(resend::restored_end(E0, E, false), E, "a fork from the live state or a snapshot: the base's bookmark moves to its end, as before");
     expect(resend::restored_end(E, E, true), E, "a bookmark at the end already: nothing moves");
+    check(!resend::save_moves_end(E0, E, false, true) && !resend::save_moves_end(-1, E, false, true) && resend::save_moves_end(E0, E, false, false),
+          "a pass of the conversation paused between two layers: no bookmark from its rings");
     check(resend::save_moves_end(E0, E, false) && !resend::save_moves_end(E0, E, true) && !resend::save_moves_end(E, E, false),
           "the save pushes kStSnapEnd exactly when the bookmark is elsewhere and the fork does not restore it");
   }

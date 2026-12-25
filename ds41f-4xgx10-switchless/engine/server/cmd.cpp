@@ -28,6 +28,7 @@
 #include "model/copy_run.h"
 #include "model/nvtx.h"
 #include "server/ctl_word.h"
+#include "server/interleave.h"
 #include "server/mem_watch.h"
 
 namespace srv {
@@ -450,10 +451,10 @@ int run_lend(model::Model& m, const Cmd& c) {
 
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
-  const uint64_t n =
-      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
-                c.sp.ablit, c.rows_set);
-  if (c.next > 0) m.prefill_lookup(c.pos0 + c.rows, c.next, c.rows_set);
+  const uint64_t n = (c.flags & kPfResume) ? m.prefill_resume(c.cut)
+                                           : m.prefill_slice(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
+                                                             c.sp.ablit, c.rows_set, c.cut);
+  if (c.next > 0 && !(c.flags & kPfResume)) m.prefill_lookup(c.pos0 + c.rows, c.next, c.rows_set);  // a piece's first command asked for it
   if (c.flags & kPfWatch) mem_watch_run(m.rank());  // the chunk is queued: the reading and the all-gather go beside the device's work
   return n;
 }
@@ -496,8 +497,29 @@ float SpecRate::thresh(const Cmd& c) const {
 
 namespace {
 
+// A run's slices of a long prompt's paused pass (Cmd::weave_*).
+struct Weave {
+  model::Model& m;
+  const Cmd& c;
+  const int from;
+  Weave(model::Model& model, const Cmd& cmd) : m(model), c(cmd), from(cmd.weave_rate > 0 ? model.prefill_paused() : 0) {
+    if (cmd.weave_rate > 0 && from < 1) die("cmd: a run weaves a pass that is not paused");
+  }
+  void before(int launched) {  // before the launch of the run's step number `launched`
+    const int at = from > 0 ? m.prefill_paused() : 0;
+    if (at < 1) return;  // none, or it ended in this run
+    const int to = std::min(from + il::weave_layers(c.weave_rate, launched), (int)c.weave_to);
+    if (to <= at) return;
+    const int slot = m.slot();
+    m.use_slot(c.weave_slot);
+    m.prefill_resume(to >= m.prefill_layers() ? 0 : to);
+    m.use_slot(slot);
+  }
+};
+
 // decode_loop with DSpark (cmd.h)
 DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on, const OnStep& step) {
+  Weave weave(m, c);
   static const int kD = dspark::draft_rows();  // the drafts of a pass: 5 unless DSGB10_DRAFT_MAX
   // rows a step can reach past the previous step's last: the chain's drafts, or copy drafting's (copy.h) when copy rows are on
   static const int kR = model::copy::verify_reach(kD, (model::copy::mode() & model::copy::kRows) != 0, model::copy::copy_rows());
@@ -535,6 +557,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     e.gate(cfg.thresh);
     return m.launch_verify(c.sp, cfg, std::min(bound, c.limit - 1));
   };
+  auto verify_next = [&](int bound, int n) { weave.before(n), verify(bound); };
   std::vector<int32_t> toks{c.tokens[0]};  // tok_0, tok_1, ...: positions pos0, pos0 + 1, ...
   int next_snap = c.snap_every > 0 ? (c.pos0 / c.snap_every + 1) * c.snap_every : INT32_MAX;
   cfg.thresh = gate_of();
@@ -563,7 +586,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   // c.turn_steps (the decoders' window as a count): no step is launched past it (turns::solo_may_launch)
   const bool counted = c.turn_steps > 0;
   bool paused = false;  // a step read the pause: what is launched runs to its end and every token of it counts
-  if (c.ahead && c.pos0 + 1 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused)) verify(c.pos0 + 1 + kR), ++launched;
+  if (c.ahead && c.pos0 + 1 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused)) verify_next(c.pos0 + 1 + kR, launched), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
@@ -683,12 +706,12 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       return e;
     }
     if (i + 1 == launched && turns::solo_may_launch(launched, c.turn_steps, paused)) {
-      verify(o.next_pos0 + o.next_rows - 1), ++launched;
+      verify_next(o.next_pos0 + o.next_rows - 1, launched), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
     if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps, paused))
-      verify(o.next_pos0 + o.next_rows + kR), ++launched;
+      verify_next(o.next_pos0 + o.next_rows + kR, launched), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
     if (step) step();
   }
@@ -1082,6 +1105,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     b.pos_bound = std::min(bound, lim - 1);
     b.per_entry_bound = true;
+    if (!given) weave.before(launched_n);
     s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);

@@ -1108,6 +1108,51 @@ int main() {
       check(b.burst_gap == 1 && b.edge_measured && b.window_counted, "red: a value it does not take runs the default: 1 and 3 [2; before: 0, neither]");
     }
   }
+  {  // a prompt's pass in slices of layers
+    il::SliceCost c;  // 53 ms a layer of 16,384 rows, 130 to start, 100 at the end
+    near(c.layers_ms(32768, 2), 212.0, "a layer costs by its rows");
+    eq(il::slice_cut(c, 32768, 0, false, 450.0), 3, "a pass's first slice: the layers the gap leaves beside its start");
+    eq(il::slice_cut(c, 32768, 5, false, 450.0), 9, "a later one: four layers of 106 ms in 450 ms");
+    eq(il::slice_cut(c, 32768, 17, false, 450.0), 0, "the rest of the pass fits: it runs to its end");
+    {  // four prompts of 6 passes at once, the second reader begun after the front's first pass: they end one after the other, the front one first
+      int left[4] = {6, 6, 6, 6}, order[4], n = 0, front = 0, push = -1;
+      for (int t = 0; t < 24; ++t) {
+        int& l = push >= 0 && il::second_first(left[push], left[front]) ? left[push] : left[front];
+        if (--l == 0) {
+          const int who = &l == &left[front] ? front : push;
+          order[n++] = who;
+          if (who == front) front = push;
+          push = -1;
+        }
+        if (push < 0)
+          for (int k = 0; k < 4; ++k)
+            if (left[k] == 6 && k != front) { push = k; break; }
+      }
+      check(n == 4 && order[0] == 0 && order[1] == 1 && order[2] == 2 && order[3] == 3, "long prompts of one length end in the order they came");
+      check(il::second_first(4, 5) && !il::second_first(5, 5) && !il::second_first(6, 5), "the one with fewer rows left first, the front one when level");
+    }
+    eq(il::slice_cut(c, 32768, 17, true, 380.0), 19, "the prompt's end counts: the replay and the head do not fit behind three layers");
+    eq(il::slice_cut(c, 32768, 5, false, 10.0), 6, "one layer at least");
+    eq(il::slice_layers(c, 32768, il::kSliceMs), 1, "a slice between two runs that carry slices: one layer of 32,768 rows");
+    eq(il::slice_layers(c, 8192, il::kSliceMs), 4, "four of 8,192");
+    const int r = il::weave_rate(c, 32768, 40, 60.0);  // the steps have 40 % of the time: 90 ms of layers a step of 60 ms
+    check(std::fabs(r / 1024.0 * c.layers_ms(32768, 1) / 60.0 - 1.5) < 0.01, "layers and steps stand 60 to 40");
+    eq(il::weave_layers(r, 0), 0, "nothing before the first step");
+    bool rising = true, reach = true;
+    for (int k = 1; k < 200; ++k) rising = rising && il::weave_layers(r, k) - il::weave_layers(r, k - 1) <= 1;
+    check(rising, "less than a layer a step: never two at once");
+    for (int layers = 1; layers <= 19; ++layers) {
+      const int k = il::weave_steps(r, layers);
+      reach = reach && il::weave_layers(r, k) >= layers && il::weave_layers(r, k - 1) < layers;
+    }
+    check(reach, "weave_steps is the first step before which that many layers are queued");
+    check(il::weave_rate(c, 32768, 60, 60.0) < r, "a larger share for the decoders: fewer layers a step");
+    il::SliceCost l = c;
+    for (int i = 0; i < 40; ++i) il::observe_slice(l, 32768, 5, 2, false, false, 180.0);
+    check(std::fabs(l.layer_ms - 45.0) < 0.1, "the layer's cost is learned from the slices");
+    il::observe_slice(l, 32768, 5, 2, false, false, 60000.0);
+    check(l.layer_ms < 45.0 * 1.6, "one stall does not turn it");
+  }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;
 }
