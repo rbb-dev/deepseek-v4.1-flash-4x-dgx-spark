@@ -253,6 +253,9 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 // rows 96.. as two calls of the 96-row build's forms: each row's arithmetic is its group's either way, the weights are read twice.
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
+// gemv_fp8_rows for a call whose rows that count are known only when it runs: the first *live (device memory, written by the kernel in front) of at most M (any number: a launch
+// for every kMidWideRows). The same bits for them; the outputs of the groups of 16 behind them are not written. Tiled weights.
+void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg, const int* live, cudaStream_t st);
 // The activation tile of the slice-serial kernel (gemv_fp8.cu): xq [M][K] and xs [M][K / 32] in the MMA's operand order for
 // G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes for groups 0..3 and, in the 96- and 128-row
 // builds, another (K / 64) 128 bytes for groups 4..7 right behind them (atile_scale_bytes). Dead rows: zeros and the scale 127.

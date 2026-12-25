@@ -70,8 +70,10 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_SPIN_NAP", "1"},
     // the exact down kernel in steps of 17 rows and more: the shared expert's part first, a unit's raw scale groups in one batch (kernels/moe.cu)
     {"DSK_DOWN_F2", "1"},          {"DSK_DOWN_F3", "1"},
-    // batch draft passes: the 4-bit head read once for all sessions, and one attention split per row (only drafts change)
-    {"DSGB10_DRAFT_HEAD4_BATCH", "160"}, {"DSGB10_DRAFT_SPLITS", "1"},
+    // batch draft passes: the 4-bit head read once for all sessions (only drafts change)
+    {"DSGB10_DRAFT_HEAD4_BATCH", "160"},
+    // a shared step's sessions hand their new rows to the drafter in one call (dspark.h AcceptAll): the same bytes, faster with every session more
+    {"DSGB10_ACCEPT_ALL", "1"},
     // prompt passes of 1,024 rows or more: the FFN's all-gather overlaps the shared expert (the same bits)
     {"DSGB10_PF_OVL_FFN", "1"},
     // long prompts: the indexer's top 512 without writing the scores (the same picks)

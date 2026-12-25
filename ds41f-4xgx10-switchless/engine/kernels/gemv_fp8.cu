@@ -240,9 +240,11 @@ constexpr auto gemv_fp8_kernel() {
 // run on it. A row keeps the 16-row kernel's arithmetic: its warp's k slice, the MMAs in step order, the fixed-order
 // sum over the slices, one bf16 rounding. So the outputs are those of G calls of at most 16 rows (and of 8-row calls),
 // bit for bit, for 1/G of the weight bytes.
-template <bool TILED, int G, int MT>
+// LIVE: only the call's first rows count, as many as *live - live0 says when the kernel in front has ended: the groups behind them are left out (their outputs stay
+// what they were).
+template <bool TILED, int G, int MT, bool LIVE = false>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
-                                                         int M, Segs segs, int K, int wn, int wk) {
+                                                         int M, Segs segs, int K, int wn, int wk, const int* live, int live0) {
   constexpr int RB = kMaxRows, KUL = MT == 1 ? kU : 2;  // MT tiles of 8 weight rows per warp (the same bits for any MT)
   extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
@@ -276,6 +278,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
     const int mq = M - RB * q;
     lm |= (uint32_t)(g < mq) << q, lm2 |= (uint32_t)(g + 8 < mq) << q;
   }
+  [[maybe_unused]] int Gn = G;  // LIVE: the groups with rows that count
   float c[G][MT][4];
 #pragma unroll
   for (int q = 0; q < G; ++q)
@@ -299,6 +302,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
       uint32_t f0[G], f1[G];
 #pragma unroll
       for (int q = 0; q < G; ++q) {
+        if (LIVE && q >= Gn) break;
         const bool v1 = lm >> q & 1u, v2 = lm2 >> q & 1u, sv = odd ? v2 : v1;
         const uint8_t* ar = xa + (size_t)q * RB * K + kb * 32;
         a0[q] = a1[q] = d0[q] = d1[q] = make_uint2(0, 0);
@@ -318,6 +322,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
         const uint32_t b00 = lo ? w.x : r0, b01 = lo ? w.y : r1, b10 = lo ? r0 : w.z, b11 = lo ? r1 : w.w;
 #pragma unroll
         for (int q = 0; q < G; ++q) {
+          if (LIVE && q >= Gn) break;
           mma_e4m3_e4m3(c[q][i], a0[q].x, d0[q].x, a0[q].y, d0[q].y, b00, b01, f0[q], sfb0);
           mma_e4m3_e4m3(c[q][i], a1[q].x, d1[q].x, a1[q].y, d1[q].y, b10, b11, f1[q], sfb1);
         }
@@ -327,6 +332,10 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   load_w(ba, p0);
   pdl_launch_dependents();
   pdl_wait();
+  if constexpr (LIVE) {
+    Gn = (min(M, max(0, __ldcg(live) - live0)) + RB - 1) / RB;
+    if (!Gn) return;
+  }
   for (int p = p0; p < p1; p += 2 * KUL) {
     if (p + KUL < p1) load_w(bb, p + KUL);
     comp(ba, p);
@@ -337,6 +346,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   __nv_bfloat16* __restrict__ y = segs.s[si].y;
 #pragma unroll
   for (int q = 0; q < G; ++q) {  // each group through the 16-row kernel's reduction
+    if (LIVE && q >= Gn) break;
     const int mq = min(RB, M - RB * q);
 #pragma unroll
     for (int i = 0; i < MT; ++i) {
@@ -358,14 +368,14 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   }
 }
 
-template <bool TILED, int G, int MT>
-void launch_fp8_rg(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st) {
+template <bool TILED, int G, int MT, bool LIVE = false>
+void launch_fp8_rg(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st, const int* live = nullptr, int live0 = 0) {
   const int rows_cta = cfg.wn * 8 * MT;
   for (int i = 0; i < segs.n; ++i)
     if (segs.s[i].N % rows_cta) die("gemv_fp8 (groups): segment %d has N=%d, not a multiple of %d", i, segs.s[i].N, rows_cta);
   const size_t smem = (size_t)std::max(cfg.wk * kMaxRows * rows_cta, 256 + kMaxRows) * sizeof(float);
-  launch_pdl(k_gemv_fp8_rg<TILED, G, MT>, dim3(segs.row0[segs.n] / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl,
-             xq, xs, M, segs, K, cfg.wn, cfg.wk);
+  launch_pdl(k_gemv_fp8_rg<TILED, G, MT, LIVE>, dim3(segs.row0[segs.n] / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl,
+             xq, xs, M, segs, K, cfg.wn, cfg.wk, live, live0);
 }
 
 // ---- the slice-serial row-group kernel and its activation tile (DSGB10_WIDE_EXACT_RS) ----

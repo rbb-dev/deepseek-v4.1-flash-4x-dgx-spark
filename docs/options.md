@@ -250,7 +250,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_PF_DEEPSELECT` | 1 | off | The indexer's top 512 of a long prompt (a scan of 98,304 compressed positions or more, about 196K tokens) without writing the scores: 1 scores the blocks of positions in waves and keeps only those that can still reach the top 512 (a row's survivors outgrow their room only for ties and blocks of equal maxima: that row is selected exactly by a kernel of its own); 2 does it from 4,096 positions (for tests). The same positions and keys for every row, bit for bit. The candidates take the score buffer, as many rows at a time as it holds. Not for layer 20 (its pool) and not with scans of more than 16,777,216 positions. The ranks need not agree (nothing they exchange changes). A value outside 0 to 2 stops the start. |
 | `DSGB10_PF_DOWN_CS` | 1 | off | The prefill down kernel reads the coded scales (same bits). |
 | `DSGB10_DRAFT_HEAD4_BATCH` | 160 | off | With `--draft-head4`: a batch draft pass of several sessions and at most N rows (N up to 160: 5 rows per session, 32 sessions) reads the 4-bit head once, as one GEMM, in place of the FP8 copy that batches read otherwise. The FP8 copy stays loaded (`DSGB10_HEAD4_C1`, the certified head). Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 160 stops the start. |
-| `DSGB10_DRAFT_SPLITS` | 1 | off | A batch draft pass of 48 rows or more (10 sessions or more) runs the attention in one split per row, with no merge pass, in place of 3 splits. Only drafts change, never a reply. Set on every rank for a clean measurement. |
+| `DSGB10_ACCEPT_ALL` | 1 | 0 | A shared step's sessions hand their new rows to the drafter in one call at the start of its draft pass, not one after the other. Same bytes. |
 
 ### Other settings
 
@@ -321,7 +321,6 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_MOE_QUEUE=0` | The experts of 2 to 16-row steps by fixed shares instead of the task queue. Same bits. |
 | `DSGB10_MIX_SPLIT=0` | The FFN's mixes by a collective of their own instead of posted by the projection. |
 | `DSGB10_FUSED16=1` | Restore the fused prologues of 9 to 16-row steps. Same bits. |
-| `DSGB10_ACCEPT_ALL=1` | A batch step's accepts in one call at the start of each draft body. Same bytes. |
 | `DSGB10_R16_EXACT=N` | The 9 to 16-row families as two groups of 8 rows. Every rank. |
 | `DSGB10_WIDE_EXACT_GQ=0\|2\|4 (+16)` | The exact row-group MoE's groups of 16 row slots per pass; +16 reads the raw scales. |
 | `DSGB10_TF_SOLO=1`, `DSGB10_TF_SESSROWS` | Teacher-forced batch-mode controls. Never set in serve. |

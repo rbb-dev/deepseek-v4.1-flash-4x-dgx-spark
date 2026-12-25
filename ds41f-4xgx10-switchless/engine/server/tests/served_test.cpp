@@ -40,7 +40,7 @@ static const std::map<std::string, std::string> kEnvValues = {
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},   {"DSGB10_WIDE_EXACT_MT", "2"},
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "1"}, {"DSK_MOE_DOWN", "1"},
     {"DSGB10_MOVE_CHECK", "1"},    {"DSK_DOWN16", "1"},          {"DSK_DOWN128", "7"},
-    {"DSGB10_DRAFT_HEAD4_BATCH", "160"}, {"DSGB10_DRAFT_SPLITS", "1"}, {"DSGB10_PF_OVL_FFN", "1"},
+    {"DSGB10_DRAFT_HEAD4_BATCH", "160"}, {"DSGB10_ACCEPT_ALL", "1"}, {"DSGB10_PF_OVL_FFN", "1"},
     {"DSGB10_PF_DEEPSELECT", "1"}, {"DSGB10_PF_DOWN_CS", "1"}, {"DSGB10_SPIN_NAP", "1"}, {"DSK_DOWN_F2", "1"}, {"DSK_DOWN_F3", "1"},
 };
 // Exact shared steps: a request's bits are the same alone and beside others (docs/batching.md).

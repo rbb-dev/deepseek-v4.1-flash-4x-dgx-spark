@@ -92,37 +92,53 @@ __global__ void __launch_bounds__(256) accept_prep_kernel(const uint16_t* mh, co
   if ((threadIdx.x & 31) == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
 }
 
-// accept_all (DSGB10_ACCEPT_ALL), kernel 1: accept_prep_kernel for n entries at once. Row r = kMaxAcc q + j is row j of
-// entry k = ent[q]: its act_quant exactly as accept_prep_kernel makes row j of k's accept (main_hidden's row *row0 + j while
-// j < count, else zeros), its window position (pos0 + j, or -1: none) and slot (k's slot table, j), and per entry its anchor.
-// An entry off (on[k] == 0) is as if count were 0, and keeps its anchor. *rows_n = chunk: the count kv_write_sets compares
+// accept_all (DSGB10_ACCEPT_ALL), kernel 1: accept_prep_kernel for the n entries ent[0 .. n) at once, their rows packed: entry q's count rows behind those of the
+// entries before it, *live of them in all. Row r, row j of entry k: its act_quant exactly as accept_prep_kernel makes row j of k's accept (main_hidden's row
+// *row0 + j), its window position (pos0 + j) and slot (k's slot table, j); a row past *live: position -1 (written nowhere), its activations left as they were.
+// Each entry's anchor. An entry off (on[k] == 0) is as if count were 0, and keeps its anchor. *rows_n = chunk: the count kv_write_sets compares
 // its warps with (a call of at most chunk rows; each row says itself whether it is written, by its position).
 // PICO_ACCALL_V1 (tests: the RED build): a row is read at its place in the step's rows, not at its entry's row0.
-__global__ void __launch_bounds__(256) accept_all_prep_kernel(const uint16_t* mh, const int* ent, const int* count,
+__global__ void __launch_bounds__(256) accept_all_prep_kernel(const uint16_t* mh, const int* ent, int n, const int* count,
                                                               const int* pos0, int stride, const int* row0,
                                                               const int* slot, const int* on, uint8_t* hq, uint8_t* hs,
-                                                              int* start, int* apos, int* aslot, int* rows_n, int chunk) {
+                                                              int* start, int* apos, int* aslot, int* rows_n, int chunk, int* live) {
+  static_assert(kMaxEnts <= 32, "an entry a lane");
   pdl_trigger();
   pdl_wait();
-  const int r = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
-  const int q = r / kMaxAcc, j = r - q * kMaxAcc, k = ent[q];
-  const bool live = !on || on[k] != 0;
-  const int n = live ? count[(size_t)k * stride] : 0, p0 = pos0[(size_t)k * stride];
+  const int r = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x, lane = threadIdx.x & 31;
+  int k = 0, cnt = 0, p0 = 0;  // entry `lane` of the list
+  bool there = false;
+  if (lane < n) {
+    k = ent[lane], there = !on || on[k] != 0, p0 = pos0[(size_t)k * stride];
+    cnt = there ? count[(size_t)k * stride] : 0;
+  }
+  int end = cnt;  // the rows up to and including it
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int v = __shfl_up_sync(0xffffffffu, end, o);
+    if (lane >= o) end += v;
+  }
+  if (r == 0 && c < 32) {
+    if (there) start[k] = p0 + cnt - 1;
+    if (lane == 31) *live = min(end, (int)gridDim.y);  // more only when long accepts of two groups of sessions meet: the last ones then stay out of the windows (drafts alone)
+    if (lane == 0) *rows_n = chunk;
+  }
+  const uint32_t mine = __ballot_sync(0xffffffffu, r < end && r >= end - cnt);
+  if (!mine) {
+    if (c == 0) apos[r] = -1, aslot[r] = 0;
+    return;
+  }
+  const int q = __ffs(mine) - 1, e = __shfl_sync(0xffffffffu, k, q), j = r - __shfl_sync(0xffffffffu, end - cnt, q), at = __shfl_sync(0xffffffffu, p0, q) + j;
 #ifdef PICO_ACCALL_V1
   const int off = q * kMaxAcc;
 #else
-  const int off = row0 ? row0[k] : 0;
+  const int off = row0 ? row0[e] : 0;
 #endif
-  const float v = j < n ? bf2f(mh[(size_t)(j + off) * kMainK + c]) : 0.f;
+  const float v = bf2f(mh[(size_t)(j + off) * kMainK + c]);
   const float sc = attn::fp8_block_scale(attn::warp_max(fabsf(v)));
   hq[(size_t)r * kMainK + c] = attn::fp8_code(v, sc);
-  if ((threadIdx.x & 31) == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
-  if (c == 0) {
-    apos[r] = j < n ? p0 + j : -1;
-    aslot[r] = slot ? slot[k * kMaxAcc + j] : 0;
-    if (j == 0 && live) start[k] = p0 + n - 1;
-    if (r == 0) *rows_n = chunk;
-  }
+  if (lane == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
+  if (c == 0) apos[r] = at, aslot[r] = slot ? slot[e * kMaxAcc + min(j, kMaxAcc - 1)] : 0;  // one slot an entry
 }
 
 // The embedding exchange of a pass (rows by vocabulary, common/embed_shard.h): this rank's part of the slot rows
@@ -1186,18 +1202,15 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   attn::kv_write_sets(sets, kMaxAcc, count, pos0, table_, true, s);
 }
 
-// DSGB10_ACCEPT_ALL (dspark.h AcceptAll): accept() for n entries, rows kMaxAcc q .. kMaxAcc q + 7 entry ent[q]'s. Why each row
+// DSGB10_ACCEPT_ALL (dspark.h AcceptAll): accept() for n entries, their rows packed (accept_all_prep_kernel). Why each row
 // gets accept()'s bits:
 //   act_quant      accept_all_prep_kernel: accept_prep_kernel's code for the row (the same 32-column scale blocks).
-//   main_proj      gemv_fp8_rows with accept()'s config c8 (wn 1, wk 16, tiled): up to 16 rows the same kernel family as
-//                  accept()'s 8-row call (rows 8..15 in the MMAs' upper half), from 17 rows the row-group kernel; every row
+//   main_proj      the row-group kernel (gemv_fp8_rows_live) with accept()'s config c8 (wn 1, wk 16, tiled): every row
 //                  keeps its warp's k slice (wk 16), the MMAs in step order and the slices' fixed-order sum (dsk.h).
-//   main_norm+wkv  gemv_fp8_norm with accept()'s config c8k (wn 1, wk 8: 256 threads), 16 rows a call (8 for an odd last
-//                  entry): rmsnorm_rows gives every row its sums by the thread's chunks of the row, the same for 8 or 16
-//                  rows at the same block size (kernels/common.cuh), then the MMAs and the sum as above.
-//                  With DSK_PERSIST >= 8 accept()'s 8-row call takes the persistent kernel (k_gemv_fp8p) and the 16-row
-//                  calls here do not: k_gemv_fp8p's outputs are k_gemv_fp8's with the same wk, bit for bit (gemv_fp8.cu),
-//                  and dspark_tests A1 compares the two under whatever DSK_PERSIST it runs with.
+//   main_norm+wkv  dsk::rmsnorm with the threads of accept()'s fused kernel (c8k: wn 1, wk 8, 256 threads), which add a row's
+//                  squares in that kernel's order (kernels/common.cuh), then the row-group kernel with c8k. accept()'s 8-row
+//                  call takes the persistent kernel with DSK_PERSIST >= 8: k_gemv_fp8p's outputs are k_gemv_fp8's with the same
+//                  wk, bit for bit (gemv_fp8.cu), and dspark_tests A1 compares the two under whatever DSK_PERSIST it runs with.
 //   gathers        the same bytes in rank order (rows of every rank side by side), more rows a collective.
 //   window writes  kv_write_sets_kernel itself, each row with its own position (-1: none) and slot: kv_write_warp of the
 //                  row's wkv output, as accept()'s call runs it for that row.
@@ -1224,23 +1237,23 @@ void Draft::accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s) {
   const int M = kMaxAcc * a.n;
   dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
   c8.tiled = c8k.tiled = true;
-  launch(accept_all_prep_kernel, dim3(kMainK / 256, M), dim3(256), 0, s, true, mh, a.ent, a.count, a.pos0, a.stride,
-         a.row0, a.slot, a.on, hq, hs, b.bstart, apos, aslot, rows_n, kKvChunk);
-  for (int r0 = 0; r0 < M; r0 += dsk::kMidWideRows) {  // main_proj read once for up to kMidWideRows rows
-    const dsk::Fp8Seg seg{w_.main_proj, w_.main_proj_s, bf(mp_r + (size_t)r0 * 1280), kDim / kRanks};
-    dsk::gemv_fp8_rows(hq + (size_t)r0 * kMainK, hs + (size_t)r0 * (kMainK / 32), std::min(dsk::kMidWideRows, M - r0),
-                       &seg, 1, kMainK, c8, s);
+  int* const live = rows_n + 1;  // the rows there are: a step of eight sessions has about 16, not 64
+  launch(accept_all_prep_kernel, dim3(kMainK / 256, M), dim3(256), 0, s, true, mh, a.ent, a.n, a.count, a.pos0, a.stride,
+         a.row0, a.slot, a.on, hq, hs, b.bstart, apos, aslot, rows_n, kKvChunk, live);
+  {  // main_proj read once for up to kMidWideRows rows
+    const dsk::Fp8Seg seg{w_.main_proj, w_.main_proj_s, bf(mp_r), kDim / kRanks};
+    dsk::gemv_fp8_rows_live(hq, hs, M, &seg, 1, kMainK, c8, live, s);
   }
   for (int r0 = 0; r0 < M; r0 += kAccGatherRows) {
     const GatherSeg g{mp_r + (size_t)r0 * 1280, 1280 * 2, mp + (size_t)r0 * kDim, kDim * 2, 1280 * 2,
                       std::min(kAccGatherRows, M - r0)};
     comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of main_proj's outputs
   }
-  for (int r0 = 0; r0 < M; r0 += 16) {
+  {  // main_norm once, then the blocks' wkv in one read; the quantised rows take main_proj's, which are spent
     dsk::Fp8Seg seg[kBlocks];
-    for (int i = 0; i < kBlocks; ++i)
-      seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(mkv_r + ((size_t)i * A + r0) * 128), 128};
-    dsk::gemv_fp8_norm(bf(mp + (size_t)r0 * kDim), bf(w_.main_norm), kEps, std::min(16, M - r0), seg, kBlocks, kDim, c8k, s);
+    for (int i = 0; i < kBlocks; ++i) seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(mkv_r + (size_t)i * A * 128), 128};
+    dsk::rmsnorm(bf(mp), bf(w_.main_norm), M, kDim, kEps, bf(mp), hq, hs, s, 32 * c8k.wn * c8k.wk);
+    dsk::gemv_fp8_rows_live(hq, hs, M, seg, kBlocks, kDim, c8k, live, s);
   }
   for (int r0 = 0; r0 < M; r0 += kAccKvGatherRows) {
     GatherSeg gk[kBlocks];

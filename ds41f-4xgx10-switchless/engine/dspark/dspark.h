@@ -269,12 +269,11 @@ class Draft {
   void accept(const uint16_t* mh, const int* count, const int* pos0, cudaStream_t s, const int* slot = nullptr,
               const int* row0 = nullptr, int* start_out = nullptr);
   // DSGB10_ACCEPT_ALL (model/spec.cu; idea from ajclark/pico-dgx-ds4, Draft::accept_wide): a batch step's accepts in one
-  // go, kMaxAcc rows an entry side by side, main_proj read once for up to dsk::kMidWideRows rows, a few gathers in place of
-  // two an entry. Entry k = ent[q] (q < n) gets, byte for byte, what
+  // go, their rows packed (a step of eight sessions accepts about 16 rows, not 8 x kMaxAcc), main_proj read once for up to dsk::kMidWideRows rows, a few gathers in
+  // place of two an entry. Entry k = ent[q] (q < n) gets, byte for byte, what
   //   accept(mh, count + k * stride, pos0 + k * stride, s, slot + k * kMaxAcc, row0 + k, batch_start() + k)
   // gives it: its rows' window entries and its anchor. Each row's arithmetic is that call's: the same act_quant, the main_proj
-  // GEMV at the same split (gemv_fp8_rows: an 8-row call's bits), the normed wkv GEMV at the same launch shape (8 or 16 rows a
-  // call, each row normed by its own sums), the same window writes (kv_write_sets with each row's position). An entry with
+  // GEMV at the same split (gemv_fp8_rows_live: an 8-row call's bits), the norm with that call's threads and the wkv GEMV at its split, the same window writes (kv_write_sets with each row's position). An entry with
   // on[k] == 0 gets nothing (an if node that does not run). Needs enable_batch(): the scratch is the batch pass's stream
   // buffers, which the pass after the accepts fills anew.
   struct AcceptAll {
