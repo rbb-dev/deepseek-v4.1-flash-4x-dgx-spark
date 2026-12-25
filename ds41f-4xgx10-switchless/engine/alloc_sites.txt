@@ -188,6 +188,7 @@ Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dal
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<uint16_t>((size_t)kMaxRows * dspark::kMainK)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	halloc<uint16_t>((size_t)ops::kOutSlots * kMaxSessRows * dspark::kMainK)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<ops::SpecState>(ops::kMaxSess)
+Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<ops::DraftDepth>(1)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	2	dalloc<int>(ops::kMaxSess)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<int>((size_t)ops::kMaxSess * dspark::kMaxAcc)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<int>((size_t)ops::kMaxSess * ops::kBatchDrafts)

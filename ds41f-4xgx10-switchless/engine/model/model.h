@@ -871,6 +871,10 @@ class Model {
   float gpu_ms(uint64_t n) const;
   // The value that won row r's sampling in the last step waited for (comparing runs bit for bit).
   float last_logit(int r) const;
+  // Batch draft passes that made three (seven) drafts an entry instead of five so far, and what drafts 4 and 5 (6 and 7) add to a step (spec_batch.h
+  // DraftDepth); false without it. Nothing of a step may be running.
+  bool draft_depth(int* passes, float* late, int* longs, float* deep) const;
+  int batch_drafts(int entries) const;  // the most drafts an entry of a batch step over that many entries may have
   // Step graphs instantiated so far.
   int graph_count() const;
 

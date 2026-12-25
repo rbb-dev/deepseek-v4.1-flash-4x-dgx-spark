@@ -26,6 +26,7 @@ using bf16 = __nv_bfloat16;
 constexpr int kInSlots = 4;
 constexpr int kDrafts = 7;       // DSpark's drafts per one-session pass AT MOST (dspark::kDraft; the pass runs dspark::draft_rows(): 5 unless DSGB10_DRAFT_MAX)
 constexpr int kBatchDrafts = 5;  // the passes over several entries: drafts per entry (dspark::kDraftModel)
+constexpr int kLongDrafts = 7;   // the same, at most: a pass over few entries (spec_batch.h DraftDepth)
 enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
 // How a spec step chooses the next step's drafts (StepIn::gate; spec.cu k_spec_next):
 // - kGateThresh: draft j while survival[j - 1] >= thresh;

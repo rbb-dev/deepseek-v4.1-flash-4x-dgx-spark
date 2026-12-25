@@ -293,6 +293,7 @@ The served defaults of the settings above, each with its measurement (seeded, wa
 | `DSGB10_WIDE_COST` | 15.5,3.33,57,1.1 | the gate's price of a step in ms, fitted on measured step times; with `DSGB10_WIDE_S` 3: 4 / 5 / 6 users +7.0 / +16.8 / +4.4 % |
 | `DSGB10_DRAFT1` | 4 | a step of 4 or more sessions drafts in one pass; 4 / 5 users +1.8 % |
 | `DSGB10_DRAFT_MAX`, `DSGB10_DRAFT_DYN` | 7, 4 | one user checks up to 7 drafts, the long block only after a step that accepted at least 4; code +3.7 % |
+| `DSGB10_DRAFT_LONG` | up to 8 sessions | a shared draft pass of up to 8 sessions makes 7 drafts each while the last two pay for their time; code at 2 / 4 / 8 users +3.4 / +3.6 / +4.1 %; at 16 mixed users it loses 2 % |
 | `DSGB10_DOWN_NCH` | 4 | the down kernel's form: -1.0 ms of a 64-row step |
 | `DSK_DOWN16` | 1 | the down kernel of 9-16-row steps with one warp per tile: -1.0 to -1.2 ms per step |
 | `DSGB10_WIDE` | 128 | steps of up to 128 rows: code at 32 users +6.3 to +7.6 % against 96 (96 against 64: +17.4 %) |

@@ -85,18 +85,94 @@ __host__ __device__ inline int pass_body(int S) { return S < 1 ? 0 : S - 1; }  /
 __host__ __device__ inline int pass_body_ents(int S) { return S < 1 ? 1 : S; }  // the entries that body runs
 __host__ __device__ inline int pass_bodies(int entries) { return entries; }     // bodies for runs of up to `entries`
 
+// How many drafts an entry a pass makes: kBatchDrafts, the drafter's own block; kShortDrafts when drafts 4 and 5 were lately worth less than their time
+// (DSGB10_DRAFT_SHORT; passes of kShortMin to kShortMax entries); kLongDrafts when two more would be worth theirs (DSGB10_DRAFT_LONG; passes of few entries, at
+// most kLongMax). Both after ds41-fast's include/ds41_dspark_adapt_blk.hpp and ds41_conc_unify.hpp, MIT, which go by the accepted runs. A second and a third row
+// of bodies, after the bodies above. Which drafts are made changes no token.
+constexpr int kShortDrafts = 3, kShortMin = 4, kShortMax = 16;
+constexpr int kLongMax = 16;  // the most entries a pass of kLongDrafts (ops.h) is built for
+struct DraftDepth {
+  float late;      // what drafts 4 and 5 add to a step, in expected tokens: a running mean
+  int32_t next;    // the drafts of the next pass of kShortMin entries or more
+  int32_t now;     // of this step's
+  int32_t passes;  // short ones so far
+  float deep;      // what drafts 6 and 7 add to a step of few entries
+  int32_t few;     // the drafts of the next pass over few entries: kBatchDrafts or kLongDrafts
+  int32_t longs;   // long ones so far
+};
+struct DepthTimes {  // of a pass over n entries, a + b n ms
+  float late[2] = {0.35f, 0.07f};  // drafts 4 and 5
+  float deep[2] = {0.35f, 0.07f};  // drafts 6 and 7
+  int32_t longs = 8;               // the most entries that may draft seven
+};
+// The bodies of the draft passes' switch: `ents` of kBatchDrafts, then those of kShortDrafts (kShortMin entries on), then those of kLongDrafts (1 entry on)
+struct PassBodies {
+  int32_t ents, shorts, longs;
+  __host__ __device__ int count() const { return ents + shorts + longs; }
+};
+__host__ __device__ inline int short_bodies(int entries) { return entries < kShortMin ? 0 : (entries < kShortMax ? entries : kShortMax) - kShortMin + 1; }
+// The body of a pass over S entries of nd drafts, and what body b runs
+__host__ __device__ inline int pass_body(int S, int nd, const PassBodies& n) {
+  return nd == kShortDrafts ? n.ents + S - kShortMin : nd == kLongDrafts ? n.ents + n.shorts + S - 1 : pass_body(S);
+}
+__host__ __device__ inline void body_pass(int b, const PassBodies& n, int* S, int* nd) {
+  if (b < n.ents) *S = b + 1, *nd = kBatchDrafts;
+  else if (b < n.ents + n.shorts) *S = b - n.ents + kShortMin, *nd = kShortDrafts;
+  else *S = b - n.ents - n.shorts + 1, *nd = kLongDrafts;
+}
+// The drafts of a pass over S entries: `few` for up to `longs` of them, `want` from kShortMin on
+__host__ __device__ inline int pass_drafts(int S, int want, int few = kBatchDrafts, int longs = 0) {
+  if (few == kLongDrafts && S <= longs) return kLongDrafts;
+  return want == kShortDrafts && S >= kShortMin && S <= kShortMax ? kShortDrafts : kBatchDrafts;
+}
+// What drafts [lo, hi) of the entries' chains are worth in a step whose pass made `now`: the survival of those the gate kept, or, of a pass that made `lo`,
+// their survival foretold from the last two where the gate kept them all, down to `least`, the least survival it kept in the step
+template <class Surv, class Kept>
+__host__ __device__ inline float drafts_worth(int entries, Surv&& surv, Kept&& kept, int now, int lo, int hi, float least) {
+  float w = 0.f;
+  for (int q = 0; q < entries; ++q) {
+    const int c = kept(q);
+    if (now > lo) {
+      for (int j = lo; j < c && j < hi; ++j) w += surv(q, j);
+    } else if (now == lo && c == lo) {
+      const float b = surv(q, lo - 2), a = surv(q, lo - 1), r = b > a ? a / b : 1.f;
+      float s = a * r;
+      for (int j = lo; j < hi && s >= least; ++j, s *= r) w += s;
+    }
+  }
+  return w;
+}
+// One step's reading: surv(q, j) the survival of entry q's draft j, kept(q) the drafts of its chain the gate kept (< 0: off), `need` the expected tokens the time
+// of drafts 4 and 5 would give, `need_deep` that of drafts 6 and 7; `longs`: steps of at most that many entries choose between five and seven
+template <class Surv, class Kept>
+__host__ __device__ inline void draft_depth_step(DraftDepth& d, int entries, Surv&& surv, Kept&& kept, float least, float need, float need_deep = 0.f, int longs = 0) {
+  int on = 0;
+  for (int q = 0; q < entries; ++q) on += kept(q) >= 0;
+  if (on >= 1 && on <= longs && d.now >= kBatchDrafts) {  // a pass of three says nothing about drafts 6 and 7
+    d.deep += 0.25f * (drafts_worth(entries, surv, kept, d.now, kBatchDrafts, kLongDrafts, least) - d.deep);
+    if (d.now == kLongDrafts) ++d.longs;
+    if (d.few == kLongDrafts ? d.deep < 0.85f * need_deep : d.deep > 1.15f * need_deep) d.few = d.few == kLongDrafts ? kBatchDrafts : kLongDrafts;
+  }
+  if (on < kShortMin || on > kShortMax) return;  // such a step never drafts three: it says nothing about the others
+  d.late += 0.1f * (drafts_worth(entries, surv, kept, d.now, kShortDrafts, kBatchDrafts, least) - d.late);
+  if (d.now == kShortDrafts) ++d.passes;
+  if (d.next == kBatchDrafts ? d.late < 0.85f * need : d.late > 1.15f * need) d.next = d.next == kBatchDrafts ? kShortDrafts : kBatchDrafts;
+}
+
 // B3 phase 2a: the draft passes of a batch step (dspark::Draft::draft_batch). bent [kMaxSess]: the entries on in
 // entry order (the compact list; the rest 0); pstab [kMaxSess * kBatchDrafts]: their rows' slot tables, the c-th entry
 // on at rows [kBatchDrafts c, kBatchDrafts c + kBatchDrafts) (pass p takes bent + 3 p and pstab + 3 p * kBatchDrafts; the rest slot
 // 0, never read). Returns S, the entries on (the switch over the passes runs body S - 1).
-__host__ __device__ inline int spec_batch_passes(const StepIn& d, int* bent, int* pstab) {
+// `want`, `few`, `longs`: the drafts an entry wanted (pass_drafts); `now`: the pass's; with other than kBatchDrafts the tables' rows lie that much closer or wider.
+__host__ __device__ inline int spec_batch_passes(const StepIn& d, int* bent, int* pstab, int want = kBatchDrafts, int* now = nullptr, int few = kBatchDrafts, int longs = 0) {
   const int ns = d.nsess < 1 ? 1 : d.nsess > kMaxSess ? kMaxSess : d.nsess;
   int S = 0;
   for (int k = 0; k < ns; ++k)
     if (d.sess_on[k]) bent[S++] = k;
   for (int c = S; c < kMaxSess; ++c) bent[c] = 0;
-  for (int c = 0; c < kMaxSess; ++c)
-    for (int j = 0; j < kBatchDrafts; ++j) pstab[c * kBatchDrafts + j] = c < S ? d.sess_slot[bent[c]] : 0;
+  const int nd = pass_drafts(S, want, few, longs);
+  for (int r = 0; r < kMaxSess * kBatchDrafts; ++r) pstab[r] = r < S * nd ? d.sess_slot[bent[r / nd]] : 0;
+  if (now) *now = nd;
   return S;
 }
 

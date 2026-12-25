@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(kDim / 8) draft_prep_batch_kernel(const int* e
                                                                     float* pre, int* ids) {
   pdl_trigger();
   pdl_wait();
-  const int j = blockIdx.x, q = blockIdx.y, r = q * kDraftModel + j, t = threadIdx.x;
+  const int nd = gridDim.x, j = blockIdx.x, q = blockIdx.y, r = q * nd + j, t = threadIdx.x;  // nd: the pass's rows an entry
   const int e = ent[q];
   const int id = j == 0 ? tok[e * tok_stride] : kNoiseToken;
   const uint4 v = reinterpret_cast<const uint4*>(rows + (size_t)(j == 0 ? q : gridDim.y) * kDim)[t];
@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(kDim / 8) draft_prep_batch_kernel(const int* e
     const int p = start[e];
     pos[r] = p + 1 + j;
     lo[r] = max(0, p - (attn::kWindow - 1));
-    hi[r] = p + kDraftModel;
+    hi[r] = p + nd;
     if (j == 0) ids[8 * e] = id;
   }
 }
@@ -225,7 +225,7 @@ template <bool BATCH>
 __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logits, const float* bias, int* idx,
                                                               float* wts, bool zdup) {
   pdl_trigger();
-  const int r = (BATCH ? blockIdx.x * kDraftModel : 0) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  const int r = (BATCH ? blockIdx.x * (blockDim.x >> 5) : 0) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   float b[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) b[j] = bias[lane + 32 * j];
@@ -290,14 +290,14 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const uint16_t* mrow
                                                      const uint8_t* mscale, const float* logits, float* dl,
                                                      float* bias_out, uint16_t* emb, Cand* cta, Cand* cand,
                                                      unsigned* counter, int vbase, const int* ent, int en0,
-                                                     const NoiseSamp* nz, const int* start, CoupleTd ctd) {
+                                                     const NoiseSamp* nz, const int* start, CoupleTd ctd, int nd) {
   __shared__ float e[kMarkov];
   __shared__ Cand red[8];
   __shared__ bool last;
   pdl_trigger();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int g = blockIdx.x * 8 + warp;
-  const int q = BATCH ? blockIdx.y : 0, jr = BATCH ? q * kDraftModel + j : j, cs = BATCH ? kCandStride : 1;
+  const int q = BATCH ? blockIdx.y : 0, jr = BATCH ? q * nd + j : j, cs = BATCH ? kCandStride : 1;
   if constexpr (BATCH) {
     cta += q * kMarkovCtas;
     counter += q;
@@ -411,8 +411,8 @@ __global__ void __launch_bounds__(32 * kDraft) conf_kernel(const uint16_t* hx, c
   pdl_trigger();
   pdl_wait();
   const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int q = BATCH ? blockIdx.x : 0, jr = BATCH ? q * kDraftModel + j : j, cs = BATCH ? kCandStride : 1;
-  const int nd = BATCH ? kDraftModel : g_nd1;
+  const int nd = BATCH ? blockDim.x >> 5 : g_nd1;
+  const int q = BATCH ? blockIdx.x : 0, jr = BATCH ? q * nd + j : j, cs = BATCH ? kCandStride : 1;
   if constexpr (BATCH) {
     const int e = ent[q];
     ids += 8 * e;
@@ -610,9 +610,12 @@ __global__ void __launch_bounds__(1024) cf_scan_kernel(const float* dl, int vbas
 template <class Rec>
 __device__ void cf_mlp_core(Rec rec, const float* cin, const float* w, float* out_conf, int dbg, float* rawout, bool cpl,
                             float ca, float cb, int nd, float tail_a, float tail_b) {
+  // fewer rows than the MLP's depths (a short batch pass): the missing ones enter as the mean of their inputs and end the survival
+  const int have = nd < kCfD ? nd : kCfD;
   float x[kCfIn], raw[kCfIn], c[kDraft];
   for (int j = kCfD; j < nd; ++j) c[j] = cin[j];
-  for (int j = 0; j < kCfD; ++j) {
+  for (int j = have; j < kCfD; ++j) c[j] = 0.f, raw[j] = w[j], raw[kCfD + j] = w[kCfD + j], raw[2 * kCfD + j] = w[2 * kCfD + j];
+  for (int j = 0; j < have; ++j) {
     float M = -INFINITY;
     for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r, j)[0]);
     float S2 = -INFINITY, s = 0.f;
@@ -643,7 +646,7 @@ __device__ void cf_mlp_core(Rec rec, const float* cin, const float* w, float* ou
   for (int j = 0; j < kCfD; ++j) {
     float lg = __fmaf_rn(a[j], c[j], out[j]);
     if (cpl) lg = __fmaf_rn(ca, lg, cb);  // DSGB10_GCOUPLE_CF: the MLP was fitted on argmax drafts
-    p *= 1.f / (1.f + expf(-lg));
+    p = j < have ? p * (1.f / (1.f + expf(-lg))) : 0.f;
     if (dbg == 0) out_conf[j] = lg, out_conf[8 + j] = p;
     else out_conf[8 + j] = raw[dbg * kCfD + j];
   }
@@ -667,18 +670,18 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, float* conf, in
   const bool cpl = nz && nz_on(nz[en0].temperature, nz[en0].top_k);
   cf_mlp_core(rec, conf, w, conf, dbg, rawout, cpl, ca, cb, nd, tail_a, tail_b);
 }
-// BATCH: a thread of block q for the pass's entry q (entry ent[q], rows kDraftModel q ..): its records from every rank (a
+// BATCH: a thread of block q for the pass's entry q (entry ent[q], rows nd q ..): its records from every rank (a
 // rank's block of the gather holds the pass's rows, nrows of them), its shipped logits in conf (entry stride 16) -> its
 // MLP logits and survival in out and its inputs in raw (the shipped results stay in conf).
 __global__ void cf_mlp_batch_kernel(const float* grec, int nrows, const float* w, const float* conf, float* out, float* raw,
-                                    const int* ent, const NoiseSamp* nz, float ca, float cb) {
+                                    const int* ent, const NoiseSamp* nz, float ca, float cb, int nd, float tail_a, float tail_b) {
   pdl_trigger();
   pdl_wait();
   if (threadIdx.x) return;
   const int q = blockIdx.x, k = ent[q];
-  auto rec = [&](int r, int j) { return grec + ((size_t)r * nrows + q * kDraftModel + j) * 4; };
+  auto rec = [&](int r, int j) { return grec + ((size_t)r * nrows + q * nd + j) * 4; };
   const bool cpl = nz && nz_on(nz[k].temperature, nz[k].top_k);
-  cf_mlp_core(rec, conf + 16 * k, w, out + 16 * k, 0, raw + 16 * k, cpl, ca, cb, kDraftModel, 1.f, 0.f);
+  cf_mlp_core(rec, conf + 16 * k, w, out + 16 * k, 0, raw + 16 * k, cpl, ca, cb, nd, tail_a, tail_b);
 }
 
 // ---- STAND-IN collectives -----------------------------------------------------------------------------------
@@ -1224,7 +1227,7 @@ void Draft::accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s) {
   int* const apos = reinterpret_cast<int*>(mkv + kBlocks * A * 512);
   int* const aslot = apos + A;
   int* const rows_n = aslot + A;
-  const int M = kMaxAcc * a.n;
+  const int M = std::min(kMaxAcc * (a.n + std::min(a.n, kAccLong)), kAccAllRows);
   dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
   c8.tiled = c8k.tiled = true;
   int* const live = rows_n + 1;  // the rows there are: a step of eight sessions has about 16, not 64
@@ -1409,7 +1412,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int ent, in
     else if (j > 0) mrows = carry ? b.msum : markov_exchange(j, nullptr, b.gcand, 1, 1, b.mpart, b.msum, s);
     launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(vrows_ / 64), dim3(256), 0, s,
            true, j, mrows, w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.dl,
-           taps.bias, b.emb, b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, ent, cpl_, (const int*)b.start, cpl_td_);
+           taps.bias, b.emb, b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, ent, cpl_, (const int*)b.start, cpl_td_, 0);
     if (carry && j + 1 < nd)  // the winner's Markov row travels with it: it is step j + 1's
       comm_->argmax_rows_row(b.cand + j, b.gcand + j, 1, w_.markov_embed, kVocabRank * rank_, b.msum, s);  // COLLECTIVE
     else
@@ -1485,8 +1488,8 @@ void Draft::enable_batch() {
     p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(base ? base + off : nullptr);
     off += bytes;
   };
-  // wide64: sized for the one-pass drafter's kWideRows rows of kWideEnts entries; C: a pass's candidates [kDraftModel][16]
-  constexpr size_t R = kWideRows, E = kWideEnts, C = kDraftModel * kCandStride;
+  // wide64: sized for the one-pass drafter's kWideRows rows of kWideEnts entries; C: a pass's candidates [kDraft][16]
+  constexpr size_t R = kWideRows, E = kWideEnts, C = kDraft * kCandStride;
   for (int pass = 0; pass < 2; ++pass) {
     off = 0;
     take(b.bstart, kMaxEnts * 4), take(b.bids, kMaxEnts * 8 * 4), take(b.bconf, kMaxEnts * 16 * 4);
@@ -1553,8 +1556,10 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   if (!b.batch_arena) die("dspark::Draft: draft_batch() before enable_batch()");
   if (p.n < 1 || p.n > kWideEnts || !p.ent || !p.tok || p.tok_stride < 1 || !p.slot)
     die("dspark::Draft: draft_batch of %d entries (1..%d, with tokens and a slot table)", p.n, kWideEnts);
-  if (p.n > kBatchEnts) return draft_batch_wide(p, s);
-  const int ndb = kDraftModel, brows = kBatchRows;
+  if (p.nd != kDraftModel && p.nd != kDraftShort && p.nd != kDraft) die("dspark::Draft: draft_batch of %d rows an entry", p.nd);
+  if (p.nd * p.n > kWideRows) die("dspark::Draft: draft_batch of %d x %d rows", p.n, p.nd);
+  if (p.n > kBatchEnts || p.nd * p.n > kBatchRows) return draft_batch_wide(p, s);
+  const int ndb = p.nd, brows = kBatchRows;
   const int R = ndb * p.n;
   // draft()'s configs: the same k order, split-K slices and folds per output
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
@@ -1564,7 +1569,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   const bool fp4 = p.n >= 2;  // DSGB10_DRAFT_FP4's copies are read by passes of 2 or 3 sessions only
   const dsk::GemvCfg c4{1, 1, 8};  // gemv_mxf4's split: the 4-bit weights' own, not the FP8 GEMVs' (a CTA of 16 weight rows, 8 warps over K)
   embed_exchange(p.ent, p.tok, p.tok_stride, p.n, b.bepart, b.besum, s);  // COLLECTIVE: all-reduce of the entries' token rows
-  launch(draft_prep_batch_kernel, dim3(kDraftModel, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
+  launch(draft_prep_batch_kernel, dim3(p.nd, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, (const uint16_t*)b.besum, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
   for (int i = 0; i < kBlocks; ++i) {
     const BlockW& w = w_.b[i];
@@ -1619,7 +1624,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
 // the confidence head.
 void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   Buf& b = *b_;
-  const int ndb = kDraftModel, brows = kBatchRows;
+  const int ndb = p.nd, brows = kBatchRows;
   dsk::GemvCfg ch{2, 1, 16}, ch8{2, 1, 8};
   attn::hc_pre(b.bxa, b.bpre, R, w_.norm, b.bhxn, b.bhx, s, true);
   // DSGB10_DRAFT_HEAD4_BATCH=N: a pass of several entries and at most N rows reads the MXFP4 head once, as one GEMM (each row's
@@ -1652,26 +1657,26 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   }
   const int ncand = (p.n + 1) & ~1;  // the pass's candidates per step, an even count (argmax_rows's 16 bytes)
   const bool carry = comm_->carries_rows();
-  for (int j = 0; j < kDraftModel; ++j) {
+  for (int j = 0; j < ndb; ++j) {
     const uint16_t* mrows = (const uint16_t*)b.besum + (size_t)(p.n + 1) * kDim;  // step 0's came with the prep exchange
     if (j > 0) mrows = carry ? b.bmsum : markov_exchange(j, nullptr, b.bgcand, kCandStride, p.n, b.bmpart, b.bmsum, s);
     launch(w_.markov8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(vrows_ / 64, p.n), dim3(256), 0,
            s, true, j, mrows, w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.blogits, b.bdl,
-           (float*)nullptr, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, 0, cpl_, (const int*)b.bstart, cpl_td_);
-    if (carry && j + 1 < kDraftModel)  // the winners' Markov rows travel with them: step j + 1's
+           (float*)nullptr, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, 0, cpl_, (const int*)b.bstart, cpl_td_, ndb);
+    if (carry && j + 1 < ndb)  // the winners' Markov rows travel with them: step j + 1's
       comm_->argmax_rows_row(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, ncand, w_.markov_embed,
                              kVocabRank * rank_, b.bmsum, s);  // COLLECTIVE
     else
       comm_->argmax_rows(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, ncand, s);  // COLLECTIVE
   }
-  launch(conf_kernel<true>, dim3(p.n), dim3(32 * kDraftModel), 0, s, true, (const uint16_t*)b.bhx, (const uint16_t*)b.bemb,
+  launch(conf_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const uint16_t*)b.bhx, (const uint16_t*)b.bemb,
          w_.conf, (const Cand*)b.bgcand, b.bids, b.bconf, p.ent);
   if (cf_batch_) {  // the one-session confidence MLP over each entry's rows: the records of the rows' biased logits
     launch(cf_scan_kernel, dim3(R), dim3(1024), 0, s, true, (const float*)b.bdl, kVocabRank * rank_, b.bcfrec);
     const GatherSeg g{b.bcfrec, (size_t)R * 16, b.bcfgrec, (size_t)R * 16, (size_t)R * 16, 1};
     comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the ranks' (max, second, sum exp) per row
     launch(cf_mlp_batch_kernel, dim3(p.n), dim3(32), 0, s, true, (const float*)b.bcfgrec, R, (const float*)cf_w_,
-           (const float*)b.bconf, b.bcfo, b.bcfr, p.ent, cpl_cf_on_ ? cpl_ : nullptr, cpl_cf_[0], cpl_cf_[1]);
+           (const float*)b.bconf, b.bcfo, b.bcfr, p.ent, cpl_cf_on_ ? cpl_ : nullptr, cpl_cf_[0], cpl_cf_[1], ndb, cf_tail_[0], cf_tail_[1]);
   }
 }
 
@@ -1682,7 +1687,7 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
 // tokens of a spec decode cannot (the target verifies every one).
 void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   Buf& b = *b_;
-  const int ndb = kDraftModel, brows = kBatchRows;
+  const int ndb = p.nd, brows = kBatchRows;
   const int R = ndb * p.n;
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
@@ -1703,7 +1708,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   };
   pf_block(0, w_.b[0]);
   embed_exchange(p.ent, p.tok, p.tok_stride, p.n, b.bepart, b.besum, s);  // COLLECTIVE: all-reduce of the entries' token rows
-  launch(draft_prep_batch_kernel, dim3(kDraftModel, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
+  launch(draft_prep_batch_kernel, dim3(p.nd, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, (const uint16_t*)b.besum, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
   for (int i = 0; i < kBlocks; ++i) {
     const BlockW& w = w_.b[i];
@@ -1816,7 +1821,7 @@ void Draft::probe(const int* path, cudaStream_t s) {
     launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(kMarkovCtas), dim3(256), 0, s,
            true, j, mrows, w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.pr_dl,
            nullptr, b.pr_emb, b.cta, b.pr_cand, b.counter, vbase, (const int*)nullptr, 0, (const NoiseSamp*)nullptr, (const int*)nullptr,
-           CoupleTd{});
+           CoupleTd{}, 0);
   }
   launch(probe_topk_kernel, dim3(nd), dim3(1024), 0, s, true, (const float*)b.pr_dl, path, vbase, b.pr_rec);
   launch(conf_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const uint16_t*)b.hx, (const uint16_t*)b.pr_emb,

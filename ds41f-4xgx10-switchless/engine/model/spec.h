@@ -7,6 +7,7 @@
 #include "dspark/dspark.h"
 #include "model/copy_dev.h"
 #include "model/impl.h"
+#include "model/spec_batch.h"
 
 namespace model::detail {
 
@@ -46,6 +47,9 @@ struct Spec {
   int* row0 = nullptr;   // device [kMaxSess]: entry k's first row of the step
   int* stab = nullptr;   // device [kMaxSess][dspark::kMaxAcc]: entry k's slot table (every entry its slot)
   int* bent = nullptr;   // device [kMaxSess]: the entries on, in order (spec_batch_passes)
+  ops::DraftDepth* depth = nullptr;  // device: the drafts an entry a batch pass makes (spec_batch.h; null: always kBatchDrafts)
+  ops::DepthTimes dt;                // the time drafts 4 and 5, and 6 and 7, take
+  ops::PassBodies pbod{};            // the draft passes' bodies
   int* pstab = nullptr;  // device [kMaxSess][ops::kDrafts]: the passes' slot tables, by the entries on
   unsigned* mism = nullptr;  // device: --bgraph-check's count of words a pass's drafts differ from draft()'s
   // prefill: main_hidden of the chunk's rows that enter the windows. Each rank computes the rows it owns

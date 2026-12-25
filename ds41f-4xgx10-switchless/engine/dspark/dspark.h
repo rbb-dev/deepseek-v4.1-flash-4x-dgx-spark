@@ -31,6 +31,7 @@ inline constexpr int kDraft = 7;    // block rows a one-session pass can run AT 
 // more noise rows than the drafter was trained with (every draft is verified, so only the speed can change). The passes over
 // several entries (draft_batch) always run kDraftModel rows.
 inline constexpr int kDraftModel = 5;
+inline constexpr int kDraftShort = 3;  // a batch pass's short block
 int draft_rows();  // kDraftModel..kDraft
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
 inline constexpr int kMaxHidden = dsk::kWideRows;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide64: 64, 96 or 128 by the build)
@@ -315,7 +316,8 @@ class Draft {
     int n;             // entries in the pass, 1..kWideEnts (more than kBatchEnts: the wide pass)
     const int* tok;    // device: entry k's token at tok[k * tok_stride]
     int tok_stride;    // in ints
-    const int* slot;   // device [kDraft * n]: each row's session slot
+    const int* slot;   // device [nd * n]: each row's session slot
+    int nd = kDraftModel;  // rows (drafts) an entry: kDraftModel, kDraftShort or kDraft (model/spec_batch.h DraftDepth); more than kBatchRows rows: the wide pass
   };
   void enable_batch();
   void draft_batch(const BatchPass& p, cudaStream_t s);

@@ -277,6 +277,26 @@ int main() {
       check(bent[c] == 0, "passes: the list past the entries on is 0", it);
       for (int j = 0; j < kBatchDrafts; ++j) check(pstab[c * kBatchDrafts + j] == 0, "passes: the tables past the entries on are 0", it);
     }
+    {  // a short pass: three rows an entry, the tables that much closer; outside its range of entries the usual five
+      int now = 0;
+      const int S3 = spec_batch_passes(d, bent, pstab, kShortDrafts, &now);
+      check(S3 == S && now == (S >= kShortMin && S <= kShortMax ? kShortDrafts : kBatchDrafts), "short passes: the drafts by the entries on", it);
+      bool ok = true;
+      for (int r = 0; r < kMaxSess * kBatchDrafts; ++r) ok = ok && pstab[r] == (r < S * now ? d.sess_slot[bent[r / now]] : 0);
+      check(ok, "short passes: each row its entry's slot", it);
+      const PassBodies pn{pass_bodies(kMaxSess), short_bodies(kMaxSess), kLongMax};
+      const int b3 = pass_body(S, now, pn);
+      check(now == kShortDrafts ? b3 >= pn.ents && b3 < pn.ents + pn.shorts : b3 == S - 1, "short passes: a body of their own", it);
+      // a long pass: seven rows an entry for few of them, whatever the others want; its own body
+      const int S7 = spec_batch_passes(d, bent, pstab, kShortDrafts, &now, kLongDrafts, kLongMax);
+      check(S7 == S && now == (S <= kLongMax ? kLongDrafts : S <= kShortMax ? kShortDrafts : kBatchDrafts), "long passes: the drafts by the entries on", it);
+      ok = true;
+      for (int r = 0; r < kMaxSess * kBatchDrafts; ++r) ok = ok && pstab[r] == (r < S * now ? d.sess_slot[bent[r / now]] : 0);
+      check(ok, "long passes: each row its entry's slot", it);
+      int bS = 0, bn = 0;
+      body_pass(pass_body(S, now, pn), pn, &bS, &bn);
+      check(bS == S && bn == now, "long passes: the switch runs the body made for them", it);
+    }
     // the verdicts: samples with matches planted (row r's sample is row r + 1's token, two times in three)
     int32_t fb[kMaxRows];
     for (int r = 0; r < kMaxRows; ++r)
@@ -398,6 +418,52 @@ int main() {
         offs = offs && (d.fac[r] == 16 ? d.roff[r] == 0 : d.pos[r] + d.roff[r] == tail + kRopeRowsTest * r + 1);
       check(offs, "layout: factor-16 rows at their own positions, the others at their tail rows", 0);
     }
+  }
+  {  // the depth: chat (drafts 4 and 5 worth little) goes to three, code (they are worth much) stays at five and comes back to it
+    auto run = [&](DraftDepth d, float p, int steps, float need, int entries = 8, int on = 8) {
+      for (int t = 0; t < steps; ++t) {
+        d.now = d.next;
+        auto surv = [&](int, int j) { return std::pow(p, (float)(j + 1)); };
+        auto kept = [&](int q) { if (q >= on) return -1; int n = 0; while (n < d.now && surv(0, n) >= 0.35f) ++n; return n; };
+        draft_depth_step(d, entries, surv, kept, 0.35f, need);
+      }
+      return d;
+    };
+    const DraftDepth d0{1.f, kBatchDrafts, kBatchDrafts, 0};
+    const DraftDepth chat = run(d0, 0.65f, 60, 0.17f), code = run(d0, 0.92f, 60, 0.35f), back = run(chat, 0.92f, 60, 0.35f);
+    check(chat.next == kShortDrafts && chat.passes > 20, "depth: chat drafts three", 0);
+    check(code.next == kBatchDrafts && code.passes == 0, "depth: code drafts five", 0);
+    check(back.next == kBatchDrafts, "depth: a batch that turns to code goes back to five", 0);
+    const DraftDepth few = run(d0, 0.65f, 60, 0.17f, 8, 3), many = run(d0, 0.65f, 60, 0.17f, 20, 20), four = run(d0, 0.65f, 60, 0.17f, 8, 4);
+    check(few.next == kBatchDrafts && few.late == d0.late && many.next == kBatchDrafts && many.late == d0.late, "depth: steps of fewer than 4 or more than 16 entries change nothing", 0);
+    check(four.next == kShortDrafts, "depth: four entries on are enough", 0);
+    // seven for few entries: code goes to it and stays, chat never, and only steps of at most `longs` entries say so
+    auto deep = [&](DraftDepth d, float p, int steps, int on, int longs) {
+      for (int t = 0; t < steps; ++t) {
+        d.now = pass_drafts(on, d.next, d.few, longs);
+        auto surv = [&](int, int j) { return std::pow(p, (float)(j + 1)); };
+        auto kept = [&](int q) { if (q >= on) return -1; int n = 0; while (n < d.now && surv(0, n) >= 0.35f) ++n; return n; };
+        draft_depth_step(d, 8, surv, kept, 0.35f, 0.17f, 0.1f, longs);
+      }
+      return d;
+    };
+    const DraftDepth l0{1.f, kBatchDrafts, kBatchDrafts, 0, 0.f, kBatchDrafts, 0};
+    const DraftDepth code2 = deep(l0, 0.92f, 40, 2, 2), chat2 = deep(l0, 0.65f, 40, 2, 2), code3 = deep(l0, 0.92f, 40, 3, 2), turn2 = deep(code2, 0.65f, 40, 2, 2);
+    check(code2.few == kLongDrafts && code2.longs > 30 && code2.late == l0.late, "depth: two code entries draft seven", 0);
+    check(chat2.few == kBatchDrafts && chat2.longs == 0, "depth: two chat entries draft five", 0);
+    check(code3.few == kBatchDrafts && code3.deep == 0.f, "depth: three entries say nothing about seven where two are the most", 0);
+    check(turn2.few == kBatchDrafts, "depth: code that turns to chat goes back to five", 0);
+    DraftDepth three = code2;
+    three.now = kShortDrafts;
+    draft_depth_step(three, 8, [](int, int) { return 0.9f; }, [](int q) { return q < 4 ? 3 : -1; }, 0.35f, 0.17f, 0.1f, 4);
+    check(three.deep == code2.deep && three.few == kLongDrafts, "depth: a pass of three leaves the judgement of seven alone", 0);
+    for (int b = 0; b < 32 + short_bodies(32) + kLongMax; ++b) {
+      const PassBodies pn{32, short_bodies(32), kLongMax};
+      int S = 0, nd = 0;
+      body_pass(b, pn, &S, &nd);
+      check(pass_body(S, nd, pn) == b && b < pn.count(), "bodies: each has one count of entries and of drafts", 0);
+    }
+    check(short_bodies(3) == 0 && short_bodies(4) == 1 && short_bodies(32) == 13, "bodies: none of three drafts for fewer than four entries", 0);
   }
   std::printf("spec_batch_test: %d checks over %d iterations, %d failed\n", checks, kIters, fails);
   return fails ? 1 : 0;

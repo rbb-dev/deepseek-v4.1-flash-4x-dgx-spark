@@ -166,7 +166,8 @@ inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S", 
                                             "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
                                             "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN", "DSGB10_PF_WOB_DIST",
                                             "DSGB10_OEA",      "DSGB10_WIDE_OEA",  "DSGB10_NORM_EXACT", "DSGB10_WIDE_EXACT",
-                                            "DSGB10_R16_EXACT", "DSGB10_CERT_SAMPLED"};
+                                            "DSGB10_R16_EXACT", "DSGB10_CERT_SAMPLED", "DSGB10_DRAFT_SHORT",
+                                            "DSGB10_DRAFT_LONG", "DSGB10_ROUNDS2"};
 inline constexpr int kAgreeEnvN = (int)(sizeof kAgreeEnv / sizeof kAgreeEnv[0]);
 // Not in it: the drafter's DSGB10_DRAFT_HEAD4_BATCH and DSGB10_DRAFT_FP4 (dspark/draft_rule.h). They change only the numbers a
 // rank computes for its own share (its vocabulary slice's logits, its heads' attention, its share of the weights), and every rank takes the drafts and the

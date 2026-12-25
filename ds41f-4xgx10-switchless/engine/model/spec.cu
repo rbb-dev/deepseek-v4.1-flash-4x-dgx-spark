@@ -408,7 +408,7 @@ struct IfHandles {
 };
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
-                                IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int rtail) {
+                                IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int rtail, ops::DraftDepth* dd, ops::PassBodies pb) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -419,11 +419,13 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
     else ops::spec_batch_row0(*d, row0);  // a given step: the host's layout, one row per entry on
     for (int k = 0; k < ops::kMaxSess; ++k)
       for (int j = 0; j < dspark::kMaxAcc; ++j) stab[k * dspark::kMaxAcc + j] = d->sess_slot[k];
-    const int S = ops::spec_batch_passes(*d, bent, pstab);
+    int nd = ops::kBatchDrafts;
+    const int S = ops::spec_batch_passes(*d, bent, pstab, dd ? dd->next : ops::kBatchDrafts, &nd, dd ? dd->few : ops::kBatchDrafts, pb.longs);
+    if (dd) dd->now = nd;
     *counter += 1;
     cudaGraphSetConditional(hsw, (unsigned)ops::spec_body(d->rows));  // wide64: a bucket's body past kDecodeRows
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
-    cudaGraphSetConditional(hpass, (unsigned)ops::pass_body(S));  // a body for every count 1 .. kMaxSess (spec_batch.h)
+    cudaGraphSetConditional(hpass, (unsigned)ops::pass_body(S, nd, pb));  // a body for every count 1 .. kMaxSess (spec_batch.h)
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
   }
   __syncthreads();  // thread 0 has made the rows and positions: every entry's offset into the YaRN table, a thread an entry
@@ -463,7 +465,7 @@ __device__ inline float gate_logit(float p) {
 // after the chain's: [chain 1..n, copy 1..m], survival non-increasing, so the trims drop copy rows first.
 __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride,
                                       const float* surv0, int surv_stride, ops::SampleOut* outs, GateOpt opt,
-                                      copy::Args cp) {
+                                      copy::Args cp, ops::DraftDepth* dd, ops::DepthTimes dt) {
   const int k = threadIdx.x;
   __shared__ int sn[ops::kMaxSess];
   __shared__ int snc[ops::kMaxSess];  // the chain's kept drafts of entry k (the copy rows follow them)
@@ -481,13 +483,15 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   int n = 0, nchain = 0;
   if (on) {
     const float* surv_in = surv0 + k * surv_stride;
-    float surv[ops::kBatchDrafts];
-    for (int j = 0; j < ops::kBatchDrafts; ++j) surv[j] = surv_in[j];
+    const int made = dd ? dd->now : ops::kBatchDrafts;  // the drafts this step's pass made an entry
+    float surv[ops::kLongDrafts] = {};
+    for (int j = 0; j < made; ++j) surv[j] = surv_in[j];
     if (opt.has_cal) {
       float prev_in = 1.f, prev_out = 1.f;
-      for (int j = 0; j < ops::kBatchDrafts; ++j) {
+      for (int j = 0; j < made; ++j) {
         const float cond = surv_in[j] / fmaxf(prev_in, 1e-12f);
-        const float c2 = 1.f / (1.f + expf(-(opt.cal[2 * j] * gate_logit(cond) + opt.cal[2 * j + 1])));
+        const int c = min(j, ops::kBatchDrafts - 1);  // drafts 6 and 7 take the fifth's
+        const float c2 = 1.f / (1.f + expf(-(opt.cal[2 * c] * gate_logit(cond) + opt.cal[2 * c + 1])));
         prev_in = surv_in[j];
         prev_out *= c2;
         surv[j] = prev_out;
@@ -495,7 +499,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     }
     const ops::SpecState& s = ss[k];
     const int P = s.pos0 + s.count;
-    const int maxk = min(min(ops::kBatchDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
+    const int maxk = min(min(made, in->scap[k]), in->spos_end[k] - 1 - P);
     const float thresh = in->sthresh[k];
     if (in->gate == ops::kGateRatio) {
       float e = 1.f, best = 1.f / in->step_ms[0];
@@ -509,7 +513,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     } else {
       while (n < maxk && surv[n] >= thresh) ++n;
     }
-    for (int j = 0; j < ops::kBatchDrafts; ++j) ssv[k][j] = surv[j];
+    for (int j = 0; j < ops::kLongDrafts; ++j) ssv[k][j] = surv[j];
     nchain = n;
     if (cp.dev && in->copy) {
       copy::Unit& u = cp.dev->unit[min(max(in->sess_slot[k], 0), copy::kMaxUnitsCopy - 1)];
@@ -617,6 +621,18 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
       }
       for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
     }
+  }
+  if (k == 0 && dd) {  // what drafts 4 and 5 (and 6 and 7) were worth, against the tokens the step's pace gives in their time
+    int S = 0, rows = 0;
+    float etok = 0.f, least = 1.f;
+    for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
+      if (sn[q] >= 0) {
+        ++S, rows += 1 + sn[q], etok += 1.f;
+        for (int j = 0; j < sn[q]; ++j) etok += ssv[q][j], least = fminf(least, ssv[q][j]);
+      }
+    const float ms = rows <= kDecodeRows ? opt.tc0 + opt.tc1 * rows : ops::wide_step_price(in->wcost, in->wbig, S, rows);
+    ops::draft_depth_step(*dd, min(ops::kMaxSess, in->nsess), [&](int q, int j) { return ssv[q][j]; }, [&](int q) { return min(sn[q], snc[q]); }, least,
+                          etok / ms * (dt.late[0] + dt.late[1] * S), etok / ms * (dt.deep[0] + dt.deep[1] * S), dt.longs);
   }
   __syncthreads();
   if (on) {
@@ -1161,13 +1177,43 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
 #endif
   sp.ss = dalloc<ops::SpecState>(ops::kMaxSess);  // [0] the one-session step's; B3's entries' [k]
   sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: every line served, up to 32
+  // DSGB10_DRAFT_SHORT=A,B: the time of drafts 4 and 5 of a pass over n entries, A + B n ms (measured); 0: never three.
+  // DSGB10_DRAFT_LONG=A,B[,N]: that of drafts 6 and 7, for passes over up to N entries; 0: never seven
+  sp.pbod = ops::PassBodies{ops::pass_bodies(sp.bents), 0, 0};
+  {
+    const char* e = getenv("DSGB10_DRAFT_SHORT");
+    if (e && *e && std::strcmp(e, "0") && (std::sscanf(e, "%f,%f", &sp.dt.late[0], &sp.dt.late[1]) != 2 || !(sp.dt.late[0] >= 0.f) || !(sp.dt.late[1] >= 0.f)))
+      die("spec: DSGB10_DRAFT_SHORT=%s: 0, or two times in ms", e);
+    const char* l = getenv("DSGB10_DRAFT_LONG");
+    if (l && *l && std::strcmp(l, "0") && (std::sscanf(l, "%f,%f,%d", &sp.dt.deep[0], &sp.dt.deep[1], &sp.dt.longs) < 2 || !(sp.dt.deep[0] >= 0.f) ||
+                                           !(sp.dt.deep[1] >= 0.f) || sp.dt.longs < 1 || sp.dt.longs > ops::kLongMax))
+      die("spec: DSGB10_DRAFT_LONG=%s: 0, or two times in ms and the most entries (1..%d)", l, ops::kLongMax);
+    if (!opt.bgraph_check) {  // the check compares with five-row drafts
+      if (!(e && !std::strcmp(e, "0"))) sp.pbod.shorts = ops::short_bodies(sp.bents);
+      if (!(l && !std::strcmp(l, "0")) && dspark::draft_rows() >= ops::kLongDrafts) sp.pbod.longs = std::min(sp.dt.longs, sp.bents);
+    }
+    sp.dt.longs = sp.pbod.longs;
+    if (sp.pbod.shorts + sp.pbod.longs > 0) {
+      sp.depth = dalloc<ops::DraftDepth>(1);
+      const ops::DraftDepth d0{1.f, ops::kBatchDrafts, ops::kBatchDrafts, 0, 0.f, ops::kBatchDrafts, 0};
+      CUDA_CHECK(cudaMemcpy(sp.depth, &d0, sizeof d0, cudaMemcpyHostToDevice));
+      if (sp.pbod.shorts == 0) sp.dt.late[0] = sp.dt.late[1] = 0.f;  // never worth less than no time
+      if (rank == 0 && sp.pbod.shorts > 0)
+        std::printf("batch steps: %d to %d entries draft 3 tokens each while drafts 4 and 5 are worth less than their %.2f + %.3f n ms (DSGB10_DRAFT_SHORT)\n", ops::kShortMin,
+                    ops::kShortMax, sp.dt.late[0], sp.dt.late[1]);
+      if (rank == 0 && sp.pbod.longs > 0)
+        std::printf("batch steps: up to %d entries draft 7 tokens each while drafts 6 and 7 are worth more than their %.2f + %.3f n ms (DSGB10_DRAFT_LONG)\n", sp.pbod.longs,
+                    sp.dt.deep[0], sp.dt.deep[1]);
+    }
+  }
   sp.row0 = dalloc<int>(ops::kMaxSess);
   sp.stab = dalloc<int>((size_t)ops::kMaxSess * dspark::kMaxAcc);
   // B3 phase 2a: the draft passes over the entries (spec_batch_passes' list and tables, the draft module's
   // batch buffers), with session slots only
   static_assert(ops::kMaxSess <= dspark::kMaxEnts, "every batch entry keeps an anchor and results in the draft module");
   static_assert(ops::kDrafts == dspark::kDraft, "a one-session pass's rows are the drafter's");
-  static_assert(ops::kBatchDrafts == dspark::kDraftModel, "a batch pass's rows per entry are the drafter's own");
+  static_assert(ops::kBatchDrafts == dspark::kDraftModel && ops::kShortDrafts == dspark::kDraftShort && ops::kLongDrafts == dspark::kDraft && ops::kLongDrafts <= ops::kDrafts,
+                "a batch pass's rows per entry are the drafter's own, its short block's or its longest's");
   sp.bent = dalloc<int>(ops::kMaxSess);
   sp.pstab = dalloc<int>((size_t)ops::kMaxSess * ops::kBatchDrafts);
   sp.mism = dalloc<unsigned>(1);
@@ -1487,7 +1533,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   // the step's rows, the switch's value, the ifs' and the passes' switch's
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
-                                     hchk, rope_y16_rows);
+                                     hchk, rope_y16_rows, sp.depth, sp.pbod);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1566,11 +1612,12 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
     pp.type = cudaGraphNodeTypeConditional;
     pp.conditional.handle = hpass;
     pp.conditional.type = cudaGraphCondTypeSwitch;
-    pp.conditional.size = ops::pass_bodies(sp.bents);
+    pp.conditional.size = sp.pbod.count();
     cudaGraphNode_t psw;
     CUDA_CHECK(cudaGraphAddNode(&psw, g, tail.data(), nullptr, tail.size(), &pp));
-    for (int pb = 0; pb < ops::pass_bodies(sp.bents); ++pb) {
-      const int S = pb + 1;  // the entries this body runs: a body for every count, no padding (spec_batch.h)
+    for (int pb = 0; pb < sp.pbod.count(); ++pb) {
+      int S, nd;  // the entries this body runs, and their drafts: a body for every count, no padding (spec_batch.h)
+      ops::body_pass(pb, sp.pbod, &S, &nd);
       cudaGraph_t body = pp.conditional.phGraph_out[pb];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
       if (acc_all) {  // the S entries on (bent) accept their final rows first: what their accepts an entry each wrote, byte for byte
@@ -1590,7 +1637,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
         bp.n = std::min(per, S - c0);
         bp.tok = &sp.ss[0].bonus;
         bp.tok_stride = (int)(sizeof(ops::SpecState) / sizeof(int32_t));
-        bp.slot = sp.pstab + (size_t)c0 * ops::kBatchDrafts;
+        bp.nd = nd;
+        bp.slot = sp.pstab + (size_t)c0 * bp.nd;
         sp.draft->draft_batch(bp, st);
       }
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -1651,7 +1699,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   const bool use_cf = sp.draft->cf_batch() && getenv("DSGB10_BATCH_CF") && atoi(getenv("DSGB10_BATCH_CF")) > 0;
   k_spec_gate_batch_all<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8,
                                           use_cf ? sp.draft->batch_cf_survival(0) : sp.draft->batch_survival(0), 16, out_h,
-                                          go, copy::Args{sp.copy ? sp.copy->dev() : nullptr, sp.row0});
+                                          go, copy::Args{sp.copy ? sp.copy->dev() : nullptr, sp.row0}, sp.depth, sp.dt);
   k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -1838,7 +1886,7 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
     const bool has = k < b.n;
     in.sess_on[k] = has && b.on[k] ? 1 : 0;
     in.sess_slot[k] = has ? unit_of[b.slot[k]] : 0;
-    in.scap[k] = has ? std::max(0, std::min(ops::kBatchDrafts, b.cap[k])) : 0;
+    in.scap[k] = has ? std::max(0, std::min(ops::kLongDrafts, b.cap[k])) : 0;
     in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
     in.sthresh[k] = has ? b.thresh[k] : 0.f;
     in.sess_fac[k] = (int8_t)(has ? slot_fac[b.slot[k]] : 16);
@@ -1865,7 +1913,7 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
     if (b.slot[k] < 0 || b.slot[k] >= nslots) die("model: batch spec entry %d in slot %d", k, b.slot[k]);
     for (int q = 0; q < k; ++q)
       if (b.on[q] && b.slot[q] == b.slot[k]) die("model: batch spec entries %d and %d share slot %d", q, k, b.slot[k]);
-    if (b.cap[k] < 0 || b.cap[k] > ops::kBatchDrafts || 1 + b.cap[k] > kMaxSessRows)
+    if (b.cap[k] < 0 || b.cap[k] > ops::kLongDrafts || 1 + b.cap[k] > kMaxSessRows)
       die("model: batch spec entry %d with %d drafts", k, b.cap[k]);
     rows += 1 + b.cap[k];
     if (given && (b.token[k] < 0 || b.pos0[k] < 0 || b.pos0[k] >= slot_ctx_[b.slot[k]]))
@@ -1992,6 +2040,14 @@ float Model::gpu_ms(uint64_t n) const {
   return ms;
 }
 bool Model::spec() const { return d_->spec != nullptr; }
+int Model::batch_drafts(int entries) const { return d_->spec && entries <= d_->spec->pbod.longs ? ops::kLongDrafts : ops::kBatchDrafts; }
+bool Model::draft_depth(int* passes, float* late, int* longs, float* deep) const {
+  if (!d_->spec || !d_->spec->depth) return false;
+  ops::DraftDepth d;
+  CUDA_CHECK(cudaMemcpy(&d, d_->spec->depth, sizeof d, cudaMemcpyDeviceToHost));
+  *passes = d.passes, *late = d.late, *longs = d.longs, *deep = d.deep;
+  return true;
+}
 uint64_t Model::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c) {
   return d_->launch_spec(R, pos0, tokens, sp, c);
 }
@@ -2006,7 +2062,7 @@ void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, cons
 void gate_batch(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride, const float* surv0, int surv_stride,
                 ops::SampleOut* outs, Args cp, cudaStream_t s) {
   detail::GateOpt opt{};
-  detail::k_spec_gate_batch_all<<<1, 32, 0, s>>>(in, ss, tok0, tok_stride, surv0, surv_stride, outs, opt, cp);
+  detail::k_spec_gate_batch_all<<<1, 32, 0, s>>>(in, ss, tok0, tok_stride, surv0, surv_stride, outs, opt, cp, nullptr, ops::DepthTimes{});
 }
 }  // namespace copy::test
 

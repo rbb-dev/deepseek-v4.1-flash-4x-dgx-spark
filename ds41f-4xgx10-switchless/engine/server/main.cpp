@@ -2053,6 +2053,10 @@ int main(int argc, char** argv) {
         for (int r = 1; r <= model::kMaxRows; ++r)
           if (st.gpu_n[r]) std::printf(" %d: %.2f (%d)", r, st.gpu_ms[r] / st.gpu_n[r], st.gpu_n[r]);
         std::printf("\n");
+        int brief = 0, longs = 0;
+        float late = 0.f, deep = 0.f;
+        if (m.draft_depth(&brief, &late, &longs, &deep))
+          std::printf("batch: %d draft passes of 3 tokens a session, drafts 4 and 5 add %.2f tokens a step; %d of 7, drafts 6 and 7 add %.2f\n", brief, late, longs, deep);
       }
     }
     if (a.spec && a.bgraph_check)  // the passes' drafts against each entry's one-session draft

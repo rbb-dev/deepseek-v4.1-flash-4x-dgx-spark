@@ -252,9 +252,9 @@ int main() {
           "H9 ablit red: a rank whose variant files differ is named");
     a[1].ablit_print = a[0].ablit_print;
     check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
-    static_assert(kAgreeEnvN == 25, "the agreement's names: each one needs its case below");
+    static_assert(kAgreeEnvN == 28, "the agreement's names: each one needs its case below");
     for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN", "DSGB10_PF_WOB_DIST", "DSGB10_OEA",
-                             "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_WIDE_EXACT", "DSGB10_R16_EXACT", "DSGB10_CERT_SAMPLED"}) {  // each one is compared
+                             "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_WIDE_EXACT", "DSGB10_R16_EXACT", "DSGB10_CERT_SAMPLED", "DSGB10_DRAFT_SHORT", "DSGB10_DRAFT_LONG", "DSGB10_ROUNDS2"}) {  // each one is compared
       int i = 0;
       while (i < kAgreeEnvN && std::strcmp(kAgreeEnv[i], name) != 0) ++i;
       check(i < kAgreeEnvN, "H9 env: the name is in the agreement");
