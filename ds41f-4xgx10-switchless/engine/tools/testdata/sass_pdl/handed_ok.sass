@@ -1,0 +1,11 @@
+Function : _ZN3dsk_14k_moe_down_t16ILi0ELi9ELb1EEEvNS0_6ParamsE   (hand-made: an expert taken over behind the list's fence and its count's: must pass, though the PDL wait comes last)
+        /*0000*/                   LDC.64 R2, c[0x0][0x438] ;
+        /*0010*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0020*/                   MEMBAR.SC.GPU ;
+        /*0030*/                   CCTL.IVALL ;
+        /*0040*/                   PREEXIT ;
+        /*0050*/                   MEMBAR.SC.GPU ;
+        /*0060*/                   CCTL.IVALL ;
+        /*0070*/                   LDG.E.64 R4, desc[UR4][R2.64] ;
+        /*0080*/                   ACQBULK ;
+        /*0090*/                   EXIT ;

@@ -36,6 +36,14 @@ FAMILIES = {
     r'k_rmsnorm': {'0x380'},
 }
 ALLOW = {}  # name regex -> why its early reads of those parameters are safe (none today)
+# The experts' second kernels that take the experts over from the first one while it runs (moe.cu hand_wait: templates with HAND, FX 512): what orders their
+# reads of hq / hs is not the PDL wait, which only ends their look at a count that does not come, but the fence behind each count seen (__threadfence: a MEMBAR and
+# the CCTL.IVALL that drops the L1's lines). name regex -> the fences before the first such read: the list of experts, then the first expert's count.
+HANDED = {
+    r'10k_moe_downILi\d+ELi\d+ELb1ELb1E': 2,
+    r'14k_moe_down_t16ILi\d+ELi\d+ELb1E': 2,
+    r'13k_moe_down_raILb1ELi3ELi0ELi(5[2-9]\d|[6-9]\d\d)E': 2,
+}
 
 ap = argparse.ArgumentParser()
 ap.add_argument('path')
@@ -94,12 +102,17 @@ def params_of(ins, idx):
     return found
 
 
-checked = bad = 0
+checked = bad = handed = 0
 for name, ins in kernels.items():
     w = next((i for i, x in enumerate(ins) if 'ACQBULK' in x), None)
     if w is None:
         continue
     checked += 1
+    fences = next((n for p, n in HANDED.items() if re.search(p, name)), 0)
+    if fences:
+        inv = [i for i, x in enumerate(ins) if 'CCTL.IVALL' in x and any('MEMBAR' in y for y in ins[max(0, i - 12):i])]
+        w = inv[fences - 1] if len(inv) >= fences else len(ins)  # no such fence: every read of them is early
+        handed += 1
     produced = next((s for p, s in FAMILIES.items() if re.search(p, name)), PRODUCED)
     hits = []
     for i in range(w):
@@ -117,5 +130,5 @@ for name, ins in kernels.items():
         continue
     bad += 1
     print('EARLY    %s: reads the predecessor\'s output before its wait: %s' % (name, ' | '.join(hits[:3])))
-print('sass_pdl_check: %d kernels with a PDL wait; %d read their predecessor\'s output before it' % (checked, bad))
+print('sass_pdl_check: %d kernels with a PDL wait (%d of them take over expert by expert); %d read their predecessor\'s output before it' % (checked, handed, bad))
 sys.exit(2 if checked == 0 else 1 if bad else 0)

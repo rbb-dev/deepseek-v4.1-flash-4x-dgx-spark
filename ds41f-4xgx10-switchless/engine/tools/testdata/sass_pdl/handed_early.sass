@@ -1,0 +1,11 @@
+Function : _ZN3dsk_14k_moe_down_t16ILi0ELi9ELb1EEEvNS0_6ParamsE   (hand-made: read behind the list's fence, before the expert's count: must fail)
+        /*0000*/                   LDC.64 R2, c[0x0][0x438] ;
+        /*0010*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0020*/                   MEMBAR.SC.GPU ;
+        /*0030*/                   CCTL.IVALL ;
+        /*0040*/                   PREEXIT ;
+        /*0050*/                   LDG.E.64 R4, desc[UR4][R2.64] ;
+        /*0060*/                   MEMBAR.SC.GPU ;
+        /*0070*/                   CCTL.IVALL ;
+        /*0080*/                   ACQBULK ;
+        /*0090*/                   EXIT ;

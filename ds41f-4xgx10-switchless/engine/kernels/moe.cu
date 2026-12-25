@@ -72,7 +72,75 @@ struct Params {
   int part = 3;
   // the shared expert's 4-bit copy (MoeCfg::sh4): last, so that no other member moves
   MoeSh4 sh4{};
+  uint32_t* hand = nullptr;  // the counters of the hand-over between the two kernels (below), null without it
 };
+
+// ---- the hand-over of the experts' two kernels, an expert at a time (DSGB10_MOE_HAND) ----
+// The down kernel's blocks come onto an SM as the up kernel's last blocks leave it. They do not wait for that kernel's end: a counter a unit (an expert of the
+// union, or the shared expert) says how many of its kJB tasks are done, and a warp takes a unit once its counter is full. The same operands, MMAs and sums in the
+// same order: the same bits. After ds41-fast's pair (include/ds41_decode_moe_lpt.cuh, MIT).
+// Words, all zero between two calls: the up kernel's tasks done, its queue, the down kernel's warps done, the experts of the list below, then a counter a unit.
+// The last warp of the down kernel clears them; the kernels after it start behind its end.
+// A block of the up kernel also leaves its list of the experts there, which takes 10 to 20 us to make from the rows' logits: the down kernel's blocks read it.
+// They share the routing: a warp takes a row at a time (route_rows), so that nobody works out every row's picks for itself.
+constexpr int kHandDone = 0, kHandNext = 1, kHandOut = 2, kHandReady = 3, kHandRow = 4 /* two passes: rows taken, rows done */, kHandCore = 8 /* the core experts' bits */;
+constexpr int kHandUnit = 24, kHandShared = 384, kHandWords = kHandUnit + kHandShared + 1;
+static_assert(kHandCore + kMaskWords <= kHandUnit, "the hand-over's words");
+constexpr int kHandId = kHandWords, kHandRows = kHandId + 384, kHandOff = kHandRows, kHandPk = kHandOff + 385;  // the list: ids, then rows (Union) or offsets and picks (UnionKeep)
+constexpr int kHandSel = kHandPk + 384, kHandAll = kHandSel + 2 * kMaxRows * kTopK;  // a narrow step's picks and weights, where the caller wants none
+constexpr int kHandLooks = 40000;  // of 64 ns and a load each: 10 ms or so; the longest up kernel runs 3
+// One thread, behind the block's barrier: a task of `unit` is done and its activations are visible to whoever reads the counters with hand_wait
+__device__ __forceinline__ void hand_done(uint32_t* h, int unit) {
+  asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(h + kHandUnit + unit), "r"(1u) : "memory");
+  asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(h + kHandDone), "r"(1u) : "memory");
+}
+// One warp: returns when `unit`'s activations can be read; true: every task is done, no other unit needs the look. A count that does not come (a task lost)
+// ends the look after some ms: the up kernel's end then serves for all, as without the hand-over.
+__device__ __forceinline__ bool hand_wait(const uint32_t* h, int unit, uint32_t tasks) {
+  const int lane = threadIdx.x & 31;
+  bool all;
+  for (int look = 0;; ++look) {
+    if (look == kHandLooks) {
+      pdl_wait();
+      return true;
+    }
+    uint32_t v = 0;
+    if (lane < 2) asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(lane ? h + kHandUnit + unit : h + kHandDone) : "memory");
+    all = __shfl_sync(~0u, v, 0) == tasks;
+    if (all || __shfl_sync(~0u, v, 1) == (uint32_t)kJB) break;
+    __nanosleep(64);
+  }
+  __threadfence();
+  return all;
+}
+// The up kernel's block that leaves the list: the first one whose first task is not the shared expert's (those start without it)
+__device__ __forceinline__ unsigned hand_list_block() { return min((unsigned)kJB, gridDim.x - 1); }
+// That block, behind the barrier that ends its list's build; n > 0
+__device__ __forceinline__ void hand_list_ready(uint32_t* h, int n) {
+  __syncthreads();
+  if (threadIdx.x == 0) asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(h + kHandReady), "r"((uint32_t)n) : "memory");
+}
+// The down kernel, every thread: the list's experts, once it can be read
+__device__ __forceinline__ int hand_list_wait(const uint32_t* h) {
+  uint32_t n = 0;
+  for (int look = 0;; ++look) {
+    if ((threadIdx.x & 31) == 0) asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(h + kHandReady) : "memory");
+    n = __shfl_sync(~0u, n, 0);
+    if (n) break;
+    if (look == kHandLooks) pdl_wait();  // the up kernel's end: it is there then
+    __nanosleep(64);
+  }
+  __threadfence();
+  return (int)n;
+}
+// One warp of the down kernel, at its end; `warps`: of the whole launch
+__device__ __forceinline__ void hand_end(uint32_t* h, uint32_t warps) {
+  __syncwarp();
+  uint32_t last = 0;
+  if ((threadIdx.x & 31) == 0) last = atomicAdd(h + kHandOut, 1u) + 1 == warps;
+  if (!__shfl_sync(~0u, last, 0)) return;
+  for (int i = threadIdx.x & 31; i < kHandWords; i += 32) h[i] = 0;
+}
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
 template <int RB>
@@ -154,6 +222,74 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
   __syncthreads();
 }
 
+// The picks of a step's M rows into idx / wts [M][6], by the up kernel's blocks together: a warp takes a row while there are some, then waits for the last one. Only
+// warps that run take rows, so a block that comes late holds up nobody. WIDE: the re-route's wide pair, as k_router_topk_oea; else build_union's rule.
+template <bool WIDE>
+__device__ __forceinline__ void route_rows(const Params& a, int M, int* idx, float* wts) {
+  const int lane = threadIdx.x & 31, k0 = a.oea_cfg ? a.oea_cfg[WIDE ? 3 : 0] : 0, kp = a.oea_cfg ? a.oea_cfg[WIDE ? 4 : 1] : 0;
+  bool oea = k0 > 0 && (WIDE || M >= a.oea_cfg[2]);
+  if (oea && a.oea_sess) {  // exact: one session's rows are never re-routed
+    const int n = min(max(*a.oea_rows - a.oea_row0, 1), M);
+    oea = a.oea_sess[a.oea_row0 + n - 1] != a.oea_sess[a.oea_row0];
+  }
+#pragma unroll 1
+  for (int pass = oea ? 0 : 1; pass < 2; ++pass) {  // the core experts (every row's top k0), then the picks
+    uint32_t* const row = a.hand + kHandRow + 2 * pass;
+#pragma unroll 1
+    for (;;) {
+      int r = 0;
+      if (lane == 0) r = (int)atomicAdd(row, 1u);
+      r = __shfl_sync(~0u, r, 0);
+      if (r >= M) break;
+      const float* l = a.logits + (size_t)r * a.E;
+      int id;
+      float w;
+      if (pass && oea) router_row_oea(l, a.bias, a.E, a.route_scale, a.hand + kHandCore, k0, kp, id, w);
+      else router_row(l, a.bias, a.E, a.route_scale, id, w);
+      if (pass && lane < kTopK) idx[r * kTopK + lane] = id, wts[r * kTopK + lane] = w;
+      if (!pass && lane < k0) atomicOr(a.hand + kHandCore + (id >> 5), 1u << (id & 31));
+      __syncwarp();
+      if (lane == 0) asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(row + 1), "r"(1u) : "memory");
+    }
+    for (int look = 0;; ++look) {
+      uint32_t n = 0;
+      if (lane == 0) asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(n) : "l"(row + 1) : "memory");
+      if (__shfl_sync(~0u, n, 0) == (uint32_t)M) break;
+      if (look == 1 << 22) __trap();  // a second and more: the counters were not zero at the start. An error, not a hang
+      __nanosleep(32);
+    }
+    __threadfence();
+  }
+}
+// The list of a step of up to 16 rows, with the hand-over
+template <int RB>
+__device__ __forceinline__ void build_union_shared(Union<RB>& U, const Params& a, int M) {
+  Params b = a;
+  if (a.logits) {
+    int* const idx = a.idx_out ? a.idx_out : reinterpret_cast<int*>(a.hand + kHandSel);
+    float* const wts = a.idx_out ? a.wts_out : reinterpret_cast<float*>(a.hand + kHandSel + kMaxRows * kTopK);
+    route_rows<false>(a, M, idx, wts);
+    b.idx = idx, b.wts = wts;
+  }
+  b.logits = nullptr;
+  build_union(U, b, M);
+}
+
+// The part of it that the down kernels of up to 16 rows read, through the hand-over's memory
+template <int RB>
+__device__ __forceinline__ void union_put(const Union<RB>& U, uint32_t* h) {
+  if (blockIdx.x != hand_list_block()) return;
+  for (int i = threadIdx.x; i < U.n; i += blockDim.x) h[kHandId + i] = (uint32_t)U.id[i], h[kHandRows + i] = U.rows[i];
+  hand_list_ready(h, U.n);
+}
+template <int RB>
+__device__ __forceinline__ void union_get(Union<RB>& U, const uint32_t* h) {
+  const int n = hand_list_wait(h);
+  if (threadIdx.x == 0) U.n = n;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) U.id[i] = (int)__ldca(h + kHandId + i), U.rows[i] = __ldca(h + kHandRows + i);
+  __syncthreads();
+}
+
 // One m16n8k32 step on a packed e2m1 word of a tiled FP4 row: word = 8 values (k = 8t..8t+7 of a
 // block), A = the matching 8 activation bytes. The k order inside the block is permuted the same
 // way for A and B, which the per-block scales make invisible.
@@ -186,12 +322,19 @@ __device__ __forceinline__ float2 e4m3x2_to_f2(uint32_t v16) {
 }
 
 // Activation fragments of step p (blocks 2p, 2p+1) for this lane's row; zero rows past M.
+// CA: plain cached loads, for activations that are written while the kernel runs (ld.global.nc may take what the cache held before).
+template <bool CA, class T>
+__device__ __forceinline__ T act_ld(const T* p) {
+  if constexpr (CA) return __ldca(p);
+  else return __ldg(p);
+}
+template <bool CA = false>
 __device__ __forceinline__ void act_frag(uint2 (&a)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* srow,
                                          int p, bool live, bool odd) {
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
-    sfa[h] = (odd || !live) ? 127u : __ldg(srow + 2 * p + h);
+    a[h] = live ? act_ld<CA>(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
+    sfa[h] = (odd || !live) ? 127u : act_ld<CA>(srow + 2 * p + h);
   }
 }
 
@@ -210,15 +353,16 @@ __device__ __forceinline__ void act_frag2(uint2 (&a)[2], uint2 (&a2)[2], uint32_
 // act_frag2 with the step's two scale bytes read as one 16-bit word (srowm + 2p is even: kKB1 and 2p are) in place of two
 // byte loads: sfa[0] = sfa[1] = that word (byte 0: block 2p's scale, byte 1: 2p + 1's; 127 in both for a dead row), the
 // MMA's byte selector picking each block's byte.
+template <bool CA = false>
 __device__ __forceinline__ void act_frag2w(uint2 (&a)[2], uint2 (&a2)[2], uint32_t (&sfa)[2], const uint8_t* arow,
                                            const uint8_t* arow2, const uint8_t* srowm, int p, bool live, bool live2,
                                            bool slive) {
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
-    a2[h] = live2 ? __ldg(reinterpret_cast<const uint2*>(arow2 + (2 * p + h) * 32)) : make_uint2(0, 0);
+    a[h] = live ? act_ld<CA>(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
+    a2[h] = live2 ? act_ld<CA>(reinterpret_cast<const uint2*>(arow2 + (2 * p + h) * 32)) : make_uint2(0, 0);
   }
-  const uint32_t sw = slive ? (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(srowm + 2 * p)) : 0x7F7Fu;
+  const uint32_t sw = slive ? (uint32_t)act_ld<CA>(reinterpret_cast<const uint16_t*>(srowm + 2 * p)) : 0x7F7Fu;
   sfa[0] = sfa[1] = sw;
 }
 __device__ __forceinline__ void mma4h(float c[4], uint2 a, uint2 a2, uint32_t word, uint32_t sfa, uint32_t sfb) {
@@ -268,11 +412,12 @@ __device__ __forceinline__ void mma4s(float c[4], uint2 a, uint32_t word, uint32
 }
 // act_frag with the step's two scale bytes as one 16-bit word (srow + 2p is even: kKB1 and kJB are): sfa[0] = sfa[1] = that word,
 // 127 in both bytes for an odd lane or a dead row, as act_frag gives each.
+template <bool CA = false>
 __device__ __forceinline__ void act_frag_w(uint2 (&a)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* srow, int p,
                                            bool live, bool odd) {
 #pragma unroll
-  for (int h = 0; h < 2; ++h) a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
-  const uint32_t w = (odd || !live) ? 0x7F7Fu : (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(srow + 2 * p));
+  for (int h = 0; h < 2; ++h) a[h] = live ? act_ld<CA>(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
+  const uint32_t w = (odd || !live) ? 0x7F7Fu : (uint32_t)act_ld<CA>(reinterpret_cast<const uint16_t*>(srow + 2 * p));
   sfa[0] = sfa[1] = w;
 }
 __device__ __forceinline__ void mma8h(float c[4], const uint2 (&a)[2], const uint2 (&a2)[2], const uint32_t (&sfa)[2],
@@ -353,7 +498,7 @@ __device__ __forceinline__ void code_steps_down_r(uint32_t fi, uint32_t x, uint3
 // persistent grid walks the tasks in a fixed order. CC: the routed experts' dot products on CUDA
 // cores (fp32 FMAs) instead of tensor cores, for comparison. CS: the routed scales from their 1-bit
 // code (a.w.c1, c3). Up to 8 rows.
-template <int NT, int WK, int KU, bool CC, bool CS = false>
+template <int NT, int WK, int KU, bool CC, bool CS = false, bool HAND = false>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   static_assert(!CS || (!CC && kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   constexpr int kMaxRows = kLowRows, kSlotSh = kLowRows * kTopK;  // up to 8 rows (k_moe_up_r16 below)
@@ -419,11 +564,19 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
     load8(c8a, s8a, p0);
   }
   pdl_wait();
-  build_union(U, a, M);
-  if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
-    a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+  int ntask = INT_MAX;  // until the experts are known: a block whose first task is the shared expert's makes the list after it
+  auto experts = [&] {
+    if constexpr (HAND) {
+      build_union_shared(U, a, M);
+      union_put(U, a.hand);
+    } else {
+      build_union(U, a, M);
+      if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
+        a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+    }
+    ntask = kJB * (1 + U.n);
+  };
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + U.n);
 
   // The first wave is static (CTA b: task b, so the shared expert's tasks can load before the wait);
   // then each CTA claims the next task in order when it starts one, so a CTA that starts late (its SM
@@ -431,6 +584,10 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   __shared__ int s_next[2];
 #pragma unroll 1
   for (int it = 0; task < ntask; ++it) {
+    if (ntask == INT_MAX && task >= kJB) {
+      experts();
+      if (task >= ntask) break;
+    }
     if (a.ctr && threadIdx.x == 0) s_next[it & 1] = (int)gridDim.x + atomicAdd(a.ctr, 1);
 #pragma unroll
     for (int i = 0; i < NT; ++i)
@@ -664,6 +821,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
       if (lane == 0) a.hs[((size_t)slot * kMaxRows + m) * kJB + jb] = (uint8_t)e;
     }
     __syncthreads();
+    if constexpr (HAND)
+      if (threadIdx.x == 0) hand_done(a.hand, sh ? kHandShared : u);
     task = a.ctr ? s_next[it & 1] : task + (int)gridDim.x;  // s_next[it & 1] is rewritten two tasks on
   }
   if (a.ctr && threadIdx.x == 0) {
@@ -912,7 +1071,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up_v2(Params a) {
 // third form, DSGB10_MOE_UP_R16B): each step's scale-code word comes to the lanes by a shuffle from one load a warp, as in k_moe_up_v2,
 // and the raw groups the flags name by one load and a shuffle; the MMAs, their operands and their order are CS's, so the bits are too.
 // Adapted from the repository tu95/tu95-dgx-ds4.1 (k_moe_up_r16, MIT).
-template <int NT, int WK, int KU, bool CS = false, bool SEL = false, bool SH4 = false, bool OPT = false>
+// HAND: each task says so when it is done (hand_done).
+template <int NT, int WK, int KU, bool CS = false, bool SEL = false, bool SH4 = false, bool OPT = false, bool HAND = false>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) {
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   static_assert(!(SH4 && CS), "the shared expert's 4-bit copy has no scale code");
@@ -981,15 +1141,27 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
     load8(c8a, s8a, p0);
   }
   pdl_wait();
-  build_union(U, a, M);
-  if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
-    a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+  int ntask = INT_MAX;  // until the experts are known: a block whose first task is the shared expert's makes the list after it
+  auto experts = [&] {
+    if constexpr (HAND) {
+      build_union_shared(U, a, M);
+      union_put(U, a.hand);
+    } else {
+      build_union(U, a, M);
+      if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
+        a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+    }
+    ntask = kJB * (1 + U.n);
+  };
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + U.n);
 
   __shared__ int s_next[2];  // k_moe_up's schedule
 #pragma unroll 1
   for (int it = 0; task < ntask; ++it) {
+    if (ntask == INT_MAX && task >= kJB) {
+      experts();
+      if (task >= ntask) break;
+    }
     if (a.ctr && threadIdx.x == 0) s_next[it & 1] = (int)gridDim.x + atomicAdd(a.ctr, 1);
 #pragma unroll
     for (int i = 0; i < NT; ++i)
@@ -1230,6 +1402,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
       if (lane == 0) a.hs[((size_t)slot * RB + m) * kJB + jb] = (uint8_t)e;
     }
     __syncthreads();
+    if constexpr (HAND)
+      if (threadIdx.x == 0) hand_done(a.hand, sh ? kHandShared : u);
     task = a.ctr ? s_next[it & 1] : task + (int)gridDim.x;
   }
   if (a.ctr && threadIdx.x == 0) {
@@ -1243,8 +1417,10 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
 // uint4 per step), then the shared expert as (tile, 8-row half) units in the tile_fp8 layout; each
 // unit is 9 steps. Units go round-robin to the W warps, outputs (bf16-rounded) to shared memory,
 // then one fixed-order fold per output. CS: w2's scales from their 1-bit code (a.w.c2).
-template <int W, int R, bool CS = false>
+// HAND (CS): a unit starts when its expert's tasks of moe_up are done (hand_wait).
+template <int W, int R, bool CS = false, bool HAND = false>
 __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
+  static_assert(!HAND || CS, "k_moe_down: HAND reads the scale code");
   constexpr int kMaxRows = kLowRows, kSlotSh = kLowRows * kTopK;  // up to 8 rows (k_moe_down_r16 above)
   extern __shared__ __nv_bfloat16 outs[];  // [U.n + 1][M][16R]
   __shared__ Union<kLowRows> U;
@@ -1252,7 +1428,8 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   const int M = a.M;
   const bool live = g < M, odd = lane & 1, lo = t < 2;
   const int tile0 = blockIdx.x * R;
-  build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
+  if constexpr (HAND) union_get(U, a.hand);
+  else build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
   const int nr = U.n * R, nunits = nr + 2 * R;
 
   // CS: a routed unit's step takes its group's code word (scale_code) or, flagged raw, the raw group. A unit's
@@ -1285,9 +1462,12 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
     }
   };
+  [[maybe_unused]] bool all = false;  // HAND: every task of moe_up is done
   auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q) {
     float c[2][4] = {};
     int slot, col;
+    if constexpr (HAND)
+      if (!all) all = hand_wait(a.hand, q < nr ? q / R : kHandShared, kJB * (1 + U.n));
     if (q < nr) {
       const int u = q / R;
       slot = u;
@@ -1298,7 +1478,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
                       a.w.s2 + (size_t)U.id[u] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
                         uint2 av[2];
                         uint32_t sfa[2];
-                        act_frag_w(av, sfa, arow, srow, p, live, odd);
+                        act_frag_w<HAND>(av, sfa, arow, srow, p, live, odd);
                         mma4s(c[0], av[0], b[p].x, sfa[0], 0, sc, 0);
                         mma4s(c[0], av[1], b[p].y, sfa[1], 1, sc, 1);
                         mma4s(c[1], av[0], b[p].z, sfa[0], 0, sc, 2);
@@ -1315,7 +1495,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2];
         uint32_t sfa[2];
-        act_frag(av, sfa, arow, srow, p, live, odd);
+        act_frag<HAND>(av, sfa, arow, srow, p, live, odd);
         mma8(c[0], av, sfa, b[p], __shfl_sync(~0u, x, p), lo);
       }
     }
@@ -1396,7 +1576,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   if constexpr (CS) {
     uint32_t xa = 0, ya = 0, xb = 0, yb = 0;
     if (q < nunits) load_cs(ba, xa, ya, q);
-    pdl_wait();
+    if constexpr (!HAND) pdl_wait();
     pdl_launch_dependents();
     for (; q < nunits; q += 2 * W) {
       if (q + W < nunits) load_cs(bb, xb, yb, q + W);
@@ -1426,6 +1606,10 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       if (U.rows[u] >> m & 1) v += __bfloat162float(outs[((size_t)u * M + m) * (16 * R) + r]);
     v += __bfloat162float(outs[((size_t)U.n * M + m) * (16 * R) + r]);
     a.y[(size_t)m * kDim + 16 * tile0 + r] = v;
+  }
+  if constexpr (HAND) {
+    pdl_wait();  // moe_up has ended
+    hand_end(a.hand, W * gridDim.x);
   }
 }
 
@@ -1931,7 +2115,8 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
 // each later one while the unit before it computes. CTL 1, a test control: no bf16 rounding of an expert's output (other bits).
 // KACT: the steps whose activations are asked for together: all nine (down16 5), or 3 (down16 8: fewer registers, if 5 spills).
 // (its MMAs are mma4h's with the scale words handed whole, the byte selectors picking.)
-template <int CTL, int KACT>
+// HAND: a unit starts when its own tasks of moe_up are done (hand_wait), not when all are.
+template <int CTL, int KACT, bool HAND = false>
 __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
   static_assert(KACT == kP2 || KACT == 3, "k_moe_down_t16: KACT 9 or 3");
   constexpr int RB = kMaxRows;
@@ -1947,7 +2132,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M, tile = blockIdx.x * 4 + warp;
   const bool lo = t < 2;
-  build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
+  if constexpr (HAND) union_get(U, a.hand);
+  else build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
   const int n = U.n, nu = n + 2;
 #pragma unroll 1
   for (int u = lane; u < n; u += 32) sfl[warp][u] = __ldg(a.w.c2.code + ((size_t)U.id[u] * kT2 + tile) * kB2 + kP2);
@@ -1974,8 +2160,11 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
     if (on) v[0] += r(c[0]), v[1] += r(c[1]);
     if (on2) v[2] += r(c[2]), v[3] += r(c[3]);
   };
+  [[maybe_unused]] bool all = false;  // HAND: every task of moe_up is done
   auto comp = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int u) {
     const bool sh = u >= n;
+    if constexpr (HAND)
+      if (!all) all = hand_wait(a.hand, sh ? kHandShared : u, kJB * (1 + n));
     const size_t slot = sh ? RB * kTopK : u;
     const uint8_t* base = a.hq + slot * RB * kInter + (sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
     // rows g and g + 8, and the scales of the one this lane gives the MMA. A row past M, or one that did not pick this expert, reads
@@ -2026,7 +2215,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
   uint32_t xa = 0, ya = 0, xb = 0, yb = 0;
   load(ba, xa, ya, 0);
   load(bb, xb, yb, 1);  // a union holds six experts at least
-  pdl_wait();
+  if constexpr (!HAND) pdl_wait();
   pdl_launch_dependents();
 #pragma unroll 1
   for (int u = 0;; u += 2) {
@@ -2044,6 +2233,10 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
   if (g + 8 < M) {
     put(g + 8, 0, va[2], va[3]);
     put(g + 8, 8, vb[2], vb[3]);
+  }
+  if constexpr (HAND) {
+    pdl_wait();  // moe_up has ended
+    hand_end(a.hand, 4 * gridDim.x);
   }
 }
 
@@ -2178,6 +2371,26 @@ __device__ __forceinline__ void build_union_w(UK& U, SC& S, const Params& a, int
   __syncthreads();
 }
 __device__ __forceinline__ void build_union_w(UnionW& U, const Params& a, int M) { build_union_w(U, U, a, M); }
+// The kept part through the hand-over's memory (union_put / union_get of a wide step)
+__device__ __forceinline__ void union_put_w(const UnionKeep& U, uint32_t* h, int M) {
+  if (blockIdx.x != hand_list_block()) return;
+  const int tid = threadIdx.x, nt = blockDim.x;
+  for (int i = tid; i < U.n; i += nt) h[kHandId + i] = (uint32_t)U.id[i];
+  for (int i = tid; i <= U.n; i += nt) h[kHandOff + i] = (uint32_t)U.off[i];
+  for (int i = tid; i < M * kTopK / 2; i += nt) h[kHandPk + i] = (uint32_t)U.pk[2 * i] | (uint32_t)U.pk[2 * i + 1] << 16;
+  hand_list_ready(h, U.n);
+}
+__device__ __forceinline__ void union_get_w(UnionKeep& U, const uint32_t* h, int M) {
+  const int n = hand_list_wait(h), tid = threadIdx.x, nt = blockDim.x;
+  if (tid == 0) U.n = n;
+  for (int i = tid; i < n; i += nt) U.id[i] = (int)__ldca(h + kHandId + i);
+  for (int i = tid; i <= n; i += nt) U.off[i] = (int)__ldca(h + kHandOff + i);
+  for (int i = tid; i < M * kTopK / 2; i += nt) {
+    const uint32_t v = __ldca(h + kHandPk + i);
+    U.pk[2 * i] = (uint16_t)v, U.pk[2 * i + 1] = (uint16_t)(v >> 16);
+  }
+  __syncthreads();
+}
 
 // build_union_w for k_moe_down_ra's NCH 1 and its F2 form (NT threads: 128, or 224 in the 128-row form 2), in two parts so that the
 // kernel can ask for its first unit between them: the same union (the sorted ids, the offsets, the picks in their order) except w, which
@@ -2276,7 +2489,8 @@ __device__ __forceinline__ void build_union_d2(UnionW& U, int M, const int (&ids
 // once (e2m1x8_split); 2 and the weight scale word handed whole to the MMA, its byte picked by the selector; 3 and the
 // activation's two scale bytes of a step read as one 16-bit word, picked the same way (served: form 3; the others for the tests).
 // The shared tasks (FP8) keep their form.
-template <int GQ, bool CS, int F = 0>
+// HAND (part 3): each task says so when it is done (hand_done), and blocks take tasks from a queue as they get free, a task ahead.
+template <int GQ, bool CS, int F = 0, bool HAND = false>
 __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   constexpr int NT = 2, WN = 2, WK = 4, KU = 2, RB = kMaxRows;
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
@@ -2288,12 +2502,25 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
   pdl_wait();
-  if (a.part & 1) build_union_w(U, a, M);  // the shared tasks read no route: their launch has none to wait for
+  int ntask = (a.part & 1) ? INT_MAX : kJB;  // until the experts are known: a block whose first task is the shared expert's makes the list after it
+  auto experts = [&] {
+    if constexpr (HAND)
+      if (a.logits) route_rows<true>(a, M, a.idx_out, a.wts_out);  // where idx / wts point
+    build_union_w(U, a, M);
+    if constexpr (HAND) union_put_w(U, a.hand, M);
+    ntask = kJB * (1 + U.n);
+  };
   pdl_launch_dependents();
-  const int ntask = (a.part & 1) ? kJB * (1 + U.n) : kJB;
   const int first = (a.part & 2) ? 0 : kJB;  // the tasks below kJB are the shared expert's
+  __shared__ int s_next[HAND ? 2 : 1];
 #pragma unroll 1
-  for (int task = first + blockIdx.x; task < ntask; task += (int)gridDim.x) {
+  for (int task = first + blockIdx.x, it = 0; task < ntask; ++it) {
+    if (ntask == INT_MAX && task >= kJB) {
+      experts();
+      if (task >= ntask) break;
+    }
+    if constexpr (HAND)
+      if (threadIdx.x == 0) s_next[it & 1] = (int)gridDim.x + (int)atomicAdd(a.hand + kHandNext, 1u);
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
     const int o0 = sh ? 0 : U.off[u], cnt = sh ? M : U.off[u + 1] - o0;
@@ -2532,6 +2759,12 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
         }
         __syncthreads();
       }
+    }
+    if constexpr (HAND) {
+      if (threadIdx.x == 0) hand_done(a.hand, sh ? kHandShared : u);
+      task = s_next[it & 1];
+    } else {
+      task += (int)gridDim.x;
     }
   }
 }
@@ -2850,7 +3083,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   constexpr int kRWs = kWRows;
   constexpr int kWB = 4;
 #endif
-  constexpr int kFB = FX & (32 | 64 | 128 | 256);  // F2, F3 and their controls
+  constexpr int kFB = FX & (32 | 64 | 128 | 256 | 512);  // F2, F3 and their controls, and:
+  constexpr bool HAND = (FX & 512) != 0;                   // a unit starts when its own tasks of moe_up are done (hand_wait), not when all are
   static_assert(NCH == 1 || FX == 0 || (((FX & ~kFB) == 1 || FX == 9) && CS && CTL == 0),
                 "k_moe_down_ra: FX (the pass forms and test controls) with NCH 1, or FX 1 / 9 (+ F2 / F3) with NCH 3, code scales, CTL 0");
   static_assert(kFB == 0 || (NCH == 3 && (FX & ~kFB) == 1), "k_moe_down_ra: F2 / F3 on NCH 3 with the pass's operand forms (FX 1) only");
@@ -2886,7 +3120,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   // NCH 1 and F2: the union's part 1 (the bitmap) first; the first unit is asked for before part 2
   [[maybe_unused]] uint32_t cw = 0;  // NCH 1: this lane's code word min(lane, 9) of the routed unit being computed (loaded a unit ahead)
   [[maybe_unused]] int ids[NCH == 1 || kF2 ? down_turns<kNT>() : 1];
-  if constexpr (NCH == 1 || kF2) build_union_d1<kNT>(U, UW, a, M, ids);  // its __syncthreads also publish the barriers and zeros
+  if constexpr (HAND) static_assert(kF2 && NCH == 3, "k_moe_down_ra: the hand-over with the served form");
+  else if constexpr (NCH == 1 || kF2) build_union_d1<kNT>(U, UW, a, M, ids);  // its __syncthreads also publish the barriers and zeros
   else {
     build_union_w(U, UW, a, M);  // the router finished before moe_up let this grid start; its __syncthreads also publish the barriers and zeros
     if constexpr (kWRows > 64) {
@@ -2946,7 +3181,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   } else {
     if constexpr (kF2) {  // shared half-unit 0 (no union in its address) asked for before part 2, which runs under its fetch
       if (lane == 0 && tile < kDim / 16) issue(0);
-      build_union_d2<kNT>(U, UW, M, ids);
+      if constexpr (HAND) union_get_w(U, a.hand, M);  // its __syncthreads also publishes the barriers and zeros
+      else build_union_d2<kNT>(U, UW, M, ids);
       if constexpr (kWRows > 64) {
         clear_sums();
         __syncwarp();
@@ -2954,8 +3190,12 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     }
 #if DSK_WIDE_ROWS > 96
     if (kWB != 4 && tile >= kDim / 16) {  // form 2's last block: a warp past the tiles helped build the union and stops here
-      pdl_wait();
+      if constexpr (!HAND) pdl_wait();
       pdl_launch_dependents();
+      if constexpr (HAND) {
+        pdl_wait();
+        hand_end(a.hand, kWB * gridDim.x);
+      }
       return;
     }
 #endif
@@ -2963,8 +3203,9 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
       if (lane == 0) issue(0);
   }
   const int nu = U.n + 2;  // this tile's units: the routed experts and the shared half-units 0 and 1 (F2: those first)
-  pdl_wait();  // the activations (hq, hs) come from moe_up; the weights above do not wait for it
+  if constexpr (!HAND) pdl_wait();  // the activations (hq, hs) come from moe_up; the weights above do not wait for it
   pdl_launch_dependents();
+  [[maybe_unused]] bool all = false;  // HAND: every task of moe_up is done
   for (int ui = 0; ui < nu; ++ui) {
     const bool sh = is_sh(ui);
     // ---- drain: the unit's weights (and scales) from its stages into registers
@@ -3038,6 +3279,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     }
     // ---- compute: k_moe_down_rg's comp, the outputs added into the tile's sums (F2: a shared half-unit's into y)
     const int o0 = sh ? 0 : U.off[u], cnt = sh ? M : U.off[u + 1] - o0;
+    if constexpr (HAND)
+      if (!all) all = hand_wait(a.hand, sh ? kHandShared : u, kJB * (1 + U.n));
     const int col = sh ? 8 * half(ui) + 2 * t : 2 * t;  // the shared expert: one 8-column half per unit
 #pragma unroll 1
     for (int s0 = 0; s0 < cnt; s0 += kMaxRows) {
@@ -3056,7 +3299,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
 #pragma unroll
         for (int p = 0; p < kP2; ++p) {
           uint32_t sf[2];
-          act_frag2w(av[p], av2[p], sf, arow, arow2, srowm, p, live, live2, slive);
+          act_frag2w<HAND>(av[p], av2[p], sf, arow, arow2, srowm, p, live, live2, slive);
           sw[p] = sf[0];
         }
         if (!sh) {
@@ -3157,6 +3400,10 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     }
   } else {
     for (int i = lane; i < M * 16; i += 32) a.y[(size_t)(i >> 4) * kDim + 16 * tile + (i & 15)] = ys[i >> 4][i & 15];
+  }
+  if constexpr (HAND) {
+    pdl_wait();  // moe_up has ended
+    hand_end(a.hand, kWB * gridDim.x);
   }
 }
 
@@ -3367,6 +3614,18 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     }
   }
   const bool cs = kCs && p.w.c1.code && p.w.c3.code;
+  if constexpr (kCs && !SEL) {  // the engine's kernels, handing their experts over one by one
+    if (p.hand) {
+      constexpr auto kernel_h = [] {
+        if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true, true>;
+        else return k_moe_up_r16<NT, WK, KU, true, false, false, false, true>;
+      }();
+      static const int resident_h = resident_ctas(kernel_h, threads, 0);
+      const int tasks = kJB * (1 + kTopK * p.M), grid_h = std::min(up_grid_of(cfg, resident_h), tasks);
+      launch_pdl(kernel_h, dim3(grid_h), dim3(threads), 0, st, cfg.pdl, p);
+      return;
+    }
+  }
   if constexpr (RB != kLowRows && !CC && NT == 2 && WK == 4 && KU == 2 && !SEL) {  // the engine's 9..16-row kernel, in its third form
     if (cs && p.M <= 11 && (moe_alt_state() & 2)) {
       constexpr auto kernel_b = k_moe_up_r16<NT, WK, KU, true, false, false, true>;
@@ -3409,6 +3668,18 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
       else return k_moe_down<W, R>;
     }();
     const size_t smem = (size_t)(kTopK * p.M + 1) * p.M * 16 * R * sizeof(__nv_bfloat16);
+    if constexpr (kCs) {
+      if (p.hand) {
+        static const bool attr_h = [] {
+          CUDA_CHECK(cudaFuncSetAttribute(k_moe_down<W, R, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          (kLowRows * kTopK + 1) * kLowRows * 16 * R * (int)sizeof(__nv_bfloat16)));
+          return true;
+        }();
+        (void)attr_h;
+        launch_pdl_co(k_moe_down<W, R, true, true>, dim3(kDim / 16 / R), dim3(32 * W), smem, st, true, cfg.carveout, p);
+        return;
+      }
+    }
     static bool attr = false;
     if (!attr) {
       const int most = (kLowRows * kTopK + 1) * kLowRows * 16 * R * sizeof(__nv_bfloat16);
@@ -3498,7 +3769,10 @@ double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* b
   return (double)h[256] / (double)(tiles * P);
 }
 
-size_t moe_workspace_bytes() { return kDynCtrOff + 2 * sizeof(int); }
+size_t moe_workspace_bytes() {
+  moe_hand_init();  // every caller asks for the size before its first capture
+  return kDynCtrOff + 2 * sizeof(int);
+}
 size_t moe_counters_offset() { return kCtrOff; }
 
 int moe_v2_bits() { return moe_v2_state(); }
@@ -3966,8 +4240,44 @@ bool sel16() {
 
 // host calls of up16 5 (the tests' proof that the selector step ran; a captured graph counts its capture only)
 static size_t g_up16_sel_launches = 0;
+}  // namespace
+// DSGB10_MOE_HAND=0: the experts' second kernel waits for the end of the first, as before the hand-over (hand_done)
+static int g_hand_on = -1;  // -1: not read yet
+bool moe_hand() {
+  if (g_hand_on < 0) {
+    const char* e = getenv("DSGB10_MOE_HAND");
+    if (e && *e && (e[0] < '0' || e[0] > '1' || e[1])) die("DSGB10_MOE_HAND=%s: 0 or 1", e);
+    g_hand_on = !(e && e[0] == '0');
+  }
+  return g_hand_on != 0;
+}
+void set_moe_hand(bool on) { g_hand_on = on; }
+static uint32_t* g_hand = nullptr;
+void moe_hand_init() {
+  if (g_hand) return;
+  CUDA_CHECK(cudaMalloc(&g_hand, kHandAll * sizeof(uint32_t)));
+  CUDA_CHECK(cudaMemset(g_hand, 0, kHandWords * sizeof(uint32_t)));
+}
+bool moe_hand_zero() {  // tests: every word is zero between two calls
+  if (!g_hand) return true;
+  uint32_t w[kHandWords];
+  CUDA_CHECK(cudaMemcpy(w, g_hand, sizeof w, cudaMemcpyDeviceToHost));
+  return std::all_of(w, w + kHandWords, [](uint32_t v) { return v == 0; });
+}
+void moe_hand_miscount() {  // tests: no unit's count comes out, nor the total
+  moe_hand_init();
+  uint32_t w[kHandWords] = {};
+  std::fill(w + kHandUnit, w + kHandWords, 1000u), w[kHandDone] = 100000u;
+  CUDA_CHECK(cudaMemcpy(g_hand, w, sizeof w, cudaMemcpyHostToDevice));
+}
+namespace {
+uint32_t* hand_dev() {
+  if (!g_hand) moe_hand_init();  // tools: before their first capture, at their first MoE call
+  return g_hand;
+}
+
 // 9..16 rows: MoeCfg::up16/down16 pick from these (tensor cores; the builds that keep to their registers)
-void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
+void run_moe16(Params p, MoeCfg cfg, cudaStream_t st) {
   if (cfg.up16 == 4 && sel16()) cfg.up16 = 5;
   if (cfg.down16 == 2 && down_t16()) cfg.down16 = down_t16();
   if (cfg.down16 >= 5 && !p.w.c2.code) cfg.down16 = 2;  // k_moe_down_t16 reads the scale code only
@@ -3977,6 +4287,7 @@ void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
     launch_fused_r16(p, cfg, st);
     return;
   }
+  p.hand = moe_hand() && cfg.phases == 3 && cfg.pdl && cfg.up16 == 4 && cfg.down16 == 5 && p.w.c1.code && p.w.c3.code && !moe_alt_state() ? hand_dev() : nullptr;
   if (cfg.phases & 1) switch (cfg.up16) {
     case 0: launch_up<1, 4, 2, false, kMaxRows>(p, cfg, st); break;
     case 1: launch_up<2, 4, 4, false, kMaxRows>(p, cfg, st); break;
@@ -3992,15 +4303,20 @@ void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
     case 2: launch_down<8, 4, kMaxRows>(p, cfg, st); break;
     case 3: launch_down<8, 1, kMaxRows>(p, cfg, st); break;
     case 4: launch_down<4, 1, kMaxRows>(p, cfg, st); break;
-    case 5: launch_pdl(k_moe_down_t16<0, kP2>, dim3(kDim / 16 / 4), dim3(128), 0, st, cfg.pdl, p); break;
+    case 5:
+      if (p.hand) launch_pdl(k_moe_down_t16<0, kP2, true>, dim3(kDim / 16 / 4), dim3(128), 0, st, true, p);
+      else launch_pdl(k_moe_down_t16<0, kP2>, dim3(kDim / 16 / 4), dim3(128), 0, st, cfg.pdl, p);
+      break;
     case 6: launch_pdl(k_moe_down_t16<1, kP2>, dim3(kDim / 16 / 4), dim3(128), 0, st, cfg.pdl, p); break;  // the tests' control
     case 8: launch_pdl(k_moe_down_t16<0, 3>, dim3(kDim / 16 / 4), dim3(128), 0, st, cfg.pdl, p); break;
     default: die("moe: down16 variant %d", cfg.down16);
   }
 }
 
-void run_moe(const Params& p, MoeCfg cfg, cudaStream_t st) {
+void run_moe(Params p, MoeCfg cfg, cudaStream_t st) {
   if (p.M > kLowRows) return run_moe16(p, cfg, st);
+  p.hand = moe_hand() && cfg.phases == 3 && cfg.pdl && cfg.up == 0 && (cfg.down == 4 || cfg.down == 2) && p.w.c1.code && p.w.c2.code && p.w.c3.code && !p.sh4.w1 &&
+                   !moe_v2_state() && !moe_alt_state() ? hand_dev() : nullptr;
   if (cfg.phases & 1) switch (cfg.up) {
     case 0: launch_up<1, 4, 4>(p, cfg, st); break;
     case 1: launch_up<2, 4, 4>(p, cfg, st); break;
@@ -4288,6 +4604,38 @@ static void launch_down_rg(const Params& p, cudaStream_t st, bool pdl) {
 #endif
 }
 
+namespace {
+// All of a wide step's experts in one stream with the engine's forms: the second kernel takes the experts over one by one
+bool rows_hand(const MoeWeights& w, int gq, const float* y) {
+  return moe_hand() && !(gq & 16) && w.c1.code && w.c3.code && w.c2.code && moe_up_form() == 3 && moe_down_async() == 1 && moe_down_nch() == 4 && moe_down_f() == 3 &&
+         !((uintptr_t)y & 15);
+}
+void launch_rows_hand(Params p, int gq, cudaStream_t st) {
+  if (gq != 2 && gq != 4) gq = p.M <= 2 * kMaxRows ? 2 : 4;
+  p.part = 3, p.hand = hand_dev();
+  static const int resh[2] = {resident_ctas(k_moe_up_rg<2, true, 3, true>, 256, 0), resident_ctas(k_moe_up_rg<4, true, 3, true>, 256, 0)};
+  const dim3 gridh(std::min(resh[gq == 4], kJB * (1 + kTopK * p.M))), grid(kDim / 16 / 4), block(128);
+  if (gq == 4) launch_pdl(k_moe_up_rg<4, true, 3, true>, gridh, dim3(256), 0, st, true, p);
+  else launch_pdl(k_moe_up_rg<2, true, 3, true>, gridh, dim3(256), 0, st, true, p);
+  const bool pdl = true;
+  ++g_down_f_launches[3];
+  LAUNCH_DOWN_RA(true, 3, 0, 1 | 32 | 64 | 512);
+}
+}  // namespace
+
+void moe_rows_routed(const float* logits, const float* bias, int E, float route_scale, const int* oea_sess, const int* oea_rows, int* idx, float* wts,
+                     const uint8_t* xq, const uint8_t* xs, int M, const MoeWeights& w, void* ws, float* y, cudaStream_t st, int gq) {
+  if (gq != 1 && rows_hand(w, gq, y)) {
+    if (M < 1 || M > kWRows || E < kTopK || E > 32 * kMaskWords) die("moe_rows_routed: M=%d E=%d", M, E);
+    uint8_t* hq = static_cast<uint8_t*>(ws);
+    Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y, logits, bias, E, route_scale, idx, wts};
+    p.oea_cfg = oea_dev(), p.oea_sess = oea_sess, p.oea_rows = oea_rows;
+    return launch_rows_hand(p, gq, st);
+  }
+  router_topk_oea(logits, bias, M, E, idx, wts, route_scale, st, oea_sess, oea_rows);
+  moe_rows(xq, xs, M, idx, wts, w, ws, y, st, gq);
+}
+
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq, int phases) {
   if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
@@ -4300,6 +4648,7 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   const bool one = gq == 1 && M <= kMaxRows && !raw && w.c1.code && w.c3.code && moe_up_form() == 3;
   if (gq != 2 && gq != 4) gq = M <= 2 * kMaxRows ? 2 : 4;
   const bool csu = !raw && w.c1.code && w.c3.code, csd = !raw && w.c2.code;
+  if (phases == 7 && !one && !raw && rows_hand(w, gq, y)) return launch_rows_hand(p, gq, st);
   static const int res[4] = {resident_ctas(k_moe_up_rg<2, false>, 256, 0), resident_ctas(k_moe_up_rg<4, false>, 256, 0),
                              resident_ctas(k_moe_up_rg<2, true>, 256, 0), resident_ctas(k_moe_up_rg<4, true>, 256, 0)};
   if (phases & 3) {
@@ -4415,6 +4764,7 @@ void oea_write(const int* v) {
 }  // namespace
 
 void oea_init() {
+  moe_hand_init();
   if (g_oea_dev) return;
   CUDA_CHECK(cudaMalloc(&g_oea_dev, sizeof g_oea_now));
   int start[kOeaN];

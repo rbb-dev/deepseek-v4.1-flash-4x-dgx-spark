@@ -1316,7 +1316,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide MoE (moe_prefill) runs; with
   // DSGB10_WIDE_EXACT's decode MoE (bit 8) it computes the shared expert itself, unless the row-group MoE's (bits 8 and 64) shared
   // tasks run on sb (DSGB10_WIDE_EXACT_SH)
-  const bool xsh = wide && (wx & 72) == 72 && wide_exact_sh();  // the row-group MoE's shared tasks on the side stream
+  const bool xsh = wide && (wx & 72) == 72 && wide_exact_sh() && !dsk::moe_hand();  // the row-group MoE's shared tasks on the side stream
   const bool wsh = (wide && !(wx & 8) && wide_sh()) || xsh;
   const int nm = !wide && !(lx & 8) ? narrow_moe() : 0;
   const bool nrg = nm && R >= (nm & 31);  // DSGB10_NARROW_MOE: this step's experts on the wide steps' kernels
@@ -1359,13 +1359,13 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);  // bench only
   if ((wx & 72) == 72) {  // exact wide: the decode MoE's sums over the whole step's union, every expert read once
     // the wide step's re-routing (lossy) when its setting is on (dsk::oea_dev, read when the step runs), as the plain wide body below
-    dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, osess, &in_d->rows);
     if (xsh) {  // the routed tasks here, the shared expert's join, then the down
+      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, osess, &in_d->rows);
       dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq(), 1);
       join(sb);
       dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq(), 4);
     } else {
-      dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+      dsk::moe_rows_routed(gl, w.gate_bias, kExperts, kRouteScale, osess, &in_d->rows, ridx, rwts, yq, ys, R, w.moe, moe_pws, ymoe, st, wide_gq());
     }
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     if (ab.any_shexp(L))

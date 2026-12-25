@@ -441,10 +441,21 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 // what runs (7, the default: all, one after another, as before). A split call (2 on a side stream, 1, a join, then 4) writes the
 // same bytes as 7: the two up parts write different slots of ws, and the down reads both after the join.
 size_t moe_rows_workspace_bytes();
+// The hand-over of the experts' two kernels, an expert at a time (moe.cu hand_done; served): steps of 9 to kWideRows rows. DSGB10_MOE_HAND=0: off. The same bits.
+// A wide step's shared expert then runs in the up kernel (moe_rows with phases 7), not on a side stream. moe_hand_init: before the first capture (oea_init and
+// moe_workspace_bytes do it). One set of counters for the process: two such calls must not run at the same time on two streams.
+bool moe_hand();
+void moe_hand_init();
+void set_moe_hand(bool on);  // tests, as the next two: every counter is zero (between two calls); and counts that never come out, for the next call
+bool moe_hand_zero();
+void moe_hand_miscount();
 // The shared expert's activations of the last moe_rows call in ws (quantised h [row][576], its scales [row][18]).
 void moe_rows_shared(void* ws, const uint8_t** hq, const uint8_t** hs);
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq = 0, int phases = 7);
+// router_topk_oea, then moe_rows; with the hand-over the up kernel's blocks do the routing between them, without a kernel for it. idx / wts [M][6] get the picks.
+void moe_rows_routed(const float* logits, const float* bias, int E, float route_scale, const int* oea_sess, const int* oea_rows, int* idx, float* wts,
+                     const uint8_t* xq, const uint8_t* xs, int M, const MoeWeights& w, void* ws, float* y, cudaStream_t st, int gq = 0);
 // moe_rows' down kernel (phase 4): 0 k_moe_down_rg (the default; served: 1), 1 k_moe_down_ra (weights through shared memory, one warp per
 // 16 output columns, no fold: the same bits). DSK_MOE_DOWN=0|1 (anything else dies); read once, at the first call. The setter is for
 // tests: it also takes 2 and 3, controls that must give DIFFERENT bits (2: a tile's routed experts summed in descending order,

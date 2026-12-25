@@ -2952,6 +2952,7 @@ static const int kRgM[] = {9, 16, 17, 32, 48, 64, 65, 80, 81, 96, 97, 112, 113, 
 // as the single launch at 9..64 rows on every routing, and the same sequence without the shared launch does not (the control).
 static void test_rg() {
   printf("row groups (exact wide): 9..64 rows against 8-row calls, bit for bit; times in ms (median of 20)\n");
+  dsk::oea_init();
   const char* env_cold = getenv("TK_COLD");
   g_cold = env_cold && env_cold[0] == '1';
   g_rg_rows.clear();
@@ -4323,6 +4324,7 @@ struct NMoeArm {
   dsk::MoeCfg cfg;
   bool hold;
   std::vector<double> us{};
+  bool hand = true;  // the hand-over of the two kernels (dsk.h moe_hand); it needs both, and up16 4 with down16 5 past 8 rows
   double med() const { return at(0.5); }
   double at(double q) const {
     std::vector<double> s(us);
@@ -4411,6 +4413,9 @@ static void time_nmoe(NMoe& n) {
         arms.push_back(arm("both", "queue-t16-sel", true, 0, false));
         arms[16].cfg.up16 = arms[17].cfg.up16 = 5, arms[17].cfg.down16 = 5;
       }
+      arms.push_back(arms[m > 8 ? 13 : 2]);  // the served pair without the hand-over
+      const size_t kHandArm = m > 8 ? 13 : 2, kNoHandArm = arms.size() - 1;
+      arms[kNoHandArm].sched = "no-hand-over", arms[kNoHandArm].hand = false;
       const size_t kUpArm = 8;
       for (auto& a : arms) run(m, a.cfg, 0);  // warm; the workspace then holds this route's activations for the down alone
       run(m, arms[0].cfg, 0);
@@ -4421,7 +4426,9 @@ static void time_nmoe(NMoe& n) {
       double held = 0;
       for (int i = 0; i < kReps; ++i)
         for (auto& a : arms) {
+          dsk::set_moe_hand(a.hand);
           a.us.push_back(run(m, a.cfg, a.hold ? hold_us : 0));
+          dsk::set_moe_hand(true);
           if (a.hold) held = (double)(flag[2] - flag[1]) * 1e-3;
         }
       for (const auto& a : arms) {
@@ -4435,6 +4442,8 @@ static void time_nmoe(NMoe& n) {
           f.n += 1, f.x += u, f.y += a.med(), f.xx += (double)u * u, f.xy += u * a.med();
         }
       }
+      printf("NARROW-HAND m=%d u=%d up_alone_us=%.1f down_alone_us=%.1f one_after_the_other_us=%.1f hand_over_us=%.1f (%+.1f)\n", m, u, arms[9].med(),
+             arms[m > 8 ? 12 : 10].med(), arms[kNoHandArm].med(), arms[kHandArm].med(), arms[kHandArm].med() - arms[kNoHandArm].med());
       const double st = arms[0].med(), sloss = arms[4].med() - st, qloss = arms[6].med() - st;
       printf("NARROW-QUEUE m=%d u=%d null_us=%.1f null_held_us=%.1f static_loses_us=%.1f queue_loses_us=%.1f grid47_loses_us=%.1f queue_alone_us=%+.1f "
              "grid47_alone_us=%+.1f\n", m, u, arms[1].med() - st, arms[5].med() - arms[4].med(), sloss, qloss, arms[7].med() - st, arms[2].med() - st,
@@ -4502,6 +4511,7 @@ static void test_nmoe() {
   if (mode && mode[0] && !timed && !ncu) die("test_kernels nmoe: TK_NARROW=%s (1 or ncu)", mode);
   unsetenv("DSK_DOWN16");  // the arms name their down kernel themselves
   unsetenv("DSK_SEL16");   // and their up kernel
+  dsk::oea_init();         // the re-route: off until a check turns it on
   NMoe n;
   constexpr int kD = NMoe::kD, kR = NMoe::kR;
   if (timed) return time_nmoe(n);
@@ -4634,6 +4644,53 @@ static void test_nmoe() {
                  set ? "model scales" : "mixed scales", m, !bad && seen ? "ok  " : "FAIL", bad, seen ? "differs" : "NOT SEEN");
         }
       }
+    n.route(2);
+  }
+  // The hand-over of the two kernels, an expert at a time, against the second kernel behind the first one's end: the outputs, the activations, and its counters zero
+  // after each call. Then counters that never come out: the second kernel must wait its longest (so it does look at them) and be right all the same, and so must
+  // the call after it.
+  {
+    for (int route = 0; route < 3; ++route) {
+      n.route(route);
+      for (int m = 1; m <= kR; ++m) {
+        dsk::MoeCfg c = NMoe::cfg(m, m > 1);
+        c.down16 = 5;
+        bool ok = true;
+        for (const bool reroute : {true, false}) {  // the picks too, which the up kernel's blocks work out between them
+          dsk::oea_set(reroute);
+          Out o[2];
+          std::vector<int> pi[2];
+          std::vector<float> pw[2];
+          for (int on = 0; on < 2; ++on) {
+            dsk::set_moe_hand(on);
+            CUDA_CHECK(cudaMemset(n.idx, 0xFF, kR * 6 * 4));
+            o[on] = once(m, c), pi[on] = host(n.idx, (size_t)m * 6), pw[on] = host(n.wts, (size_t)m * 6);
+          }
+          ok = ok && same(o[0], o[1]) && pi[0] == pi[1] && !memcmp(pw[0].data(), pw[1].data(), pw[0].size() * 4) && dsk::moe_hand_zero();
+        }
+        dsk::set_moe_hand(false);
+        const Out a = once(m, c);
+        dsk::set_moe_hand(true);
+        for (int rep = 0; rep < 3; ++rep) ok = same(a, once(m, c)) && dsk::moe_hand_zero() && ok;
+        auto ms = [&](bool& right) {
+          CUDA_CHECK(cudaMemset(ws, 0xAB, n.wsb - 2 * sizeof(int)));
+          CUDA_CHECK(cudaDeviceSynchronize());
+          const auto t0 = std::chrono::steady_clock::now();
+          n.call(0, m, n.mixed, ws, y, c, 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+          const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          right = !memcmp(host(y, (size_t)m * kD).data(), a.first.data(), (size_t)m * kD * 4) && dsk::moe_hand_zero();
+          return t;
+        };
+        bool r1 = false, r2 = false;
+        dsk::moe_hand_miscount();
+        const double t1 = ms(r1), t2 = ms(r2);
+        ok = ok && r1 && r2 && t1 > 3 * t2;
+        g_fail += !ok;
+        printf("  hand-over == one after the other, %-9s M=%2d %s; counts that never come: %s after %.1f ms, the next call %s after %.1f ms\n", NMoe::name(route), m,
+               ok ? "ok  " : "FAIL", r1 ? "right" : "WRONG", t1, r2 ? "right" : "WRONG", t2);
+      }
+    }
     n.route(2);
   }
   // the queue in a captured graph, replayed, with a call of another row count between two replays (as two step graphs alternate)
