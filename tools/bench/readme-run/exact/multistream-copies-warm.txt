@@ -1,0 +1,55 @@
+streams 1: 901 tokens in 10.30 s from the first submit to the last end, 87.5 tok/s in all; 900 decoded in the 10.18 s from the first token, 88.4 tok/s
+  prose     901 tokens, first token after 0.121 s, then 88.4 tok/s over 10.18 s
+  engine log: no batch lines came during the run
+streams 16: 28180 tokens in 69.87 s from the first submit to the last end, 403.3 tok/s in all; 28164 decoded in the 69.77 s from the first token, 403.7 tok/s
+  prose     901 tokens, first token after 0.101 s, then 14.2 tok/s over 63.27 s
+  code     2048 tokens, first token after 0.195 s, then 34.1 tok/s over 60.09 s
+  agentic  2048 tokens, first token after 0.300 s, then 29.6 tok/s over 69.21 s
+  json     2048 tokens, first token after 0.409 s, then 36.5 tok/s over 56.15 s
+  prose     901 tokens, first token after 0.826 s, then 14.4 tok/s over 62.54 s
+  code     2048 tokens, first token after 1.001 s, then 33.9 tok/s over 60.47 s
+  agentic  2048 tokens, first token after 1.706 s, then 30.0 tok/s over 68.16 s
+  json     2048 tokens, first token after 1.599 s, then 36.4 tok/s over 56.22 s
+  prose     901 tokens, first token after 0.866 s, then 14.3 tok/s over 62.89 s
+  code     2048 tokens, first token after 1.094 s, then 33.9 tok/s over 60.37 s
+  agentic  2048 tokens, first token after 2.273 s, then 30.3 tok/s over 67.53 s
+  json     2048 tokens, first token after 2.057 s, then 36.5 tok/s over 56.07 s
+  prose     901 tokens, first token after 0.905 s, then 14.3 tok/s over 62.93 s
+  code     2048 tokens, first token after 1.487 s, then 33.8 tok/s over 60.64 s
+  agentic  2048 tokens, first token after 2.655 s, then 30.5 tok/s over 67.21 s
+  json     2048 tokens, first token after 2.166 s, then 36.5 tok/s over 56.06 s
+  engine log: no batch lines came during the run
+streams 32: 56360 tokens in 106.23 s from the first submit to the last end, 530.5 tok/s in all; 56328 decoded in the 106.09 s from the first token, 531.0 tok/s
+  prose     901 tokens, first token after 0.450 s, then 9.4 tok/s over 95.42 s
+  code     2048 tokens, first token after 0.350 s, then 22.6 tok/s over 90.61 s
+  agentic  2048 tokens, first token after 0.144 s, then 19.5 tok/s over 104.83 s
+  json     2048 tokens, first token after 0.255 s, then 25.2 tok/s over 81.28 s
+  prose     901 tokens, first token after 1.618 s, then 9.5 tok/s over 94.89 s
+  code     2048 tokens, first token after 0.916 s, then 22.6 tok/s over 90.62 s
+  agentic  2048 tokens, first token after 2.053 s, then 19.7 tok/s over 103.97 s
+  json     2048 tokens, first token after 3.265 s, then 25.2 tok/s over 81.27 s
+  prose     901 tokens, first token after 2.153 s, then 9.5 tok/s over 94.68 s
+  code     2048 tokens, first token after 1.007 s, then 22.8 tok/s over 89.95 s
+  agentic  2048 tokens, first token after 2.632 s, then 19.9 tok/s over 102.89 s
+  json     2048 tokens, first token after 2.263 s, then 25.1 tok/s over 81.40 s
+  prose     901 tokens, first token after 4.118 s, then 9.6 tok/s over 93.68 s
+  code     2048 tokens, first token after 1.100 s, then 22.4 tok/s over 91.43 s
+  agentic  2048 tokens, first token after 2.861 s, then 19.8 tok/s over 103.15 s
+  json     2048 tokens, first token after 3.373 s, then 25.2 tok/s over 81.32 s
+  prose     901 tokens, first token after 4.566 s, then 9.6 tok/s over 93.57 s
+  code     2048 tokens, first token after 1.513 s, then 22.5 tok/s over 91.14 s
+  agentic  2048 tokens, first token after 3.856 s, then 20.0 tok/s over 102.10 s
+  json     2048 tokens, first token after 3.415 s, then 25.2 tok/s over 81.27 s
+  prose     901 tokens, first token after 2.673 s, then 9.5 tok/s over 94.76 s
+  code     2048 tokens, first token after 1.330 s, then 22.4 tok/s over 91.19 s
+  agentic  2048 tokens, first token after 3.934 s, then 20.0 tok/s over 102.13 s
+  json     2048 tokens, first token after 3.455 s, then 25.2 tok/s over 81.23 s
+  prose     901 tokens, first token after 2.713 s, then 9.5 tok/s over 94.81 s
+  code     2048 tokens, first token after 1.375 s, then 22.3 tok/s over 91.65 s
+  agentic  2048 tokens, first token after 3.972 s, then 20.0 tok/s over 102.25 s
+  json     2048 tokens, first token after 3.811 s, then 25.2 tok/s over 81.20 s
+  prose     901 tokens, first token after 2.751 s, then 9.5 tok/s over 94.77 s
+  code     2048 tokens, first token after 1.417 s, then 22.1 tok/s over 92.46 s
+  agentic  2048 tokens, first token after 4.012 s, then 20.0 tok/s over 102.21 s
+  json     2048 tokens, first token after 3.892 s, then 25.2 tok/s over 81.12 s
+  engine log: no batch lines came during the run

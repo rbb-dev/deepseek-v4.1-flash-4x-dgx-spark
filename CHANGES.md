@@ -82,14 +82,14 @@ dashboard and the log show what holds the store's chunks, by kind.
 **Contexts that grow to 4M on their own.** Each request runs in the smallest window that holds it: 1M, 2M or 4M, with the matching YaRN
 factor. A conversation that outgrows its window is read again once at the next size and gives the same output as a cold start.
 - Settings: `--max-ctx` (4,194,304), `--extend on|off`, and ALLOW 4M CONTEXT on the dashboard.
-- Measured on the build of 17 December, a cold prompt and then the one-user prompts as follow-ups; the files are in
-  [`tools/bench/readme-run/longctx-1217`](tools/bench/readme-run/longctx-1217/longctxtg-cold.txt):
+- Measured, a cold prompt and then the one-user prompts as follow-ups; the files are in
+  [`tools/bench/readme-run`](tools/bench/readme-run/exact/longctx.txt):
 
 | Cold prompt | Prompt Processing | TG after it, chat / code |
 |---|---|---|
-| 1M tokens | 93.7 s (10,668 t/s) | 84.3 / 155.0 t/s |
-| 2.05M tokens | 217.0 s (9,447 t/s) | 84.7 / 152.2 t/s |
-| 4.15M tokens | 535.2 s (7,754 t/s) | 83.5 / 147.2 t/s |
+| 1M tokens | 70.0 s (14,282 t/s) | 86.9 / 156.4 t/s |
+| 2.05M tokens | 156.5 s (13,100 t/s) | 84.8 / 155.1 t/s |
+| 4.15M tokens | 372.5 s (11,142 t/s) | 84.0 / 147.6 t/s |
 
 **Larger windows only when needed.** The 2M and 4M windows are made from store memory when a request first needs them and given back when
 memory is short.
@@ -333,7 +333,7 @@ pico-dgx-ds4's `a40eeb8` and `f2bafa4` by Pico.
 - Settings: `DSGB10_WIDE_S=3`, `DSGB10_WIDE_COST=15.5,3.33,57,1.1`, `--spec-cost 16.06,2.77,2.73`.
 - Measured: 4 / 5 / 6 users 7.0 / 16.8 / 4.4 % faster.
 
-**A faster, lossy mode, switched while serving.** pico-dgx-ds4's batch-aware MoE re-route (`DSGB10_OEA`) can be turned on and off with the
+**The speed profile, a faster mode switched while serving.** pico-dgx-ds4's batch-aware MoE re-route (`DSGB10_OEA`) can be turned on and off with the
 dashboard's SPEED PROFILE switch. Replies then depend on who shares the step. Off by default.
 - Measured: code at 16 users 438.8 to 511.1 t/s, at 32 users 539.3 to 623.6.
 

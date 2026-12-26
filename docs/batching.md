@@ -427,10 +427,10 @@ again equal alone and together (48 of 48).
 The served settings (`server/served.h`) turn all six on, so a serve start is exact; each turns off with `0`, and the other
 modes take them only with `--served`.
 
-## The lossy MoE re-route
+## The speed profile
 
-pico-dgx-ds4's batch-aware re-route (`DSGB10_OEA=K0,KP,MINROWS`, the value pico-dgx-ds4 serves is `4,12,9`; `DSGB10_WIDE_OEA=K0,KP` for the
-wide steps' pair, by default `DSGB10_OEA`'s) is lossy, and these served settings leave it off: it is not recommended, because a reply's text then depends on
+The speed profile is pico-dgx-ds4's batch-aware MoE re-route (`DSGB10_OEA=K0,KP,MINROWS`, the value pico-dgx-ds4 serves is `4,12,9`; `DSGB10_WIDE_OEA=K0,KP` for the
+wide steps' pair, by default `DSGB10_OEA`'s). It is off by default and not recommended, because a reply's text then depends on
 which other requests share its steps. In a step of at least MINROWS rows
 that holds two or more sessions, each row keeps its own top K0 experts and takes its other 6 - K0 from the experts the step
 already reads (the union of every row's top K0) among its own top KP: the step reads fewer experts' weights, so it is shorter,
@@ -452,9 +452,9 @@ while they differ.
 Measured on four GB10, the same binary as served, each from a clean boot, on the build with steps of 64 rows (16 users of
 different prompts and 32 users, the median of 3 runs; 16 users with copies of 3 prompts): 16 users 370.9 t/s exact, 420.0
 re-routed (+13.2 %); copies 420.2, 493.9 (+17.5 %); 32 users 347.0, 401.0 (+15.6 %). On checkpoint 1214 (TG: the tokens generated while every user
-generates, replies of 1-2K tokens, a different code prompt each; README, [Measured results](../README.md#measured-results)): 16 users 438.8 exact,
-511.1 re-routed; copies 477.8, 562.5; 32 users 539.3, 623.6; copies at 32 users 592.8, 675.5; chat at 16 / 32 users 281.2 / 367.3 exact,
-322.5 / 421.7 re-routed. pico-dgx-ds4 measured its quality eval at 71/72 with it against 71/73 of 75.
+generates, replies of 1-2K tokens, a different code prompt each; README, [Measured results](../README.md#measured-results)): 16 users 459.7 exact,
+552.9 re-routed; copies 512.1, 614.0; 32 users 584.2, 690.3; copies at 32 users 646.7, 755.4; chat at 16 / 32 users 296.6 / 391.8 exact,
+346.7 / 459.5 re-routed. pico-dgx-ds4 measured its quality eval at 71/72 with it against 71/73 of 75.
 
 Its effect on answers: 500 MATH problems, 500 MMLU-Pro questions and 164 HumanEval tasks on checkpoint 1214, thinking off, temperature 0,
 32 at once: 1,042 of 1,164 right without it and 1,042 with it (19 right only without, 19 only with). 14 % of the replies were the same to

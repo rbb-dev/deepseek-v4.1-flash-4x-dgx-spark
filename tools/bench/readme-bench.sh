@@ -13,15 +13,14 @@
 # before longctx about 1 h 45 min, longctx two passes of about half an hour).
 # A test that writes records of its own (the edit sessions append to turns.jsonl and tasks.jsonl) names its folder with @PASS@,
 # which is OUT_DIR/warm in the warm pass and OUT_DIR in the measured one: the table counts the measured pass alone.
-# The lossy MoE re-route's column: turn on SPEED PROFILE on the dashboard, then run the 16- and 32-user tests into
+# The speed profile's column: turn on SPEED PROFILE on the dashboard, then run the 16- and 32-user tests into
 # another folder with TESTS="chat16 distinct16 copies16 chat32 distinct32 copies32".
 # The longctx test sizes its prompts with the model's tokenizer: it needs the Python package `tokenizers` (pip install tokenizers; 0.x, tested
 # 0.23.3, or 1.x, tested 1.0.0) and the tokenizer file; before the first test the script checks that the package imports, the file
 # loads, encodes and cuts a text at a token, and each size fits the served window with its replies.
 # Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL, TESTS, and for longctx PICO_TOKENIZER
 # (~/dsgb10/model/tokenizer.json) and LONGCTX_TOKENS (1000000,2050000,4150000: each needs a served window that holds it).
-# tools/bench/readme-run/ holds the README's runs: exact/ and lossy-moe-reroute/ were made this way; longctx-1217/ came from an earlier build, not by this
-# script; rerun-1223/ is a later run of c1, prefill, interleave, edit and longctx.
+# tools/bench/readme-run/ holds the README's run: exact/ and speed-profile/, made this way.
 set -euo pipefail
 
 OUT=${1:?usage: tools/bench/readme-bench.sh OUT_DIR}

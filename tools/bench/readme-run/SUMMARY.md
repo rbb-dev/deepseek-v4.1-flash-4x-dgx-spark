@@ -1,30 +1,34 @@
-| measurement | exact | lossy-moe-reroute |
+| measurement | exact | speed-profile |
 |---|---|---|
-| one user, chat: TG (median of 27, tok/s) | 86.5 | - |
-| one user, code: TG (median of 27, tok/s) | 150.8 | - |
-| 12 users, code: TG while all users decode (median of 3, tok/s) | 391.6 | - |
-| 12 users, code: all tokens over the whole run (median of 3, tok/s) | 346.1 | - |
-| 16 users, chat: TG while all users decode (median of 3, tok/s) | 281.2 | 322.5 |
-| 16 users, chat: all tokens over the whole run (median of 3, tok/s) | 254.7 | 285.6 |
-| 16 users, code: TG while all users decode (median of 3, tok/s) | 438.8 | 511.1 |
-| 16 users, code: all tokens over the whole run (median of 3, tok/s) | 384.0 | 446.2 |
-| 16 users, copies: TG while all users decode (median of 3, tok/s) | 477.8 | 562.5 |
-| 16 users, copies: all tokens over the whole run (median of 3, tok/s) | 443.5 | 513.6 |
-| 24 users, code: TG while all users decode (median of 3, tok/s) | 508.7 | - |
-| 24 users, code: all tokens over the whole run (median of 3, tok/s) | 443.8 | - |
-| 32 users, chat: TG while all users decode (median of 3, tok/s) | 367.3 | 421.7 |
-| 32 users, chat: all tokens over the whole run (median of 3, tok/s) | 337.1 | 377.8 |
-| 32 users, code: TG while all users decode (median of 3, tok/s) | 539.3 | 623.6 |
-| 32 users, code: all tokens over the whole run (median of 3, tok/s) | 475.8 | 544.1 |
-| 32 users, copies: TG while all users decode (median of 3, tok/s) | 592.8 | 675.5 |
-| 32 users, copies: all tokens over the whole run (median of 3, tok/s) | 542.4 | 615.6 |
-| one cold prompt (PP) 1 (tokens: time, tok/s) | 28,161: 2.6 s, 10,953 | - |
-| one cold prompt (PP) 2 (tokens: time, tok/s) | 117,800: 10.2 s, 11,492 | - |
-| one cold prompt (PP) 3 (tokens: time, tok/s) | 235,637: 20.5 s, 11,479 | - |
-| one cold prompt (PP) 4 (tokens: time, tok/s) | 461,514: 40.8 s, 11,318 | - |
-| one cold prompt (PP) 5 (tokens: time, tok/s) | 775,952: 70.9 s, 10,940 | - |
-| a 200K-token cold prompt arriving beside 4 decoders | first token 38.2 s; the decoders' longest silence while answering 0.52 s; short prompts' first token 0.5 s median, 0.91 s slowest | - |
-| a 900K-token cold prompt arriving beside 4 decoders | first token 130.8 s; the decoders' longest silence while answering 0.62 s; short prompts' first token 0.67 s median, 1.65 s slowest | - |
-| a 200K-token cold prompt arriving beside 16 decoders (median of 3) | first token 45.4 s; the decoders' longest silence while answering 0.48 s; short prompts' first token 0.49 s median | - |
-| agent edit sessions, thinking high | 128.0 tok/s, first token 0.24 s median, 248 turns, tasks passed 66/72 | - |
-| agent edit sessions, thinking off | 136.2 tok/s, first token 0.26 s median, 267 turns, tasks passed 66/72 | - |
+| one user, chat: TG (median of 27, tok/s) | 88.9 | - |
+| one user, code: TG (median of 27, tok/s) | 153.8 | - |
+| 12 users, code: TG while all users decode (median of 3, tok/s) | 410.6 | - |
+| 12 users, code: all tokens over the whole run (median of 3, tok/s) | 361.6 | - |
+| 16 users, chat: TG while all users decode (median of 3, tok/s) | 296.6 | 346.7 |
+| 16 users, chat: all tokens over the whole run (median of 3, tok/s) | 268.1 | 307.4 |
+| 16 users, code: TG while all users decode (median of 3, tok/s) | 459.7 | 552.9 |
+| 16 users, code: all tokens over the whole run (median of 3, tok/s) | 402.3 | 472.6 |
+| 16 users, copies: TG while all users decode (median of 3, tok/s) | 512.1 | 614.0 |
+| 16 users, copies: all tokens over the whole run (median of 3, tok/s) | 469.6 | 550.2 |
+| 24 users, code: TG while all users decode (median of 3, tok/s) | 544.4 | - |
+| 24 users, code: all tokens over the whole run (median of 3, tok/s) | 471.3 | - |
+| 32 users, chat: TG while all users decode (median of 3, tok/s) | 391.8 | 459.5 |
+| 32 users, chat: all tokens over the whole run (median of 3, tok/s) | 357.8 | 415.6 |
+| 32 users, code: TG while all users decode (median of 3, tok/s) | 584.2 | 690.3 |
+| 32 users, code: all tokens over the whole run (median of 3, tok/s) | 510.6 | 592.1 |
+| 32 users, copies: TG while all users decode (median of 3, tok/s) | 646.7 | 755.4 |
+| 32 users, copies: all tokens over the whole run (median of 3, tok/s) | 590.0 | 680.7 |
+| one cold prompt (PP) 1 (tokens: time, tok/s) | 29,300: 2.1 s, 13,854 | - |
+| one cold prompt (PP) 2 (tokens: time, tok/s) | 119,163: 7.8 s, 15,355 | - |
+| one cold prompt (PP) 3 (tokens: time, tok/s) | 251,486: 16.2 s, 15,491 | - |
+| one cold prompt (PP) 4 (tokens: time, tok/s) | 470,442: 31.2 s, 15,081 | - |
+| one cold prompt (PP) 5 (tokens: time, tok/s) | 831,060: 56.9 s, 14,614 | - |
+| a cold prompt of 200K tokens (nominal) arriving beside 4 decoders | first token 23.4 s; the decoders' longest silence while answering 0.38 s; short prompts' first token 0.2 s median, 0.29 s slowest | - |
+| a cold prompt of 900K tokens (nominal) arriving beside 4 decoders | first token 95.2 s; the decoders' longest silence while answering 0.35 s; short prompts' first token 0.23 s median, 2.29 s slowest | - |
+| a cold prompt of 200K tokens (nominal) arriving beside 16 decoders (median of 3) | first token 23.8 s; the decoders' longest silence while answering 0.54 s; short prompts' first token 0.30 s median | - |
+| long context: a cold prompt of 1,000,000 tokens, then the one-user prompts | cold read 70.0 s (14,282 tokens/s, 0 of 999,999 tokens cached); TG after it, chat 86.9 / code 156.4 tok/s (median of 9) | - |
+| long context: a cold prompt of 2,050,000 tokens, then the one-user prompts | cold read 156.5 s (13,100 tokens/s, 0 of 2,049,999 tokens cached); TG after it, chat 84.8 / code 155.1 tok/s (median of 9) | - |
+| long context: a cold prompt of 4,150,000 tokens, then the one-user prompts | cold read 372.5 s (11,142 tokens/s, 0 of 4,150,000 tokens cached); TG after it, chat 84.0 / code 147.6 tok/s (median of 9) | - |
+| agent edit sessions, thinking high | 135.0 tok/s, first token 0.14 s median, 127 turns, tasks passed 36/36 | - |
+| agent edit sessions, thinking off | 150.2 tok/s, first token 0.19 s median, 132 turns, tasks passed 36/36 | - |
+

@@ -3,9 +3,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header-light.svg" width="100%" alt="Headline measurements: context up to 4M tokens, a KV cache of 33.8M tokens, Prompt Processing up to 12,032 t/s, Token Generation for one to 32 users. The same figures are in the Measured results table.">
+    <img src="assets/header-light.svg" width="100%" alt="Headline measurements: context up to 4M tokens, a KV cache of 33.8M tokens, Prompt Processing up to 15,491 t/s, Token Generation for one to 32 users. The same figures are in the Measured results table.">
   </picture>
 </p>
+
+<p align="center"><sub>The dark bars are what you get straight after installation, with nothing to tune. Every answer is exact: it is the same whether you are the only user or one of many. The KV cache figure is with <code>--pool-free-gib 3</code>; the default leaves more memory free and holds 29.8M tokens.</sub></p>
+
+<p align="center"><sub>* <b>The speed profile</b> is an optional extra, switched off by default. When several people are served at once, it changes the maths a little so that their requests can share more of the work, and the answers are written 17 to 20 % faster. In return, the wording of an answer can depend on who else is being served at that moment, so we do not recommend it. For a single user the speed is the same either way. <a href="#exact-replies">How it works</a></sub></p>
 
 An inference server for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on four
 NVIDIA GB10 machines (DGX Spark class), tensor parallel over all four and linked by their ConnectX-7 ports. It serves OpenAI's
@@ -54,54 +58,52 @@ The recording is from an earlier build, which served DeepSeek-V4.1-Flash-1017.
 
 ## Measured results
 
-Four Dell Pro Max GB10 systems on one switch, GPU clock limited to 2,200 MHz, DeepSeek-V4.1-Flash-1214, the served settings with
-`--pool-free-gib 3`, each column after a clean boot of all four. Client: [`tools/bench/bench.py`](tools/bench/bench.py) with `BENCH_SEED`, so every run and build
+Four Dell Pro Max GB10 systems on one switch, GPU clock limited to 2,200 MHz, fans on the Performance and Medium profiles
+([fans and GPU clock](#fans-and-gpu-clock)), DeepSeek-V4.1-Flash-1214, the default settings with `--pool-free-gib 3`. Both columns come from one run after a clean boot of all four, the
+speed profile's with its switch turned on. Client: [`tools/bench/bench.py`](tools/bench/bench.py) with `BENCH_SEED`, so every run and build
 sends the same prompts, each with its own prefix, so no cache helps. Each test is warmed once by itself. The several-user TG tests
-and the 170K prompt beside 16 decoders report the median of 3 measured runs; one user, the median of 27 chat and 27 code
+and the 180K prompt beside 16 decoders report the median of 3 measured runs; one user, the median of 27 chat and 27 code
 requests; the other rows are one measured run. Replies are 1-2K tokens. With several users, TG counts the tokens generated while
 every user is generating. PP is a cold prompt processed alone. "Copies" is 3 code prompts repeated across users.
 
-**Exact** is the engine as served: every reply is bit-identical alone and beside others. **Lossy** is the same binary with the
-optional MoE re-route on (`DSGB10_OEA=4,12,9`, [below](#exact-replies)). It is faster, but a reply then depends on who shares
-its steps. It is not recommended. One user is the same either way.
+**Default** is what a fresh installation runs: every reply is bit-identical alone and beside others. **Speed profile** is the same
+engine with its optional faster mode switched on ([how it works](#exact-replies)). With several users it is faster, but the wording of a
+reply can then depend on who else is being served, so we do not recommend it. One user is the same either way.
 
-| Test | Exact | Lossy |
+| Test | Default | Speed profile |
 |---|---|---|
-| One user, TG (t/s) ‡ | chat 85.3, code 148.1 | the same |
-| 12 users, code, TG total | 391.6 | |
-| 16 users, TG total | chat 281.2, code 438.8, copies 477.8 | 322.5, 511.1, 562.5 |
-| 24 users, code, TG total | 508.7 | |
-| 32 users, TG total | chat 367.3, code 539.3, copies 592.8 | 421.7, 623.6, 675.5 |
-| One cold prompt, PP ‡ | 29K tokens in 2.6 s (11,108 t/s); 119K in 9.9 s (11,977); 251K in 20.9 s (12,032); 470K in 39.5 s (11,898); 831K in 71.7 s (11,589) | |
-| A cold prompt of about 170K tokens beside 4 decoders ‡ | first token 38.2 s; decoders' longest silence 0.62 s; short prompts' first token 0.46 s median | |
-| A cold prompt of about 785K tokens beside 4 decoders ‡ | first token 130.9 s | |
-| The 170K prompt beside 16 decoders (median of 3) ‡ | first token 46.8 s; decoders' longest silence 0.47 s; short prompts' first token 0.43 s median | |
-| Agent edit sessions ‡ | 130.6 t/s thinking high (36 of 36 tasks passed), 145.5 thinking off (36 of 36) | |
+| One user, TG (t/s) | chat 88.9, code 153.8 | the same |
+| 12 users, code, TG total | 410.6 | |
+| 16 users, TG total | chat 296.6, code 459.7, copies 512.1 | 346.7, 552.9, 614.0 |
+| 24 users, code, TG total | 544.4 | |
+| 32 users, TG total | chat 391.8, code 584.2, copies 646.7 | 459.5, 690.3, 755.4 |
+| One cold prompt, PP | 29K tokens in 2.1 s (13,854 t/s); 119K in 7.8 s (15,355); 251K in 16.2 s (15,491); 470K in 31.2 s (15,081); 831K in 56.9 s (14,614) | |
+| A cold prompt of about 180K tokens beside 4 decoders | first token 23.4 s; decoders' longest silence 0.38 s; short prompts' first token 0.2 s median | |
+| A cold prompt of about 850K tokens beside 4 decoders | first token 95.2 s | |
+| The 180K prompt beside 16 decoders (median of 3) | first token 23.8 s; decoders' longest silence 0.54 s; short prompts' first token 0.30 s median | |
+| Agent edit sessions | 135.0 t/s thinking high (36 of 36 tasks passed), 150.2 thinking off (36 of 36) | |
 | Exact replies † | 17, 24 and 32 sessions alone, then together: every text equal, 0 differing positions | |
 
 † Measured on the previous checkpoint, DeepSeek-V4.1-Flash-1017, which has the same architecture and size.
-
-‡ From a later run of the same tests on the current build, like the long contexts below; its files are in
-[`tools/bench/readme-run/rerun-1223`](tools/bench/readme-run/rerun-1223). The edit row counts the measured pass alone; earlier runs counted the warm pass too.
 
 Long contexts, through the front-end, one conversation after a clean boot: a cold prompt of Python source, then the one-user chat
 and code prompts above sent as follow-ups (TG: the median of 9 replies of each kind):
 
 | Prompt | Window | PP, cold | TG after it, chat / code |
 |---|---|---|---|
-| 1M tokens | 1M | 87.6 s (11,415 t/s) | 83.7 / 151.2 t/s |
-| 2.05M tokens | 2M | 193.8 s (10,577 t/s) | 81.3 / 149.6 t/s |
-| 4.15M tokens | 4M | 449.6 s (9,230 t/s) | 80.8 / 142.6 t/s |
+| 1M tokens | 1M | 70.0 s (14,282 t/s) | 86.9 / 156.4 t/s |
+| 2.05M tokens | 2M | 156.5 s (13,100 t/s) | 84.8 / 155.1 t/s |
+| 4.15M tokens | 4M | 372.5 s (11,142 t/s) | 84.0 / 147.6 t/s |
 
-Capacity as served (`--pool-free-gib 3`): 32 lines, each able to grow to the whole context; a store of 10,304 chunks of 2.78 MiB
-(27.99 GiB) on each Spark, holding 33.8M positions of KV cache. With the default, `--pool-free-gib 6.3`, it holds 29.8M.
+Capacity in these runs, with `--pool-free-gib 3`: 32 lines, each able to grow to the whole context, and a store of 10,304 chunks of
+2.78 MiB (27.99 GiB) on each Spark, holding 33.8M positions of KV cache. A fresh installation starts with `--pool-free-gib 6.3`, which
+leaves more memory to the host and holds 29.8M.
 
-The first run's files and its table, the source of the several-user TG rows, are in
-[`tools/bench/readme-run`](tools/bench/readme-run/SUMMARY.md). It covers an earlier build; its edit rows count the warm pass too, and
-its 200K and 900K prompts are nominal sizes (about 170K and 785K tokens).
+The run's files and its table are in [`tools/bench/readme-run`](tools/bench/readme-run/SUMMARY.md); its 200K and 900K prompts are nominal sizes
+(about 180K and 850K tokens).
 The long-context test of [`tools/bench/readme-bench.sh`](tools/bench/readme-bench.sh) needs the Python package `tokenizers` and the model's tokenizer
 file (`PICO_TOKENIZER`).
-`tools/bench/summary.py RUN/exact RUN/lossy-moe-reroute` rebuilds a run's table from its outputs, and
+`tools/bench/summary.py RUN/exact RUN/speed-profile` rebuilds a run's table from its outputs, and
 [`tools/bench/readme-bench.sh`](tools/bench/readme-bench.sh) takes the same measurements on your Sparks. The run-to-run spread of
 these benches is 4-5 % between two boots. Results of individual features are in [How it works](#how-it-works) and the pages
 under [`docs/`](docs/README.md).
@@ -210,7 +212,7 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
   --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_HEADG=2 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_REUSE_EXACT=1 \
   --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_WIDE_EXACT_SH=1 \
   --setenv DSGB10_WIDE_EXACT_RS=1 --setenv DSK_MOE_DOWN=1 --setenv DSK_DOWN16=1 --setenv DSK_DOWN128=7 \
-  --setenv DSGB10_MOVE_CHECK=1 --setenv DSGB10_PF_DP=1 --setenv DSGB10_DRAFT_HEAD4_BATCH=160 --setenv DSGB10_DRAFT_SPLITS=1 \
+  --setenv DSGB10_MOVE_CHECK=1 --setenv DSGB10_PF_DP=1 --setenv DSGB10_DRAFT_HEAD4_BATCH=160 --setenv DSGB10_ACCEPT_ALL=1 \
   --setenv DSGB10_PF_OVL_FFN=1 --setenv DSGB10_PF_DEEPSELECT=1 --setenv DSGB10_PF_DOWN_CS=1 \
   --setenv DSGB10_SPIN_NAP=1 --setenv DSK_DOWN_F2=1 --setenv DSK_DOWN_F3=1
 ```
@@ -256,7 +258,8 @@ Every other served default, grouped by what it does. Each turns off with its off
 | | `DSGB10_BUDGET=1` | A session may draft into the rows other sessions leave free. |
 | | `DSGB10_DRAFT1=4` | A step of 4 or more sessions makes all their drafts in one pass. |
 | | `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=4` | A request decoding alone verifies up to 7 draft-head drafts a step; the long block runs only after a step that accepted at least 4. |
-| | `DSGB10_DRAFT_HEAD4_BATCH=160`, `DSGB10_DRAFT_SPLITS=1` | A batch draft pass of up to 160 rows reads the 4-bit head once for all its sessions; from 48 rows its attention runs in one split per row. Only drafts change, never a reply. |
+| | `DSGB10_ACCEPT_ALL=1` | The sessions of a shared step hand their new rows to the drafter in one call. |
+| | `DSGB10_DRAFT_HEAD4_BATCH=160` | A batch draft pass of up to 160 rows reads the 4-bit head once for all its sessions. Only drafts change, never a reply. |
 | | `DSGB10_HEAD4_C1=1` | Keeps the FP8 copy of the draft head beside the 4-bit one; the certified head needs it. |
 | | `DSGB10_CF_ALPHA=1.0`, `DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=19,2.9` | The confidence network's threshold, and the draft count for several sessions with its step cost (19 + 2.9 ms per row). |
 | | `DSGB10_COPY_ROWS=64` | A request decoding alone that repeats text may verify up to 63 copy drafts in one exact step. Every Spark. |
@@ -431,7 +434,7 @@ takes the key, compared in constant time as `/v1` is. A front-end started withou
 - LINES, one row per line with its phase, rate and progress, and WAITING with the reason when a request waits for memory.
 - NODE HEALTH, one row per Spark: memory (weights, work, store), temperatures, GPU, SSD wear, both rails, fans.
 - ENGINE SETTINGS, applied at once and kept until the engine restarts: the interleaved-prefill controls, SSD CACHE SIZE, FORGET
-  UNUSED AFTER and ENGRAM CACHE SIZE. In the header, SPEED PROFILE (the lossy MoE re-route, applied between two steps) and ALLOW
+  UNUSED AFTER and ENGRAM CACHE SIZE. In the header, SPEED PROFILE ([what it does](#exact-replies), applied between two steps) and ALLOW
   4M CONTEXT.
 - COOLING AND CLOCK (with `--fan-tool`): one fan profile for all four Sparks and the GPU clock limit.
 - A light and a dark theme. The fonts are served by `dsfront` itself.
@@ -631,13 +634,16 @@ Reference: [`docs/vision.md`](docs/vision.md), [`docs/media.md`](docs/media.md),
 **Interleaved prefill.** Processing a prompt in one piece stops every decoding session for its whole duration: about 20 s for a
 cold 200K-token prompt. Instead, a long prompt is processed in pieces between the decoders' steps:
 
-- A piece is the largest multiple of 1,024 rows whose time plus at least one decode step fits `--interleave-gap-ms` (600): about
+- **Full passes that pause between layers.** While the second set of prefill buffers is held, a text prompt with 8,192 rows or more to
+  process keeps its full passes of up to 32,768 rows. The pass stops between two of the model's layers, the decoders step, and it goes on:
+  a layer or so before each step, so that the steps have their share of the time. A new request ends the run at the step in progress.
+- Other prompts, and rows, go in pieces. A piece is the largest multiple of 1,024 rows whose time plus at least one decode step fits `--interleave-gap-ms` (600): about
   5,120 rows beside one decoder, 4,096 beside 16. The decoders' step time is measured from the last run.
 - After a piece of T ms the decoders get T x share / (100 - share) ms of decoding (`--interleave-share` 40), at most
   `--interleave-burst-max-ms` (1,000).
 - Long prompts wait in a first-come queue holding no line and no memory. A queued prompt of at most `--interleave-push-rows`
   (131,072) rows starts beside the one being processed, so a 60K prompt does not wait behind a 300K one. At most two long prompts
-  are processed at once: one pass already keeps the GPU busy (about 11,000 tokens per second).
+  are processed at once: one pass already keeps the GPU busy (about 15,000 tokens per second).
 - With nobody decoding, a prompt of at most `--interleave-whole-rows` (32,768) rows is processed whole; longer ones run back to
   back. Beside decoders, a lone prompt whose whole pass would exceed the gap is split into at least two pieces (a remainder of
   about 27K rows beside four sessions: their longest wait 0.66 s instead of 2.43 s, its own first token 4.3 s instead of 2.6 s).
@@ -653,8 +659,13 @@ first token 0.6 / 0.84 s median, 1.08 / 1.79 s slowest; the long prompt's own fi
 decoders has the tokens and log-probabilities of its run alone. Reference and measurements:
 [`docs/interleave.md`](docs/interleave.md).
 
+**Two passes at a time.** A piece of 6,144 rows or more runs as two passes through the first 20 layers together: while one calculates, the
+other's data travels between the Sparks, and the experts' weights are read from memory once for both. The experts' sums are added in the
+L2 cache, a band of 512 columns at a time, straight into the network's buffer. The outputs are bit-equal. `DSGB10_PF_TUNE` with `two=0`
+turns it off.
+
 **16,384 rows per pass.** The standing prefill buffers hold 8,192 rows. With `--prefill-rows-max 16384` the engine keeps a second,
-complete set for 16,384 rows (23 groups, about 4,065 MiB per Spark) in memory the store lends, taken at start. It is the last
+complete set for 16,384 rows (23 groups; the set and what two passes hold beside it take 4,083 MiB per Spark) in memory the store lends, taken at start. It is the last
 borrower to give way: it goes back only for a request that would otherwise wait for memory (an image request's lease or work
 areas included: no room is kept aside for images), and is not asked for again for 60 s,
 doubling up to 15 minutes if it keeps being sent back. A failed allocation on any Spark is undone on every Spark, and the engine
@@ -684,14 +695,15 @@ step size: [`docs/batching.md`](docs/batching.md#every-session-in-the-step).
 **Drafting.** The engine verifies several tokens per step when it can guess them:
 
 - **The model's draft heads** (DeepSeek's DSpark drafter), with a learned confidence network that estimates how likely each draft
-  is to be accepted and so how many a step checks. A request decoding alone checks up to 7 drafts a step; code at one user decodes
-  3.7 % faster for it, chat is unchanged.
+  is to be accepted and so how many a step checks. A request decoding alone, and each of up to eight that share a step, checks up
+  to 7 drafts a step: code decodes 3.7 % faster for it at one user, 3.4 to 4.1 % at two to eight, chat is unchanged. With more users it is up to 5.
 - **Copy drafting.** Coding agents repeat text the conversation already holds. In an offline count over 40 recorded coding-agent
   sessions (4.68M output tokens; not shipped), 31.1 % of output tokens sat in runs of 8 or more that a copy of the conversation
   predicts. When the last 8 tokens appeared earlier, the tokens that followed are offered as up to 7 extra drafts. How many are
   checked starts from a built-in table of acceptance rates and then follows the engine's own counts, with a quick correction per
   conversation. The matcher runs on the GPU inside the step. A request decoding alone that keeps matching (32 tokens or more,
-  every draft accepted) climbs to 31 and then 63 drafts in one step (`DSGB10_COPY_ROWS`, 64); in shared steps the limit stays 7.
+  every draft accepted) climbs to 31 and then 63 drafts in one step (`DSGB10_COPY_ROWS`, 64); in shared steps up to two such requests take 15 each
+  (`DSGB10_COPY_SHARE`), the others at most 7.
   `--copy-mib` (512) is copy drafting's memory per rank.
 - **Several users at once.** Drafts are added in order of expected accepted tokens per millisecond of added step time, and the rest
   are dropped.
@@ -720,14 +732,14 @@ reproduce their runs alone: on the plain batch path, synthetic text differed in 
 0.0032, token ids equal), and on real text a request alone and in a batch of three agreed until token 42 of 200, where a near tie
 went the other way (log-probabilities differed by up to 0.36 before that).
 
-**The lossy MoE re-route** (`DSGB10_OEA=4,12,9`, off as served, not recommended): in a step of 9 or more rows holding two or more
-requests, each row keeps its top 4 experts and takes its other 2 from those the step already reads (among its top 12). Shared steps
-read fewer weights, and a reply then depends on who shares its steps. A request alone is never re-routed. The dashboard's SPEED
-PROFILE switch turns it on or off while serving, between two steps. A conversation decoded with it on keeps that state, in memory and on
-the SSDs, after it is off. In [Measured results](#measured-results) it adds 15 to 18 %
-at 16 users and 14 to 16 % at 32 (chat, code and copies). On 1,164 maths, knowledge and coding questions it gave as many right
-answers as the exact engine (1,042), mostly in other words. Details:
-[`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route).
+**The speed profile** (`DSGB10_OEA=4,12,9`; off by default, not recommended) makes shared steps shorter by letting requests share
+experts. In every layer the model sends each token to 6 experts. With the profile on, in a step of 9 or more rows holding two or more
+requests, each row keeps its best 4 and takes the other 2 from those the step already reads (among its top 12). The step then has fewer
+weights to read, and a reply depends on who shares its steps. A request alone is never changed. The dashboard's SPEED PROFILE switch turns
+it on or off while serving, between two steps. A conversation written with it on keeps that state, in memory and on the SSDs, after it is
+switched off. In [Measured results](#measured-results) it adds 17 to 20 % at 16 users and 17 to 18 % at 32 (chat, code and copies). On 1,164 maths,
+knowledge and coding questions it gave as many right answers as the default (1,042), mostly in other words. Details:
+[`docs/batching.md`](docs/batching.md#the-speed-profile).
 
 ### Token ids kept once
 
@@ -825,16 +837,19 @@ in `tools/vision/`. `engine/server/tests/bit_probe.py` compares two builds or se
 - **[dsgx10](https://github.com/blaesus/dsgx10) by Andy Shu** (MIT): the engine, its kernels, the RoCE ring and the drafter.
 - **[pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4) by Pico (Patrick Moorhead)**: multi-user serving, the 1M
   context, the wide step, the disk tier and kept sessions, the confidence network, the certified head, the balanced
-  reduce-scatter (`DSGB10_RING_RSBAL`), the prefill tuning (`DSGB10_PF_TUNE`), the reuse rule (`DSGB10_REUSE_EXACT`), the lossy
-  MoE re-route (`DSGB10_OEA`) and the prompt-mirror rule behind `DSGB10_COPY_DELTA`, on top of dsgx10. See
+  reduce-scatter (`DSGB10_RING_RSBAL`), the prefill tuning (`DSGB10_PF_TUNE`), the reuse rule (`DSGB10_REUSE_EXACT`), the MoE
+  re-route behind the speed profile (`DSGB10_OEA`) and the prompt-mirror rule behind `DSGB10_COPY_DELTA`, on top of dsgx10. See
   [`README-pico.md`](README-pico.md) for both and the ideas they drew on (DeepSeek's DSpark, Carryover Drafting, certhead,
   CSV-Decode, FR-Spec, TVP).
 - **Pull requests #4 to #6 to pico-dgx-ds4 by [MiaAI-Lab](https://github.com/MiaAI-Lab)** (merged upstream): thinking options
   (`reasoning_effort` validated, `thinking: {"type": ...}` read, `--thinking` for a default of on), up to 100 images in one chat
   request, and video input through timestamped frame sampling.
-- **bonellisystems**: the MXFP4 kernels of the head, the draft model and the shared expert, and the draft pass's split rule (all
+- **bonellisystems**: the MXFP4 kernels of the head, the draft model and the shared expert (all
   from shan-krish/pico-dgx-ds4); the design of the prompt attention split by tokens (`DSGB10_PF_DP`) and the idea behind the L2
   prefetch control (`DSGB10_L2PF_SKIP`).
+- **[ds41-fast](https://github.com/knapcio/ds41-fast) by knapcio** (MIT): the way a prompt's passes run: two at a time with one read of the
+  experts, their sums by bands of columns in the L2 cache, and passes that pause between layers for the sessions that decode;
+  [`NOTICE`](NOTICE) lists the files.
 - **[tu95-dgx-ds4.1](https://github.com/tu95/tu95-dgx-ds4.1)** (MIT): the DeepSelect kernels, the all-gather under the shared
   expert and other kernel forms; [`NOTICE`](NOTICE) lists each.
 - **[deep-pico](https://github.com/aidendle94/deep-pico) by aidendle94** (MIT): the idea of the sampler's last block exchanging a whole row when the
