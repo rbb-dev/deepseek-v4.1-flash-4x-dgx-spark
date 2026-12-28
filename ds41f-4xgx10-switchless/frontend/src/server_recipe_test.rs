@@ -1930,8 +1930,7 @@ async fn chat_a_forced_call_is_markup_from_its_first_id() {
     assert_eq!(c["message"]["tool_calls"][0]["function"]["arguments"].as_str(), Some("{\"path\": \"a STOP b\"}"), "{w}");
 }
 
-/// A temperature outside DeepSeek's range, 0 to 2, is refused with recipe's 400 on every route, thinking on or off: the check comes
-/// before thinking mode sets the temperature (deepseek-recipe validation.rs), so an ignored value must still be a valid one.
+/// A temperature outside 0 to 2 is refused on every route.
 #[tokio::test]
 async fn a_temperature_outside_deepseeks_range_is_refused() {
     for route in SAMPLING_ROUTES {
@@ -3049,16 +3048,19 @@ fn sampled(r: &Rig) -> Vec<(u32, u32)> {
 
 const SAMPLING_ROUTES: [&str; 3] = ["chat", "messages", "responses"];
 
-/// DeepSeek's thinking mode takes no temperature (api-docs.deepseek.com/guides/thinking_mode: "setting these parameters will not
-/// trigger an error but will also have no effect"; deepseek-recipe validation.rs: "The temperature is 1.0 in thinking mode"): a
-/// request with thinking on samples at 1.0 whatever temperature it names, on every route, and is not refused.
+/// With thinking on the temperature is the request's too, on every route.
 #[tokio::test]
-async fn thinking_samples_at_temperature_one_on_every_route() {
+async fn thinking_takes_the_requests_temperature_on_every_route() {
     for route in SAMPLING_ROUTES {
-        let r = rig(&format!("think-t-{route}"), None, false).await;
-        let (path, b) = sampling_ask(route, true, &json!({"temperature": 0.3}));
-        whole(r.addr, path, &b).await;
-        assert_eq!(sampled(&r), vec![(1000, 1000)], "{route}: top_p the server's default, DeepSeek's 1.0");
+        let r = rig_with(&format!("think-t-{route}"), None, false, |c| c.default_temperature = 0.6).await;
+        for (extra, echo) in [(json!({"temperature": 0.3}), 0.3), (json!({"temperature": 0}), 0.0), (json!({}), 0.6), (json!({"temperature": null}), 0.6)] {
+            let (path, b) = sampling_ask(route, true, &extra);
+            let v = whole(r.addr, path, &b).await;
+            if route == "responses" {
+                assert_eq!(v["temperature"].as_f64(), Some(echo), "the Responses object names the temperature that was used: {extra}");
+            }
+        }
+        assert_eq!(sampled(&r), vec![(300, 1000), (0, 1000), (600, 1000), (600, 1000)], "{route}: top_p the server's default, DeepSeek's 1.0");
     }
 }
 
@@ -3071,7 +3073,7 @@ async fn thinking_raises_top_p_to_its_floor_on_every_route() {
         let r = rig(&format!("think-p-{route}"), None, false).await;
         let (path, b) = sampling_ask(route, true, &json!({"top_p": 0.5, "temperature": 0.3}));
         let v = whole(r.addr, path, &b).await;
-        assert_eq!(sampled(&r), vec![(1000, 950)], "{route}");
+        assert_eq!(sampled(&r), vec![(300, 950)], "{route}");
         if route == "responses" {
             assert_eq!((v["temperature"].as_f64(), v["top_p"].as_f64()), (Some(0.3), Some(0.5)), "{v}");
         }

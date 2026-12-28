@@ -35,9 +35,8 @@ fn usage() -> ! {
       --no-thinking             thinking off when a request does not say (the later
                                 of --thinking and --no-thinking wins); requests can override it
       --temperature T --top-p P sampling defaults for a request that names none: 1.0 and 1.0 (temperature
-                                0 to 2, top_p above 0 and at most 1). DeepSeek's rules apply to them as to a
-                                request's: with thinking on the temperature is 1.0 and top_p at least 0.95;
-                                with thinking off top_p is 1.0
+                                0 to 2, top_p above 0 and at most 1). DeepSeek's rules for top_p apply to them as to
+                                a request's: with thinking on at least 0.95, with thinking off 1.0
       --no-loop-guard           do not stop repetition loops
       --loop-repair on|off      when the guard sees a loop in the reasoning, end the reasoning there and let the model answer in
                                 the same reply, and cut looped spans out of earlier turns' reasoning (default on; the dashboard's

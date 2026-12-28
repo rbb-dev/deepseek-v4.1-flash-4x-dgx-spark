@@ -287,6 +287,9 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
     let single_call = switch_off(api, r);
     let dump = if cfg.dump_dir.is_some() { req.clone() } else { Value::Null };
     req.as_object_mut().unwrap().insert("model".into(), json!(model));
+    if api == Api::Responses && asked_temperature.is_none() {  // recipe's echo names 1.0
+        req.as_object_mut().unwrap().insert("temperature".into(), json!(cfg.default_temperature));
+    }
     let typed: T = serde_json::from_value(req).map_err(|e| bad(format!("invalid request body: {e}")))?;
     let cr = typed.convert(options(cfg)).map_err(|e: ConversionError| {
         let status = StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -298,13 +301,10 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
     if api == Api::Chat && lone_reasoning_prefix(&cr) {
         return Err(bad("a prefix that continues a reasoning needs a message before it: the template renders no reasoning for the first message".into()));
     }
-    // The sampling the engine runs is DeepSeek's for this model, as recipe resolves it (recipe has already refused a temperature
-    // outside [0, 2] and a top_p outside (0, 1], DeepSeek's documented ranges, with its 400s): with thinking on the temperature is
-    // 1.0 whatever the request names, and top_p is raised to 0.95 at least; with thinking off top_p is 1.0 and the temperature the
-    // request's (0 is greedy). A value the mode ignores is accepted, not refused, as DeepSeek's API accepts it. Where the request
-    // names none, the server's defaults go in first. The Responses object echoes what the request named (recipe's echo).
+    // The temperature is the request's, with thinking on too. top_p follows DeepSeek's rules, as recipe resolves it.
+    // The server's defaults go in first; the Responses object echoes the request.
     let (thinking, tools) = (cr.conversation.thinking_mode, cr.parsing_options.parse_tool_calls);
-    let temperature = if thinking { cr.inference_options.temperature.unwrap_or(1.0) } else { asked_temperature.map_or(cfg.default_temperature, |t| t as f32) };
+    let temperature = asked_temperature.map_or(cfg.default_temperature, |t| t as f32);
     let top_p = cr.model_version.resolve_top_p(Some(asked_top_p.map_or(cfg.default_top_p, |p| p as f32)), thinking, tools);
     // log-probabilities (recipe has checked the ranges: top_logprobs 0 to 20, on chat only with logprobs true). Chat: `logprobs`.
     // Responses: `include`, or alternatives asked for; a bare top_logprobs of 0, OpenAI's default, asks for none. Anthropic has none.
