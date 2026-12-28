@@ -1756,7 +1756,7 @@ class Server {
 
   // The restart point for continuing session s (its state live or stored) after a common prefix of p,
   // for a prompt of n positions (restart_plan.h).
-  Plan choose(const Session& s, bool live, int p, int n) const { return restartplan::choose(s, m_.state_info(s.h), live, p, n, o_.ced); }
+  Plan choose(const Session& s, bool live, int p, int n, bool other) const { return restartplan::choose(s, m_.state_info(s.h), live, p, n, o_.ced, other); }
 
   // The one way a sampled token reaches its client and the response (the prompt's first token, decode_one's and the batch's runs,
   // drafts and copy rows included: they all come here). A row with no token (refusal::sample_end) is not sent: the flight is marked
@@ -2202,11 +2202,12 @@ class Server {
       ja->deferred = true;
     }
     const Session* src = find_at(h.session_id, f.fac);
+    const bool other = !src;
     if (!src && h.base_session_id) src = find_at(h.base_session_id, f.fac);
     if (!src) return n;
     const int p = std::min(lcp_img(*src, prompt, f.rq.spans), n - 1);
     const Long* const mid = paused_read();  // a conversation whose pass is paused gives no fork its end (persist_ops)
-    return n - choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n).q;
+    return n - choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n, other).q;
   }
 
   // The decoders' step (ms) for the piece size: the last run's measured step carried to this many decoders (turns::decoders_step_ms)
@@ -4062,7 +4063,7 @@ class Server {
     if (src && join_incomplete_) {  // the join stopped for want of a number: the restart is planned from what is whole, never past the first slot the store's guard would cut at
       p = model::rules::whole_below(p, [&](int u) { return lists_split(src->h, u); });
     }
-    Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
+    Plan pl = src ? choose(*src, src_live, p, n, src != S) : Plan{};
     pl = restartplan::whole_only(pl, src && join_incomplete_, [&] { return m_.state_info(src->h).slots; });  // a bookmark that may still be a quarter slot is not read
     const int q = pl.q;
     // A pulling request takes its image rows only for a read that reaches an image (pull::reaches_images), and only the rows of the spans
@@ -4888,7 +4889,7 @@ class Server {
       if (si.on_disk || si.split) {
         const int n = (int)pr.ids->size();
         if (p < 0) p = prefix_of(it->second, it->first);
-        read = choose(it->second, false, p, n).upto;
+        read = choose(it->second, false, p, n, it->first != sid).upto;
       }
     }
     a.upto = read;

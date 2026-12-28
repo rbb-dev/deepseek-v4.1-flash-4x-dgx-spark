@@ -48,6 +48,7 @@ void expect(const Plan& pl, int q, int how, int snap, int upto, const std::strin
 
 int main() {
   const auto choose = [](const Sess& s, const Info& i, bool live, int p, int n, bool ced = true) { return restartplan::choose(s, i, live, p, n, ced); };
+  const auto other = [](const Sess& s, const Info& i, bool live, int p, int n, bool ced = true) { return restartplan::choose(s, i, live, p, n, ced, true); };
   // ---- the plan's defaults ----
   check(Plan{}.q == 0 && Plan{}.how == kCold && Plan{}.upto == INT32_MAX, "a plan not filled in reads everything (fail safe)");
   check(Plan::cold().q == 0 && Plan::cold().how == kCold && Plan::cold().upto == 0, "a cold plan made on purpose reads nothing");
@@ -62,6 +63,26 @@ int main() {
   expect(choose(whole(1000), Info{}, true, 999, 1300), 999, kLive, -1, 999, "an odd position the carries reach");
   expect(choose(whole(1000), Info{}, true, 901, 1300), 900, kLive, -1, 900, "an odd position before the carries: one less");
   expect(choose(whole(1000), Info{}, false, 1000, 1300), 0, kCold, -1, 0, "not on a line: its live ranges count for nothing");
+  {  // the first tokens every prompt has in common (a preamble of 28 here), held by another conversation: the reply may not depend on it. Read alone, a prompt of
+     // 128 positions or more replays the decoder over its last 128; so it does here
+    expect(choose(whole(60), Info{}, true, 28, 140), 12, kLive, -1, 12, "a preamble shared, a short rest: back to where the decoder is replayed, as alone");
+    expect(choose(whole(60), Info{}, true, 28, 155), 26, kLive, -1, 26, "a preamble shared: one position too few (an even position)");
+    expect(choose(whole(60), Info{}, true, 28, 156), 28, kLive, -1, 28, "a preamble shared, 128 positions left: replayed in any case");
+    expect(choose(whole(60), Info{}, true, 28, 127), 28, kLive, -1, 28, "a prompt of fewer than 128 positions: never replayed, alone neither");
+    expect(choose(whole(60), Info{}, true, 28, 128), 0, kCold, -1, 0, "a prompt of 128: read alone");
+    expect(choose(whole(60), Info{}, true, 60, 140), 60, kLive, -1, 60, "the conversation itself goes on: from its end");
+    expect(choose(whole(200), Info{}, true, 139, 140), 138, kLive, -1, 138, "the same prompt sent again: from its end (an even position)");
+    expect(choose(whole(60), Info{}, true, 28, 140, false), 28, kLive, -1, 28, "CED off: every restart is exact");
+    // a longer beginning shared with another conversation (one system prompt), a short rest
+    const Info i{5000, 5000, {3072, 4096}};
+    expect(other(whole(5000), i, false, 4200, 4250), 4096, kSnap, 4096, 4096, "another's 4,200 tokens and 50 more: 154 left at the bookmark, replayed");
+    expect(other(whole(5000), i, false, 4110, 4150), 3072, kSnap, 3072, 3072, "54 left at the bookmark: the one before it");
+    expect(choose(whole(5000), i, false, 4110, 4150), 4096, kSnap, 4096, 4096, "the same within one conversation: on from the bookmark");
+    expect(other(whole(4150), Info{4150, 4150, {3072}}, true, 4110, 4170), 4042, kLive, -1, 4042, "another's live state: back to 128 before the end");
+    expect(other(whole(4100), Info{4100, 4100, {}}, true, 4100, 4150), 4100, kLive, -1, 4100, "all of its history: the same conversation in a second request");
+    expect(other(whole(5000), Info{5000, 5000, {}}, true, 4899, 4900), 4898, kLive, -1, 4898, "the same prompt sent by another: from its end");
+    expect(other(whole(5000), i, false, 4110, 4150, false), 4096, kSnap, 4096, 4096, "CED off: every restart is exact");
+  }
 
   // ---- CED: a restart that leaves fewer than 128 positions needs the decoder's rings ----
   {

@@ -24,13 +24,16 @@ inline bool keep_snap(int s, int E, int every) {
 constexpr int kNone = -1;
 
 // The fork point of a session that starts from another's history with p ids in common: the last snapshot position at or
-// below p. The next conversation that begins the same way restarts there however long this one has grown.
+// below p with kLeft positions between them: a prompt that shares only another's beginning replays the decoder over its last 128 (restart_plan.h), so
+// the point has to lie that far before its end however short its own text is. The next conversation that begins the same way restarts there however
+// long this one has grown.
+constexpr int kLeft = 128;
 inline int fork_point(int p, int every) {
 #ifdef PICO_OLD_RULES
   (void)p, (void)every;
   return kNone;
 #else
-  const int fp = p / every * every;
+  const int fp = (p - kLeft) / every * every;
   return fp >= 2 * every ? fp : kNone;
 #endif
 }

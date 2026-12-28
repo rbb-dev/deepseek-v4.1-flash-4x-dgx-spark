@@ -64,9 +64,9 @@ Conv fork_of(const Conv& b, int p, int n, int piece = 8192) {
 int main() {
   // the point itself
   check(winsnaps::fork_point(13500, kEvery) == 13312, "the last snapshot position at or below the common prefix");
-  check(winsnaps::fork_point(13312, kEvery) == 13312, "a common prefix that ends on one");
-  check(winsnaps::fork_point(2048, kEvery) == 2048, "the shortest beginning worth a point");
-  check(winsnaps::fork_point(2047, kEvery) == winsnaps::kNone, "a shorter one has none");
+  check(winsnaps::fork_point(13312, kEvery) == 12288 && winsnaps::fork_point(13440, kEvery) == 13312, "a common prefix that ends on one: 128 positions are left to read, however short what follows");
+  check(winsnaps::fork_point(2176, kEvery) == 2048, "the shortest beginning worth a point");
+  check(winsnaps::fork_point(2175, kEvery) == winsnaps::kNone, "a shorter one has none");
   check(winsnaps::fork_point(0, kEvery) == winsnaps::kNone, "nothing shared: none");
   check(winsnaps::fork_after(13312, 13312) == 13312 && winsnaps::fork_after(13312, 90000) == 13312, "a turn that changes nothing below it leaves it");
   check(winsnaps::fork_after(13312, 13311) == winsnaps::kNone && winsnaps::fork_after(13312, 0) == winsnaps::kNone, "a turn that changes the ids below it ends it");

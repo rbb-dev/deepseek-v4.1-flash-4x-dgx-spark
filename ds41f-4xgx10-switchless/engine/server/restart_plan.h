@@ -22,17 +22,22 @@ struct Plan {
 };
 
 // The restart point for continuing session s (its state live or stored) after a common prefix of p, for a prompt of n positions; `ced`: CED prefill is on.
+// `other`: s is not the request's own conversation (its base).
 // Sess: `hist`, the live state's ranges `lo`, `clo`, `w`, `dec_lo`, the end snapshot's `end_lo`, `end_clo`, `end_w`, `end_dec_lo` and `enc_snaps`, as Session has them;
 // Info: `saved`, `end_pos` and `snaps`, as Model::StateInfo has them.
 template <class Sess, class Info>
-Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced) {
+Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced, bool other = false) {
   Plan best;
   p = live ? p : std::min(p, info.saved);  // a stored session's compressed caches go as far as its pages
   auto consider = [&](int q, int how, int snap) {
     if (q > best.q) best = Plan{q, how, snap};
   };
+  // Read alone, a prompt of 128 positions or more replays the decoder over its last 128; going on from the rings of a conversation it leaves gives other numbers. A reply
+  // may not depend on who came before, so a prompt that shares only the beginning of ANOTHER conversation (`other`), or only the preamble every prompt has, replays
+  // them wherever it restarts. The same prompt sent again (p = n - 1) finds the state its own cold read left, and a conversation that goes on keeps its rings.
+  const bool alone = (other || p < resend::kReplay) && n >= resend::kReplay && p < (int)s.hist.size() && p < n - 1;
   // CED: a restart at q leaving fewer than 128 positions needs the decoder's rings valid at q
-  auto usable = [&](int q, bool dec_ok) { return !ced || n - q >= resend::kReplay || dec_ok; };
+  auto usable = [&](int q, bool dec_ok) { return !ced || n - q >= resend::kReplay || (dec_ok && !alone); };
   // with the ring and the carries as they were at position `end` (exact for [max(lo, w - 256), end)
   // and [max(clo, w - 16), end)), at most at `cap`
   auto from_ring = [](int end, int cap, int lo, int clo, int w) {
@@ -49,7 +54,7 @@ Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced) 
   if (live) consider(ring((int)s.hist.size(), s.lo, s.clo, s.w, s.dec_lo), kLive, -1);
   if (info.end_pos >= 0) consider(ring(info.end_pos, s.end_lo, s.end_clo, s.end_w, s.end_dec_lo), kEnd, -1);
   for (const int sn : info.snaps) {
-    const int q = resend::from_snap(sn, p, n, std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) != s.enc_snaps.end(), ced);
+    const int q = resend::from_snap(sn, p, n, alone || std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) != s.enc_snaps.end(), ced);
     if (q >= 0) consider(q, kSnap, sn);
   }
   // how far its state is read back: made here, from metadata the store keeps whether the pieces are in the pool or not, so the read-back before the command
