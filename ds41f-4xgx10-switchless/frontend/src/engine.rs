@@ -15,6 +15,8 @@ use tokio::sync::{mpsc, watch};
 #[derive(Debug)]
 pub enum Event {
     Tokens(Tokens),
+    /// log-probabilities of the prompt's tokens from this one on
+    PromptLp(u32, Vec<f32>, Vec<(u32, f32)>),
     Done(Done),
 }
 
@@ -797,6 +799,12 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                 if let Some(p) = c.pending.get(&t.req_id) {
                     inner.telemetry.tokens(&p.live, t.ids.len());
                     let _ = p.tx.send(Event::Tokens(t));
+                }
+            }
+            Ok(Frame::PromptLp { req_id, at, lps, tops }) => {
+                let c = inner.conn.lock().unwrap();
+                if let Some(p) = c.pending.get(&req_id) {
+                    let _ = p.tx.send(Event::PromptLp(at, lps, tops));
                 }
             }
             Ok(Frame::Progress { req_id, computed, total }) => {

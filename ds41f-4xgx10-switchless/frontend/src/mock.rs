@@ -774,6 +774,13 @@ async fn generate(
             break;
         }
     }
+    if s.flags & crate::protocol::FLAG_PROMPT_LP != 0 {
+        // two pieces, as a long prompt has them
+        let (n, half) = (s.prompt.len() as u32, s.prompt.len() as u32 / 2);
+        for (from, to) in [(1, half.max(1)), (half.max(1), n)] {
+            let _ = tx.send(Frame::PromptLp { req_id: s.req_id, at: from, lps: (from..to).map(|i| -(i as f32) / 8.).collect(), tops: (from..to).map(|i| (s.prompt[i as usize], -(i as f32) / 16.)).collect() }.encode());
+        }
+    }
     COMPUTED.fetch_add(computed as u64, Ordering::Relaxed);
     let t_first = Instant::now();
     done.prefill_us = (t_first - t0).as_micros() as u64;

@@ -100,6 +100,8 @@ pub const CAPS_ABLIT_PRINT: u32 = 8;
 pub const HELLO_DROPPED: u32 = 1;
 /// Rank 0 to the front-end (version 9, on request): sessions it held and no longer holds, sent between runs.
 pub const T_DROPPED: u16 = 0x8C;
+/// The prompt's log-probabilities: `{u64 req_id; u32 at; u32 n; f32[n]; u32 top[n]; f32 top_lp[n]}`.
+pub const T_PROMPT_LP: u16 = 0x8D;
 /// PIXELS' flag (version 9): no pixel bytes follow; the front-end has none for that image (they were let go).
 pub const PIXELS_GONE: u32 = 1;
 
@@ -165,6 +167,8 @@ pub const FLAG_PIXELS_PULL: u32 = 128;
 /// vision, with FLAG_PIXELS_PULL (connections of `VERSION_KEYS` only): after the grids, one 40-byte key per image (`vision::pull_part`): the SHA-256 of the
 /// image's bytes as the media worker took them, the detail setting (u32) and a zero u32.
 pub const FLAG_IMAGE_KEYS: u32 = 256;
+/// The engine sends T_PROMPT_LP before the first TOKENS.
+pub const FLAG_PROMPT_LP: u32 = 512;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -933,6 +937,7 @@ pub enum Frame {
     Release { session_id: u64 },
     HelloEngine(HelloEngine),
     Tokens(Tokens),
+    PromptLp { req_id: u64, at: u32, lps: Vec<f32>, tops: Vec<(u32, f32)> },
     Done(Done),
     /// Prefill progress of one request: prompt tokens computed so far, of those it has to compute.
     Progress { req_id: u64, computed: u32, total: u32 },
@@ -1162,6 +1167,18 @@ impl Frame {
                 }
                 w.finish()
             }
+            Frame::PromptLp { req_id, at, lps, tops } => {
+                let mut w = W::new(T_PROMPT_LP);
+                w.u64(*req_id).u32(*at).u32(lps.len() as u32);
+                for x in lps {
+                    w.f32(*x);
+                }
+                w.u32s(&tops.iter().map(|t| t.0).collect::<Vec<_>>());
+                for t in tops {
+                    w.f32(t.1);
+                }
+                w.finish()
+            }
             Frame::Done(d) => {
                 let mut w = W::new(T_DONE);
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
@@ -1305,6 +1322,12 @@ impl Frame {
                     None
                 };
                 Frame::Tokens(Tokens { req_id, ids, logprobs, top })
+            }
+            T_PROMPT_LP => {
+                let (req_id, at, n) = (r.u64()?, r.u32()?, r.u32()? as usize);
+                let lps = (0..n).map(|_| r.f32()).collect::<Result<_, _>>()?;
+                let ids: Vec<u32> = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
+                Frame::PromptLp { req_id, at, lps, tops: ids.into_iter().map(|i| Ok((i, r.f32()?))).collect::<Result<_, String>>()? }
             }
             T_DONE => {
                 let req_id = r.u64()?;

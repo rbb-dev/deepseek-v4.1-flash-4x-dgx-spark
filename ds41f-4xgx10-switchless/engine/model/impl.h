@@ -833,6 +833,7 @@ struct Model::Impl {
   bool state_park(int h, int slot, int E);
   void state_restore(int h, int pos);
   void state_restore_end(int h);
+  void score_rows(int a, int M);  // its rows' log-probabilities
   void state_snap_spec(int h, int pos);  // the draft module's windows at positions [pos - 128, pos)
 
   // ---- DSpark (spec.cu) -----------------------------------------------------------------------

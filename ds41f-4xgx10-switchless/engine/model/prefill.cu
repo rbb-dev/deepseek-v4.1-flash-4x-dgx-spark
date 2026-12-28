@@ -94,6 +94,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
   p.ymoe = dalloc<float>((size_t)4 * q_rows(mf) * kDim);
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
+  p.score_cap = kRanks * q_rows(opt.prefill_rows);
+  p.sc_gath = dalloc<bf16>((size_t)kRanks * Prefill::kScoreRows * kDim);
+  p.sc_want = dalloc<int>(p.score_cap);
+  p.sc_mine = dalloc<Prefill::Score>(p.score_cap), p.sc_all = dalloc<Prefill::Score>((size_t)kRanks * p.score_cap);
+  p.sc_host = halloc<Prefill::Score>((size_t)kRanks * p.score_cap);
   p.key_q = q_rows(std::max(M, opt.prefill_rows_max));  // the lent set's chunks use these keys too
   p.keys = dalloc<uint16_t>(std::max((size_t)kIdxBatch * scan_[0].stride, (size_t)p.key_q * kPoolBlocks * 8));
   p.bkeys = dalloc<uint16_t>((size_t)kIdxBatch * scan_[0].stride / 8);
@@ -860,6 +865,65 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, const std::
   }
 }
 
+// ---- the prompt's log-probabilities -----------------------------------------------------------------
+
+// This rank's part of a row's log softmax.
+static __global__ void k_score(const float* logits, int n, int v0, const int* want, Prefill::Score* out) {
+  __shared__ double part[32];
+  __shared__ int first[32];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, warps = blockDim.x / 32, r = blockIdx.x;
+  const float* l = logits + (size_t)r * n;
+  float m = -INFINITY;
+  for (int i = tid; i < n; i += blockDim.x) m = fmaxf(m, l[i]);
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  if (lane == 0) part[warp] = m;
+  __syncthreads();
+  for (int k = 0; k < warps; ++k) m = fmaxf(m, (float)part[k]);
+  __syncthreads();
+  double s = 0;
+  int at = n;
+  for (int i = tid; i < n; i += blockDim.x) {
+    s += expf(l[i] - m);
+    if (l[i] == m && i < at) at = i;
+  }
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o), at = min(at, __shfl_xor_sync(0xffffffffu, at, o));
+  if (lane == 0) part[warp] = s, first[warp] = at;
+  __syncthreads();
+  if (tid == 0) {
+    double t = 0;
+    for (int k = 0; k < warps; ++k) t += part[k], at = min(at, first[k]);
+    const int w = want[r] - v0;
+    out[r] = {m, (float)t, w >= 0 && w < n ? l[w] : -INFINITY, v0 + at};
+  }
+}
+
+// The rows of an all-layer pass through the head, in batches.
+void Model::Impl::score_rows(int a, int M) {
+  NVTX_RANGE("score");
+  Prefill& p = *pf;
+  const int Q = p.rq;
+  if (kRanks * Q > p.score_cap) die("model: %d rows to score, room for %d", kRanks * Q, p.score_cap);
+  std::vector<int32_t> want((size_t)kRanks * Q, -1);
+  for (int r = 0; r < M && a + r + 1 < hist.end(); ++r) want[r] = hist.at(a + r + 1);
+  CUDA_CHECK(cudaMemcpyAsync(p.sc_want, want.data(), want.size() * 4, cudaMemcpyHostToDevice, st));  // pageable: staged before the call returns
+  for (int i = 0; i < Q; i += Prefill::kScoreRows) {
+    const int b = std::min<int>(Prefill::kScoreRows, Q - i);
+    comm::allgather(ch, p.rs->yraw + (size_t)i * kDim, p.sc_gath, (size_t)b * kDim * 2, st);
+    for (int k = 0; k < kRanks; ++k) {
+      const int row = k * Q + i, rows = std::min(b, M - row);
+      if (rows < 1) continue;
+      const bf16* x = p.sc_gath + (size_t)k * b * kDim;
+      if (head_coded) dsk::gemv_bf16x_norm(x, norm_w, kNormEps, rows, head, kVocabPart, kDim, logits, nullptr, chead, st);
+      else dsk::gemv_bf16_norm(x, norm_w, kNormEps, rows, head, kVocabPart, kDim, logits, nullptr, chead, st);
+      k_score<<<rows, 512, 0, st>>>(logits, kVocabPart, kVocabPart * rank, p.sc_want + row, p.sc_mine + row);
+      CUDA_CHECK(cudaGetLastError());
+    }
+  }
+  comm::allgather(ch, p.sc_mine, p.sc_all, (size_t)kRanks * Q * sizeof(Prefill::Score), st);
+  CUDA_CHECK(cudaMemcpyAsync(p.sc_host, p.sc_all, (size_t)kRanks * kRanks * Q * sizeof(Prefill::Score), cudaMemcpyDeviceToHost, st));
+  p.score_a = a, p.score_n = std::min(M, hist.end() - 1 - a);
+}
+
 // ---- a chunk ---------------------------------------------------------------------------------------
 
 void Model::Impl::prefill_use(int rows_set) {
@@ -1115,6 +1179,27 @@ int Model::prefill_rows_cap(int rows_set) const {
   return rows_set == 0 ? d_->pf->rows.cap : 0;
 }
 
+void Model::score_next() {
+  d_->prefill_alloc();
+  d_->pf->score = true;
+}
+
+PromptScores Model::scores() const {
+  const Prefill& p = *d_->pf;
+  const int n = std::max(0, p.score_n);
+  PromptScores o{std::vector<float>(n), std::vector<int32_t>(n), std::vector<float>(n)};
+  for (int r = 0; r < n; ++r) {
+    const Prefill::Score* c[kRanks];
+    for (int k = 0; k < kRanks; ++k) c[k] = &p.sc_host[(size_t)k * kRanks * p.rq + r];
+    int best = 0;
+    double want = -INFINITY, sum = 0;
+    for (int k = 0; k < kRanks; ++k) best = c[k]->max > c[best]->max ? k : best, want = std::max<double>(want, c[k]->want);
+    for (int k = 0; k < kRanks; ++k) sum += c[k]->sum * std::exp((double)c[k]->max - c[best]->max);
+    o.lp[r] = (float)(want - c[best]->max - std::log(sum)), o.top[r] = c[best]->top, o.top_lp[r] = (float)-std::log(sum);
+  }
+  return o;
+}
+
 void Model::prefill_lookup(int a, int M, int rows_set) {
   d_->prefill_alloc();
   d_->prefill_use(rows_set);
@@ -1140,6 +1225,7 @@ void Model::prefill_lookup(int a, int M, int rows_set) {
     d_->prefill_engram(a + first, M - first, 1 - p.rs->e_last, &later);
     d_->prefill_use(rows_set);
   }
+  if (p.score) p.score = false, score_rows(a, M);
   for (const engram::Request& rq : later) d_->store->submit(rq);
 }
 

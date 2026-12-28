@@ -54,6 +54,7 @@ enum MsgType : uint16_t {
   kReconciled = 0x8A,   // ReconcileHead, u64 req_id[n]: the engine's open leases on this connection, the answer to kReconcile
   kHeld = 0x8B,         // ReconcileHead, u64 session_id[n]: every session the engine holds, once at the connect (connections of kVersionLease only)
   kDropped = 0x8C,
+  kPromptLp = 0x8D,     // the prompt's log-probabilities
 };
 
 // kReconcile / kReconciled (kVersionLease): the open leases' req_ids on the connection (a lost frame never keeps a lease)
@@ -103,6 +104,8 @@ enum SubmitFlags : uint32_t {
   // vision, stored results (server/pixels.h): with kFlagPixelsPull, after the grids, one ImageKey for each image: what the image is, by its bytes. The engine looks
   // the key up in its stored results before it asks for the pixels; a hit needs none. Only on a connection of kVersionKeys (on an older connection it is malformed).
   kFlagImageKeys = 256,
+  // Log-probabilities of the prompt's tokens, sent before the first TOKENS.
+  kFlagPromptLp = 512,
 };
 
 // The requested runtime-abliteration slot (0 = stock, 1..15 = loaded --ablit slot).
@@ -250,6 +253,13 @@ struct TokensHeader {
   uint64_t req_id;
   uint32_t n;
   uint32_t flags;  // TokensFlags
+};
+
+// logprob[i]: position at + i
+struct PromptLp {
+  uint64_t req_id;
+  uint32_t at;
+  uint32_t n;
 };
 
 struct TopLogprob {

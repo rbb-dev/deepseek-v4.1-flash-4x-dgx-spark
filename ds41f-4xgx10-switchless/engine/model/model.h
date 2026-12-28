@@ -222,6 +222,13 @@ class Model {
   ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
+// A scored row: the next token's log-probability, the likeliest token and its own.
+struct PromptScores {
+  std::vector<float> lp;
+  std::vector<int32_t> top;
+  std::vector<float> top_lp;
+};
+
 
   // Binds the loaded weights: re-lays a version-1 file into the kernels' layouts (tile_fp8 / tile_fp4)
   // and all-gathers the mHC projections. Collective: every rank calls it.
@@ -557,6 +564,9 @@ class Model {
   // policy needs: whether the top `groups` groups of the pool hold no number in use, and the free numbers.
   int64_t prefill_loan_mib() const;
   int prefill_loan_groups() const;
+  // The next prefill chunk also scores its rows; scores() returns them on rank 0.
+  void score_next();
+  PromptScores scores() const;
   bool pool_top_free(int groups) const;  // a take of the top `groups` groups would evict nothing (the move takes who sits there below the cut)
   bool pool_top_clear(int groups) const;  // the old reading: no taken number in the top groups (a test build's CONFIG test_loan_gate 2)
   // What a take of `groups` groups needs of the pool: the numbers cut off, the free numbers, the lines' promises still to be taken, and

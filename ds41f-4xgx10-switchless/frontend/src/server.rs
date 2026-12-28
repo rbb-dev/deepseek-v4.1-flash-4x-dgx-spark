@@ -1,4 +1,4 @@
-//! OpenAI-compatible HTTP server: /v1/models, /health, and the three generation routes, OpenAI's /v1/chat/completions and
+//! OpenAI-compatible HTTP server: /v1/models, /health, raw prompts (/v1/completions, /tokenize: completions.rs), and the three chat routes, OpenAI's /v1/chat/completions and
 //! /v1/responses and Anthropic's /v1/messages (+ count_tokens), all through DeepSeek's deepseek-recipe (recipe_routes.rs).
 //!
 //! A request is rendered by recipe, matched to a session for prefix reuse, sent to rank 0, and the streamed ids are checked for
@@ -9,7 +9,7 @@ use crate::dashboard::ReqMeta;
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, StopSet, LINE_WINDOW_TOKENS};
-use crate::protocol::{ablit_flags, ablit_slot, DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
+use crate::protocol::{ablit_flags, ablit_slot, DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PROMPT_LP, FLAG_SEED};
 use deepseek_recipe::stream::InferenceTokenLogprob;
 use crate::pyjson::truthy;
 use crate::session::{Cut, ImageKey, Resume, SessionTable, Turn};
@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 
 #[path = "recipe_routes.rs"]
 mod recipe_routes;
+#[path = "completions.rs"]
+mod completions;
 
 /// What the dashboard shows as a request's endpoint and priority: there is one endpoint and the engine has no priorities.
 const ENDPOINT: &str = "/v1/chat/completions";
@@ -170,6 +172,8 @@ pub struct App {
     /// The Sparks' fan profile, through the fan tool (none without `--fan-tool`)
     pub fans: crate::fans::Fans,
     sessions: Mutex<SessionTable>,
+    /// The latest raw prompts (/v1/completions)
+    raw_sessions: Mutex<completions::RawSessions>,
     governor: Mutex<crate::session::Governor>,
     think_end_id: Option<u32>,
     /// `｜DSML｜`, the model's own token in every tool-call marker (a reply read as ids tells a call from its spelling by it)
@@ -237,6 +241,7 @@ impl App {
             image_rows,
             fans,
             sessions: Mutex::new(table),
+            raw_sessions: Default::default(),
             governor: Mutex::new(Default::default()),
             think_end_id,
             dsml_id,
@@ -512,6 +517,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/messages", post(recipe_routes::messages))
         .route("/v1/messages/count_tokens", post(recipe_routes::count_tokens))
         .route("/v1/responses", post(recipe_routes::responses))
+        .route("/v1/completions", post(completions::completions))
+        .route("/tokenize", post(completions::tokenize))
+        .route("/detokenize", post(completions::detokenize))
         .route_layer(axum::middleware::from_fn_with_state(app.clone(), recipe_routes::key_first));
     let routes = Router::new()
         .route("/health", get(health))
@@ -818,6 +826,8 @@ pub struct Prepared {
     /// The prompt as recipe rendered it: its text and its special ranges (the rest of the text is plain, a control token's spelling
     /// in it is its characters).
     pub prompt: Rendered,
+    /// A raw prompt's ids; `prompt` is empty then.
+    pub ids: Option<completions::RawPrompt>,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -1095,6 +1105,10 @@ struct Gen {
     /// With `Prepared::raw`: the reply's text as the stop matcher passed it, not yet taken, and how many output ids it
     /// stands for (every id `kept` counts, a stop id included, so the counts add up to the usage's completion tokens).
     raw: Option<RawOut>,
+    /// A scored prompt's log-probabilities; NAN for the first token.
+    prompt_lps: Vec<(f32, u32, f32)>,
+    /// A raw prompt's session, given back after the reply.
+    raw_lease: Option<completions::RawLease>,
 }
 
 /// The reply as recipe's decoder takes it: its ids, recipe telling the model's control tokens from the same text spelled in plain
@@ -1336,7 +1350,14 @@ impl Gen {
                         self.gen_ends.push(self.gen_bytes.len());
                         if self.stop_ids.contains(&id) {
                             // a stop id ends the output; its text is not part of the answer
-                            self.flush(out);
+                            let hit = self.flush(out);
+                            // the end token counts, as in vLLM's lists
+                            if let (Some(r), Some(_), false, true) = (self.raw.as_mut(), &self.raw_lease, hit, self.app.tok.is_special(id)) {
+                                if let Some(q) = r.logprobs.as_mut() {
+                                    q.push_back(engine_logprob(&t, k, &self.app.tok));
+                                    r.ids.push(id);
+                                }
+                            }
                             self.stopped = Some(Finish::Stop);
                             continue;
                         }
@@ -1414,6 +1435,10 @@ impl Gen {
                     if !out.is_empty() || self.raw.as_ref().is_some_and(|r| !r.ids.is_empty() || r.tail.is_some()) {
                         return None;
                     }
+                }
+                EngineEvent::PromptLp(at, lps, tops) => {
+                    self.prompt_lps.resize(at as usize, (f32::NAN, 0, f32::NAN));
+                    self.prompt_lps.extend(lps.iter().zip(&tops).map(|(&lp, &(id, top))| (lp, id, top)));
                 }
                 EngineEvent::Done(d) => {
                     self.cut_by_limit = matches!(d.reason, DoneReason::Length | DoneReason::Context);
@@ -1927,6 +1952,9 @@ impl Gen {
     /// Whether this id's text is the answer's, for the stop matcher on the recipe routes; notes, by the model's own tokens, where the
     /// reasoning ends and a tool-call block begins.
     fn in_answer(&mut self, id: u32) -> bool {
+        if self.raw_lease.is_some() {
+            return true; // a raw prompt's reply is all text
+        }
         let reasoning = self.parser_was_thinking() && !self.past_reasoning && !self.repaired;
         if Some(id) == self.app.think_end_id {
             self.past_reasoning = true;
@@ -2018,21 +2046,29 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         t.keep_for(info.keep_positions, info.max_context);
         t.set_image_bytes(app.image_mem.image_bytes());
     }
-    let (plan, planned) = plan_owned(app, p.prompt.clone(), ablit_slot_id, Vec::new()).await?;
-    let lock_held = plan.lock_held;
     let ctx = info.max_context as usize;
-    let describe = plan.describe(p.prompt.text.len());
-    let (session_id, base_session_id, epoch, hint) = (plan.session_id, plan.base_session_id, plan.epoch, plan.from.ids);
-    // A request that continues an entry the engine holds carries only the text after it; any other carries its whole prompt.
-    let prefix = plan.prefix_mode(info.version, false);
-    let (from, state, ids) = if prefix || plan.from == Cut::START { (plan.from, plan.state, plan.suffix) } else { (Cut::START, Resume::start(), whole_ids(app, &p.prompt).await?) };
+    let too_long = |n: usize| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), format!("{TOO_LONG} {n} tokens > {ctx} maximum"));
+    if let Some(n) = p.ids.as_ref().map(|r| r.ids.len()).filter(|&n| reply_room(ctx, n, p.max_tokens).is_none()) {
+        return Err(too_long(n));
+    }
+    let raw_lease = p.ids.as_ref().map(|r| completions::RawLease::new(app, r, ablit_slot_id));
+    let (session_id, base_session_id, epoch, hint, lock_held, describe, planned, prefix, from, state, ids);
+    if let (Some(raw), Some(lease)) = (&p.ids, &raw_lease) {
+        // a raw prompt goes whole
+        (session_id, base_session_id, epoch, hint) = (lease.session, lease.base, 0, 0);
+        (lock_held, describe, planned) = (Duration::ZERO, format!("a raw prompt of {} ids, whole", raw.ids.len()), None);
+        (prefix, from, state, ids) = (false, Cut::START, Resume::start(), raw.ids.to_vec());
+    } else {
+        let (plan, kept) = plan_owned(app, p.prompt.clone(), ablit_slot_id, Vec::new()).await?;
+        (lock_held, describe, planned) = (plan.lock_held, plan.describe(p.prompt.text.len()), Some(kept));
+        (session_id, base_session_id, epoch, hint) = (plan.session_id, plan.base_session_id, plan.epoch, plan.from.ids);
+        // A request that continues an entry the engine holds carries only the text after it; any other carries its whole prompt.
+        prefix = plan.prefix_mode(info.version, false);
+        (from, state, ids) = if prefix || plan.from == Cut::START { (plan.from, plan.state, plan.suffix) } else { (Cut::START, Resume::start(), whole_ids(app, &p.prompt).await?) };
+    }
     let n_prompt = from.ids as usize + ids.len();
     let Some(max_new) = reply_room(ctx, n_prompt, p.max_tokens) else {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error".into(),
-            format!("{TOO_LONG} {n_prompt} tokens > {ctx} maximum"),
-        ));
+        return Err(too_long(n_prompt));
     };
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
@@ -2048,7 +2084,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: FLAG_KEEP
+        flags: if p.ids.as_ref().is_some_and(|r| r.score) { FLAG_PROMPT_LP } else { FLAG_KEEP }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs.is_some() { FLAG_LOGPROBS } else { 0 }
             | ablit_flags(ablit_slot_id),
@@ -2061,11 +2097,13 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     };
     let meta = ReqMeta { key_label: p.key_label.clone(), ablit: ablit_slot_id != 0, prompt_tokens: n_prompt as u32, endpoint: ENDPOINT, priority: PRIORITY };
     let retry = prefix.then(|| Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
-    let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
+    let repair = raw_lease.is_none().then(|| Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
     let submit = Submit { prompt: ids.clone(), prefix: prefix.then_some((epoch, from.ids)), ..template };
     let (req_id, rx) = match app.engine.submit(submit, meta) {
         Ok(x) => {
-            planned.sent();
+            if let Some(p) = planned {
+                p.sent();
+            }
             x
         }
         Err(e) => return Err(unavailable(e)), // `planned` gives the session up
@@ -2122,6 +2160,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         t0: Instant::now(),
         first_token: None,
         raw: p.raw.then(|| RawOut::new(p.logprobs.is_some())),
+        prompt_lps: Vec::new(),
+        raw_lease,
     })
 }
 
@@ -2362,6 +2402,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         t0: Instant::now(),
         first_token: None,
         raw: p.raw.then(|| RawOut::new(p.logprobs.is_some())),
+        prompt_lps: Vec::new(),
+        raw_lease: None,
     })
 }
 
@@ -2600,6 +2642,7 @@ pub(crate) mod tests {
     pub(crate) fn prepared(images: usize) -> Prepared {
         Prepared {
             prompt: Rendered::default(),
+            ids: None,
             mode: ThinkingMode::Chat,
             tools: false,
             stream: false,
@@ -2749,4 +2792,4 @@ mod toolstream_test;
 
 #[cfg(test)]
 #[path = "server_recipe_test.rs"]
-mod recipe_test;
+pub(crate) mod recipe_test;

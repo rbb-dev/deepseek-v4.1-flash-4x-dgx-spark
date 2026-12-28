@@ -425,6 +425,12 @@ int main() {
     check(has(tier, "for (const auto& L : pfq_)\n      for (const Reader::Loan& l : L->r.loans) {"),
           "W12 serve.cpp: a lend's room on the tier counts the borrowers of every read that lent, not of this one alone");
   }
+  {  // W14: a scored prompt that is read again
+    const std::string serve = read("server/serve.cpp");
+    check(has(serve, "r.score = every && !resume;\n    if (r.score && q) die("), "W14 serve.cpp: only the first read of a prompt scores it");
+    check(has(serve, "const bool ced = o_.ced && n - q >= kReplay && !every;"), "W14 serve.cpp: read again, it takes every layer as the first time");
+    check(has(serve, "    if (r.score) {\n      m_.drain();\n      const model::PromptScores sc = m_.scores();"), "W14 serve.cpp: scores are sent for scored pieces only");
+  }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }

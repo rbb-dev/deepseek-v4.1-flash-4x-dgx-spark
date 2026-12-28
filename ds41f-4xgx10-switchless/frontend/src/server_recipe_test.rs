@@ -8,10 +8,10 @@ use crate::mock::MockConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-struct Rig {
-    app: Arc<App>,
-    seen: Arc<Mutex<Vec<crate::mock::Seen>>>,
-    addr: std::net::SocketAddr,
+pub(crate) struct Rig {
+    pub(crate) app: Arc<App>,
+    pub(crate) seen: Arc<Mutex<Vec<crate::mock::Seen>>>,
+    pub(crate) addr: std::net::SocketAddr,
     path: std::path::PathBuf,
     dumps: Option<std::path::PathBuf>,
     server: tokio::task::JoinHandle<()>,
@@ -30,7 +30,7 @@ impl Drop for Rig {
 }
 
 /// The served front-end's settings (1017 encoding, thinking on unless a request says off), the mock engine behind it.
-async fn rig(tag: &str, key: Option<&str>, dump: bool) -> Rig {
+pub(crate) async fn rig(tag: &str, key: Option<&str>, dump: bool) -> Rig {
     rig_with(tag, key, dump, |_| {}).await
 }
 
@@ -133,7 +133,7 @@ async fn rig_mock(
 }
 
 /// The status code and body of a POST.
-async fn post(addr: std::net::SocketAddr, path: &str, body: &Value, headers: &[(&str, &str)]) -> (u16, String) {
+pub(crate) async fn post(addr: std::net::SocketAddr, path: &str, body: &Value, headers: &[(&str, &str)]) -> (u16, String) {
     let (status, _, body) = post_head(addr, path, body, headers).await;
     (status, body)
 }

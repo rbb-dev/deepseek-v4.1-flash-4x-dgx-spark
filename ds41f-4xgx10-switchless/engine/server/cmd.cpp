@@ -451,6 +451,7 @@ int run_lend(model::Model& m, const Cmd& c) {
 
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
+  if (c.flags & kPfScore) m.score_next();
   const uint64_t n = (c.flags & kPfResume) ? m.prefill_resume(c.cut)
                                            : m.prefill_slice(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
                                                              c.sp.ablit, c.rows_set, c.cut);

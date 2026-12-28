@@ -681,11 +681,11 @@ pub(super) async fn key_first(State(app): State<Arc<App>>, req: axum::extract::R
 }
 
 /// A body over this is worked on off the async runtime (`off_runtime`).
-const BIG_BODY: usize = 1 << 20;
+pub(super) const BIG_BODY: usize = 1 << 20;
 
 /// `f` on the blocking pool when `big` (CPU work of tens of ms or more that would hold a runtime thread other requests' streams need),
 /// else here.
-async fn off_runtime<R: Send + 'static>(big: bool, f: impl FnOnce() -> R + Send + 'static) -> R {
+pub(super) async fn off_runtime<R: Send + 'static>(big: bool, f: impl FnOnce() -> R + Send + 'static) -> R {
     if big {
         tokio::task::spawn_blocking(f).await.expect("a request body's work panicked")
     } else {
@@ -789,6 +789,7 @@ where
     let has_images = !images.is_empty();
     let mut p = Prepared {
         prompt,
+        ids: None,
         mode: if cr.parsing_options.thinking_initial_stage.is_some() { ThinkingMode::Thinking } else { ThinkingMode::Chat },
         // the chat route's parser runs beside recipe's for Loop Repair (where the reasoning ends); the finish comes from the
         // engine and the reply's ids (`Gen::calls_open`), recipe telling a call from a stop
@@ -1423,7 +1424,7 @@ where
 
 /// What became of an event sent to the client's channel.
 #[derive(Debug, PartialEq)]
-enum Sent {
+pub(super) enum Sent {
     Yes,
     /// the client's connection is gone
     Gone,
@@ -1432,7 +1433,7 @@ enum Sent {
 }
 
 /// Send an event to the client's channel, waiting for room at most `slow`.
-async fn send_event(tx: &mpsc::Sender<Event>, ev: Event, slow: Duration) -> Sent {
+pub(super) async fn send_event(tx: &mpsc::Sender<Event>, ev: Event, slow: Duration) -> Sent {
     match tokio::time::timeout(slow, tx.send(ev)).await {
         Ok(Ok(())) => Sent::Yes,
         Ok(Err(_)) => Sent::Gone,

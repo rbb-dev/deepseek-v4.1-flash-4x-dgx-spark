@@ -3255,6 +3255,7 @@ class Server {
     std::vector<StateOp> v{{kStImgTrim, f.img.key, (int32_t)below, 0}};
     if (resv != f.img_resv) v.push_back({kStReserve, (int32_t)resv, slot, f.line_upto()});
     state(v);
+    bool score = false;  // send the prompt's log-probabilities
     f.img_resv = resv;
     f.img_freed = whole;
   }
@@ -4223,7 +4224,11 @@ class Server {
                 : pl.how == kSnap       ? std::max(0, q - 127)
                 : pl.how == kEnd        ? src->end_dec_lo
                                         : src->dec_lo;
-    const bool ced = o_.ced && n - q >= kReplay;  // else an exact continuation
+    // scored: every layer over every row
+    const bool every = (h.flags & fe::kFlagPromptLp) != 0;
+    r.score = every && !resume;
+    if (r.score && q) die("serve: req %llu scores its prompt and starts at %d", (unsigned long long)h.req_id, q);
+    const bool ced = o_.ced && n - q >= kReplay && !every;  // else an exact continuation
     if (ced) S->dec_lo = kNever;                  // until the replay has run
 
     // ---- the prompt's tokens (Engram hashes 3 positions back), with the state operations, in the slot
@@ -4286,7 +4291,7 @@ class Server {
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     r.S = S, r.s = s, r.n = n, r.q = q, r.ced = ced, r.pos = q;
-    r.rows_set = pick_rows_set(r, n - q);
+    r.rows_set = every ? 0 : pick_rows_set(r, n - q);
     loan_used_ = loan_used_ || r.rows_set == 1;
     r.cap = m_.prefill_rows_cap(r.rows_set);
     return Begin::Began;
@@ -4530,7 +4535,7 @@ class Server {
       return v;
     }();
     const bool step_ok = resume || reuse_exact < 1 || n <= o_.small_rows;
-    if (R <= o_.small_rows && !ced && !img && step_ok) {
+    if (R <= o_.small_rows && !ced && !img && step_ok && !r.score) {
       c.op = kCmdRows;
       std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
       issue(c);
@@ -4542,7 +4547,7 @@ class Server {
     } else {
       c.op = kCmdPrefill;
       const bool watch = memwatch::chunk_ride_due(mem_watch_on(), now_s(), watch_at_);  // the memory watch rides this chunk
-      c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | (watch ? kPfWatch : 0);
+      c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | (watch ? kPfWatch : 0) | (r.score ? kPfScore : 0);
       const int rest = n - pos - R;
       c.next = rest > o_.small_rows || (ced && rest > 0) ? std::min(next_rows, rest) : 0;
       for (int i = 0; i < c.n_snaps; ++i)
@@ -4833,6 +4838,15 @@ class Server {
     return false;
   }
   // A session whose slot memory the request may take (room_for, mem_ok): not the request's own or its base, not in the
+    if (r.score) {
+      m_.drain();
+      const model::PromptScores sc = m_.scores();
+      const fe::PromptLp t{r.f->rq.h.req_id, (uint32_t)r.pos + 1, (uint32_t)sc.lp.size()};
+      Frame f(fe::kPromptLp);
+      f.add(&t);
+      if (!sc.lp.empty()) f.add(sc.lp.data(), sc.lp.size()), f.add(sc.top.data(), sc.top.size()), f.add(sc.top_lp.data(), sc.top_lp.size());
+      io_.send(r.f->rq.conn, f.take());
+    }
   // run (`keep`), and with no request in flight, or paused between turns. Counting paused ones keeps every admitted
   // request able to run: a flight that lost its slot finds one when its turn comes.
   // `paused_too` false: a paused request's line is not idle (a read-back unit's rule, reclaim::unit_may_detach).

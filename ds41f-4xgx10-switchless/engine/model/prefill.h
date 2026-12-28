@@ -129,6 +129,17 @@ struct Prefill {
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
   // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last
   // encoder chunk (a chunk that does not continue it starts a new run of positions)
+  // log-probabilities of the prompt (Model::score_next)
+  struct Score {
+    float max, sum, want;  // the largest logit, the sum of exp(logit - max), the wanted token's logit
+    int top;               // the likeliest token
+  };
+  static constexpr int kScoreRows = 16;
+  bool score = false;
+  int score_a = 0, score_n = 0, score_cap = 0;
+  bf16* sc_gath = nullptr;
+  int* sc_want = nullptr;
+  Score *sc_mine = nullptr, *sc_all = nullptr, *sc_host = nullptr;
   uint8_t *ced_rows, *ced_gath;
   int ced_pos[kReplay], ced_src[kReplay];
   int ced_end = -1;

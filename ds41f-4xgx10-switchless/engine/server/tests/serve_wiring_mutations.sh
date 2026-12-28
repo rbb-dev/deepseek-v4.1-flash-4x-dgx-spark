@@ -42,6 +42,8 @@ for j in JUDGES:
 
 # (name, file, old, new): `old` must occur exactly once; new '' deletes it
 MUTS = [
+    # W14: a scored prompt read again
+    ("a parked scored prompt is scored again, and ends the engine", 'server/serve.cpp', 'r.score = every && !resume;', 'r.score = every;'),
     # W11: the long copy steps' counter
     ("a verify step does not feed the long-step counter", 'server/cmd.cpp', '      e.copy_long.add(o.step_rows, o.rows);\n', ''),
     ("a request's slices do not merge their long-step counts", 'server/serve.cpp', '  a.copy_long.merge(b.copy_long);\n', ''),

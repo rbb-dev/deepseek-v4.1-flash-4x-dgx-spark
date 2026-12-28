@@ -763,6 +763,7 @@ Args parse(int argc, char** argv) {
     refuse_start("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) refuse_start("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.slice < 0) refuse_start("--slice must be >= 0");
+  if (a.prefill_rows < 32 || a.prefill_rows % 32) refuse_start("--prefill-rows takes a multiple of 32");  // four equal parts
   if (a.wait_bound_ms != 0 && a.wait_bound_ms < 100) refuse_start("--wait-bound-ms must be 0 (no turns) or >= 100");
   if (a.grow_ahead < 64) refuse_start("--grow-ahead must be >= 64");
   if (a.il.share < 10 || a.il.share > 90) refuse_start("--interleave-share must be 10..90 (%% of the time decoders get)");
