@@ -523,35 +523,42 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       else ops::round_bf16(p.rs->ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
     }
   }
-  const comm::AgSeg ag[4] = {{p.rs->qa + (size_t)r0 * kQLora, p.rs->qa, (size_t)Q * kQLora * 2},
-                             {p.rs->kvx + (size_t)r0 * kHead, p.rs->kvx, (size_t)Q * kHead * 2},
+  // the window: 127 positions before the chunk, then its own keys
+  const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
+  const attn::Rope tab = L < 2 ? plain() : yarn();
+  const attn::Window win{p.rs->lin_kv, p.rs->lin_sc, -1, base};
+  if (n > 0) {  // packed before they travel
+    attn::kv_write(U(p.rs->kvx + (size_t)r0 * kHead), U(w.kv_norm), p.rs->pos + r0, tab, win, nullptr, n, st);
+    if (!rows) {
+      attn::q_norm(U(p.rs->qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.rs->qr + (size_t)r0 * kQLora), n, st);
+      dsk::act_quant(p.rs->qr + (size_t)r0 * kQLora, n, kQLora, p.rs->qq + (size_t)r0 * kQLora, p.rs->qs + (size_t)r0 * (kQLora / 32), st);
+    }
+  }
+  uint8_t *const wk = p.rs->lin_kv + (size_t)(a - base) * kHead, *const wsc = p.rs->lin_sc + (size_t)(a - base) * (kHead / 32);
+  const comm::AgSeg ag[6] = {{p.rs->qq + (size_t)r0 * kQLora, p.rs->qq, (size_t)Q * kQLora},
+                             {p.rs->qs + (size_t)r0 * (kQLora / 32), p.rs->qs, (size_t)Q * (kQLora / 32)},
+                             {wk + (size_t)r0 * kHead, wk, (size_t)Q * kHead},
+                             {wsc + (size_t)r0 * (kHead / 32), wsc, (size_t)Q * (kHead / 32)},
                              {p.rs->ckvf + (size_t)r0 * kHead, p.rs->ckvf, (size_t)Q * kHead * 4},
                              {p.rs->cscf + (size_t)r0 * kHead, p.rs->cscf, (size_t)Q * kHead * 4}};
   if (rows) {  // the queries stay here; the rest travels while this rank's rows make theirs
     cs_after(p, st, 0);
-    comm::allgather_multi(ch, ag + 1, 1 + ncomp, p.cs, dsk::prefill_rs_blocks());
+    comm::allgather_multi(ch, ag + 2, 2 + ncomp, p.cs, dsk::prefill_rs_blocks());
     rowattn::queries(rw, w.q_norm, n, Q, p.rs->qa + (size_t)r0 * kQLora, p.rs->qr + (size_t)r0 * kQLora, p.rs->qq + (size_t)r0 * kQLora,
                      p.rs->qs + (size_t)r0 * (kQLora / 32), p.rs->q, st);
     rs_join(p, st, 0);
   } else {
-    comm::allgather_multi(ch, ag, 2 + ncomp, st);
+    comm::allgather_multi(ch, ag, 4 + ncomp, st);
   }
-  // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys
-  const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
-  const attn::Rope tab = L < 2 ? plain() : yarn();
-  const attn::Window win{p.rs->lin_kv, p.rs->lin_sc, -1, base};
   ring_copy(L, base, a, base, true);
-  attn::kv_write(U(p.rs->kvx), U(w.kv_norm), p.rs->pos, tab, win, nullptr, M, st);
   if (ncomp) {
     const KvSrc& k = kvs[kv_slot(L)];
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
     attn::compressor_emit(p.rs->ckvf, p.rs->cscf, p.rs->pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(),
                           k.compressed(), k.keys(), nullptr, 0, st);
   }
-  // queries: q_norm, act_quant, wq_b; the index layers' top-k
+  // queries: wq_b; the index layers' top-k
   if (!rows) {
-    attn::q_norm(U(p.rs->qa), U(w.q_norm), U(p.rs->qr), M, st);
-    dsk::act_quant(p.rs->qr, M, kQLora, p.rs->qq, p.rs->qs, st);
     const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.rs->q, kQ};
     dsk::gemm_fp8_p(p.rs->qq, p.rs->qs, M, &qseg, 1, kQLora, st);
   }
@@ -720,6 +727,29 @@ void Model::Impl::ffn_p(int L, int M) {
              p.rs->a_comb);
 }
 
+// The last layer's experts run on the last row only: the head reads no other.
+// Each rank keeps two rows, an exchange unit.
+void Model::Impl::ffn_last_p(int M) {
+  Prefill& p = *pf;
+  constexpr int q = 2;
+  const int Q = p.rq, r0 = p.r0, n = p.n, a = p.a_cur, own = (M - 1) / Q, last = M - own * Q, k = last >= 2 * q ? q : 1;
+  const int m = rank < own ? q : rank == own ? k : 0, i = n - m, to = rank * q;
+  bool all = !feat_dir().empty();  // the feature dump takes every row
+#ifdef DSGB10_NVTX
+  all |= route_dump_dir() != nullptr;  // and the route dump
+#endif
+  if (all) return ffn_p(kLayers - 1, M);
+  auto row = [&](auto* buf, size_t w, int src, int dst, int cnt) {
+    if (cnt > 0 && src != dst) CUDA_CHECK(cudaMemcpyAsync(buf + (size_t)dst * w, buf + (size_t)src * w, (size_t)cnt * w * sizeof(*buf), cudaMemcpyDeviceToDevice, st));
+  };
+  row(p.rs->y, kDim, i, 0, m), row(p.rs->yq, kDim, r0 + i, to, m), row(p.rs->ys, kDim / 32, r0 + i, to, m);
+  row(p.rs->mid, kHcDim, i, 0, m), row(p.rs->pm, kHc, i, 0, m), row(p.rs->f_post, kHc, i, 0, m), row(p.rs->f_comb, kHc * kHc, i, 0, m);
+  p.rq = q, p.r0 = to, p.n = m, p.a_cur = a + r0 + i - to;  // the position of this rank's first row
+  ffn_p(kLayers - 1, own * q + k);
+  row(p.rs->yraw, kDim, m - 1, n - 1, std::min(m, 1));  // where the head looks for it
+  p.rq = Q, p.r0 = r0, p.n = n, p.a_cur = a;
+}
+
 // ---- CED -------------------------------------------------------------------------------------------
 
 // Rows [i, i + cnt) of this rank's rows to (or from) consecutive records starting at rec.
@@ -800,21 +830,33 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, const std::
     if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
   p.a_cur = s;
-  comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
-  for (int i = 0; i < p.n;) {  // runs of consecutive slots from one rank
-    const int slot = (s + p.r0 + i) % kReplay, src = p.ced_src[slot];
-    int cnt = 1;
-    while (i + cnt < p.n && slot + cnt < kReplay && p.ced_src[slot + cnt] == src) ++cnt;
-    ced_copy(p, p.ced_gath + ((size_t)src * kReplay + slot) * kCedRow, i, cnt, false, st);
-    i += cnt;
-  }
+  // runs of consecutive slots from one rank
+  auto runs = [&](int i0, int i1, auto&& f) {
+    for (int i = i0; i < i1;) {
+      const int slot = (s + i) % kReplay, src = p.ced_src[slot];
+      int cnt = 1;
+      while (i + cnt < i1 && slot + cnt < kReplay && p.ced_src[slot + cnt] == src) ++cnt;
+      f(i, slot, src, cnt);
+      i += cnt;
+    }
+  };
+  // each rank gets the records of its own rows
+  uint8_t *const in = p.ced_gath, *const out = p.ced_gath + (size_t)kReplay * kCedRow;
+  runs(0, M, [&](int i, int slot, int src, int cnt) {
+    if (src == rank)
+      CUDA_CHECK(cudaMemcpyAsync(out + (size_t)i * kCedRow, p.ced_rows + (size_t)slot * kCedRow, (size_t)cnt * kCedRow, cudaMemcpyDeviceToDevice, st));
+  });
+  const comm::A2aSeg rec{out, kCedRow, in, kCedRow, kCedRow};
+  comm::alltoall_rows(ch, &rec, 1, p.rq, st);
+  runs(p.r0, p.r0 + p.n, [&](int i, int, int src, int cnt) { ced_copy(p, in + (size_t)(src * p.rq + i - p.r0) * kCedRow, i - p.r0, cnt, false, st); });
   ops::iota(p.rs->pos, s, M, st);
   for (int L = 20; L < kLayers; ++L) {
     NVTX_RANGE("rep L%02d", L);
     // here x holds this rank's replay rows' layer-L input (DSpark's hidden-state hook, a = s, M = 128)
     if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
     attention_p(L, s, M, snaps, s);
-    ffn_p(L, M);
+    if (L + 1 < kLayers) ffn_p(L, M);
+    else ffn_last_p(M);
   }
 }
 
@@ -991,7 +1033,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);  // drafter2: feature dump
     attention_p(L, a, M, snaps);
     if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
-    ffn_p(L, M);
+    if (L + 1 < kLayers || !sp || p.score) ffn_p(L, M);
+    else ffn_last_p(M);
   }
   if (const int now = (int)(n_steps % ops::kOutSlots); now != slot) {  // steps ran while it was paused
     slot = now;

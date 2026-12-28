@@ -220,6 +220,29 @@ void kv_write(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, Ro
   CUDA_CHECK(cudaGetLastError());
 }
 
+static __global__ void window_runs_kernel(uint8_t* kv, uint8_t* sc, uint8_t* box, int per, WinRuns w, bool pack) {
+  int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, i = 0;
+  const int lane = threadIdx.x & 31;
+  while (i < w.n && row >= w.r[i].rows) row -= w.r[i++].rows;
+  if (i == w.n) return;
+  const WinRuns::Run r = w.r[i];
+  uint8_t* const part = box + (size_t)r.part * per * kWinRowBytes;
+  auto move = [&](uint8_t* win, uint8_t* at) {
+    if (pack) *reinterpret_cast<uint4*>(at) = *reinterpret_cast<const uint4*>(win);
+    else *reinterpret_cast<uint4*>(win) = *reinterpret_cast<const uint4*>(at);
+  };
+  move(kv + (size_t)(r.at + row) * kHead + lane * 16, part + (size_t)(r.slot + row) * kHead + lane * 16);
+  if (lane == 0) move(sc + (size_t)(r.at + row) * 16, part + (size_t)per * kHead + (size_t)(r.slot + row) * 16);
+}
+void window_runs(uint8_t* kv, uint8_t* sc, uint8_t* box, int per, const WinRuns& w, bool pack, cudaStream_t s) {
+  static_assert(kHead == 512 && kWinRowBytes % 16 == 0);
+  int rows = 0;
+  for (int i = 0; i < w.n; ++i) rows += w.r[i].rows;
+  if (!rows) return;
+  window_runs_kernel<<<(rows + 7) / 8, 256, 0, s>>>(kv, sc, box, per, w, pack);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void kv_write_sets(const KvSets& sets, int max_rows, const int* count, const int* pos0, Rope table, bool pdl,
                    cudaStream_t s, const int* pos) {
   if (table.roff) die("kv_write_sets: a Rope with row offsets (the main model's decode steps only)");

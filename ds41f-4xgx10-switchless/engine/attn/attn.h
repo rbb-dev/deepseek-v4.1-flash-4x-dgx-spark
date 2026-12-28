@@ -141,6 +141,13 @@ void rope_rows(uint16_t* x, int rows, int heads, int dim, const int* pos, Rope t
 // nrows (device, optional): rows r >= *nrows write nothing (wide64: a bucket's pad rows).
 void kv_write(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, Rope table,
               Window win, uint16_t* kv_out_or_null, int rows, cudaStream_t s, const int* nrows = nullptr);
+// Copies runs of a linear window's rows into a box (pack) or out of it; a part holds `per` rows.
+inline constexpr int kMaxWinRuns = 48, kWinRowBytes = kHead + kHead / 32;
+struct WinRuns {
+  int n = 0;
+  struct Run { int at, part, slot, rows; } r[kMaxWinRuns];
+};
+void window_runs(uint8_t* kv, uint8_t* sc, uint8_t* box, int per, const WinRuns& w, bool pack, cudaStream_t s);
 
 // y[r][n] = x[r] . W[n] for bf16 x [rows][K] and bf16 W [N][K] (rows n < N0 from W0 into y0 [rows][N0],
 // the rest from W1 into y1 [rows][N-N0]), fp32 out; round_bf16 rounds to bf16 values (a bf16 F.linear).

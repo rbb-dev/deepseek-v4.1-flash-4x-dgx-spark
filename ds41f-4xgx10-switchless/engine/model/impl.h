@@ -779,6 +779,7 @@ struct Model::Impl {
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo = -1);
   void ffn_p(int L, int M);
+  void ffn_last_p(int M);  // the last layer's experts, for the last row only
   void wave_probe(int L, int a, int M);
   // two passes through the encoder together (prefill_two.cu)
   struct Half;
