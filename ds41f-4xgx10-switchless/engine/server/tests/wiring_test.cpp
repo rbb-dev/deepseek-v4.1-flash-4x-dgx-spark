@@ -439,6 +439,12 @@ int main() {
     check(has(serve, "if (weaving_) woven_.step(1e3 * (tn - t_hook));\n      t_hook = tn;") && has(serve, "if (weaving_) woven_.step(L);\n      ran.step(L,"), "W15 serve.cpp: every step of one reply's run and of a shared one tells its silence");
     check(has(serve, "if (weaving_ && woven_.k <= e.vsteps) woven_.step(1e3 * (f.t_tok - t_hook));") && has(serve, "weave_shut_ = weave_to_ == part.end() && part.end() < part.all;"), "W15 serve.cpp: the last step of a run counts");
   }
+  {  // W17: the start's sieve counts the memory the GPU can have at once
+    const std::string m = read("server/main.cpp");
+    check(has(m, "sieve::blocks(std::min({dev_free, meminfo(\"MemFree\"), mem_available()}), weights)"), "W17 main.cpp: free pages, not the page cache");
+    check(has(m, "== cudaSuccess) return p;\n    cudaGetLastError();"), "W17 main.cpp: a block that cannot be had leaves no error behind");
+    check(has(m, "ls.gbps);\n  spare.keep(sieve::kFirst);") && has(m, "    spare.keep(0);\n"), "W17 main.cpp: when the blocks go back");
+  }
   {  // W16: the step time kept for the next plan
     const std::string serve = read("server/serve.cpp");
     check(has(serve, "if (steps > 1) last_step_ms_ = ms / steps, last_step_n_ = 1;") && has(serve, "r <= model::copy::kStepRows; ++r) ms += e.gpu_ms[r]"), "W16 serve.cpp: a run of one, long copies left out");

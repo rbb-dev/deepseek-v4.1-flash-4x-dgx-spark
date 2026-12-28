@@ -10,7 +10,9 @@ import re
 import hashlib
 import shutil
 import struct
+import signal
 import subprocess
+import time
 import tempfile
 import unittest
 
@@ -1415,6 +1417,98 @@ class AgreeTests(unittest.TestCase):
         self.assertEqual(name, "deepseek-v4.1-flash-1214")
         self.assertIn("`%s`" % name, read("docs/options.md"))
         self.assertIn('"model":"%s"' % name, read("docs/setup.md"))
+
+
+class CompactionTests(unittest.TestCase):
+    """the kernel's background compaction is off while the engine runs"""
+    V, B = "/proc/sys/vm/compaction_proactiveness", "/proc/sys/kernel/random/boot_id"
+
+    def setUp(self):
+        CacheFilesTests.setUp(self)
+        self.stand_in("sudo", FAKES["sudo"])
+        self.stand_in("sysctl", '#!/bin/bash\n[[ $1 == -qw && $2 =~ ^vm.compaction_proactiveness=([0-9]+)$ ]] || exit 2\n[ ! -e "$HOME/refuse" ] || exit 1\necho "${BASH_REMATCH[1]}" > "$HOME/value"\n')
+        with open(os.path.join(HERE, "pico-ctl.sh")) as f:
+            text = f.read()
+        self.script = text[:text.rindex("\ncase ")].replace(self.V, "\\$HOME/value").replace(self.B, "\\$HOME/boot")
+        for home, value in ((self.home, 20), (self.worker, 35)):
+            os.makedirs(os.path.join(home, "dsgb10", "run"), exist_ok=True)
+            self.write(home, "value", value)
+            self.write(home, "boot", "b1")
+
+    stand_in = CacheFilesTests.stand_in
+
+    def write(self, home, name, value):
+        with open(os.path.join(home, name), "w") as f:
+            f.write("%s\n" % value)
+
+    def values(self):
+        return [open(os.path.join(h, "value")).read().strip() for h in (self.home, self.worker)]
+
+    def run_it(self, what):
+        env = dict(os.environ, HOME=self.home, USER="tester", FAKE_ROOT=self.root, PATH=self.fakes + ":" + os.environ["PATH"])
+        p = subprocess.run(["bash", "-c", self.script + "\nload_fleet\nkernel_compaction " + what], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout
+
+    def test_off_and_every_sparks_own_value_back(self):
+        self.run_it("off")
+        self.assertEqual(self.values(), ["0", "0"])
+        self.run_it("off")  # a second start keeps the first value
+        self.run_it("back")
+        self.assertEqual(self.values(), ["20", "35"])
+
+    def test_a_value_set_by_hand_meanwhile_stays(self):
+        self.run_it("off")
+        self.write(self.home, "value", 50)
+        self.run_it("back")
+        self.assertEqual(self.values(), ["50", "35"])
+
+    def test_a_note_from_before_a_reboot_is_not_used(self):
+        self.run_it("off")
+        self.write(self.home, "boot", "b2")
+        self.run_it("back")
+        self.assertEqual(self.values(), ["0", "35"])
+
+    def test_a_refusal_is_a_note_and_changes_nothing(self):
+        self.write(self.worker, "refuse", 1)
+        self.assertIn("refused on tester@w1", self.run_it("off"))
+        self.assertEqual(self.values(), ["0", "35"])
+        self.run_it("back")
+        self.assertEqual(self.values(), ["20", "35"])
+
+    def test_a_refused_way_back_keeps_the_note_for_the_next_stop(self):
+        self.run_it("off")
+        self.write(self.worker, "refuse", 1)
+        self.assertIn("refused on tester@w1", self.run_it("back"))
+        self.assertEqual(self.values(), ["20", "0"])
+        os.remove(os.path.join(self.worker, "refuse"))
+        self.run_it("back")
+        self.assertEqual(self.values(), ["20", "35"])
+
+    def test_without_a_note_the_value_is_not_touched(self):
+        os.rmdir(os.path.join(self.worker, "dsgb10", "run"))  # the note cannot be written
+        self.assertIn("refused on tester@w1", self.run_it("off"))
+        self.assertEqual(self.values(), ["0", "35"])
+
+    def test_a_worker_that_hangs_at_the_stop_does_not_keep_rank_0s_value(self):
+        self.run_it("off")
+        self.stand_in("ssh", "#!/bin/bash\nexec sleep 300\n")
+        env = dict(os.environ, HOME=self.home, USER="tester", FAKE_ROOT=self.root, PATH=self.fakes + ":" + os.environ["PATH"])
+        p = subprocess.Popen(["bash", "-c", self.script + "\nreap"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            end = time.time() + 5
+            while self.values()[0] != "20" and time.time() < end:
+                time.sleep(0.05)
+            self.assertEqual(self.values()[0], "20")
+        finally:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+
+    def test_the_start_turns_it_off_and_the_stop_puts_it_back(self):
+        body = lambda n: re.search(r"\n%s\(\) \{\n(.*?)\n\}\n" % n, self.script, re.S).group(1)
+        self.assertLess(body("prepare").index("compact_memory"), body("prepare").index("kernel_compaction off"))
+        self.assertLess(body("prepare").index("kernel_compaction off"), body("prepare").index("setsid nohup"))
+        self.assertIn("kernel_compaction back", body("reap"))
 
 
 if __name__ == "__main__":

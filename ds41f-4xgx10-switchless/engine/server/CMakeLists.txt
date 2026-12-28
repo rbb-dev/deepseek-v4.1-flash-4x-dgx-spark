@@ -39,6 +39,7 @@ add_executable(admit_test tests/admit_test.cpp)
 target_include_directories(admit_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # the encoder beside decode loads every kernel it launches before anything decodes: the load lists against the sources (host only)
+add_executable(sieve_test tests/sieve_test.cpp)
 add_executable(preload_test tests/preload_test.cpp)
 target_compile_definitions(preload_test PRIVATE ENGINE_SRC="${CMAKE_SOURCE_DIR}")
 target_include_directories(preload_test PRIVATE ${CMAKE_SOURCE_DIR})

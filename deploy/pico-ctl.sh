@@ -291,6 +291,29 @@ drop_tag() {
   [ "$failed" = 0 ] || exit 1
 }
 
+# The kernel's background compaction is off while the engine runs (docs/operations.md).
+compaction_text() {  # off|back, the run folder
+  cat <<EOF
+v=/proc/sys/vm/compaction_proactiveness; k=$2/compaction.was; b=\$(cat /proc/sys/kernel/random/boot_id); [ -r "\$v" ] || exit 0; n=\$(cat "\$v")
+if [ $1 = off ]; then
+  [ "\$n" != 0 ] || exit 0
+  echo "\$n \$b" > "\$k" || exit 1
+  sudo -n sysctl -qw vm.compaction_proactiveness=0 || { rm -f "\$k"; exit 1; }
+elif [ -s "\$k" ]; then
+  read -r was boot < "\$k"
+  if [ "\$boot" = "\$b" ] && [ "\$n" = 0 ]; then sudo -n sysctl -qw "vm.compaction_proactiveness=\$was" || exit 1; fi
+  rm -f "\$k"
+fi
+EOF
+}
+kernel_compaction() {  # off|back
+  local w
+  bash -c "$(compaction_text "$1" "$RUN")" || log "the kernel's background compaction: $1 was refused here (going on)"
+  for w in "${FLEET_WORKERS[@]}"; do
+    timeout 20 "${SSH[@]}" "$w" "$(compaction_text "$1" dsgb10/run)" || log "the kernel's background compaction: $1 was refused on $w (going on)"
+  done
+}
+
 prepare() {
   load_fleet
   local w r a f low=
@@ -348,6 +371,13 @@ prepare() {
   for w in "${FLEET_WORKERS[@]}"; do
     "${SSH[@]}" "$w" "sudo -n sh -c '$drop'" || log "the page-cache drop was refused on $w (going on)"
   done
+  # then the kernel compacts the free memory
+  local compact='echo 1 > /proc/sys/vm/compact_memory'
+  sudo -n sh -c "$compact" || log "the memory compaction was refused here (going on)"
+  for w in "${FLEET_WORKERS[@]}"; do
+    "${SSH[@]}" "$w" "sudo -n sh -c '$compact'" || log "the memory compaction was refused on $w (going on)"
+  done
+  kernel_compaction off
   # then the memory a rank needs on every box: MemFree, what the GPU can take (MemAvailable counts the cache too)
   a=$(awk '/^MemFree:/ { printf "%d", $2 / 1048576 }' /proc/meminfo)
   [ "${a:-0}" -ge "${MIN_AVAIL_GIB:-100}" ] || low="rank 0 ${a} GiB"
@@ -388,6 +418,7 @@ ready() {
 reap() {
   load_fleet
   local w
+  kernel_compaction back  # first: a hanging worker must not keep it from the others
   for w in "${FLEET_WORKERS[@]}"; do "${SSH[@]}" "$w" "$(reap_text 10)" || true; done
   bash -c "$(reap_text 0)" || true
   rm -f "$RUN/engine.sock"

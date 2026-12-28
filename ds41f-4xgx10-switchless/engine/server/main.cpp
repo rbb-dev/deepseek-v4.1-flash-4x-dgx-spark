@@ -273,6 +273,7 @@
 #include "model/start_rule.h"
 #include "common/last_words.h"
 #include "common/nap.h"
+#include "common/sieve.h"
 #include "server/serve.h"
 #include "vision/vit_device.h"
 #include "weights/loader.h"
@@ -872,17 +873,20 @@ Args parse(int argc, char** argv) {
   return a;
 }
 
-// /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
-size_t mem_available() {
+// A line of /proc/meminfo, bytes
+size_t meminfo(const char* name) {
   FILE* f = std::fopen("/proc/meminfo", "r");
   if (!f) return 0;
   char line[256];
   size_t kb = 0;
+  const size_t n = std::strlen(name);
   while (std::fgets(line, sizeof line, f))
-    if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+    if (!std::strncmp(line, name, n) && std::sscanf(line + n, ": %zu kB", &kb) == 1) break;
   std::fclose(f);
   return kb << 10;
 }
+// free pages and the page cache the kernel can reclaim
+size_t mem_available() { return meminfo("MemAvailable"); }
 
 // This process's resident host memory, bytes
 size_t resident() {
@@ -973,6 +977,24 @@ int main(int argc, char** argv) {
   mo.kv_join_pieces = a.kv_join_pieces;
   mo.bgraph_bodies = a.bgraph_bodies, mo.bgraph_noif = a.bgraph_noif, mo.bgraph_check = a.bgraph_check;
   mo.l2pf = !a.no_l2pf;
+  // spare memory held until the store is sized (common/sieve.h)
+  const auto block_take = []() -> void* {
+    void* p = nullptr;
+    if (cudaMalloc(&p, sieve::kBlock) == cudaSuccess) return p;
+    cudaGetLastError();  // none left is no error
+    return nullptr;
+  };
+  const auto block_give = [](void* p) { CUDA_CHECK(cudaFree(p)); };
+  sieve::Sieve<decltype(block_take), decltype(block_give)> spare(block_take, block_give);
+  if (const char* e = getenv("DSGB10_SIEVE"); a.mode == "serve" && !(e && *e && atoi(e) == 0)) {
+    std::error_code ec;
+    const uint64_t weights = std::filesystem::file_size(a.weights, ec);
+    size_t dev_free = 0, dev_total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&dev_free, &dev_total));
+    const double t = now_s();
+    const int n = ec ? 0 : spare.hold(sieve::blocks(std::min({dev_free, meminfo("MemFree"), mem_available()}), weights));
+    std::printf("rank %d: %d GiB held while the weights are read, so that they stand on whole memory (%.1f s)\n", a.rank, n, now_s() - t);
+  }
   model::Model m(a.rank, mo);
   m.use_slot(a.slot);
   // 2. the ring (waits for the other three ranks)
@@ -1024,6 +1046,7 @@ int main(int argc, char** argv) {
   };
   const dsw::LoadStats ls = wf.load(lo);
   std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)\n", a.rank, ls.bytes / 1073741824.0, ls.seconds, ls.gbps);
+  spare.keep(sieve::kFirst);
   if (alias_gathered) {
     size_t n = 0, bytes = 0;
     m.aliased(&n, &bytes);
@@ -1355,6 +1378,7 @@ int main(int argc, char** argv) {
     // used) and/or from positions (--pool-tokens: 5 numbers every 16,384), the smaller or the larger of the two
     // (--pool-pick); every rank takes the smallest rank's count. The pool so far (one line) counts in it.
     m.split_prepare();  // with --kv-split cache: the split's buffers, before the read, so that it is already short by them
+    spare.keep(0);
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available();

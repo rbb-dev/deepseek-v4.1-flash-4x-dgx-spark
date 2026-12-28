@@ -258,6 +258,7 @@ Fixed	diagnostics	model/wave_probe.cu	act_alloc	2	dalloc<float>((size_t)Q * kHc 
 Fixed	diagnostics	model/wave_probe.cu	act_alloc	1	dalloc<uint8_t>(M4 * kDim)
 Fixed	diagnostics	model/wave_probe.cu	act_alloc	1	dalloc<uint8_t>(M4 * kDim / 32)
 Store regions	windows' buffers	model/window.cu	Model::Impl::win_alloc	1	cudaMalloc(&q, n * sizeof(uint16_t))
+Fixed	none: the sieve, given back before the sizing read	server/main.cpp	main	1	cudaMalloc(&p, sieve::kBlock)
 Side	the seal's fault call (DSGB10_ALLOC_OUTSIDE, DSGB10_TEST_FAULTS only)	server/main.cpp	main	1	cudaMalloc(&p, 1u << 20)
 Side	server buffers	server/npy.h	Npy	1	mmap(nullptr, map_bytes, PROT_READ, MAP_PRIVATE, fd, 0)
 Fixed	vision weights and work buffers	vision/vit_device.cpp	VisionWeights::load	1	cudaMalloc(&scratch, scratch_bytes)

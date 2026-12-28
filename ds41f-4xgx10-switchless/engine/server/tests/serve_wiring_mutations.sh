@@ -54,6 +54,9 @@ MUTS = [
     ("the last step of a run of one tells nothing", 'server/serve.cpp', '      if (weaving_ && woven_.k <= e.vsteps) woven_.step(', '      if (false) woven_.step('),
     ("a run does not know that a part of the pass ends in it", 'server/serve.cpp', 'm_.spec_batch_rows()) : 1, weave_shut_);', 'm_.spec_batch_rows()) : 1);'),
     ("a run's step time is asked for when its replies have left the turns: 0 ms", 'server/serve.cpp', 'weave_to_ - weave_from_, weave_step_ms_, weave_shut_};', 'weave_to_ - weave_from_, step_ms(), weave_shut_};'),
+    # W17: the start's sieve
+    ("the sieve counts the page cache as free", 'server/main.cpp', 'std::min({dev_free, meminfo("MemFree"), mem_available()})', 'mem_available()'),
+    ("the sieve is never given back", 'server/main.cpp', '    spare.keep(0);\n', ''),
     # W16: the step's time for the next plan
     ("a run's last step counted with all its entries", 'server/serve.cpp', 'if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = ran.n;', 'if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = (size_t)n;'),
     ("a plan takes the last step as it is", 'server/serve.cpp', 'double plan_step_ms(size_t n) const { return turns::decoders_step_ms(', 'double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : turns::decoders_step_ms('),

@@ -126,6 +126,9 @@ command -v nvidia-smi > /dev/null || echo "no NVIDIA driver (nvidia-smi)"
 for d in "$@"; do [[ -d /sys/class/infiniband/$d ]] || echo "no RDMA device $d (rdma-core and the ConnectX-7 driver)"; done
 sudo -n -l nvidia-smi -lgc "0,$clock" > /dev/null 2>&1 || echo "sudo without a password is missing for: nvidia-smi -lgc 0,$clock (docs/setup.md section 7)"
 sudo -n -l sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' > /dev/null 2>&1 || echo "sudo without a password is missing for: sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' (docs/setup.md section 7)"
+sudo -n -l sh -c 'echo 1 > /proc/sys/vm/compact_memory' > /dev/null 2>&1 || echo "sudo without a password is missing for: sh -c 'echo 1 > /proc/sys/vm/compact_memory' (docs/setup.md section 7)"
+sudo -n -l sysctl -qw vm.compaction_proactiveness=0 > /dev/null 2>&1 || echo "sudo without a password is missing for: sysctl -qw vm.compaction_proactiveness=0 (docs/setup.md section 7)"
+sudo -n -l sysctl -qw vm.compaction_proactiveness=20 > /dev/null 2>&1 || echo "sudo without a password is missing for: sysctl -qw vm.compaction_proactiveness=20, the way back (docs/setup.md section 7)"
 need=$(( rank == 0 ? 550 : 150 )); [[ $cut == yes ]] || need=20  # the cut: every Spark's files on rank 0, then its own on each; else binaries and an image
 free=$(( $(df --output=avail -k "$HOME" | tail -1) / 1048576 )); cache=$(( $(du -sk --apparent-size "$HOME/dsgb10/spill" 2> /dev/null | cut -f1) + 0 >> 20 ))
 (( free >= need )) || echo "only $free GiB free in $HOME, $need GiB needed$( (( cache < 1 )) || echo " (the engine's SSD cache, ~/dsgb10/spill, holds $cache GiB: with the engine stopped it may be deleted; it holds only kept conversations)")"
