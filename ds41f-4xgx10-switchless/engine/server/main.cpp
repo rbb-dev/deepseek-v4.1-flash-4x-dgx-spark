@@ -38,6 +38,8 @@
 //                (1..8) consecutive rows of each per step for --steps steps (a step of at most 16 rows in
 //                all); its samples hash is the same whatever the other sessions and G, and tf mode's
 //                over the same positions (--big --prompt C --k G --limit C + G * steps)
+//     group      several prompts read by one pass, against each alone: --group 150,30,9+40/128,128
+//                (a group of prompts of so many tokens; A+M: the first A were read before)
 //     serve      rank 0 serves the front-end (docs/protocol.md) on --socket (default
 //                /tmp/dsgb10-engine.sock): sessions with exact prefix reuse (--snap-every positions
 //                between window snapshots, thinned with the distance from a session's end unless
@@ -443,6 +445,7 @@ struct Args {
   std::vector<int> bench_groups;  // bench: runs of consecutive rows (--bench-groups)
   std::string batch;             // --mode batch: the sessions' contexts
   bool batch_tf = false;         // --mode batch: teacher-forced, batch_rows rows of each session per step
+  std::string group;             // --mode group: the groups' prompts
   int batch_rows = 1;
   std::string tree_probe;        // --mode spectf, EXPERIMENT: the probe's records
   int tree_sib = 0;
@@ -660,6 +663,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--bgraph-check") a.bgraph_check = true;
     else if (s == "--slot") a.slot = std::atoi(val().c_str());
     else if (s == "--batch") a.batch = val();
+    else if (s == "--group") a.group = val();
     else if (s == "--batch-tf") a.batch_tf = true;
     else if (s == "--batch-rows") a.batch_rows = std::atoi(val().c_str());
     else if (s == "--slice") a.slice = std::atoi(val().c_str()), a.slice_set = true;
@@ -754,6 +758,7 @@ Args parse(int argc, char** argv) {
     else refuse_start("unknown argument %s", s.c_str());
   }
   if (!a.prefill_rows) a.prefill_rows = a.mode == "serve" && !a.exact ? 8192 : 4096;
+  if (a.prefill_rows < 32 || a.prefill_rows % 32) refuse_start("--prefill-rows takes a multiple of 32");  // four equal parts
   if (a.prefill_rows_max < 0 || (a.prefill_rows_max > 0 && a.prefill_rows_max < a.prefill_rows))
     refuse_start("--prefill-rows-max takes 0 or a number of rows of at least --prefill-rows (%d)", a.prefill_rows);
   if (a.prefill_rows_max > 16384 || a.prefill_rows_max % 64)  // the ring holds the sums of so many rows; the set's arrays are used in halves
@@ -763,7 +768,6 @@ Args parse(int argc, char** argv) {
     refuse_start("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) refuse_start("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.slice < 0) refuse_start("--slice must be >= 0");
-  if (a.prefill_rows < 32 || a.prefill_rows % 32) refuse_start("--prefill-rows takes a multiple of 32");  // four equal parts
   if (a.wait_bound_ms != 0 && a.wait_bound_ms < 100) refuse_start("--wait-bound-ms must be 0 (no turns) or >= 100");
   if (a.grow_ahead < 64) refuse_start("--grow-ahead must be >= 64");
   if (a.il.share < 10 || a.il.share > 90) refuse_start("--interleave-share must be 10..90 (%% of the time decoders get)");
@@ -1890,6 +1894,166 @@ int main(int argc, char** argv) {
       p = ctx + e.fed;
     }
     return 0;
+  }
+
+  if (a.mode == "group") {
+    struct Prompt {
+      int a = 0, M = 0;
+      std::vector<int32_t> t;
+      model::Sampling sp;
+      model::SampleOut first{};
+      std::array<uint64_t, 4> state[4];
+    };
+    std::vector<std::vector<Prompt>> groups(1);
+    size_t at = 0;
+    for (const char* q = a.group.c_str(); *q;) {
+      Prompt p;
+      char* e = nullptr;
+      p.M = (int)std::strtol(q, &e, 10);
+      if (*e == '+') p.a = p.M, p.M = (int)std::strtol(e + 1, &e, 10);
+      if (p.M < 1 || p.a < 0 || (*e && *e != ',' && *e != '/') || p.a + p.M >= L) die("group: --group %s", a.group.c_str());
+      const int k = (int)groups.back().size();
+      for (int i = 0; i < p.a + p.M; ++i) p.t.push_back(toks[(at + i) % (size_t)L]);
+      at += 331 + p.t.size();
+      p.sp.temperature = a.temp, p.sp.top_p = a.top_p, p.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true), p.sp.seed = a.seed + k;
+      p.sp.n_top = model::ops::kTopLogprobs;
+      groups.back().push_back(std::move(p));
+      if (*e == '/') groups.emplace_back();
+      q = *e ? e + 1 : e;
+    }
+    if (!a.big) die("group: through the prefill path (--big)");
+    auto in_slot = [&](Cmd c, int slot) {
+      c.slot = slot;
+      bcast(ring, c);
+      m.use_slot(slot);
+    };
+    auto tokens = [&](int slot, const std::vector<int32_t>& t) {
+      Cmd c{};
+      c.op = kCmdTokens, c.n = (int)t.size();
+      in_slot(c, slot);
+      std::vector<int32_t> v = t;
+      bcast_payload(ring, v.data(), v.size() * 4, 0);
+      m.set_tokens(0, c.n, v.data());
+    };
+    auto digest = [&](int slot, int n, std::array<uint64_t, 4> out[4]) {
+      Cmd c{};
+      c.op = kCmdDigest, c.pos0 = n;
+      in_slot(c, slot);
+      run_digest(ring, m, c, out);
+    };
+    // positions [p0, p0 + M) of slot's tokens in a pass of their own
+    auto alone = [&](int slot, int p0, int M, const model::Sampling& sp, model::SampleOut* o) {
+      Cmd c{};
+      c.op = kCmdPrefill, c.pos0 = p0, c.rows = M, c.sp = sp, c.flags = kPfSample | (M >= model::detail::kReplay ? kPfCed : 0);
+      in_slot(c, slot);
+      wd.started = now_s();
+      const model::SampleOut& got = m.wait(run_prefill(m, c));
+      if (o) *o = got;
+      m.drain();
+      wd.started = 0;
+    };
+    auto together = [&](const std::vector<Prompt>& g, int slot0, model::SampleOut* o) {
+      std::vector<model::GroupPrompt> gp(g.size());
+      for (size_t k = 0; k < g.size(); ++k) gp[k].slot = slot0 + (int)k, gp[k].a = g[k].a, gp[k].M = g[k].M, gp[k].ced = g[k].M >= model::detail::kReplay, gp[k].sp = g[k].sp;
+      Cmd c{};
+      c.op = kCmdPrefillGroup, c.n = (int)gp.size();
+      in_slot(c, slot0);
+      bcast_payload(ring, gp.data(), gp.size() * sizeof(gp[0]), 0);
+      wd.started = now_s();
+      const model::SampleOut& got = m.wait(run_group(m, c, gp));
+      if (o) *o = got;
+      m.drain();
+      wd.started = 0;
+    };
+    // the slot's tokens and what was read of them before
+    auto ready = [&](int slot, const Prompt& p, const std::vector<int32_t>& t) {
+      tokens(slot, t);
+      if (p.a > 0) alone(slot, 0, p.a, p.sp, nullptr);
+    };
+    auto row_equal = [](const model::SampleOut& x, int i, const model::SampleOut& y, int j) {
+      return !std::memcmp(&x.row[i], &y.row[j], sizeof x.row[i]) && !std::memcmp(x.top_id[i], y.top_id[j], sizeof x.top_id[i]) &&
+             !std::memcmp(x.top_lp[i], y.top_lp[j], sizeof x.top_lp[i]);
+    };
+    int bad = 0;
+    auto median = [](std::vector<double> v) { return std::sort(v.begin(), v.end()), v.empty() ? 0.0 : v[v.size() / 2]; };
+    for (size_t q = 0; q < groups.size(); ++q) {
+      std::vector<Prompt>& g = groups[q];
+      const int S = (int)g.size();
+      int rows = 0;
+      for (const Prompt& p : g) rows += p.M;
+      if (S < 1 || S > model::Model::kGroupMax || 2 * S > a.slots || rows > m.group_rows_cap())
+        die("group: %d prompts of %d rows (at most %d prompts, %d rows, half of --slots %d)", S, rows, model::Model::kGroupMax, m.group_rows_cap(), a.slots);
+      const int A = q % 2 ? S : 0, B = q % 2 ? 0 : S;  // the slots change sides
+      for (int k = 0; k < S; ++k) {
+        ready(A + k, g[k], g[k].t);
+        alone(A + k, g[k].a, g[k].M, g[k].sp, &g[k].first);
+        digest(A + k, g[k].a + g[k].M, g[k].state);
+      }
+      static const char* const kPart[4] = {"windows", "entries", "carries", "draft windows"};
+      for (int wrong = 0; wrong < 2; ++wrong) {
+        for (int k = 0; k < S; ++k) {
+          std::vector<int32_t> t = g[k].t;
+          if (wrong && k == 0) t[g[k].a] = t[g[k].a] == 1000 ? 1001 : 1000;
+          ready(B + k, g[k], t);
+        }
+        model::SampleOut o;
+        together(g, B, &o);
+        for (int k = 0; k < S; ++k) {
+          std::array<uint64_t, 4> d[4];
+          digest(B + k, g[k].a + g[k].M, d);
+          std::string diff;
+          for (int r = 0; r < 4; ++r)
+            for (int i = 0; i < 4; ++i)
+              if (d[r][i] != g[k].state[r][i]) diff += " rank " + std::to_string(r) + " " + kPart[i];
+          if (!row_equal(o, k, g[k].first, 0)) diff += " first token";
+          const bool differs = !diff.empty(), ok = differs == (wrong && k == 0);
+          bad += !ok;
+          std::printf("%s group %zu%s: prompt %d (%d tokens after %d): token %d, alone %d; %s%s\n", ok ? "ok  " : "FAIL", q, wrong ? ", CONTROL one token of prompt 0 changed" : "", k,
+                      g[k].M, g[k].a, o.row[k].token, g[k].first.row[0].token, differs ? "differs:" : "the same state and first token", diff.c_str());
+        }
+        for (int k = 0; !wrong && k < S; ++k) {  // sent again
+          const int n = g[k].a + g[k].M, from = n - model::detail::kReplay;
+          if (from < 1 || from % 2) continue;  // needs the compressor's carry
+          std::string diff;
+          model::SampleOut x[2];
+          std::array<uint64_t, 4> d[2][4];
+          for (int way = 0; way < 2; ++way) {
+            const int slot = (way ? B : A) + k;
+            alone(slot, from, model::detail::kReplay, g[k].sp, &x[way]);
+            digest(slot, n, d[way]);
+          }
+          if (!row_equal(x[0], 0, x[1], 0)) diff += " first token by the pass before";
+          if (g[k].M >= model::detail::kReplay && !row_equal(x[0], 0, g[k].first, 0)) diff += " first token from the first read's";
+          for (int r = 0; r < 4; ++r)
+            for (int i = 0; i < 4; ++i)
+              if (d[0][r][i] != d[1][r][i]) diff += " rank " + std::to_string(r) + " " + kPart[i];
+          bad += !diff.empty();
+          std::printf("%s group %zu: prompt %d read again from token %d: %s%s\n", diff.empty() ? "ok  " : "FAIL", q, k, from, diff.empty() ? "the same first token and state" : "differs:", diff.c_str());
+        }
+      }
+      std::vector<double> ta, tg;
+      for (int i = 0; i < a.steps; ++i) {
+        double sum = 0;
+        for (int k = 0; k < S; ++k) {
+          tokens(A + k, g[k].t);
+          const double t0 = now_s();
+          alone(A + k, g[k].a, g[k].M, g[k].sp, nullptr);
+          sum += now_s() - t0;
+        }
+        ta.push_back(1e3 * sum);
+        for (int k = 0; k < S; ++k) tokens(B + k, g[k].t);
+        const double t0 = now_s();
+        together(g, B, nullptr);
+        tg.push_back(1e3 * (now_s() - t0));
+        model::PrefillSplit s;
+        m.prefill_split(&s);
+        if (i + 1 == a.steps) std::printf("     TIME group %zu, the last pass: layers 0-19 %.1f ms, 20-39 %.1f, heads %.1f, draft windows %.1f\n", q, s.encoder, s.ced, s.head, s.draft);
+      }
+      if (a.steps > 0) std::printf("     TIME group %zu: %d prompts, %d rows: one by one %.1f ms, together %.1f ms (medians of %d)\n", q, S, rows, median(ta), median(tg), a.steps);
+    }
+    bcast(ring, Cmd{});  // stop
+    std::printf("%s --mode group: %d failed\n", bad ? "FAIL" : "PASS", bad);
+    return bad ? 1 : 0;
   }
 
   if (a.mode == "batch") {

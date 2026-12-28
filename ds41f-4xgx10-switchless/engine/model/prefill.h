@@ -198,6 +198,9 @@ struct Prefill {
     std::vector<std::pair<void*, bool>> owned;  // every allocation of `made` and then of `big`: pointer, pinned host
   } loan;
 };
+// This rank's rows [i, i + cnt) to or from records of kCedRow bytes.
+void ced_copy(Prefill& p, uint8_t* rec, int i, int cnt, bool to_rec, cudaStream_t st);
+
 // One pass's Engram lookups: its rows, their set
 struct Lookups {
   Prefill::Rows* rs;

@@ -685,7 +685,7 @@ int main() {
           "a join's unit after the budget's units waits for the decoders' run too");
     size_t began = 0;
     for (size_t at = sv.find("burst_began("); at != std::string::npos; at = sv.find("burst_began(", at + 1)) ++began;
-    check(began == 4, "passes are counted at every begin with the budget, long prompts' too (the front, the yield, the second and third: " + std::to_string(began) + ")");
+    check(began == 5, "passes are counted at every begin with the budget, long prompts' too (the front, the yield, the second and third, a group's: " + std::to_string(began) + ")");
     check(sv.find("const double oldest = il::oldest_tok(decoders_runnable());") != std::string::npos,
           "the edge's silence is measured against the sessions the next run can take (a held member is not one)");
     check(sv.find("il::third_reader(push_->brief, brief_ != nullptr, budget_on)") != std::string::npos &&

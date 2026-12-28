@@ -85,6 +85,13 @@ struct Batch {
   Sink* sink = nullptr;
 };
 
+// A prompt of a group: tokens [a, a + M) of slot `slot`.
+struct GroupPrompt {
+  int32_t slot = 0, a = 0, M = 0;
+  int32_t ced = 0;  // read in two stages
+  Sampling sp{};
+};
+
 // What a spec step (spec.cu) lets its draft pass choose for the step after it: by default draft j is
 // verified while the confidence head's survival[j - 1] (P(d_1 .. d_j all accepted)) >= thresh, at most
 // max_drafts of them, every row below pos_end; the other gates (ops.h kGate*) use step_ms. Every rank
@@ -215,13 +222,6 @@ struct Options {
   PScan pscan = PScan::Off;  // --pscan off|ext|all: which step graphs split the decode index scan over the ranks
 };
 
-class Model {
- public:
-  // CUDA must be initialised. Allocates the state (do this before reading weights).
-  Model(int rank, const Options& opt);
-  ~Model();
-  Model(const Model&) = delete;
-  Model& operator=(const Model&) = delete;
 // A scored row: the next token's log-probability, the likeliest token and its own.
 struct PromptScores {
   std::vector<float> lp;
@@ -229,6 +229,13 @@ struct PromptScores {
   std::vector<float> top_lp;
 };
 
+class Model {
+ public:
+  // CUDA must be initialised. Allocates the state (do this before reading weights).
+  Model(int rank, const Options& opt);
+  ~Model();
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
 
   // Binds the loaded weights: re-lays a version-1 file into the kernels' layouts (tile_fp8 / tile_fp4)
   // and all-gathers the mHC projections. Collective: every rank calls it.
@@ -557,6 +564,9 @@ struct PromptScores {
   // rows_set: the set of row-sized buffers the chunk (and its look-ahead) runs on, 0 the standing set (M <= Options::prefill_rows),
   // 1 the set lent by the pool (M <= prefill_rows_cap(1)); a set this rank does not hold stops the engine with a message.
   void prefill_lookup(int a, int M, int rows_set = 0);
+  // The next prefill chunk also scores its rows; scores() returns them on rank 0.
+  void score_next();
+  PromptScores scores() const;
   // The rows a set takes at most (0: this rank holds no such set).
   static int pair_rows();  // from how many rows on a piece in the second set runs as two passes together
   int prefill_rows_cap(int rows_set) const;
@@ -564,9 +574,6 @@ struct PromptScores {
   // policy needs: whether the top `groups` groups of the pool hold no number in use, and the free numbers.
   int64_t prefill_loan_mib() const;
   int prefill_loan_groups() const;
-  // The next prefill chunk also scores its rows; scores() returns them on rank 0.
-  void score_next();
-  PromptScores scores() const;
   bool pool_top_free(int groups) const;  // a take of the top `groups` groups would evict nothing (the move takes who sits there below the cut)
   bool pool_top_clear(int groups) const;  // the old reading: no taken number in the top groups (a test build's CONFIG test_loan_gate 2)
   // What a take of `groups` groups needs of the pool: the numbers cut off, the free numbers, the lines' promises still to be taken, and
@@ -605,6 +612,13 @@ struct PromptScores {
   // ablit: the chunk's session's Sampling::ablit (every chunk carries it; sp only the one that samples)
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, float ablit = 0.f, int rows_set = 0);
+  // Several short prompts in one pass, each with the bits it gets alone (prefill_group.cu).
+  // At most kGroupMax prompts and group_rows_cap() rows. SampleOut::row[k] is prompt k's first token.
+  static constexpr int kGroupMax = 16, kGroupRows = 2400;
+  int group_rows_cap() const;
+  uint64_t prefill_group(const GroupPrompt* g, int n);
+  // Tests: digests of the state a prompt leaves.
+  std::array<uint64_t, 4> state_digest(int n);
   // The same chunk in slices of layers: it pauses before encoder layer `cut` (1 to 19; 0: it runs to its end) and returns ~0; prefill_paused() is then
   // that layer. prefill_resume goes on, to the next cut or the end, with the chunk's slot in use again. Between them decode steps may run.
   uint64_t prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut);

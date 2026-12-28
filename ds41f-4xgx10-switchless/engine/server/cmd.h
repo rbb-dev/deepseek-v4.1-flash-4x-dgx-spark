@@ -6,6 +6,7 @@
 #include <signal.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -109,6 +110,10 @@ enum : int32_t {
   // stored under its key once written (kCmdResArm); the imgres::Key follows as the payload (bcast_payload).
   kCmdVitLoad = 28,
   kCmdResArm = 29,
+  // several prompts in one pass: n model::GroupPrompt follow
+  kCmdPrefillGroup = 30,
+  // tests: digests of a slot's state, every rank's
+  kCmdDigest = 31,
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfWatch: after queuing the chunk every rank runs the memory watch's reading and
 // joins its one host all-gather while the device computes (run_prefill; rank 0 asks for it when the period has passed: mem_watch.h chunk_ride_due).
@@ -234,6 +239,10 @@ int run_vit_unit(model::Model& m, const Cmd& c, const model::Model::VitUnitImage
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
 uint64_t run_prefill(model::Model& m, const Cmd& c);
+// kCmdPrefillGroup on this rank.
+uint64_t run_group(model::Model& m, const Cmd& c, const std::vector<model::GroupPrompt>& g);
+// kCmdDigest on every rank.
+void run_digest(comm::Ring& ring, model::Model& m, const Cmd& c, std::array<uint64_t, 4> out[4]);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
 

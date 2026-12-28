@@ -1184,6 +1184,67 @@ int main() {
     il::observe_slice(l, 32768, 5, 2, false, false, 60000.0);
     check(l.layer_ms < 45.0 * 1.6, "one stall does not turn it");
   }
+  {  // short prompts read together (fails with -DPICO_NO_GROUP)
+    const il::Cost c;
+    const il::GroupCost gc;
+    const double inf = INFINITY;
+    auto take = [&](const std::vector<il::GroupCand>& v, double room, il::Group* out = nullptr) {  // how many of them one pass reads
+      il::Group g;
+      for (const il::GroupCand& x : v)
+        if (il::group_takes(g, x, c, gc, room, 16, 2400)) g.add(x);
+      if (out) *out = g;
+      return g.prompts;
+    };
+    auto many = [](int n, int rows) { return std::vector<il::GroupCand>((size_t)n, il::GroupCand{rows}); };
+    eq(take(many(1, 150), inf), 1, "red: a prompt alone is a group of one: it starts at once");
+    eq(take(many(8, 150), inf), 8, "red: eight prompts of 150 rows that wait are read by one pass");
+    eq(take(many(20, 100), inf), 16, "red: at most 16 prompts, a sampling step's");
+    eq(take(many(16, 200), inf), 12, "red: at most 2,400 rows");
+    il::Group g;
+    eq(take({{30}, {150}, {9}}, inf, &g), 3, "red: prompts of either kind go together");
+    eq(g.rows, 189, "red: every row runs the first layers");
+    eq(g.last_rows, 30 + 128 + 9, "red: the last layers' rows");
+    // beside decoders the pass keeps the gap
+    const il::Settings st;
+    const double edge = 60.0;
+    eq(take(many(1, 150), 10.0), 1, "red: the first one is read now in any case: it was judged by itself");
+    const int n = take(many(16, 150), il::room_ms(st, edge, 0.0), &g);
+    check(n > 4 && n < 16 && gc.ms(c, g.prompts, g.rows, g.last_rows) + edge <= st.gap_ms, "red: beside decoders as many as the gap leaves room for");
+    check(gc.ms(c, n + 1, 150 * (n + 1), 128 * (n + 1)) + edge > st.gap_ms, "red: and one more would break it");
+    check(take(many(16, 150), il::room_ms(st, edge, 200.0)) < n, "red: time already spent in this gap leaves room for fewer");
+    {  // eight at once: the first alone, the others together
+      const double e1 = il::Edge{}.value(30.0, 75.0, true), room = il::room_ms(st, e1, 20.0);  // no edge measured yet
+      eq(take(many(7, 150), room, &g), 7, "red: seven prompts of 150 rows beside one decoder go in one pass");
+      const double silence = gc.ms(c, g.prompts, g.rows, g.last_rows) + e1 + 20.0;
+      check(silence <= st.gap_ms, "and the decoder's silence stays within the gap");
+      double worst = 0;  // the longest that still takes all seven
+      while (take(many(7, 150), il::room_ms(st, worst + 1, 0.0)) == 7) worst += 1;
+      std::printf("     7 x 150 rows beside one decoder: the plan %.0f ms, its silence %.0f ms of %d; one pass up to an edge and time spent of %.0f ms\n",
+                  gc.ms(c, 7, 1050, 896), silence, st.gap_ms, worst);
+    }
+    // who stays out
+    auto with = [&](il::GroupCand x) { return take({{150}, x, {150}}, inf); };
+    auto cand = [](auto f) { il::GroupCand x{150}; f(x); return x; };
+    eq(with(cand([](auto& x) { x.text = false; })), 2, "red: images, a resume, scored prompts: not in a group; those behind it are");
+    eq(with(cand([](auto& x) { x.stepped = true; })), 2, "red: a prompt that a decode step reads");
+    eq(with(cand([](auto& x) { x.marked = true; })), 2, "red: a window bookmark inside its rows");
+    eq(with(cand([](auto& x) { x.one_stage = true; })), 2, "red: a long prompt in one stage (--exact)");
+    eq(with(cand([](auto& x) { x.factor = 32; })), 2, "red: another window factor");
+    eq(with(cand([](auto& x) { x.ablit = 1; })), 2, "red: another variant");
+    eq(with(cand([](auto& x) { x.base_in = true; })), 2, "red: one that goes on from a prompt of the group is read after it");
+    eq(take({cand([](auto& x) { x.factor = 32; }), cand([](auto& x) { x.factor = 32; })}, inf), 2, "red: two of the same factor go together");
+    // one pass costs less, and the cost is learned
+    for (const int k : {2, 4, 8})
+      check(gc.ms(c, k, 150 * k, 128 * k) < k * (c.piece_ms(150) + c.last_extra_ms()), "a group's pass takes less than its prompts one by one");
+    il::GroupCost l = gc;
+    for (int i = 0; i < 40; ++i) l.observe(c, 8, 1200, 1024, 500.0);
+    check(std::fabs(l.ms(c, 8, 1200, 1024) - 500.0) < 1.0, "the cost is learned from the groups read");
+    l = gc;
+    l.observe(c, 8, 1200, 1024, 60000.0);
+    check(l.k < 1.5, "one stall does not turn it");
+    std::printf("     a group's estimated ms: 2 x 150 rows %.0f, 4: %.0f, 8: %.0f, 16: %.0f; 4 x 30: %.0f, 16: %.0f\n", gc.ms(c, 2, 300, 256), gc.ms(c, 4, 600, 512),
+                gc.ms(c, 8, 1200, 1024), gc.ms(c, 16, 2400, 2048), gc.ms(c, 4, 120, 120), gc.ms(c, 16, 480, 480));
+  }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;
 }

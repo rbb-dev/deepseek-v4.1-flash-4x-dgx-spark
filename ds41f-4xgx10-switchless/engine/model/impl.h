@@ -769,12 +769,17 @@ struct Model::Impl {
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_use(int rows_set);  // the set of row-sized buffers the next command runs on (stops when this rank holds none)
   void prefill_engram(int a, int M, int set, std::vector<engram::Request>* later = nullptr);  // the Engram lookups of positions [a, a + M) (hist's tokens)
+  void engram_ask(int M, int set, std::vector<engram::Request>* later);                      // of a pass of M rows
   void engram_fetch(int L, const detail::Lookups* of, int n, cudaStream_t s, int blocks = 32);
   void engram_apply_p(int L, int set);
   struct Before { const bf16* sub; const float *post, *comb; bool x_dead = false; };  // the sublayer before, whose boundary wrote no stream (HcBoundary::sub0)
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
                   bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, const Before* before = nullptr, int off = 0);
   void index_p(int L, int a, int M, bool own);  // own: this rank's rows of the top-k only (the attention by rows)
+  void index_in_p(int L);
+  void index_scan_p(int L, int i, int n, int end, const attn::IndexKeys& ik, int* mine);
+  void attn_in_p(int L, int ncomp);
+  void attn_out_p(int L, int M);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo = -1);
@@ -803,16 +808,32 @@ struct Model::Impl {
   void comm_join();
   int prefill_set(int a, int M, std::vector<engram::Request>* later = nullptr);          // the Engram lookups of [a, a + M) on the row set in use: those started before, else started now
   void rows_in(int a, int M);             // a pass's tokens, positions, embeddings and image rows into the row set in use
-  // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
-  void ring_copy(int L, int p0, int p1, int base, bool to_lin);
+  void embed_p(const std::vector<int32_t>& tok);
+  // positions [p0, p1) between layer L's ring (of `unit`; -1: the current one) and the linear window buffer, whose row `row` is position base
+  void ring_copy(int L, int p0, int p1, int base, bool to_lin, int unit = -1, int row = 0);
   void pause_at(int L);  // the end of a slice of the chunk in progress, when its command asked for one before layer L
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit,
                    int rows_set);
+  // Several prompts in one pass (prefill_group.cu)
+  struct GroupRows {  // a prompt's rows in the layers in progress
+    int unit = 0;
+    int a = 0, M = 0, row = 0;  // rows [row, row + M) of the pass
+    int lo = 0;                 // no window reaches below it
+    int base = 0, lin = 0;      // row `lin` of the buffer is position `base`
+  };
+  uint64_t prefill_group(const GroupPrompt* g, int S, int cap);
+  void group_rows(std::vector<GroupRows>& v, int M);
+  void group_engram(const std::vector<GroupRows>& v, int M, int set);
+  void group_attention(int L, const std::vector<GroupRows>& v, int M);
+  void group_project(const std::vector<GroupRows>& v);
+  void group_replay(const std::vector<GroupRows>& enc, std::vector<GroupRows>& dec, int M);
+  uint64_t group_head(const GroupPrompt* g, const std::vector<GroupRows>& v);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)
   void ced_project(int M);
   void ced_keep(int a, int M);
   void ced_replay(int P, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps);
+  void score_rows(int a, int M);  // its rows' log-probabilities
 
   // ---- sessions' saved state (state.cu) -----------------------------------------------------
   void make_store();   // state.cu: the core over the device's side, once the allocator exists
@@ -833,7 +854,6 @@ struct Model::Impl {
   bool state_park(int h, int slot, int E);
   void state_restore(int h, int pos);
   void state_restore_end(int h);
-  void score_rows(int a, int M);  // its rows' log-probabilities
   void state_snap_spec(int h, int pos);  // the draft module's windows at positions [pos - 128, pos)
 
   // ---- DSpark (spec.cu) -----------------------------------------------------------------------
@@ -847,6 +867,9 @@ struct Model::Impl {
   // replay (of the chunk that samples) runs layers 37-39: its 128 rows, and a snapshot at its end.
   void spec_prefill_hidden(int L, int a, int M, const std::vector<int>& snaps);
   void spec_prefill_accept(int a, int M, int handle, const std::vector<int>& snaps, bool ced, bool sampled);
+  // the same for a group's rows of layers 20-39
+  void spec_group_hidden(int L);
+  void spec_group_accept(const std::vector<GroupRows>& v);
   cudaGraphExec_t spec_graph(int ctx);
   void spec_graphs();
   void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c);

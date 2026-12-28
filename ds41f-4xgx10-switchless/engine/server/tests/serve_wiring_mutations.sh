@@ -44,6 +44,14 @@ for j in JUDGES:
 MUTS = [
     # W14: a scored prompt read again
     ("a parked scored prompt is scored again, and ends the engine", 'server/serve.cpp', 'r.score = every && !resume;', 'r.score = every;'),
+    # W13: short prompts read together
+    ("a whole prompt never meets the others that wait", 'server/serve.cpp', '    read_now(std::move(f), rows);\n', '    begin_whole(std::move(f));\n'),
+    ("a group waits for prompts that have not come", 'server/serve.cpp', '!io_.submit_waiting() || !io_.pop(e, 0)', '!io_.pop(e, 20)'),
+    ("a request that may not join goes behind the arrivals after it", 'server/serve.cpp', '      ready_.push_front(std::move(f.rq));\n      g.open = false;', '      ready_.push_back(std::move(f.rq));'),
+    ("a group beside decoders does not ask what the gap leaves", 'server/serve.cpp', 'group_cost_, group_room(f, g.prompts + 1),', 'group_cost_, INFINITY,'),
+    ("a group's room without the time already spent", 'server/serve.cpp', 'decoders_now() + more))), spent_ms());', 'decoders_now() + more))), 0.0);'),
+    ("the queue's brief readers are read one by one", 'server/serve.cpp', '            group_queued(g, sum, {});\n', ''),
+    ("the other ranks do not run the group's pass", 'server/cmd.cpp', '      m.wait(run_group(m, c, g));\n', ''),
     # W11: the long copy steps' counter
     ("a verify step does not feed the long-step counter", 'server/cmd.cpp', '      e.copy_long.add(o.step_rows, o.rows);\n', ''),
     ("a request's slices do not merge their long-step counts", 'server/serve.cpp', '  a.copy_long.merge(b.copy_long);\n', ''),

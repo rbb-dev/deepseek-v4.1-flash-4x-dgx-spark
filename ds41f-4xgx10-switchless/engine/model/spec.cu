@@ -1354,7 +1354,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       std::printf("copy: drafting on, %.1f MiB of the %d MiB arena per rank (an estimate of one session's lookup: a few us per step, "
                   "not timed)\n", (double)sp.copy->bytes() / 1048576.0, opt.copy_mib);
   }
-  sp.pf_rows = kSpecPfRows + 2 * kSnapRows, sp.pf_groups = 128;
+  sp.pf_rows = kSpecPfRows + 2 * kSnapRows, sp.pf_groups = std::max(128, Model::kGroupMax * kReplay / dspark::kMaxAcc);
   sp.pf_mh = dalloc<uint16_t>((size_t)kRanks * sp.pf_rows * dspark::kMainK);
   sp.pf_acc = dalloc<int>(2 * (size_t)sp.pf_groups);
   sp.pf_acc_h = halloc<int>(2 * (size_t)sp.pf_groups);
@@ -1427,6 +1427,39 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
                      sp.pf_acc + 2 * i + 1, st);
     if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
   }
+}
+
+// A group's rows go to accept() prompt by prompt, as when read alone.
+void Model::Impl::spec_group_hidden(int L) {
+  if (L < kSpecLayer0) return;
+  Spec& sp = *spec;
+  const Prefill& p = *pf;
+  if (p.rq > sp.pf_rows) die("model: %d rows a rank for the draft module's windows (at most %d)", p.rq, sp.pf_rows);
+  for (int i = 0; i < p.n; i += dspark::kMaxHidden)
+    dspark::main_hidden(U(p.rs->x) + (size_t)i * kHcDim, std::min(dspark::kMaxHidden, p.n - i), L - kSpecLayer0,
+                        sp.pf_mh + ((size_t)rank * p.rq + i) * dspark::kMainK, false, st);
+}
+
+void Model::Impl::spec_group_accept(const std::vector<GroupRows>& v) {
+  NVTX_RANGE("spec_accept");
+  Spec& sp = *spec;
+  const size_t C = pf->rq;
+  const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, C * dspark::kMainK * 2};
+  comm::allgather_multi(ch, &seg, 1, st);
+  int n = 0;
+  for (const GroupRows& x : v)
+    for (int i = 0; i < x.M; i += dspark::kMaxAcc, ++n) {
+      if (n >= sp.pf_groups) die("model: more than %d accepts for a group's prompts", sp.pf_groups);
+      sp.pf_acc_h[2 * n] = std::min(dspark::kMaxAcc, x.M - i), sp.pf_acc_h[2 * n + 1] = x.a + i;
+    }
+  CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, (size_t)n * 8, cudaMemcpyHostToDevice, st));
+  sp.draft->use_factor(sf);
+  n = 0;
+  for (const GroupRows& x : v) {
+    sp.draft->use_slot(x.unit);
+    for (int i = 0; i < x.M; i += dspark::kMaxAcc, ++n) sp.draft->accept(sp.pf_mh + (size_t)(x.row + i) * dspark::kMainK, sp.pf_acc + 2 * n, sp.pf_acc + 2 * n + 1, st);
+  }
+  sp.draft->use_slot(cur_unit);
 }
 
 // ---- the spec step -------------------------------------------------------------------------------------

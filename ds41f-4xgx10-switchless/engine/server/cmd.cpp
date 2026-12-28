@@ -460,6 +460,17 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
   return n;
 }
 
+uint64_t run_group(model::Model& m, const Cmd& c, const std::vector<model::GroupPrompt>& g) {
+  const uint64_t n = m.prefill_group(g.data(), (int)g.size());
+  if (c.flags & kPfWatch) mem_watch_run(m.rank());
+  return n;
+}
+
+void run_digest(comm::Ring& ring, model::Model& m, const Cmd& c, std::array<uint64_t, 4> out[4]) {
+  const std::array<uint64_t, 4> mine = m.state_digest(c.pos0);
+  ring.allgather_host(&mine, out, sizeof mine, comm::kCallOther);
+}
+
 uint64_t run_rows(model::Model& m, const Cmd& c) {
   uint64_t n;
   if (m.spec()) {  // the rows go into the draft module's windows too
@@ -1398,6 +1409,17 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       if (n != ~0ull) m.wait(n);
       m.drain();
       wd.started = 0;
+    } else if (c.op == kCmdPrefillGroup) {
+      if (c.n < 1 || c.n > model::Model::kGroupMax) die("cmd: a group of %d prompts", c.n);
+      std::vector<model::GroupPrompt> g((size_t)c.n);
+      bcast_payload(ring, g.data(), g.size() * sizeof(g[0]), rank);
+      wd.started = now_s();
+      m.wait(run_group(m, c, g));
+      m.drain();
+      wd.started = 0;
+    } else if (c.op == kCmdDigest) {
+      std::array<uint64_t, 4> all[4];
+      run_digest(ring, m, c, all);
     } else if (c.op == kCmdRows) {
       wd.started = now_s();
       m.wait(run_rows(m, c));

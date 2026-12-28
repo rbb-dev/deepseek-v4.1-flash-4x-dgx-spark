@@ -955,6 +955,56 @@ struct BurstReader {
 // Whether a burst is being read: a brief reader that can make progress now.
 inline bool burst_reads(const BurstReader& r) { return r.brief && (r.begun ? !r.waits : r.can_begin); }
 
+// ---- short prompts read together (Model::prefill_group) ----
+// Prompts that wait at the same moment are read by one pass. Nothing waits for others to come.
+
+// A group's time: its rows, the replays, and a cost for each further prompt.
+struct GroupCost {
+  double each_ms = 6.0;  // starting values
+  double k = 1.1;
+  static double base_ms(const Cost& c, double each_ms, int prompts, int rows, int last_rows) {
+    return c.piece_ms(rows) + c.replay_ms + c.k * c.per_row_ms * std::max(0, last_rows - kReplay) + each_ms * (prompts - 1);
+  }
+  double ms(const Cost& c, int prompts, int rows, int last_rows) const { return k * base_ms(c, each_ms, prompts, rows, last_rows); }
+  void observe(const Cost& c, int prompts, int rows, int last_rows, double ms) {
+    k = 0.8 * k + 0.2 * std::clamp(ms / base_ms(c, each_ms, prompts, rows, last_rows), 0.3, 3.0);
+  }
+};
+// A prompt that could join a group.
+struct GroupCand {
+  int rows = 0;
+  bool text = true;      // text only, no prompt log-probabilities, not a resume
+  bool stepped = false;  // read by a decode step
+  bool marked = false;   // a window bookmark falls inside its rows
+  bool one_stage = false;  // read in one stage (--exact)
+  int factor = 16;
+  float ablit = 0;
+  bool base_in = false;  // continues a conversation of the group
+};
+struct Group {
+  int prompts = 0, rows = 0, last_rows = 0, factor = 0;
+  float ablit = 0;
+  void add(const GroupCand& c) {
+    if (!prompts) factor = c.factor, ablit = c.ablit;
+    ++prompts, rows += c.rows, last_rows += std::min(c.rows, kReplay);
+  }
+};
+// Whether c joins g. most, most_rows: the model's limits; room_ms: what the gap leaves.
+inline bool group_takes(const Group& g, const GroupCand& c, const Cost& cost, const GroupCost& gc, double room_ms, int most, int most_rows) {
+#ifdef PICO_NO_GROUP
+  (void)g, (void)c, (void)cost, (void)gc, (void)room_ms, (void)most, (void)most_rows;
+  return false;
+#else
+  if (c.rows < 1 || !c.text || c.stepped || c.marked || c.one_stage || c.base_in) return false;
+  if (g.prompts + 1 > most || g.rows + c.rows > most_rows) return false;
+  if (!g.prompts) return true;
+  if (c.factor != g.factor || c.ablit != g.ablit) return false;
+  Group n = g;
+  n.add(c);
+  return gc.ms(cost, n.prompts, n.rows, n.last_rows) <= room_ms;
+#endif
+}
+
 // What the scheduler does next (one decision a pass of its loop). A second reader (at most push_rows rows to compute) starts beside the first: a
 // short one does not wait behind a long one (second_first)
 enum class Next { Admit, BeginReader, Piece, Decode, Idle };

@@ -837,6 +837,7 @@ struct Turn {
   double ops_ms = 0, ops_gpu_ms = 0, rows_ms = 0, tail_ms = 0, dec1_ms = -1;
   model::PrefillSplit pf;  // the chunks' GPU time by part, summed
   int chunks = 0;
+  int group = 0;  // prompts read by the same pass
   bool pending = false;  // the last chunk's split, read once the first token is out
   // the join clock (DSGB10_PF_STALL): the chunks' joins summed; jn_on says the switch is on
   bool jn_on = false;
@@ -1102,9 +1103,10 @@ class Server {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
         } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
+          const size_t turns_before = rot_.size();
           admit(std::move(e.rq));
           const double ms = 1e3 * (now_s() - t_p);
-          if (ms > 20 && pfq_.empty()) prompt_ms_ = 0.7 * prompt_ms_ + 0.3 * ms;  // a prompt read whole: what the next one will cost the decoders
+          if (ms > 20 && pfq_.empty() && rot_.size() <= turns_before + 1) prompt_ms_ = 0.7 * prompt_ms_ + 0.3 * ms;  // learns a prompt's cost
         }
       } else if (!rot_.empty()) {
         const double t_run = now_s();
@@ -2145,27 +2147,260 @@ class Server {
       enqueue_long(std::move(L));
       return;
     }
-    begin_whole(std::move(f));
+    read_now(std::move(f), rows);
   }
   // A request read whole now (go()), then decoding; one that waits for the pool goes back to the front of wait_
   void begin_whole(Flight&& f) {
     const bool beside = il_.burst_gap && !rot_.empty();
     const Begin b = go(f, false);
     if (b == Begin::Began && beside) budget_ran_ = true;
-    if (b == Begin::Began) {  // it decodes in the next run, first; with the turn rule behind the requests that have gone longer without a token
-      cb_grant_.moved(f.rq.h.req_id);
-      wait_end(f.rq, "it goes on");  // a queued prompt read whole by a burst may have been told it waited
-      f.t_paused = now_s();
-      f.t_tok = f.t_first > 0 ? f.t_first : f.t_paused;
-      f.wt = turns::Wait{false, f.t_tok};  // its first token is its prompt's: it ties behind older waits
-      f.burst_member = il_.burst_gap == 2 && !rot_.empty() && burst_on();
-      enter_rot(std::move(f));
-      stalled_ = false;
-    } else if (b == Begin::Waits) {  // back to the front of the queue it came from, asked again after its retry time
-      flying_.erase(f.rq.h.session_id);
-      wait_say(f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
-      wait_.push_front(std::move(f.rq));
-      start_wait_.stuck(now_s());
+    if (b == Begin::Began) decodes_now(std::move(f));
+    else if (b == Begin::Waits) back_to_wait(f);
+  }
+  // Its prompt is read: it decodes in the next run.
+  void decodes_now(Flight&& f) {
+    cb_grant_.moved(f.rq.h.req_id);
+    wait_end(f.rq, "it goes on");  // it may have been told to wait
+    f.t_paused = now_s();
+    f.t_tok = f.t_first > 0 ? f.t_first : f.t_paused;
+    f.wt = turns::Wait{false, f.t_tok};  // ties behind older waits
+    f.burst_member = il_.burst_gap == 2 && !rot_.empty() && burst_on();
+    enter_rot(std::move(f));
+    stalled_ = false;
+  }
+  // Its begin waits for the pool: back to the front of its queue.
+  void back_to_wait(Flight& f) {
+    flying_.erase(f.rq.h.session_id);
+    wait_say(f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
+    wait_.push_front(std::move(f.rq));
+    start_wait_.stuck(now_s());
+  }
+
+  // ---- short prompts read together (il::group_takes, Model::prefill_group) ----
+  // Requests that wait when a prompt begins are read in its pass, where the limits and the gap allow.
+  struct Long;
+  struct Gather {
+    std::vector<std::unique_ptr<Long>> x;     // in the order they came
+    std::vector<std::unique_ptr<Long>> other;  // begun, not for this pass
+    il::Group sum;
+    std::set<uint64_t> sessions;
+    bool open = true;
+  };
+  Gather* gather_ = nullptr;  // the group in the making
+  il::GroupCost group_cost_;
+
+  static bool groups_on() {  // DSGB10_PF_GROUP=0: one prompt a pass
+    static const bool on = [] {
+      const char* e = std::getenv("DSGB10_PF_GROUP");
+      const bool v = !(e && *e && std::atoi(e) == 0);
+      if (!v) std::printf("serve: DSGB10_PF_GROUP=0: prompts that wait at the same moment are read one after another\n");
+      return v;
+    }();
+    return on;
+  }
+  // f's prompt from pos on, as il::group_takes asks for it
+  il::GroupCand group_cand(const Flight& f, int pos, bool resume, const std::set<uint64_t>& in) const {
+    const int n = (int)f.rq.prompt.size();
+    const uint64_t base = f.rq.h.base_session_id;
+    il::GroupCand c;
+    c.rows = n - pos;
+    c.text = !resume && f.rq.spans.empty() && !f.rq.pixel && !f.rq.pulling && !(f.rq.h.flags & fe::kFlagPromptLp);
+    c.stepped = stepped(n, c.rows);
+    c.marked = n / o_.snap_every != pos / o_.snap_every;
+    c.one_stage = !o_.ced && c.rows >= kReplay;
+    c.factor = f.fac, c.ablit = f.sp.ablit;
+    c.base_in = base && in.count(base) > 0;
+    return c;
+  }
+  // The time the gap leaves a pass; infinite when nobody decodes.
+  double group_room(const Flight& f, int more) const {
+    if (rot_.empty()) return INFINITY;
+    return il::room_ms(il_, std::max(run_edge_ms(f), edge_ms(plan_step_ms(decoders_now() + more))), spent_ms());
+  }
+  bool group_takes(const il::Group& g, const il::GroupCand& c, const Flight& f) const {
+    return groups_on() && il_.on && il::group_takes(g, c, il_cost_, group_cost_, group_room(f, g.prompts + 1), model::Model::kGroupMax, m_.group_rows_cap());
+  }
+
+  void read_now(Flight&& f, int rows) {
+    Gather own;
+    Gather& g = gather_ ? *gather_ : own;
+    const il::GroupCand c = group_cand(f, (int)f.rq.prompt.size() - rows, false, g.sessions);
+    if (!group_takes(g.sum, c, f)) {
+      if (!gather_) return begin_whole(std::move(f));
+      flying_.erase(f.rq.h.session_id);  // admitted again after this pass
+      ready_.push_front(std::move(f.rq));
+      g.open = false;
+      return;
+    }
+    auto x = std::make_unique<Long>();
+    x->f = std::move(f), x->rows = rows, x->brief = true, x->r.whole = true;
+    const Begin b = pf_begin(x->f, false, g.sessions, x->r);
+    if (b == Begin::Waits) back_to_wait(x->f), g.open = false;
+    if (b == Begin::Began) {
+      x->begun = true;
+      const il::GroupCand now = group_cand(x->f, x->r.pos, false, g.sessions);
+      const bool in = now.rows == c.rows || group_takes(g.sum, now, x->f);
+      g.sessions.insert(x->f.rq.h.session_id);
+      if (in) g.sum.add(now);
+      (in ? g.x : g.other).push_back(std::move(x));
+    }
+    if (gather_) return;
+    gather_ = &g;
+    while (!g_stop && g.open && !g.x.empty() && g.sum.prompts < model::Model::kGroupMax && !join_active() && !return_holds()) {
+      if (burst_step_due()) break;  // the decoders come first
+      if (!rot_.empty() && group_cost_.ms(il_cost_, g.sum.prompts, g.sum.rows, g.sum.last_rows) > group_room(g.x.front()->f, g.sum.prompts)) break;  // no time left in the gap
+      Event e;
+      if (!ready_.empty()) {
+        Request rq = std::move(ready_.front());
+        ready_.pop_front();
+        admit(std::move(rq));
+      } else if (!io_.submit_waiting() || !io_.pop(e, 0)) {
+        break;
+      } else if (e.release) {
+        if (flying_.count(e.session)) later_.insert(e.session);
+        else release(e.session);
+      } else {
+        burst_.arrival_taken();
+        if (!e.rq.conn->dead) admit(std::move(e.rq));
+      }
+    }
+    gather_ = nullptr;
+    std::vector<Long*> in;
+    for (const auto& y : g.x) in.push_back(y.get());
+    if (in.empty()) {  // the first is read in any case
+      for (const auto& y : g.other) in.push_back(y.get());
+    } else {
+      group_queued(in, g.sum, g.sessions);
+      for (auto& y : g.other) seat(std::move(y));
+    }
+    read_group(in, g.sum);
+  }
+  // A prompt begun outside the queue becomes a reader of it.
+  void seat(std::unique_ptr<Long> x) {
+    x->r.whole = false, x->arrival = ++long_seq_;
+    if (pfq_.empty() || !pfq_.front()->begun) return pfq_.push_front(std::move(x));
+    Long* const q = x.get();
+    enqueue_long(std::move(x));
+    seat(q);
+  }
+  void seat(Long* q) {  // a place beside the front, if there is one
+    if (pfq_.front().get() == q || push_ == q || brief_ == q) return;
+    if (!push_) push_ = q;
+    else if (!brief_) brief_ = q;
+  }
+
+  // Brief readers of the queue that fit g's pass, the fewest rows first.
+  void group_queued(std::vector<Long*>& g, il::Group& sum, std::set<uint64_t> sessions) {
+    std::set<uint64_t> in;
+    for (const Long* x : g) in.insert(x->f.rq.h.session_id);
+    for (const auto& y : pfq_)
+      if (y->begun) sessions.insert(y->f.rq.h.session_id);
+    std::vector<Long*> c;
+    std::vector<il::BurstCand> v;
+    for (const auto& y : pfq_) {
+      if (!y->brief || y->resume || y->joining || y->ahead || reads_images(*y) || y->r.mid_rows > 0 || std::find(g.begin(), g.end(), y.get()) != g.end()) continue;
+      c.push_back(y.get()), v.push_back({y->begun ? y->r.n - y->r.pos : y->rows, y->arrival, y->passed, true});
+    }
+    for (int i; (i = il::burst_pick(v)) >= 0;) {
+      Long& q = *c[(size_t)i];
+      const int v_rows = std::exchange(v[(size_t)i].rows_left, 0);  // asked once
+      const int pos = q.begun ? q.r.pos : (int)q.f.rq.prompt.size() - q.rows;
+      if (!group_takes(sum, group_cand(q.f, pos, false, in), q.f)) continue;
+      if (!q.begun) {
+        const double t0 = now_s();
+        if (base_reads(q) || !il::begin_fits(pick_slot(sessions, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, t0)) continue;
+        q.f.t_start = t0;
+        const Begin b = pf_begin(q.f, false, sessions, q.r);
+        if (b == Begin::Ended) {
+          drop_long(&q);
+          continue;
+        }
+        if (b == Begin::Waits) {
+          q.jw.stuck(t0), q.start_waited = true;
+          wait_say(q.f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
+          continue;
+        }
+        q.begun = true, q.start_waited = false, cb_grant_.moved(q.f.rq.h.req_id);
+        burst_began(q);
+        wait_end(q.f.rq, "it goes on");
+        sessions.insert(q.f.rq.h.session_id);
+      }
+      const il::GroupCand now = group_cand(q.f, q.r.pos, false, in);
+      if (now.rows != v_rows && !group_takes(sum, now, q.f)) {  // it restarts elsewhere: read alone
+        seat(&q);
+        continue;
+      }
+      sum.add(now), g.push_back(&q);
+      in.insert(q.f.rq.h.session_id);
+    }
+  }
+
+  // Reads the prompts of g in one pass; then they decode.
+  // unit: note_unit
+  void read_group(std::vector<Long*>& g, il::Group sum, bool unit = false) {
+    if (std::any_of(g.begin(), g.end(), [](const Long* x) { return Io::cancelled(x->f.rq); })) {  // its client has gone
+      std::vector<Long*> stay;
+      sum = {};
+      for (Long* x : g) {
+        if (Io::cancelled(x->f.rq)) {
+          whole_rest(x->r);
+          drop_long(x);
+        } else {
+          sum.add(group_cand(x->f, x->r.pos, false, {}));
+          stay.push_back(x);
+        }
+      }
+      g.swap(stay);
+    }
+    if (g.empty()) return;
+    const bool beside = il_.burst_gap && !rot_.empty();
+    std::vector<uint8_t> on(g.size(), 0);  // goes on to decode
+    if (g.size() == 1) {
+      on[0] = whole_rest(g[0]->r);
+    } else {
+      const double t0 = now_s(), est = group_cost_.ms(il_cost_, sum.prompts, sum.rows, sum.last_rows);
+      std::vector<model::GroupPrompt> p(g.size());
+      for (size_t k = 0; k < g.size(); ++k) {
+        const Reader& r = g[k]->r;
+        p[k].slot = r.s, p[k].a = r.pos, p[k].M = r.n - r.pos, p[k].ced = r.ced, p[k].sp = g[k]->f.sp;
+      }
+      Cmd c{};
+      c.op = kCmdPrefillGroup;
+      c.slot = p[0].slot, c.n = (int)p.size();
+      const bool watch = memwatch::chunk_ride_due(mem_watch_on(), now_s(), watch_at_);
+      c.flags = watch ? kPfWatch : 0;
+      issue(c);
+      wd_.started = now_s();
+      bcast_payload(ring_, p.data(), p.size() * sizeof(p[0]), 0);
+      if (watch) mem_watch_note(watch_over(), ids_bytes());
+      const uint64_t n = run_group(m_, c, p);
+      if (watch) {
+        watch_at_ = now_s();
+        watch_line("in a group's pass");
+      }
+      publish();
+      const model::SampleOut first = m_.wait(n);
+      const double ms = 1e3 * (now_s() - t0);
+      group_cost_.observe(il_cost_, sum.prompts, sum.rows, sum.last_rows, ms);
+      std::string ids;
+      for (size_t k = 0; k < g.size(); ++k) {
+        Reader& r = g[k]->r;
+        r.first = first, r.first_row = (int)k;
+        r.tu->pending = true, ++r.tu->chunks, r.tu->group = (int)g.size();
+        r.S->w = std::max(r.S->w, r.n);
+        pf_read(r, r.n - r.pos);
+        ids += " " + std::to_string(g[k]->f.rq.h.req_id);
+      }
+      std::printf("serve: %zu prompts read by one pass: %d rows in %.1f ms (the plan %.0f), req%s\n", g.size(), sum.rows, ms, est, ids.c_str());
+      for (size_t k = 0; unit && k < g.size(); ++k) note_unit(g[k]->f.rq.h.req_id, 1, ms), brief_reqs_.insert(g[k]->f.rq.h.req_id);
+      for (size_t k = 0; k < g.size(); ++k) on[k] = pf_first(g[k]->r);  // first tokens go out before the pass's tail
+      for (size_t k = 0; k < g.size(); ++k)
+        if (on[k]) on[k] = pf_rest(g[k]->r);
+    }
+    if (beside) budget_ran_ = true;
+    for (size_t k = 0; k < g.size(); ++k) {
+      if (on[k]) decodes_now(std::move(g[k]->f));
+      drop_long(g[k]);
     }
   }
 
@@ -2327,7 +2562,6 @@ class Server {
     return il::spent_since_ms(now_s(), decoders_runnable());
   }
   double burst_edge_ms() const { return edge_ms(plan_step_ms(decoders_now() + 1)); }
-  struct Long;
   bool decoding_established() const {
     for (const Flight& f : rot_)
       if (!f.burst_member) return true;
@@ -2504,6 +2738,12 @@ class Server {
         break;
       }
     }
+    if (!pfq_.front()->begun && !pfq_.front()->joining)  // it becomes the front
+      for (size_t i = 1; i < pfq_.size(); ++i)
+        if (Long* const q = pfq_[i].get(); q->begun && q != push_ && q != brief_) {
+          std::rotate(pfq_.begin(), pfq_.begin() + (std::ptrdiff_t)i, pfq_.begin() + (std::ptrdiff_t)i + 1);
+          break;
+        }
     if (!pfq_.front()->begun && !pfq_.front()->joining) {  // nobody reads: the first queued prompt that can begin is the front (the gap rule, il::first_that_begins)
       std::vector<bool> fits;
       for (size_t i = 0; i < pfq_.size() && i < 8; ++i) {
@@ -2778,6 +3018,18 @@ class Server {
             cut = from + k >= layers ? 0 : from + k;
           }
         }
+        if (P.brief && !P.resume && !sliced && (budget || !dec) && r.pos + R >= r.n) {  // brief readers of the queue join
+          std::vector<Long*> g;
+          il::Group sum;
+          if (const il::GroupCand c = group_cand(P.f, r.pos, false, {}); group_takes(sum, c, P.f)) {
+            sum.add(c), g.push_back(&P);
+            group_queued(g, sum, {});
+            if (g.size() > 1) {
+              read_group(g, sum, true);
+              break;
+            }
+          }
+        }
         const int img_in = img_rows_in(P.f, r.pos, R);
         const int before = r.pos;
         bool ok = pf_piece(r, R, next, cut);
@@ -3001,9 +3253,11 @@ class Server {
   struct Reader {
     Flight* f = nullptr;
     bool resume = false, ced = false, cancelled = false;
+    bool score = false;  // send the prompt's log-probabilities
     std::vector<int32_t> cont;  // a resume's prompt: the request's and the tokens sent so far
     Session* S = nullptr;
     int s = -1, n = 0, q = 0, pos = 0, first_row = 0;
+    double t_first = 0;  // its first token's time
     model::SampleOut first{};
     Turn resumed;
     Turn* tu = nullptr;
@@ -3255,7 +3509,6 @@ class Server {
     std::vector<StateOp> v{{kStImgTrim, f.img.key, (int32_t)below, 0}};
     if (resv != f.img_resv) v.push_back({kStReserve, (int32_t)resv, slot, f.line_upto()});
     state(v);
-    bool score = false;  // send the prompt's log-probabilities
     f.img_resv = resv;
     f.img_freed = whole;
   }
@@ -4468,6 +4721,22 @@ class Server {
     return true;
   }
 
+  // Whether a first run's prompt of n positions, R of them to read, is read by one decode step.
+  // DSGB10_REUSE_EXACT=1: a reused prompt's short remainder (at most --small-rows positions after its restart point) takes the
+  // prefill path, not one decode step. The step sums in another order than the prefill, so a request sent again would leave
+  // a state that is not its cold prefill's, and its reply could differ at a near-tie. A whole prompt of at most --small-rows
+  // positions (its cold run steps it too) and a time-sliced request's resume keep the step. 0 / unset: as without it.
+  bool stepped(int n, int R) const {
+    static const int reuse_exact = [] {
+      const char* e = std::getenv("DSGB10_REUSE_EXACT");
+      const int v = e && *e ? std::atoi(e) : 0;
+      if (v < 0 || v > 1 || (e && *e && !(e[0] >= '0' && e[0] <= '1' && e[1] == 0))) die("DSGB10_REUSE_EXACT=%s: 0 or 1", e);
+      if (v) std::printf("serve: DSGB10_REUSE_EXACT=1: a reused prompt's remainder of at most --small-rows positions takes the prefill path\n");
+      return v;
+    }();
+    return R <= o_.small_rows && (reuse_exact < 1 || n <= o_.small_rows);
+  }
+
   // One piece of the prompt: rows [pos, pos + R), the next piece's Engram look-ahead sized next_rows. False when
   // the request was cancelled before it (nothing run).
   // `cut`: the pass pauses before that encoder layer (0: it runs to its end). While one is paused (Reader::mid_rows) a call goes on with it, whatever R says.
@@ -4523,19 +4792,7 @@ class Server {
     wd_.started = now_s();
     bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
     for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > pos;
-    // DSGB10_REUSE_EXACT=1: a reused prompt's short remainder (at most --small-rows positions after its restart point) takes the
-    // prefill path, not one decode step. The step sums in another order than the prefill, so a request sent again would leave
-    // a state that is not its cold prefill's, and its reply could differ at a near-tie. A whole prompt of at most --small-rows
-    // positions (its cold run steps it too) and a time-sliced request's resume keep the step. 0 / unset: as without it.
-    static const int reuse_exact = [] {
-      const char* e = std::getenv("DSGB10_REUSE_EXACT");
-      const int v = e && *e ? std::atoi(e) : 0;
-      if (v < 0 || v > 1 || (e && *e && !(e[0] >= '0' && e[0] <= '1' && e[1] == 0))) die("DSGB10_REUSE_EXACT=%s: 0 or 1", e);
-      if (v) std::printf("serve: DSGB10_REUSE_EXACT=1: a reused prompt's remainder of at most --small-rows positions takes the prefill path\n");
-      return v;
-    }();
-    const bool step_ok = resume || reuse_exact < 1 || n <= o_.small_rows;
-    if (R <= o_.small_rows && !ced && !img && step_ok && !r.score) {
+    if ((resume ? R <= o_.small_rows : stepped(n, R)) && !ced && !img && !r.score) {
       c.op = kCmdRows;
       std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
       issue(c);
@@ -4579,6 +4836,15 @@ class Server {
     r.mid_rows = r.mid_from = 0;
     Turn& tu = *r.tu;
     if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0;
+    if (r.score) {
+      m_.drain();
+      const model::PromptScores sc = m_.scores();
+      const fe::PromptLp t{r.f->rq.h.req_id, (uint32_t)r.pos + 1, (uint32_t)sc.lp.size()};
+      Frame f(fe::kPromptLp);
+      f.add(&t);
+      if (!sc.lp.empty()) f.add(sc.lp.data(), sc.lp.size()), f.add(sc.top.data(), sc.top.size()), f.add(sc.top_lp.data(), sc.top_lp.size());
+      io_.send(r.f->rq.conn, f.take());
+    }
     if (!last) m_.drain();  // every chunk but the last drains here; the last chunk's tail (the draft windows' seeding) drains after tok0 is out
     if (!last) tu.add_split(m_);
     else tu.pending = true;
@@ -4650,20 +4916,18 @@ class Server {
 
   // The prompt's end: images cleared, the first token sent, the prompt-end snapshot. True when the request goes on
   // decoding; false when the token (or a cancel) ended it.
-  bool pf_end(Reader& r) {
+  bool pf_end(Reader& r) { return pf_first(r) && pf_rest(r); }
+  // the pass up to the first token
+  bool pf_first(Reader& r) {
     if (r.mid_rows > 0) pf_piece(r, 0, 0);  // a paused pass is finished first
     if (r.pauses > 0)
       std::printf("serve: req %llu: read with %d pauses between layers (a layer of 16,384 rows %.1f ms, a pass's start %.0f, the prompt's end %.0f)\n",
                   (unsigned long long)r.f->rq.h.req_id, r.pauses, slice_cost_.layer_ms, slice_cost_.start_ms, slice_cost_.end_ms);
     Flight& f = *r.f;
-    const fe::SubmitHeader& h = f.rq.h;
     const bool resume = r.resume, ced = r.ced, cancelled = r.cancelled;
     const int s = r.s, n = r.n;
     Session* S = r.S;
     const double t0 = r.t0;
-    model::SampleOut& first = r.first;
-    const int first_row = r.first_row;
-    Turn& tu = *r.tu;
     if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
       c.op = kCmdImages;
@@ -4673,30 +4937,40 @@ class Server {
       m_.set_images(0, nullptr, nullptr, 0);  // the view only: the rows stay in the store until the request ends (a pulling one's: below)
       view_key_ = 0;
     }
-    const double t_first = now_s();
+    const double t_first = r.t_first = now_s();
     if (resume) f.resume_s += t_first - t0;
     else f.t_first = t_first;
     if (ced && !cancelled) S->dec_lo = n - kReplay;
-    auto drain = [&] {
-      wd_.started = now_s();
-      m_.drain();
-      wd_.started = 0;
-    };
     if (cancelled || r.fail || Io::cancelled(f.rq)) {
-      drain();
+      drain_tail();
       return ended(f, r.fail ? fe::kError : fe::kCancelled);
     }
 
-    // ---- the token, the next to feed; then the last chunk's tail drains. A first row with no token ends the request kError (emit)
-    if (!emit(f, first, first_row)) {
-      drain();
+    // ---- the token, the next to feed; then the last chunk's tail drains (pf_rest). A first row with no token ends the request kError (emit)
+    if (!emit(f, r.first, r.first_row)) {
+      drain_tail();
       return ended(f, fe::kError);
     }
+    return true;
+  }
+  void drain_tail() {
+    wd_.started = now_s();
+    m_.drain();
+    wd_.started = 0;
+  }
+  // ... and what follows it: the pass's tail, the snapshots at the prompt's end
+  bool pf_rest(Reader& r) {
+    Flight& f = *r.f;
+    const fe::SubmitHeader& h = f.rq.h;
+    const bool resume = r.resume;
+    const int s = r.s, n = r.n;
+    Session* S = r.S;
+    Turn& tu = *r.tu;
     const int32_t tok0 = f.out.back();
-    drain();
+    drain_tail();
     tu.ops_gpu_ms = m_.mark_ms(0, 1);
     if (tu.pending) tu.add_split(m_);  // the last chunk's
-    tu.tail_ms = 1e3 * (now_s() - t_first);
+    tu.tail_ms = 1e3 * (now_s() - r.t_first);
     // a pulling request's image rows go at its read's end, not at the request's end: its decode never reads them, and a large request would
     // hold them through minutes of it. A read again (a resume whose state was lost) reserves, takes and pulls anew what it reaches (pf_begin).
     if (f.rq.pulling) release_read_images(f);
@@ -4838,15 +5112,6 @@ class Server {
     return false;
   }
   // A session whose slot memory the request may take (room_for, mem_ok): not the request's own or its base, not in the
-    if (r.score) {
-      m_.drain();
-      const model::PromptScores sc = m_.scores();
-      const fe::PromptLp t{r.f->rq.h.req_id, (uint32_t)r.pos + 1, (uint32_t)sc.lp.size()};
-      Frame f(fe::kPromptLp);
-      f.add(&t);
-      if (!sc.lp.empty()) f.add(sc.lp.data(), sc.lp.size()), f.add(sc.top.data(), sc.top.size()), f.add(sc.top_lp.data(), sc.top_lp.size());
-      io_.send(r.f->rq.conn, f.take());
-    }
   // run (`keep`), and with no request in flight, or paused between turns. Counting paused ones keeps every admitted
   // request able to run: a flight that lost its slot finds one when its turn comes.
   // `paused_too` false: a paused request's line is not idle (a read-back unit's rule, reclaim::unit_may_detach).
@@ -6527,10 +6792,10 @@ class Server {
     }
     const Turn& u = f.tu;
     if (g_log_detail)
-      std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
+      std::printf("serve: req %llu turn: %sstate ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
                 "head %.1f ms, draft windows %.1f ms, rows %.1f ms; first token to decode %.1f ms, first decode step "
                 "%.1f ms\n",
-                (unsigned long long)h.req_id, u.ops_ms, u.ops_gpu_ms, u.chunks, u.pf.encoder, u.pf.ced, u.pf.head, u.pf.draft,
+                (unsigned long long)h.req_id, u.group ? ("one pass of " + std::to_string(u.group) + " prompts: ").c_str() : "", u.ops_ms, u.ops_gpu_ms, u.chunks, u.pf.encoder, u.pf.ced, u.pf.head, u.pf.draft,
                 u.rows_ms, u.tail_ms, u.dec1_ms);
     if (g_log_detail && u.jn_on)
       std::printf("serve: req %llu joins: %d chunks: attention %.1f ms, MoE %.1f ms, FFN gather %.1f ms (%d pairs), floor %.3f ms a pair\n",

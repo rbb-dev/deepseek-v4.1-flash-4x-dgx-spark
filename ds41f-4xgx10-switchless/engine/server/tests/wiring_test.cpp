@@ -431,6 +431,20 @@ int main() {
     check(has(serve, "const bool ced = o_.ced && n - q >= kReplay && !every;"), "W14 serve.cpp: read again, it takes every layer as the first time");
     check(has(serve, "    if (r.score) {\n      m_.drain();\n      const model::PromptScores sc = m_.scores();"), "W14 serve.cpp: scores are sent for scored pieces only");
   }
+  {  // W13: short prompts read together
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp");
+    check(has(serve, "      return;\n    }\n    read_now(std::move(f), rows);\n  }"), "W13 serve.cpp: start() reads a whole prompt through read_now, where others that wait join it");
+    const std::string now = region(serve, "  void read_now(Flight&& f, int rows) {", "  // A prompt begun outside the queue");
+    check(has(now, "if (!gather_) return begin_whole(std::move(f));"), "W13 serve.cpp: a prompt that may not go with others is read as ever");
+    check(has(now, "} else if (!io_.submit_waiting() || !io_.pop(e, 0)) {\n        break;"), "W13 serve.cpp: a group is what waits now: nothing is waited for");
+    check(has(now, "ready_.push_front(std::move(f.rq));\n      g.open = false;"), "W13 serve.cpp: a request that may not join comes first after the group");
+    check(has(serve, "il::group_takes(g, c, il_cost_, group_cost_, group_room(f, g.prompts + 1), model::Model::kGroupMax, m_.group_rows_cap());"),
+          "W13 serve.cpp: a group keeps the gap and the model's limits (il::group_takes)");
+    check(has(serve, "return il::room_ms(il_, std::max(run_edge_ms(f), edge_ms(plan_step_ms(decoders_now() + more))), spent_ms());"),
+          "W13 serve.cpp: a group's room");
+    check(has(serve, "group_queued(g, sum, {});\n            if (g.size() > 1) {\n              read_group(g, sum, true);\n              break;"), "W13 serve.cpp: the queue's brief readers go together");
+    check(has(cmd, "m.wait(run_group(m, c, g));\n      m.drain();"), "W13 cmd.cpp: every rank runs the group's pass");
+  }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }
