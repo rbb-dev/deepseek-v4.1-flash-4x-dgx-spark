@@ -352,9 +352,9 @@ class CopiesTests(unittest.TestCase):
     def test_the_trace_recorders_calls_run_on_a_cold_cache(self):
         # model/tests/traces/record.sh: one start per recording, on a temporary tag of its own (tr<HHMM><name>), the test's own --disk-gib (48, 32, 1, or 0 for no tier),
         # --setenv for the trace and the store check after it, and the env TESTDIR TOKENS MAXCTX; it names COLD_CACHE=1 (a call without it is the kept cache's and is refused)
-        calls = [('--disk-gib 48', 'trserve', '48'), ('--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens 240000 --disk-gib 32', 'trdisk', '32'),
-                 ('--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1', 'trimagelinkr1c', '1'), ('--slots 2 --big-slots 0 --pool-tokens 2241331 --disk-gib 0', 'trresume', '0'),
-                 ('--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48', 'trfactor', '48')]
+        calls = [('--disk-gib 48', 'trserve', '48'), ('--slots 1 --snap-every 4096 --pool-tokens 240000 --disk-gib 32', 'trdisk', '32'),
+                 ('--slots 2 --pool-tokens 250000 --disk-gib 1', 'trimagelinkr1c', '1'), ('--slots 2 --pool-tokens 2241331 --disk-gib 0', 'trresume', '0'),
+                 ('--slots 4 --pool-free-gib 10 --disk-gib 48', 'trfactor', '48')]
         for args, tag, gib in calls:
             full = args + ' --disk-tag ' + tag + ' --setenv DSGB10_STORE_TRACE=/home/x/traces/' + tag + '/tr --setenv DSGB10_STORE_CHECK=1 --setenv DSGB10_VMM_POISON=1'
             env = dict(self.env, MAXCTX='1048576')

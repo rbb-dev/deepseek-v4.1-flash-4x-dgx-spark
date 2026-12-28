@@ -52,7 +52,7 @@ Token file: the fillers' text lies past A's and B's (OFF 100,000, a new start SP
   start with exit 2, "the token file holds the fillers".
 Engine settings (engine-test.sh takes them as one string; the context is lowered to what the fillers need; a 1 GiB tier of its own:
 a cold cache, COLD_CACHE=1 with a temporary --disk-tag, whose files go at once afterwards with the command the script prints):
-  COLD_CACHE=1 MAXCTX=200000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1 --disk-tag imglink" image_link_test.py \\
+  COLD_CACHE=1 MAXCTX=200000 engine-test.sh BIN "--slots 2 --pool-tokens 250000 --disk-gib 1 --disk-tag imglink" image_link_test.py \\
       --log ~/dsgb10/logs/engine-image_link_test.log [--n 60000 --q 49152]
 - --slots 2: B's fork takes A's line (serve.cpp pf_begin: a base no request uses goes to the store and the fork goes on in its place), so after step 2
   A is stored and off its line, B is on it and the other line is free. A filler takes a free line first, else the least recently used idle one.

@@ -4041,7 +4041,7 @@ class Server {
     const uint64_t sid = h.session_id, base = bk(h, fac);
     int s = S ? S->slot : -1;
     if (s >= 0 && (!fits(s, need) || !mem_ok(s, need, keep, sid, base, nullptr, pref)))
-      persist_slot(s, true, holds(sid, base)), s = -1;  // a small slot (the session moves to a big one), or memory only another slot has
+      persist_slot(s, true, holds(sid, base)), s = -1;  // only another slot has the memory
     if (!S && src && src->slot >= 0) {
       if (!flying_.count(src_id) && fits(src->slot, need) && mem_ok(src->slot, need, keep, sid, base, nullptr, pref)) s = src->slot;
       else persist_slot(src->slot, false, holds(sid, base));
@@ -4161,7 +4161,8 @@ class Server {
     // the operations of this admission (admission_ops.h builds the list from what is decided here)
     admission::In ad;
     ad.slot = s, ad.need = need, ad.src_live = src_live, ad.fac = fac, ad.q = q, ad.how = pl.how, ad.snap = pl.snap, ad.upto = pl.upto;
-    static_assert(kCold == admission::kHowCold && kLive == admission::kHowLive && kEnd == admission::kHowEnd && kSnap == admission::kHowSnap, "the admission's restart kinds are the server's");
+    static_assert(int(kCold) == int(admission::kHowCold) && int(kLive) == int(admission::kHowLive) && int(kEnd) == int(admission::kHowEnd) &&
+                      int(kSnap) == int(admission::kHowSnap), "the admission's restart kinds are the server's");
     if (slot_[s] && slot_[s] != h.session_id) {  // the slot's session (a fork's base too) keeps its state in the store
       ad.slot_other = true;
       if (Session* y = find(slot_[s])) {
@@ -4593,6 +4594,7 @@ class Server {
     S->hist.append(prompt.begin() + pos, prompt.begin() + pos + R);
     pos += R;
     r.piece_at.push_back({now_s(), pos});
+    if (g_log_detail) std::printf("serve: req %llu read to %d of %d, %.1f ms since its start\n", (unsigned long long)h.req_id, pos, n, 1e3 * (r.piece_at.back().first - f.t_start));
     if ((int)r.piece_at.size() > reclaim::kRatePieces) r.piece_at.erase(r.piece_at.begin());
     if (f.img_grow && f.img.key != 0) img_trim(f, pos, s);  // a pulling read's rows wholly behind it go back
     if (!resume) {  // the dashboard: this request's prompt tokens computed, of those it computes (after the reuse)
@@ -5302,8 +5304,7 @@ class Server {
                 (unsigned long long)units, ns / 1e6);
     return true;
   }
-  // A slot for a session that holds none, among those that hold `need` positions (with big slots, the small
-  // ones first): a free one; else the least recently used one whose session no request uses (its state goes
+  // A slot for a session that holds none, among those that hold `need` positions: a free one; else the least recently used one whose session no request uses (its state goes
   // to the store); else, with time-slicing, the slot of the paused request whose turn comes last. Never the
   // slot of a session in `keep`. -1: none. (sid, base: the request's session and its base, whose stored state the
   // store keeps.)
@@ -5320,9 +5321,8 @@ class Server {
                 PromptRef pr = {}) const {
     const int ns = (int)slot_.size();
     MemCache mc;
-    for (int pass = 0; pass < 2; ++pass)  // small slots first (big_slots), so that the big ones stay for long requests
-      for (int s = 0; s < ns; ++s)
-        if (!slot_[s] && fits(s, need) && (pass == 1 || m_.slot_ctx(s) < big) && mem_ok(s, need, keep, sid, base, &mc, pr)) return s;
+    for (int s = 0; s < ns; ++s)
+      if (!slot_[s] && fits(s, need) && mem_ok(s, need, keep, sid, base, &mc, pr)) return s;
     int best = -1;
     uint64_t used = UINT64_MAX;
     for (int s = 0; s < ns; ++s) {
@@ -5458,7 +5458,7 @@ class Server {
     pass_queued_ = false;  // set by this pass's enqueue of a resume in pieces; read by this run's pause_wanted only
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
-    std::deque<Flight> later;  // big_slots: flights that need a big slot while every one is in this run
+    std::deque<Flight> later;  // flights this run cannot take: they wait for the next one
     // a run holds what one batch step takes (kMaxSess entries) and what the slots hold, whichever is less; the others
     // wait in rot_ and, with time-slicing, take their turn when this run's turns end (each turn goes to the back)
     const size_t cap = turns::run_cap(slot_.size(), model::ops::kMaxSess, sess_max_control());
@@ -5567,7 +5567,7 @@ class Server {
       }
       f.paused_s += now_s() - f.t_paused;
       // a resume with more rows to read than a prompt read whole: read in pieces like a long prompt, between windows.
-      // Not `live` only after a crossing, a park, or (--big-slots) an outgrown small slot: a paused flight keeps its line
+      // Not `live` only after a crossing or a park: a paused flight keeps its line
       // (served rules; PICO_OLD_RULES lets pick_slot and give_back take it)
       JoinAsk ja;
       pass_taken_ = (int)fl.size();  // the decoders this pass already holds count beside the resume (its join and its read)

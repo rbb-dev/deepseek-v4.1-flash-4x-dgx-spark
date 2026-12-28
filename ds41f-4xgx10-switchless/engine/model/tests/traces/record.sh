@@ -316,15 +316,15 @@ t_engram_lend() {  # resize, then identity, in one start at the 4M window (engin
   collect engram_lend
 }
 t_lazy_window() {  # detail log: the test reads 'serve: req N factor 32 (window ...)'. A 4M start, the window of factor 32 opened by a long prompt; the engine's window-idle-s is off, so (d) and (e), which wait for the idle close, are not run
-  run lazy_window 4194304 "--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48 --window-idle-s 0 --setenv DSGB10_LOG_DETAIL=1" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c
+  run lazy_window 4194304 "--slots 4 --pool-free-gib 10 --disk-gib 48 --window-idle-s 0 --setenv DSGB10_LOG_DETAIL=1" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c
   collect lazy_window
 }
 t_lazy_window_idle() {  # the same with the engine's --window-idle-s 60 and the test's --idle-s 60: the close and the reopening are in the trace
-  run lazy_window_idle 4194304 "--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48 --window-idle-s 60 --setenv DSGB10_LOG_DETAIL=1" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c,d,e --idle-s 60
+  run lazy_window_idle 4194304 "--slots 4 --pool-free-gib 10 --disk-gib 48 --window-idle-s 60 --setenv DSGB10_LOG_DETAIL=1" "" 3000 lazy_window_test.py --log "$(elog lazy_window_test.py)" --only a,b,c,d,e --idle-s 60
   collect lazy_window_idle
 }
-link() {  # NAME: image_link_test.py on its header's settings (the test's header: --slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1, MAXCTX=200000)
-  run "$1" 200000 "--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1" "" 1500 image_link_test.py --log "$(elog image_link_test.py)"
+link() {  # NAME: image_link_test.py on its header's settings (the test's header: --slots 2 --pool-tokens 250000 --disk-gib 1, MAXCTX=200000)
+  run "$1" 200000 "--slots 2 --pool-tokens 250000 --disk-gib 1" "" 1500 image_link_test.py --log "$(elog image_link_test.py)"
   collect "$1"
 }
 t_image_link() { link image_link; }
@@ -333,14 +333,14 @@ t_image_link_r1c() { link image_link_r1c; }
 t_disk() {  # (2,600 s: two fillers of 69,900 positions, about 21 s each, before each of the 12 turns, besides the start and the turns) the compare arm (the spill path `disk` stands for) on the test header's spilling server: 1 line, MAXCTX=70000; DISK_POOL=304000 for the
   # 93-number pool. DISK_SHAPE=w2: the old start (4 lines, 110000 positions) with the tight arm, the same recipe as disk_tight (the compare arm needs one line)
   if [ "${DISK_SHAPE:-header}" = header ]; then
-    run disk 70000 "--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens ${DISK_POOL:-240000} --disk-gib 32" "" 2600 disk_test.py --out "$OUT/disk/spill.json" --log "$(elog disk_test.py)"
+    run disk 70000 "--slots 1 --snap-every 4096 --pool-tokens ${DISK_POOL:-240000} --disk-gib 32" "" 2600 disk_test.py --out "$OUT/disk/spill.json" --log "$(elog disk_test.py)"
   else
-    run disk 110000 "--slots 4 --big-slots 0 --pool-tokens 110000 --disk-gib 32" "" 1500 disk_test.py --arm tight
+    run disk 110000 "--slots 4 --pool-tokens 110000 --disk-gib 32" "" 1500 disk_test.py --arm tight
   fi
   collect disk
 }
 t_disk_full() {  # the tier of 1 GiB filled by conversations of 60,000 positions: 15 to 26 MiB a rank each, so 80 pass it at the least (the test stops at the first drop)
-  run disk_full 100000 "--slots 2 --big-slots 0 --snap-every 4096 --pool-tokens 250000 --disk-gib 1" "" 2400 disk_full_test.py --log "$(elog disk_full_test.py)" --conversations 80
+  run disk_full 100000 "--slots 2 --snap-every 4096 --pool-tokens 250000 --disk-gib 1" "" 2400 disk_full_test.py --log "$(elog disk_full_test.py)" --conversations 80
   collect disk_full
 }
 t_churn() {  # NAME EXTRA: an agent-like load through dsfront with images beside it: the store sized to 10M positions at a 1M window, 24 conversations of 150,000 positions
@@ -380,15 +380,15 @@ PY
 t_churn_images() { t_churn churn_images ""; }
 t_churn_rest0() { t_churn churn_rest0 "--setenv DSGB10_REST_UNITS=0"; }   # no copy at a request's end, so a short consumer copies: clean_some records
 # the rest: the recipes of the earlier recording runs, their arguments read against the tests as they are
-t_disk_tight() { run disk_tight 110000 "--slots 4 --big-slots 0 --pool-tokens 110000 --disk-gib 32" "" 1500 disk_test.py --arm tight; collect disk_tight; }
-t_disk_r1c() { run disk_r1c 70000 "--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens 304000 --disk-gib 32" "" 2600 disk_test.py --out "$OUT/disk_r1c/spill.json" --log "$(elog disk_test.py)"; collect disk_r1c; }
+t_disk_tight() { run disk_tight 110000 "--slots 4 --pool-tokens 110000 --disk-gib 32" "" 1500 disk_test.py --arm tight; collect disk_tight; }
+t_disk_r1c() { run disk_r1c 70000 "--slots 1 --snap-every 4096 --pool-tokens 304000 --disk-gib 32" "" 2600 disk_test.py --out "$OUT/disk_r1c/spill.json" --log "$(elog disk_test.py)"; collect disk_r1c; }
 t_snap() { run snap "" "--disk-gib 48" "" 1700 snap_test.py --ced; collect snap; }
-t_squeeze() { run squeeze 1048576 "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 32" "$POISON" 1700 squeeze_test.py --n 300000 --agents 4; collect squeeze; }
-t_ssd() { run ssd 1048576 "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 32 --ssd-flush-s 2" "$POISON" 1700 ssd_test.py --log "$(elog ssd_test.py)" --flush-s 2; collect ssd; }
-t_fork() { run fork "" "--slots 32 --big-slots 0 --pool-tokens 21004288 --disk-gib 48" "$POISON" 1700 fork_test.py --log "$(elog fork_test.py)"; collect fork; }
-t_factor() { run factor 4194304 "--slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48" "" 3000 factor_test.py --log "$(elog factor_test.py)"; collect factor; }
-t_resume() { run resume 1048576 "--slots 2 --big-slots 0 --pool-tokens 2241331 --disk-gib 0" "" 1700 resume_test.py --ctx 100000 --new 400; collect resume 0; }
-t_room() { run room 1048576 "--slots 4 --big-slots 0 --pool-tokens 1808793 --disk-gib 0" "" 1700 room_test.py; collect room 0; }
+t_squeeze() { run squeeze 1048576 "--slots 4 --pool-tokens 1507328 --disk-gib 32" "$POISON" 1700 squeeze_test.py --n 300000 --agents 4; collect squeeze; }
+t_ssd() { run ssd 1048576 "--slots 4 --pool-tokens 1507328 --disk-gib 32 --ssd-flush-s 2" "$POISON" 1700 ssd_test.py --log "$(elog ssd_test.py)" --flush-s 2; collect ssd; }
+t_fork() { run fork "" "--slots 32 --pool-tokens 21004288 --disk-gib 48" "$POISON" 1700 fork_test.py --log "$(elog fork_test.py)"; collect fork; }
+t_factor() { run factor 4194304 "--slots 4 --pool-free-gib 10 --disk-gib 48" "" 3000 factor_test.py --log "$(elog factor_test.py)"; collect factor; }
+t_resume() { run resume 1048576 "--slots 2 --pool-tokens 2241331 --disk-gib 0" "" 1700 resume_test.py --ctx 100000 --new 400; collect resume 0; }
+t_room() { run room 1048576 "--slots 4 --pool-tokens 1808793 --disk-gib 0" "" 1700 room_test.py; collect room 0; }
 
 for n in $LIST; do "t_$n"; done
 CUR=

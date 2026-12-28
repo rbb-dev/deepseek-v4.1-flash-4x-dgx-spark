@@ -71,20 +71,20 @@ the KV store. KV stores just above the floor (one --max-ctx line of 131,072 posi
 5 numbers per 16,384 positions):
   (every arm with a --disk-tag below is a cold-cache test: COLD_CACHE=1 and TEST_DISK_GIB set to its --disk-gib (64, or 0 for no tier), the tag a temporary one,
   whose files go at once afterwards with the command engine-test.sh prints)
-  wait:      MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1114112 --engram-cache-mib 1 --max-image-rows 8000 --disk-gib 64 --keep-gib 0
+  wait:      MAXCTX=131072 "--slots 8 --pool-tokens 1114112 --engram-cache-mib 1 --max-image-rows 8000 --disk-gib 64 --keep-gib 0
              --disk-tag pullst" (KV 84 numbers against a floor of 42 + 10; the giant 40 images of 184 rows, 9 numbers of a rank's quarters
              and its prompt's 3)
   readagain, followup, newest: the served settings (--max-ctx 4194304 with extend on: STATS extend 1; a store of thousands of numbers,
              the SSD tier)
-  standstill: MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1677722 --engram-cache-mib 1 --max-image-rows 110400 --grow-ahead 1024
+  standstill: MAXCTX=131072 "--slots 8 --pool-tokens 1677722 --engram-cache-mib 1 --max-image-rows 110400 --grow-ahead 1024
              --disk-gib 64 --keep-gib 0 --disk-tag pullst" (KV 256 numbers; the giant's 600 images, 2 s late each);
              the no-disk arm: the same with --disk-gib 0 (engine-test.sh needs a --disk-tag: "--disk-gib 0 --keep-gib 0 --disk-tag pullst");
              the one-decoder arm read in pieces: the test's --decoders-first --runners-max 1 --runner 100000 --runner-new 20000 --giant-room 290
-             --pixel-delay-s 6 --many 347 --engine-log LOG (63,848 rows, above whole_rows) on MAXCTX=131072 "--slots 4 --big-slots 0 --pool-tokens
+             --pixel-delay-s 6 --many 347 --engine-log LOG (63,848 rows, above whole_rows) on MAXCTX=131072 "--slots 4 --pool-tokens
              1304167 --engram-cache-mib 1 --max-image-rows 63848 --grow-ahead 1024 --snap-every 1048576 --disk-gib 64 --keep-gib 0 --disk-tag pullst"
              (KV 335 numbers: the giant's 298 = 192 work area + 64 staging + its line's 24 + 18 of rows, the decoder's 34, and two or three
              that the decoder has used up some 110 s into the read of 170 s: the read then lends it one)
-  lend:      MAXCTX=131072 "--slots 12 --big-slots 0 --pool-tokens 1500000 --engram-cache-mib 1 --max-image-rows 110400 --grow-ahead 1024
+  lend:      MAXCTX=131072 "--slots 12 --pool-tokens 1500000 --engram-cache-mib 1 --max-image-rows 110400 --grow-ahead 1024
              --snap-every 1048576 --setenv DSGB10_STORE_CHECK=1" (the kept test cache: engine-test.sh adds it), the test's --leases --many 600
              --pixel-delay-s 6: a KV store of 394 numbers, of which the image prompt holds 64 (staging) + 192 (work area) + its line's 39 + 12 of rows,
              the borrowers 27 and the fillers the rest (pull_room_selftest.py checks the sums); no window bookmarks (--snap-every) move the

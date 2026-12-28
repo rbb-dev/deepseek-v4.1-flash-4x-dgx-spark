@@ -355,18 +355,8 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   const int R = kMaxRows;
   if (opt.slots < 1 || opt.slots > kMaxSlots) die("model: %d session slots (1..%d)", opt.slots, kMaxSlots);
   nslots = opt.slots;
-  // big slots (Options::big_slots): kUnitMul units each, the small ones one unit of max_ctx / kUnitMul
-  const int nbig = opt.big_slots > 0 && opt.big_slots < nslots ? opt.big_slots : nslots;
-  const int mul = nbig < nslots ? kUnitMul : 1;
-  if (mul > 1 && opt.max_ctx % (2 * kUnitMul)) die("model: --max-ctx %d with big slots: a multiple of %d", opt.max_ctx, 2 * kUnitMul);
-  const int unit_ctx = opt.max_ctx / mul;
-  nunits = 0;
-  for (int s = 0; s < nslots; ++s) {
-    unit_of[s] = nunits;
-    slot_ctx_[s] = s < nbig ? opt.max_ctx : unit_ctx;
-    nunits += s < nbig ? mul : 1;
-  }
-  if (nunits > kMaxUnits) die("model: %d session units (at most %d)", nunits, kMaxUnits);
+  nunits = nslots;  // a slot is one unit of the slot tables, and every slot can hold the whole context
+  for (int s = 0; s < nslots; ++s) unit_of[s] = s, slot_ctx_[s] = opt.max_ctx;
   // per-layer window rings, and the kv sources' caches, keys and carries: one of each per unit
   for (int L = 0; L < kLayers; ++L) {
     ring_kv0[L] = dalloc<uint8_t>(nunits * kRingKvBytes);

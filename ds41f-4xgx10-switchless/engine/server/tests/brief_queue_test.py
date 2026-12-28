@@ -3,14 +3,14 @@
 second reader that is reading (--case third: il::third_reader).
 
 --case queue (the default):
-Every line is held by a decoding conversation (--slots 4 --big-slots 0, four decoders), so a long cold prompt (--long rows) cannot
+Every line is held by a decoding conversation (--slots 4, four decoders), so a long cold prompt (--long rows) cannot
 begin and waits in the queue of long prompts. A short cold prompt (--short rows: under --interleave-whole-rows, over the whole-read
 line beside decoders, so a brief reader) arrives after it. Then one decoder ends and its line is free. Judged: the short prompt is
 read first (its first token before the long one's) and within --short-max s of the line coming free, and the decoders' longest wait
 while it is read is at most --wait-max. A guard of the queue order: a brief reader queued behind the long prompt (the order without
 the rule) would wait for the whole long read. Through rank 0's socket; nothing is kept (keep off).
 
-  dsgb10_rank --mode serve --slots 4 --big-slots 0 ...
+  dsgb10_rank --mode serve --slots 4 ...
   python3 engine/server/tests/brief_queue_test.py --socket S --tokens T.npy [--long 400000] [--short 8000]   exit 0 when every check passes
 
 --case third: four decoders, a long cold prompt (--long) reading, a second one of --second rows (at most --interleave-push-rows) reading
@@ -18,7 +18,7 @@ beside it, then a short cold one (--short, a brief reader) arrives. Judged: its 
 before the second reader's, and the decoders' longest wait at most --wait-max. A brief reader queued behind the second reader (without
 il::third_reader) would wait for all of its read (about 20 s at 120K rows with the share's windows). Seven lines:
 
-  dsgb10_rank --mode serve --slots 7 --big-slots 0 ...
+  dsgb10_rank --mode serve --slots 7 ...
   python3 engine/server/tests/brief_queue_test.py --case third --socket S --tokens T.npy [--long 400000] [--second 120000] [--short 6000]
 
 The host cases of interleave_test (queue_at, first_that_begins, third_reader) are the RED under -DPICO_OLD_RULES; these runs guard

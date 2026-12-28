@@ -200,7 +200,7 @@ struct Model::Impl {
   uint8_t *ring_kv0[kLayers], *ring_sc0[kLayers];
   detail::KvSrc kvs0[kKvSlots];
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
-  int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
+  int nunits = 1, cur_unit = 0;  // units (config.h kMaxUnits): what slot tables and strides index
   int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {};
   // the slot memory pool (vmm.h; Options::vmm): the kv sources' sixteen arrays are ranges of it, mapped per
   // slot as its session grows (ensure_mapped): array a of kv source k is the pool's array 4 * k + a

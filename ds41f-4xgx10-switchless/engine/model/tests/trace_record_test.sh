@@ -120,7 +120,7 @@ for n in cancel disk; do
 done
 [ -e "$P/spill/rank0.test.spill" ]; ok $? "the kept test cache's file is untouched"
 has "^ET cancel_test.py \| --disk-gib 48 --disk-tag tr1111cancel --setenv DSGB10_STORE_TRACE=$W/r1/cancel/tr --setenv DSGB10_STORE_CHECK=1 \| maxctx= " "$W/calls.log"; ok $? "cancel: the serving settings, the tag, the trace directory and the check on every rank, the test"
-has "^ET disk_test.py \| --slots 1 --big-slots 0 --snap-every 4096 --pool-tokens 240000 --disk-gib 32 --disk-tag tr1111disk .*\| maxctx=70000 \| " "$W/calls.log"; ok $? "disk: the compare arm on the test header's spilling server (1 line, MAXCTX 70000)"
+has "^ET disk_test.py \| --slots 1 --snap-every 4096 --pool-tokens 240000 --disk-gib 32 --disk-tag tr1111disk .*\| maxctx=70000 \| " "$W/calls.log"; ok $? "disk: the compare arm on the test header's spilling server (1 line, MAXCTX 70000)"
 bad=$(grep -oE -- '--disk-gib [0-9.]+' "$W/calls.log" | awk '$2 > 48' | wc -l)
 [ "$bad" = 0 ]; ok $? "no start names a tier over 48 GiB"
 n=$(grep -c '^ET ' "$W/calls.log"); c=$(grep -c '^COLD .* 1$' "$W/calls.log")
@@ -192,7 +192,7 @@ rm -f "$P"/spill/rank0.tr1111*
 # ---- disk on the old W2 start when asked
 : > "$W/calls.log"
 DISK_SHAPE=w2 env_run r13 "$W/BIN" disk; rc=$?
-[ "$rc" = 0 ] && has "^ET disk_test.py \| --slots 4 --big-slots 0 --pool-tokens 110000 --disk-gib 32 .*\| maxctx=110000 \| .* --arm tight\$" "$W/calls.log"; ok $? "DISK_SHAPE=w2 records the old start with the tight arm ($rc)"
+[ "$rc" = 0 ] && has "^ET disk_test.py \| --slots 4 --pool-tokens 110000 --disk-gib 32 .*\| maxctx=110000 \| .* --arm tight\$" "$W/calls.log"; ok $? "DISK_SHAPE=w2 records the old start with the tight arm ($rc)"
 rm -f "$P"/spill/rank0.tr1111*
 
 # ---- inputs checked before the first start
@@ -215,13 +215,13 @@ env_run r6 "$W/BIN" nosuch; rc=$?
 : > "$W/calls.log"; : > "$W/calls.log.pids"
 env_run r7 "$W/BIN" lazy_window lazy_window_idle engram_lend image_link_pass disk_full lines
 rc=$?; ok $rc "lazy_window, lazy_window_idle, engram_lend, image_link_pass, disk_full and lines record ($rc)"
-has "^ET lazy_window_test.py \| --slots 4 --big-slots 0 --pool-free-gib 10 --disk-gib 48 --window-idle-s 0 --setenv DSGB10_LOG_DETAIL=1 .*\| maxctx=4194304 \| .* --only a,b,c\$" "$W/calls.log"; ok $? "lazy_window: the engine's idle close off, checks a b c"
+has "^ET lazy_window_test.py \| --slots 4 --pool-free-gib 10 --disk-gib 48 --window-idle-s 0 --setenv DSGB10_LOG_DETAIL=1 .*\| maxctx=4194304 \| .* --only a,b,c\$" "$W/calls.log"; ok $? "lazy_window: the engine's idle close off, checks a b c"
 has "^ET lazy_window_test.py \| .*--window-idle-s 60 --setenv DSGB10_LOG_DETAIL=1 .*--only a,b,c,d,e --idle-s 60\$" "$W/calls.log"; ok $? "lazy_window_idle: the engine's idle close at 60 s, checks a to e, the test's idle wait 60 s"
 has "^ET engram_lend.py \| --disk-gib 48 .*\| maxctx=4194304 " "$W/calls.log" && has "^engram_lend_test.py resize --socket $P/run/engine.sock --hosts local u@w1 u@w2 u@w3 --sizes 2048,6912,4096 --log $W/r7/engram_lend/rank0.log\$" "$W/calls.log" \
   && has "^JOURNALCTL --user -u pico-engine.service -f -o cat --since now\$" "$W/calls.log" \
   && has "^engram_lend_test.py identity --socket $P/run/engine.sock --tokens $P/testdata/tokens.npy --out-dir $W/r7/engram_lend/identity\$" "$W/calls.log"; ok $? "engram_lend: one start, then resize and identity against it"
-has "^ET image_link_test.py \| --slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1 .*\| maxctx=200000 " "$W/calls.log"; ok $? "image_link_pass: the test's header settings, a 1 GiB tier"
-has "^ET disk_full_test.py \| --slots 2 --big-slots 0 --snap-every 4096 --pool-tokens 250000 --disk-gib 1 .*\| maxctx=100000 \| .*--conversations 80\$" "$W/calls.log"; ok $? "disk_full: 80 conversations on a 1 GiB tier"
+has "^ET image_link_test.py \| --slots 2 --pool-tokens 250000 --disk-gib 1 .*\| maxctx=200000 " "$W/calls.log"; ok $? "image_link_pass: the test's header settings, a 1 GiB tier"
+has "^ET disk_full_test.py \| --slots 2 --snap-every 4096 --pool-tokens 250000 --disk-gib 1 .*\| maxctx=100000 \| .*--conversations 80\$" "$W/calls.log"; ok $? "disk_full: 80 conversations on a 1 GiB tier"
 has "^ET lines_test.py \| --slots 32 --disk-gib 48 " "$W/calls.log"; ok $? "lines: 32 lines"
 n=$(find "$W/r7/traces" -name '*.t1.gz' | wc -l)
 [ "$n" = 6 ] && [ "$(wc -l < "$W/r7/traces/RECORDED.sha256")" = 6 ]; ok $? "six traces and six sha256 lines ($n)"

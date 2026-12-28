@@ -49,6 +49,10 @@ int main() {
   check(count(p, "refuse_start(") >= 30, "parse(): its checks refuse the start (" + std::to_string(count(p, "refuse_start(")) + " refuse_start)");
   check(p.find("refuse_start(\"--disk-tag: at most 32 of a-z, 0-9, _ and -\")") != std::string::npos,
         "--disk-tag's check (an upper-case tag) refuses the start");
+  const size_t bs = p.find("s == \"--big-slots\"");  // gone, but in settings files written by hand: 0 asked for what every start does now
+  const std::string big = bs == std::string::npos ? "" : p.substr(bs, p.find("else if", bs) - bs);
+  check(big.find("std::atoi(val().c_str()) != 0) refuse_start(\"--big-slots is gone") != std::string::npos,
+        "--big-slots 0 of an earlier settings file still starts; another value refuses the start and says why");
   const std::string m = body(src, "int main(int argc, char** argv) {");
   const size_t e0 = m.find("model::exact::env_error"), e1 = m.find("model::rowattn::env_error");
   const std::string env = e0 == std::string::npos || e1 == std::string::npos ? "" : m.substr(e0, m.find('\n', e1) - e0);

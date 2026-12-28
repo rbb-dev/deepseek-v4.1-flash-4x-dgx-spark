@@ -21,7 +21,7 @@ static void check(bool ok, const std::string& what) {
 // The served ENGINE_ARGS and --setenv settings, as the settings file holds them; the machine's own (weights, abliteration,
 // vision and confidence-network files) are not defaults and not in this list.
 static const std::map<std::string, std::string> kFlagValues = {
-    {"--max-ctx", "4194304"}, {"--slots", "32"},         {"--big-slots", "0"},           {"--pool-free-gib", "6.3"},
+    {"--max-ctx", "4194304"}, {"--slots", "32"},                    {"--pool-free-gib", "6.3"},
     {"--prefill-rows-max", "16384"}, {"--engram-vram", "on"}, {"--disk-gib", "512"},     {"--engram-cache-mib", "2032"},
     {"--front-mib", "840"},   {"--media-mib", "2048"},   {"--pscan", "all"},             {"--kv-split", "tiered"},
     {"--memlimit-socket", "~/dsgb10/run/pico-memlimit.sock"},
@@ -137,7 +137,7 @@ int main() {
       check(!served::applies({"--mode", mode}), std::string(mode) + " without --served: no environment");
       check(taken({"--mode", mode}).empty(), std::string(mode) + " without --served: no flag");
     }
-    for (const char* k : {"--max-ctx", "--slots", "--big-slots", "--pool-free-gib", "--prefill-rows-max", "--disk-gib", "--front-mib",
+    for (const char* k : {"--max-ctx", "--slots", "--pool-free-gib", "--prefill-rows-max", "--disk-gib", "--front-mib",
                           "--media-mib", "--keep-gib", "--kv-split"})
       check(!taken({"--mode", "bench", "--served"}).count(k), std::string("bench --served leaves out ") + k);
     // a flag the start names, or its off form, stays the start's

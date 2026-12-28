@@ -24,18 +24,18 @@ Engine settings (engine-test.sh BIN "SETTINGS" recall_test.py ...; memory needs 
 name a --disk-gib of their own and are cold-cache tests: COLD_CACHE=1 and TEST_DISK_GIB set to it (64, or 0 for no tier), the --disk-tag a temporary one, whose files go at once
 afterwards with the command the script prints):
   memory: the served settings (--max-ctx 4194304), and "--exact"
-  ssd:    MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1677722 --engram-cache-mib 1 --max-image-rows 110400 --kv-split off
+  ssd:    MAXCTX=131072 "--slots 8 --pool-tokens 1677722 --engram-cache-mib 1 --max-image-rows 110400 --kv-split off
           --disk-gib 64 --keep-gib 0 --disk-tag recall" (512 numbers: the encoder's work area takes 192 (three groups: two areas, two images in flight) after the start
           floor is checked, and the Engram cache takes every group the pool can lend unless it is held to one (--engram-cache-mib 1), so
           the KV store holds 256 against a floor of 177: one --max-ctx conversation 42, one request of 110,400 image rows 135; a turn 1
           of 600 images about 39 of them, four such conversations with the text controls; a pool of 838,860 tokens leaves 64 and turn 2 is refused);
           again with --exact. The fillers (--fill-tokens each, each measured by what the pool holds more after it) go until
           they hold more numbers than conversations could hold when the fill began (free and unreserved, idle lines', stored ones').
-  split:  MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1468007 --engram-cache-mib 1 --max-image-rows 110400 --kv-split tiered
+  split:  MAXCTX=131072 "--slots 8 --pool-tokens 1468007 --engram-cache-mib 1 --max-image-rows 110400 --kv-split tiered
           --disk-gib 0 --keep-gib 0 --disk-tag recall": NO disk tier, so conversations are split (the split tier, L2) rather than imaged to
           the SSD (with a disk tier the imager runs and nothing is split); the fillers stop once two conversations (the twins) are split,
           and each twin's turn 2 must join its own back (STATS joins_total)
-  return: the served configuration, MAXCTX=131072 "--slots 8 --big-slots 0 --pool-tokens 1468007 --engram-cache-mib 1 --max-image-rows
+  return: the served configuration, MAXCTX=131072 "--slots 8 --pool-tokens 1468007 --engram-cache-mib 1 --max-image-rows
           110400 --kv-split tiered --disk-gib 64 --keep-gib 0 --disk-tag recall": the imager writes each conversation's quarter images to
           the SSD and a turn 2 returns them (STATS returns_read_total); its negative control is the same case on the ssd settings (--kv-split off), where
           a turn 2 is restored whole (restores_total) and no return is read

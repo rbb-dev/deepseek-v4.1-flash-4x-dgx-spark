@@ -26,7 +26,7 @@ struct Env {
 
 // --served: a test mode (bench, decode, spectf, ...) runs the served engine's settings. Every variable of kEnv applies, the way
 // it does to serve (a start's own environment or --setenv wins). Of the flags, per entry:
-//  --max-ctx --slots --big-slots   no: the size of the session slots; a test names its own (serve sizes them beside the
+//  --max-ctx --slots               no: the size of the session slots; a test names its own (serve sizes them beside the
 //                                  chunk pool)
 //  --pool-free-gib --prefill-rows-max --disk-gib --front-mib --media-mib --kv-split
 //                                  no: the chunk pool, the second prefill set, the disk tier, the front-end's and media caps,
@@ -38,7 +38,7 @@ struct Env {
 //                                  (the drafters act where the mode drafts)
 #ifndef PICO_OLD_RULES
 inline constexpr Flag kFlags[] = {
-    {"--max-ctx", "4194304", false},        {"--slots", "32", false},               {"--big-slots", "0", false},
+    {"--max-ctx", "4194304", false},        {"--slots", "32", false},               
     {"--pool-free-gib", "6.3", false},      {"--prefill-rows-max", "16384", false}, {"--engram-vram", "on", true},
     {"--disk-gib", "512", false},           {"--draft-head4", nullptr, true},       {"--draft-markov8", nullptr, true},
     {"--engram-cache-mib", "2032", true},   {"--front-mib", "840", false},          {"--media-mib", "2048", false},

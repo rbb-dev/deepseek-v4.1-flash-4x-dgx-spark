@@ -2,7 +2,7 @@
 """Growth (docs/engine.md, "The chunk pool"): a request reserves its prompt and a horizon of response (--grow-ahead), not every
 token it may generate, and a response goes past its horizon one horizon at a time. (a) --n responses with max_new = the context
 decode together on a small pool; (b) one response of --long tokens on a small --grow-ahead ends at its length and the log
-shows its reservation growing. Start the server with e.g. --slots 8 --big-slots 0 --pool-tokens 1507328 --grow-ahead 256.
+shows its reservation growing. Start the server with e.g. --slots 8 --pool-tokens 1507328 --grow-ahead 256.
 
   python3 engine/server/tests/growth_test.py --socket S --tokens T.npy --log engine.log [--grow-ahead 256]
 """

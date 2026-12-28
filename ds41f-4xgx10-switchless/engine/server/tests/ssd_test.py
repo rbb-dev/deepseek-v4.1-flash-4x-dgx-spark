@@ -6,7 +6,7 @@ at the same position and answers bit-equal after read-back; (c) again after the 
 through a CONFIG frame. Through rank 0's socket, on a small pool with a disk tier.
 
   python3 engine/server/tests/ssd_test.py --socket S --tokens T.npy [--log engine.log] [--flush-s 2]
-  e.g. --max-ctx 1048576 --slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 32 [--ssd-flush-s 2]: four 300K fillers take
+  e.g. --max-ctx 1048576 --slots 4 --pool-tokens 1507328 --disk-gib 32 [--ssd-flush-s 2]: four 300K fillers take
   every line and do not fit beside A (with fewer fillers than lines A can keep its line through a round: nothing then reads it
   back). The pool is never smaller than one conversation of --max-ctx (server/main.cpp, the chunk pool's size), so at the served
   4,194,304 the fillers fit beside A and nothing is squeezed: the test refuses (exit 2) when one conversation of the start's

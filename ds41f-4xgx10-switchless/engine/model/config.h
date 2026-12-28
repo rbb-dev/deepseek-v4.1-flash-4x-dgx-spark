@@ -49,13 +49,8 @@ constexpr int kMaxShareRows = 16;
 // Entries a drafted batch step (B3) takes at most, whatever the slots: its graph's if nodes and memory grow
 // with them, and past 8 sessions a step of kMaxRows rows leaves no room for a draft each.
 constexpr int kMaxSpecEnts = 8;
-// Physical session units (Options::big_slots): a slot of the full context is kUnitMul units of the small
-// slots' size laid end to end, so every kernel's slot * stride addressing stays uniform (a slot table holds
-// units, the server's slots stay logical: cancel bits, Cmd::live).
-// Every slot is at least one unit, so 64 slots of the full context (--big-slots 0) are 64 units; mixed big and small
-// slots count kUnitMul for a big one.
+// The slot tables' entries (units): a session slot is one, up to kMaxSlots; the device tables indexed by them have this many
 constexpr int kMaxUnits = 128;
-constexpr int kUnitMul = 8;
 
 // attention, per rank
 constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;  // wq_a: 320 rows per rank
@@ -101,5 +96,6 @@ constexpr int kIdxSlots = 8;
 constexpr int idx_slot(int L) { return L == 2 ? 0 : L == 8 ? 1 : L == 14 ? 2 : L == 20 ? 3 : 4 + (L - 24) / 4; }
 constexpr int kKvSlots = 4;
 constexpr int kv_slot(int L) { return L == 2 ? 0 : L == 8 ? 1 : L == 14 ? 2 : 3; }
+constexpr int kChunkSnaps = 32;  // window snapshots inside one prompt chunk at most
 
 }  // namespace model

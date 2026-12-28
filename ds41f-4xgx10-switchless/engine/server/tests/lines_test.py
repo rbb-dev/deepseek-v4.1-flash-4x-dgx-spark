@@ -5,7 +5,7 @@ requests take turns).
 (a) every session's first turn; (b) second turns resume from their slots with nothing going through the store; (c) --decode
 sessions decode together and each reaches --tokens-each tokens before --limit seconds, then all cancel cleanly.
 
-  dsgb10_rank --mode serve --slots 32 --big-slots 0 --max-ctx 1048576 ... > engine.log
+  dsgb10_rank --mode serve --slots 32 --max-ctx 1048576 ... > engine.log
   python3 engine/server/tests/lines_test.py --log engine.log [--socket S] [--tokens tokens.npy] [--n 65536]
       [--decode 24] [--tokens-each 64] [--limit 600] [--tolerance 128]
 

@@ -44,7 +44,7 @@ The engine's settings each arm needs:
            conversations of --ids-conv positions until the sum passes it). Proves: a conversation whose ids left memory
            (STATS ids_file_sessions > 0: they are in its pieces on the SSD) builds a prefix request after they are read back, and the reply equals a twin's (same
            turns, next request whole, no flag; the history holds decoded positions, so cold is not the reference).
-  ids-busy an engine started with --ids-host-mib 4 --slots 3 --big-slots 0 and --disk-gib > 0 (the ids cap; a line's conversation
+  ids-busy an engine started with --ids-host-mib 4 --slots 3 and --disk-gib > 0 (the ids cap; a line's conversation
            keeps its ids, so few lines leave most conversations free to go out). The ids arm while one request decodes the whole
            time (--busy-tokens), so the engine never idles: conversations of --ids-conv positions until the sum passes the cap.
            Proves: the cap is enforced at the requests' ends (red on an engine that enforces it only while idle: 0 files and the sum
@@ -346,7 +346,7 @@ def arm_ids(e, T, a):
 
 
 def arm_ids_busy(e, T, a):
-    print('== ids-busy: the ids cap while a request decodes the whole time (engine --ids-host-mib %d --slots %d --big-slots 0)' % (a.ids_cap_mib, a.lines))
+    print('== ids-busy: the ids cap while a request decodes the whole time (engine --ids-host-mib %d --slots %d)' % (a.ids_cap_mib, a.lines))
     S = 0x5a60000000000000
     cap = a.ids_cap_mib << 20
 
@@ -462,7 +462,7 @@ def main():
     ap.add_argument('--sizes', type=int, nargs='+', default=[16384, 131072, 1000000])
     ap.add_argument('--ids-conv', type=int, default=300000, help='positions of each conversation of the ids arm')
     ap.add_argument('--ids-cap-mib', type=int, default=4, help='the engine\'s --ids-host-mib, for the ids-busy arm')
-    ap.add_argument('--lines', type=int, default=3, help='the engine\'s --slots, for the ids-busy arm (start it with --big-slots 0)')
+    ap.add_argument('--lines', type=int, default=3, help='the engine\'s --slots, for the ids-busy arm')
     ap.add_argument('--busy-tokens', type=int, default=60000, help='the ids-busy arm\'s decoder: tokens it decodes at most')
     ap.add_argument('--restart-cmd', default='')
     ap.add_argument('--log-cmd', default='', help='a command that prints the engine\'s log (the ids and restart arms check its read-back line)')

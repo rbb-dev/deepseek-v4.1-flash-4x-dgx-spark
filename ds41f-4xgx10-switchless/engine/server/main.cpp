@@ -487,9 +487,8 @@ struct Args {
   double keep_gib = 0, keep_days = 30;  // --keep-gib is accepted and ignored (the cache file is always kept whole); --keep-days is the age past which an idle conversation is dropped while serving
   bool keep_gib_given = false;
   int snap_every = 1024, small_rows = 8;
-  int slots = 1, slot = 0;
+  int slots = 1, slot = 0;  // session slots (model::Options::slots); the golden modes' slot
   int copy_mib = 512;  // --copy-mib N: copy drafting's arena a rank (model::Options::copy_mib; used only with DSGB10_COPY)
-  int big_slots = 0;  // --big-slots B: slots [0, B) hold --max-ctx, the others --max-ctx / 8 (model::Options::big_slots)  // session slots (model::Options::slots); the golden modes' slot
   int bgraph_bodies = 0;      // DIAGNOSTICS (spec.cu, the batch graph): switch bodies to capture (0: kMaxRows)
   bool bgraph_noif = false;   // DIAGNOSTICS: the entries' accepts without if nodes
   bool bgraph_check = false;  // DIAGNOSTICS: the one-session draft of every entry after the batch
@@ -640,6 +639,9 @@ Args parse(int argc, char** argv) {
     else if (s == "--slot-gib" || s == "--session-gib" || s == "--session-margin-gib" || s == "--no-vmm")
       refuse_start("%s is gone: the chunk pool's size is --pool-free-gib G and/or --pool-tokens N (--pool-pick smaller|larger; "
           "docs/engine.md, \"The chunk pool\")", s.c_str());
+    else if (s == "--big-slots") {  // every slot holds the whole context, which 0 asked for
+      if (std::atoi(val().c_str()) != 0) refuse_start("--big-slots is gone: every slot holds the whole context; take it out of the settings");
+    }
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
@@ -652,7 +654,6 @@ Args parse(int argc, char** argv) {
     }
     else if (s == "--snap-every") a.snap_every = std::atoi(val().c_str());
     else if (s == "--slots") a.slots = std::atoi(val().c_str());
-    else if (s == "--big-slots") a.big_slots = std::atoi(val().c_str());
     else if (s == "--copy-mib") a.copy_mib = std::atoi(val().c_str());
     else if (s == "--bgraph-bodies") a.bgraph_bodies = std::atoi(val().c_str());
     else if (s == "--bgraph-noif") a.bgraph_noif = true;
@@ -955,7 +956,6 @@ int main(int argc, char** argv) {
   mo.lend_null_mib = a.lend_null_mib;
   mo.tree_probe = !a.tree_probe.empty();
   mo.slots = a.slots;
-  mo.big_slots = a.big_slots;
   mo.copy_mib = a.copy_mib;
   mo.pool_one_line = a.mode == "serve";  // it grows to the chosen size before serving (step 6)
   mo.kv_split = a.mode == "serve" && a.kv_split;

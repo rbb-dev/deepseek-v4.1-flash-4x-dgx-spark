@@ -10,7 +10,6 @@
 use crate::linger::{LingerListener, Peer};
 use axum::extract::connect_info::ConnectInfo;
 use axum::serve::Listener;
-use hyper::service::Service as _;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;

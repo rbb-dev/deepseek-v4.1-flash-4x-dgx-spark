@@ -423,7 +423,7 @@ class Model {
   // gathers on the vision ring); the same call in the same order on every rank. Each image's state: vision_span_state.
   void vision_run_beside_unit(int key, const VitUnitImage* im, int n, const uint8_t* const* pixels);
   int slots() const;
-  int slot_ctx(int s) const;  // positions slot s holds (Options::big_slots)
+  int slot_ctx(int s) const;  // positions slot s can hold
   // Slot memory (Options::vmm; every call is a no-op or zero without it). slot_reserve: commit the chunks a request of
   // `need` positions can use in slot s, replacing its earlier reservation; dies when other commitments leave too little
   // (check slot_chunks_for first). slot_release: slot s's session has left (state saved, nothing queued): its chunks go back.

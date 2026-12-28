@@ -1569,10 +1569,10 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   if (p.nd != kDraftModel && p.nd != kDraftShort && p.nd != kDraft) die("dspark::Draft: draft_batch of %d rows an entry", p.nd);
   if (p.nd * p.n > kWideRows) die("dspark::Draft: draft_batch of %d x %d rows", p.n, p.nd);
   if (p.n > kBatchEnts || p.nd * p.n > kBatchRows) return draft_batch_wide(p, s);
-  const int ndb = p.nd, brows = kBatchRows;
+  const int ndb = p.nd;
   const int R = ndb * p.n;
   // draft()'s configs: the same k order, split-K slices and folds per output
-  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
+  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
   dsk::MoeCfg mc{};
   mc.down = 4;

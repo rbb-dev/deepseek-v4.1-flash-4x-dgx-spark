@@ -63,7 +63,7 @@ MemWatchView mem_watch_view();
 // What rank 0 tells every rank to do next (Ring::allgather_host on the bootstrap sockets, ~0.1-2 ms:
 // once per request or chunk, never per decode step).
 constexpr int kMaxStop = 32;
-constexpr int kMaxSnaps = 32;
+constexpr int kMaxSnaps = model::kChunkSnaps;
 enum : int32_t {
   kCmdStop = 0,     // leave the command loop
   kCmdStep = 1,     // a golden-mode step (model::Ctl)

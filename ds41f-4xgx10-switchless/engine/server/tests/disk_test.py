@@ -52,7 +52,7 @@ SPLIT (the store-only server in a split mode): the same requests on a server wit
   "reached under the imager"). The spilling and tight servers in max run the same store path as with the served default tiered
   (both mark: state.cu make_store g.mark = imager && kv_split; the two modes differ in the rides inside a decoding run only,
   split_pace.h ride_due, and here nothing else is idle while a turn decodes): the spilling server's compare covers them.
-      COLD_CACHE=1 TEST_DISK_GIB=0 MAXCTX=70000 engine-test.sh BIN "--slots 1 --big-slots 0 --snap-every 4096 --kv-split max --disk-tag g5split" \\
+      COLD_CACHE=1 TEST_DISK_GIB=0 MAXCTX=70000 engine-test.sh BIN "--slots 1 --snap-every 4096 --kv-split max --disk-tag g5split" \\
           disk_test.py --out split.json      then   disk_test.py --compare store.json split.json
 
 ARM tight (--arm tight): the admission feature's own arm. A pool of 35 numbers holds one long conversation and nothing else: its window
@@ -80,13 +80,13 @@ slack, a window bookmark 2 numbers, an end bookmark 3, a snapshot every --snap-e
 
 Engine settings (engine-test.sh takes them as one string; give both servers the same lines and snapshot spacing; each runs on a cold cache of its own, a temporary
 tag with COLD_CACHE=1 and TEST_DISK_GIB below, whose files go at once afterwards with the command the script prints, pico-ctl.sh drop-tag TAG):
-  store-only : COLD_CACHE=1 TEST_DISK_GIB=0 MAXCTX=70000 engine-test.sh BIN "--slots 1 --big-slots 0 --snap-every 4096 --kv-split off --disk-tag g5store" \\
+  store-only : COLD_CACHE=1 TEST_DISK_GIB=0 MAXCTX=70000 engine-test.sh BIN "--slots 1 --snap-every 4096 --kv-split off --disk-tag g5store" \\
                    disk_test.py --out store.json
-  spilling   : COLD_CACHE=1 TEST_DISK_GIB=32 MAXCTX=70000 engine-test.sh BIN "--slots 1 --big-slots 0 --snap-every 4096 --pool-tokens 240000 --disk-tag g5disk" \\
+  spilling   : COLD_CACHE=1 TEST_DISK_GIB=32 MAXCTX=70000 engine-test.sh BIN "--slots 1 --snap-every 4096 --pool-tokens 240000 --disk-tag g5disk" \\
                    disk_test.py --out disk.json --log ~/dsgb10/logs/engine-disk_test.log
   split      : the SPLIT section's start, disk_test.py --out split.json
   compare    : python3 engine/server/tests/disk_test.py --compare store.json disk.json        (12 of 12 requests equal; split.json the same)
-  tight arm  : COLD_CACHE=1 TEST_DISK_GIB=32 MAXCTX=110000 engine-test.sh BIN "--slots 4 --big-slots 0 --pool-tokens 110000 --disk-tag g5tight" disk_test.py --arm tight
+  tight arm  : COLD_CACHE=1 TEST_DISK_GIB=32 MAXCTX=110000 engine-test.sh BIN "--slots 4 --pool-tokens 110000 --disk-tag g5tight" disk_test.py --arm tight
 
   python3 engine/server/tests/disk_test.py --out store.json                                     # against a store-only server
   python3 engine/server/tests/disk_test.py --out disk.json --log engine.log                     # against the spilling server

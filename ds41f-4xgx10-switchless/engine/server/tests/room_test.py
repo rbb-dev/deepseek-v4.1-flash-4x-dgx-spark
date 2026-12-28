@@ -4,7 +4,7 @@ engine never stops for it. Session X holds a slot with a short turn's memory, th
 X's next turn asks for more than its slot and the free chunks can hold: it must run (state saved, read back in the slot it
 gets, history reused) while the long requests go on and the engine stays up.
 
-  dsgb10_rank --mode serve --slots 4 --big-slots 0 --pool-tokens 1808793 ...
+  dsgb10_rank --mode serve --slots 4 --pool-tokens 1808793 ...
   python3 engine/server/tests/room_test.py [--socket S] [--tokens tokens.npy] [--m 500000]
 """
 import argparse

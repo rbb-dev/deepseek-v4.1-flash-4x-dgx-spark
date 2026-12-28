@@ -6,7 +6,7 @@ position p" and the base's STATS conv_on_disk / quarter_slots stay), the fork eq
 turn restarts at its history's end. Through rank 0's socket (serve_test.py's client); the engine runs --kv-split cache with a disk tier.
 
   python3 engine/server/tests/fork_tail_test.py --socket S --tokens T.npy --log engine.log [--n 200000] [--p 60000]
-  settings: MAXCTX=300000 --slots 2 --big-slots 0 --pool-tokens 330000 --disk-gib 32 --kv-split cache
+  settings: MAXCTX=300000 --slots 2 --pool-tokens 330000 --disk-gib 32 --kv-split cache
 
 Steps (each proved from the log and STATS; a step that did not happen ends the run with exit 2, never 0):
   1. the base B of --n positions, kept; a filler of the same size takes the pool: B's quarters go to the disk tier (conv_on_disk 1);

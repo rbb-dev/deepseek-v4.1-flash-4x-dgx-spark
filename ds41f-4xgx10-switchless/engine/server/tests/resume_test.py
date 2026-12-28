@@ -30,7 +30,7 @@ request of 10 finds 1 and waits for the pool with a fourth line free, until a de
 (--snap-every 1048576): at 4,096 each decoder would hold 8 numbers more and the reader would never begin beside them. The reader's
 read (~11 s) pauses the decoders; --interleave-gap-ms 1500 makes each silence about 1 s (a piece is at most 8,192 rows), over the 0.5 s cut.
 
-  engine: MAXCTX=131072 --slots 4 --big-slots 0 --snap-every 1048576 --pool-tokens 229000 --interleave-gap-ms 1500 --setenv DSGB10_LOG_DETAIL=1
+  engine: MAXCTX=131072 --slots 4 --snap-every 1048576 --pool-tokens 229000 --interleave-gap-ms 1500 --setenv DSGB10_LOG_DETAIL=1
   resume_test.py --socket S --tokens T.npy --ctx 20000 --new 2000 --sessions 4 --reader 2 --reader-ctx 120000 --reader-new 100 --late 1 \\
       --late-after-progress 2 --want-no-reads --want-pool-wait --log-cmd 'cat RANK0_LOG'
 
