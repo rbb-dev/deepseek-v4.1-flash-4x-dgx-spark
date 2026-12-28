@@ -139,9 +139,10 @@ CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int ste
 
 // ---- a copying session in a shared step ----
 // The cursor and the ladder are the same, its unit's; a shared step's body holds any number of rows, so nothing is fitted. A session on rung 1 or 2 takes up to
-// kShareDrafts source tokens in place of its chain's drafts and the short proposal; kShareEnts sessions of a step do at most (the draft module's room for accepted
+// kShareDrafts source tokens in place of its chain's drafts and the short proposal; share_ents sessions of a step do at most (the draft module's room for accepted
 // rows), those with the longest matches behind them.
-constexpr int kShareDrafts = 15, kShareEnts = 2;
+constexpr int kShareDrafts = 15;
+CPY_HD constexpr int share_ents(int sessions) { return sessions == 3 ? 3 : 2; }  // long copies a shared step may take
 constexpr float kShareHold = 0.985f, kShareTail = 0.6f;
 // What the trims take copied token j for: 0.985 of the one before it (one that failed ends the run, so they rarely do), but at most 0.6 past the seventh: the rows
 // beyond the usual ones are the first to go, and push out no draft of another session that is likelier than not
@@ -177,7 +178,7 @@ CPY_HD inline bool share_takes(const int* len, int n, int k) {
   if (len[k] <= 0) return false;
   int ahead = 0;
   for (int q = 0; q < n; ++q) ahead += len[q] > len[k] || (len[q] == len[k] && q < k);
-  return ahead < kShareEnts;
+  return ahead < share_ents(n);
 }
 
 // A request's long steps, counted on the host from each verify step's rows and emitted tokens: the drafts they verified (rows) and

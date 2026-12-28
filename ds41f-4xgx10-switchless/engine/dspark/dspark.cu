@@ -1237,7 +1237,7 @@ void Draft::accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s) {
   int* const apos = reinterpret_cast<int*>(mkv + kBlocks * A * 512);
   int* const aslot = apos + A;
   int* const rows_n = aslot + A;
-  const int M = std::min(kMaxAcc * (a.n + std::min(a.n, kAccLong)), kAccAllRows);
+  const int M = std::min(kMaxAcc * (a.n == 3 ? 6 : a.n + std::min(a.n, kAccLong)), kAccAllRows);  // copy_run.h share_ents
   dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
   c8.tiled = c8k.tiled = true;
   int* const live = rows_n + 1;  // the rows there are: a step of eight sessions has about 16, not 64
@@ -1561,6 +1561,36 @@ void Draft::bmix(const uint16_t* x, int rows, const float* fn, const float* fn_a
                s, b.bpre);
 }
 
+// The shared passes' weights fetched ahead. DSGB10_DRAFT_PF=A,B,C: us; 0: off.
+static const std::array<float, 3>& pf_us() {
+  static const std::array<float, 3> pf = [] {
+    std::array<float, 3> v{90, 60, 55};
+    const char* e = getenv("DSGB10_DRAFT_PF");
+    if (e && *e && sscanf(e, "%f,%f,%f", &v[0], &v[1], &v[2]) != 3) die("DSGB10_DRAFT_PF=%s: three times in us", e);
+    return v;
+  }();
+  return pf;
+}
+constexpr size_t kFnBytes = (size_t)24 * kHc * kDim * 4;  // a sublayer's mHC matrix
+constexpr float kFnUs = 9;                                // us
+void Draft::pf_block(int site, const BlockW& w, bool fn, cudaStream_t s) {
+  fn = fn && w.attn_fn_all;
+  const void* const q[3] = {fn ? w.attn_fn_all : nullptr, w.wq_b, w.wo_a};
+  const size_t n[3] = {fn ? kFnBytes : 0, (size_t)8192 * kQLora, (size_t)2048 * 4096};
+  if (pf_us()[0] > 0) comm_->prefetch(site, q, n, 3, s, pf_us()[0] + (fn ? kFnUs : 0));
+}
+void Draft::pf_attention(const BlockW& w, cudaStream_t s) {
+  const void* const q[1] = {w.wo_b};
+  const size_t n[1] = {(size_t)2048 * kDim};
+  if (pf_us()[1] > 0) comm_->prefetch(4, q, n, 1, s, pf_us()[1]);
+}
+void Draft::pf_experts(const BlockW& w, bool fn, cudaStream_t s) {
+  fn = fn && w.ffn_fn_all;
+  const void* const q[5] = {fn ? w.ffn_fn_all : nullptr, w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
+  const size_t n[5] = {fn ? kFnBytes : 0, w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim, (size_t)kDim * 576};
+  if (pf_us()[2] > 0) comm_->prefetch(1, q, n, 5, s, pf_us()[2]);
+}
+
 void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   Buf& b = *b_;
   if (!b.batch_arena) die("dspark::Draft: draft_batch() before enable_batch()");
@@ -1578,6 +1608,8 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   mc.down = 4;
   const bool fp4 = p.n >= 2;  // DSGB10_DRAFT_FP4's copies are read by passes of 2 or 3 sessions only
   const dsk::GemvCfg c4{1, 1, 8};  // gemv_mxf4's split: the 4-bit weights' own, not the FP8 GEMVs' (a CTA of 16 weight rows, 8 warps over K)
+  const bool ahead = !(fp4 && w_.b[0].wq_b_4);  // the FP8 weights
+  if (ahead) pf_block(0, w_.b[0], true, s);
   embed_exchange(p.ent, p.tok, p.tok_stride, p.n, b.bepart, b.besum, s);  // COLLECTIVE: all-reduce of the entries' token rows
   launch(draft_prep_batch_kernel, dim3(p.nd, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, (const uint16_t*)b.besum, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
@@ -1598,6 +1630,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     // reads the FP8 weights: 4 bits gain nothing there); the activations are the FP8 path's, so only the weights differ
     if (fp4 && w.wq_b_4) dsk::gemv_mxf4(b.bqq, b.bqs, R, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.bqb), c4, s);
     else dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
+    if (ahead) pf_attention(w, s);
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
     if (fp4 && w.wo_a_4) {  // wq_b's output is spent, so its buffer takes the quantized activations (R rows of 8192 e4m3, then their scales)
@@ -1609,6 +1642,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     }
     if (fp4 && w.wo_b_4) dsk::gemv_mxf4(b.boq, b.bos, R, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.bpart), c4, s);
     else dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
+    if (ahead) pf_experts(w, true, s);
     comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     // ---- FFN sublayer: 128 experts, top-3 per row, and the shared expert
@@ -1624,10 +1658,12 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
            b.bwts, false);
     mc.sh4 = fp4 && w.moe_sh4.w1 ? &w.moe_sh4 : nullptr;  // the shared expert's 4-bit copy (the 9..16-row kernels read it: dsk.h MoeSh4)
     dsk::moe(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bmoe_ws, b.bymoe, mc, s);
+    if (ahead && i + 1 < kBlocks) pf_block(2, w_.b[i + 1], true, s);
     comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }
   draft_batch_head(p, R, s);
+  if (ahead) comm_->prefetch_join(s);
 }
 
 // The head of a pass (either kind): hc_pre with the last pre-mix, norm, the vocab slice; each entry's Markov chain;
@@ -1703,20 +1739,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   c8k.tiled = cqb.tiled = cob.tiled = true;
   // DSGB10_DRAFT1_GEMM=0: wq_b, wo_a and wo_b as the narrow pass's GEMV calls too (only the MoE and head wide)
   static const bool gemm = !getenv("DSGB10_DRAFT1_GEMM") || atoi(getenv("DSGB10_DRAFT1_GEMM")) != 0;
-  // Its weights fetched ahead, as the one-session pass's (Comm::prefetch): a shared pass's exchanges and attention leave the memory idle longer, so more at a time.
-  // DSGB10_DRAFT_PF=A,B,C (us; 0: none, for measuring): before a block, under its attention, before its experts
-  static const std::array<float, 3> pf = [] {
-    std::array<float, 3> v{90, 60, 55};
-    const char* e = getenv("DSGB10_DRAFT_PF");
-    if (e && *e && sscanf(e, "%f,%f,%f", &v[0], &v[1], &v[2]) != 3) die("DSGB10_DRAFT_PF=%s: three times in us", e);
-    return v;
-  }();
-  auto pf_block = [&](int site, const BlockW& w) {  // wq_a and wkv start with the exchange's end: the block's larger weights
-    const void* const q[2] = {w.wq_b, w.wo_a};
-    const size_t n[2] = {(size_t)8192 * kQLora, (size_t)2048 * 4096};
-    if (pf[0] > 0) comm_->prefetch(site, q, n, 2, s, pf[0]);
-  };
-  pf_block(0, w_.b[0]);
+  pf_block(0, w_.b[0], false, s);
   embed_exchange(p.ent, p.tok, p.tok_stride, p.n, b.bepart, b.besum, s);  // COLLECTIVE: all-reduce of the entries' token rows
   launch(draft_prep_batch_kernel, dim3(p.nd, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, (const uint16_t*)b.besum, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
@@ -1748,11 +1771,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
         dsk::gemv_fp8(b.bqq + (size_t)r0 * kQLora, b.bqs + (size_t)r0 * (kQLora / 32), std::min(brows, R - r0),
                       w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb) + (size_t)r0 * 8192, cqb, s);
     }
-    if (pf[1] > 0) {
-      const void* const q[1] = {w.wo_b};
-      const size_t n[1] = {(size_t)2048 * kDim};
-      comm_->prefetch(4, q, n, 1, s, pf[1]);
-    }
+    pf_attention(w, s);
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
     if (gemm) {
@@ -1768,11 +1787,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                       bf(b.bpart) + (size_t)r0 * kDim, cob, s);
       }
     }
-    if (pf[2] > 0) {
-      const void* const q[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
-      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim, (size_t)kDim * 576};
-      comm_->prefetch(1, q, n, 4, s, pf[2]);
-    }
+    pf_experts(w, false, s);
     comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
@@ -1783,7 +1798,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
            b.bwts, true);
     dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
-    if (i + 1 < kBlocks) pf_block(2, w_.b[i + 1]);
+    if (i + 1 < kBlocks) pf_block(2, w_.b[i + 1], false, s);
     comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }

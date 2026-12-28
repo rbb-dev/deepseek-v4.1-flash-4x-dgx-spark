@@ -239,6 +239,8 @@ void h6_shared() {
   const int len[6] = {0, 40, 90, 40, 33, 0};
   const bool want[6] = {false, true, true, false, false, false};
   for (int k = 0; k < 6; ++k) say(share_takes(len, 6, k) == want[k], "H6: the two longest matches of a step, the earlier entry on a tie");
+  const int three[3] = {40, 33, 90};
+  say(share_takes(three, 3, 0) && share_takes(three, 3, 1) && share_takes(three, 3, 2), "H6: all of a step of three");
   const int one[3] = {0, 0, 32};
   say(share_takes(one, 3, 2) && !share_takes(one, 3, 0), "H6: one alone");
   Sim s(64);

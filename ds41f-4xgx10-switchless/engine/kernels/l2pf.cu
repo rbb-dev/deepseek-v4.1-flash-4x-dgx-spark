@@ -15,6 +15,8 @@ namespace dsk {
 namespace {
 
 constexpr uint32_t kChunk = 8192;
+// chunks a request in steps of 9 to 32 rows
+constexpr uint32_t kAsk = 8;
 constexpr int kRanges = kL2pfRanges;
 // a draft-pass site's prefetch time (us): the pass runs 18 collectives with no weight kernel running for 0.57-0.59 ms of
 // a step (rank 0, one capture), about 32 us each
@@ -40,13 +42,13 @@ __device__ __forceinline__ unsigned long long gtimer() {
 }
 
 // One warp: from chunk max(first, where the layer's earlier windows ended) of the queue, up to budget chunks, one
-// due every ns_chunk ns (a poll issues those due, up to 32). It ends early once the window's collective has arrived
+// due every ns_chunk ns (a poll issues those due, up to 32; `ask` a request). It ends early once the window's collective has arrived
 // (the next kernel is about to start): *arrived changed since the start, or is ahead of *finished (the collectives
 // run one at a time, so the one in flight has arrived, perhaps before this started). It leaves where it ended in
 // *state.
 __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, int layer, uint32_t first,
                                              uint32_t budget, uint32_t ns_chunk, const unsigned long long* arrived,
-                                             const unsigned long long* finished, L2pfState* state) {
+                                             const unsigned long long* finished, L2pfState* state, uint32_t ask) {
   const int lane = threadIdx.x;
   uint32_t c0 = 0;
   unsigned long long a0 = 0;
@@ -77,8 +79,10 @@ __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, in
       int i = 0;
       while (c >= q.end[i]) ++i;
       const uint32_t off = (c - (i ? q.end[i - 1] : 0)) * kChunk, left = q.n[i] - off;
-      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[i] + off), "r"(min(left, kChunk))
-                   : "memory");
+      const uint32_t g = off / kChunk % ask;
+      if (g == 0 || c == c0)
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[i] + off), "r"(min(left, (ask - g) * kChunk))
+                     : "memory");
     }
     if (due > done) done = due;
     else __nanosleep(64);
@@ -187,7 +191,7 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
   Queue q{};
   q.count = pl.count;
   for (int i = 0; i < pl.count; ++i) q.p[i] = pl.p[i], q.n[i] = pl.n[i], q.end[i] = pl.end[i];
-  k_l2pf<<<1, 32, 0, s>>>(q, layer, pl.first, pl.budget, pl.ns_chunk, arrived, finished, state);
+  k_l2pf<<<1, 32, 0, s>>>(q, layer, pl.first, pl.budget, pl.ns_chunk, arrived, finished, state, R > kLowRows && R <= 2 * kMaxRows ? kAsk : 1u);
   CUDA_CHECK(cudaGetLastError());
 }
 

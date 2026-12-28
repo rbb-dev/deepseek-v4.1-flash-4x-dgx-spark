@@ -384,6 +384,10 @@ class Draft {
   const uint16_t* markov_exchange(int j, const int* forced, const Cand* gcand, int cs, int n, uint16_t* part,
                                   uint16_t* sum, cudaStream_t s);
   void draft_batch_wide(const BatchPass& p, cudaStream_t s);        // wide64: more than kBatchEnts entries
+  // fetches ahead (Comm::prefetch)
+  void pf_block(int site, const BlockW& w, bool fn, cudaStream_t s);
+  void pf_attention(const BlockW& w, cudaStream_t s);
+  void pf_experts(const BlockW& w, bool fn, cudaStream_t s);
   void draft_batch_head(const BatchPass& p, int R, cudaStream_t s);  // a pass's head, Markov chains, confidence
   void bmix(const uint16_t* x, int rows, const float* fn, const float* fn_all, const float* scale, const float* base,
             const uint16_t* norm, cudaStream_t s);
