@@ -29,6 +29,8 @@ const MIN_READING: usize = 16 << 10;
 /// A request continues a session in place when the shared text reaches this close to the end of
 /// the session's prompt; the encoding may rewrite the tail of the prompt (`<think>` → `</think>`).
 const PROMPT_SLACK: usize = 16;
+/// The engine's restart points (`snap_every`, engine/server/serve.h).
+const RESTART_EVERY: usize = 1024;
 
 /// The window (in tokens) one YaRN factor covers per step: factor 16 holds 1M, 32 holds 2M, 64 holds 4M.
 const FACTOR_STEP: usize = 1 << 20;
@@ -157,6 +159,11 @@ impl Session {
     /// Whether a request can continue it: its last turn finished and the engine reported its history.
     fn ready(&self) -> bool {
         self.n_hist > 0
+    }
+
+    /// Whether a prompt can continue the session in place.
+    fn goes_on(&self, cut: usize) -> bool {
+        !self.busy && cut + PROMPT_SLACK >= self.prompt_len
     }
 }
 
@@ -1090,6 +1097,7 @@ impl SessionTable {
     /// in place (nothing to read again), then one that was itself forked there (it has a restart point there, `Session::born`; another may
     /// have none so far back), then the most recently used. A session in its first turn (no history the engine reported yet) is named only when it
     /// shares `MIN_READING` more than any of those: requests that start together on the same text then read it once.
+    /// A session that can go on in place is taken, unless a fork saves a restart step.
     fn pick(&self, p: &Prompt, only: Option<u32>) -> Found {
         // (session, its latest shared cut or `Cut::START`, the bytes it shares at least)
         let mut top: Option<(u64, Cut, usize)> = None;
@@ -1114,9 +1122,8 @@ impl SessionTable {
                 let cut_bytes = cut.map_or(0, |c| c.bytes);
                 let better = top.is_none_or(|(t, c, sh)| {
                     let t = &self.sessions[&t];
-                    let in_place = |x: &Session, cut: usize| !x.busy && cut + PROMPT_SLACK >= x.prompt_len;
-                    (shared, cut_bytes, in_place(s, cut_bytes), s.born == shared, s.last_used)
-                        > (sh, c.bytes, in_place(t, c.bytes), t.born == sh, t.last_used)
+                    (shared, cut_bytes, s.goes_on(cut_bytes), s.born == shared, s.last_used)
+                        > (sh, c.bytes, t.goes_on(c.bytes), t.born == sh, t.last_used)
                 });
                 if shared > 0 && better {
                     top = Some((id, cut.unwrap_or(Cut::START), shared));
@@ -1126,12 +1133,29 @@ impl SessionTable {
                 break;
             }
         }
+        if let Some((base, cut, _)) = top.filter(|&(_, c, _)| c.bytes + PROMPT_SLACK >= p.rendered.text.len()) {
+            let on = self.index.get(&p.keys[0]).map_or(&[][..], |v| &v[..]).iter().filter_map(|&id| {
+                let s = &self.sessions[&id];
+                if s.ablit != p.ablit || only.is_some_and(|f| s.factor != f) || self.dropped.contains(&id) || !s.ready() || s.busy {
+                    return None;
+                }
+                shared_cut(s, p).filter(|c| s.goes_on(c.bytes)).map(|c| (c.ids, s.last_used, id, c))
+            });
+            // where a fork starts
+            let ids = cut.ids as usize;
+            let from = if cut.bytes + PROMPT_SLACK >= self.sessions[&base].prompt_len { ids } else { ids / RESTART_EVERY * RESTART_EVERY };
+            if let Some((ids, _, on, c)) = on.max_by_key(|&(ids, used, ..)| (ids, used)) {
+                if ids as usize + RESTART_EVERY > from {
+                    top = Some((on, c, c.bytes));
+                }
+            }
+        }
         if let Some((id, sh)) = first.filter(|&(_, sh)| sh >= top.map_or(0, |t| t.2) + MIN_READING) {
             top = Some((id, Cut::START, sh));
         }
         let best = top.filter(|&(_, _, sh)| sh >= MIN_SHARED).map(|(sid, cut, shared)| {
             let s = &self.sessions[&sid];
-            Best { sid, cut, shared, in_place: !s.busy && cut.bytes + PROMPT_SLACK >= s.prompt_len, epoch: s.epoch, factor: s.factor }
+            Best { sid, cut, shared, in_place: s.goes_on(cut.bytes), epoch: s.epoch, factor: s.factor }
         });
         Found { top: top.map(|(id, _, sh)| (id, sh)), best }
     }
@@ -2507,6 +2531,7 @@ mod tests {
             put(&mut t, id, &text, ablit);
             texts.push((id, text, ablit));
         }
+        t.sessions.values_mut().for_each(|s| s.busy = true); // none can go on in place
         let cuts_of = |text: &str| -> Vec<usize> {
             let r = marked(&tok, text);
             scan(&r.text, &r.ranges, &Resume::start(), 0).0.iter().map(|e| e.bytes).collect()
@@ -2618,6 +2643,79 @@ mod tests {
         let (again, _) = t.plan_text(&next, &tok, 1, false);
         assert_eq!(again.shared, busy.shared, "the fork shares no more with the next turn than the conversation does: a tie");
         assert_eq!((again.session_id, again.base_session_id), (m.session_id, 0), "it goes on in place, not as a fork of the side session");
+    }
+
+    /// A repeated conversation goes on in its own session.
+    #[test]
+    fn a_conversation_held_again_goes_on_in_its_own_session() {
+        let tok = syn();
+        let mut t = SessionTable::new(16, 1 << 20);
+        let mut p = vec![turn(SYS, "a first question")];
+        for (r, q) in [("One.", "more"), ("Two.", "and more"), ("Three.", "the last")] {
+            p.push(turn(&format!("{}{r}<｜end▁of▁sentence｜>", p.last().unwrap()), q));
+        }
+        let mut hold = |n: usize| -> Vec<Plan> { p.iter().zip(["One.", "Two.", "Three.", "Four."]).take(n).map(|(p, r)| serve(&mut t, &tok, p, &reply(&tok, r), false)).collect() };
+        let first = hold(4);
+        assert!(first[1..].iter().all(|p| (p.session_id, p.base_session_id) == (first[0].session_id, 0)), "fixture: one session");
+        let again = hold(3);
+        assert_eq!(again[0].base_session_id, first[0].session_id, "its first turn forks the conversation that has it all");
+        for p in &again[1..] {
+            assert_eq!((p.session_id, p.base_session_id), (again[0].session_id, 0), "then it goes on in its own session");
+        }
+        // a prompt sent again stays with its session
+        let sent_again = serve(&mut t, &tok, &p[3], &reply(&tok, "Four."), false);
+        assert_eq!((sent_again.session_id, sent_again.base_session_id), (first[0].session_id, 0));
+    }
+
+    /// A long text the first conversation holds is not read again.
+    #[test]
+    fn a_long_text_the_first_conversation_holds_is_not_read_again() {
+        let tok = syn();
+        for (n, end) in [(300, ""), (300, " or not"), (1000, ""), (1000, " or not")] {
+            let mut t = SessionTable::new(16, 1 << 20);
+            let p1 = turn(SYS, "a first question");
+            let long = "look at the build again ".repeat(n);
+            let p2 = |end: &str| turn(&format!("{p1}One.<｜end▁of▁sentence｜>"), &format!("{long}{end}"));
+            let first = serve(&mut t, &tok, &p1, &reply(&tok, "One."), false);
+            serve(&mut t, &tok, &p2(""), &reply(&tok, "Two."), false);
+            serve(&mut t, &tok, &turn(&format!("{}Two.<｜end▁of▁sentence｜>", p2("")), "more"), &reply(&tok, "Three."), false);
+            let own = serve(&mut t, &tok, &p1, &reply(&tok, "One."), false);
+            assert_eq!(own.base_session_id, first.session_id, "fixture: a conversation of its own");
+            assert!(tok.encode(&p2("")).len() > tok.encode(&p1).len() + 2 * RESTART_EVERY, "fixture: a long text");
+            let (p, _) = t.plan_text(&p2(end), &tok, 1, false);
+            assert_eq!(p.base_session_id, first.session_id, "{n} times {end:?}");
+        }
+    }
+
+    /// Where a fork would start decides.
+    #[test]
+    fn a_fork_is_weighed_by_where_it_starts() {
+        let tok = syn();
+        let p1 = turn(SYS, "a first question");
+        let p2 = turn(&format!("{p1}One.<｜end▁of▁sentence｜>"), &"look at the build again ".repeat(58));
+        let p3 = turn(&format!("{p2}Two.<｜end▁of▁sentence｜>"), "more");
+        let (own, whole) = (tok.encode(&format!("{p1}One.<｜end▁of▁sentence｜>")).len(), tok.encode(&p2).len());
+        assert!(own + RESTART_EVERY < whole && whole < 2 * RESTART_EVERY, "fixture: {own} and {whole} ids, one restart point between");
+        for went_on in [false, true] {
+            let mut t = SessionTable::new(16, 1 << 20);
+            let first = serve(&mut t, &tok, &p1, &reply(&tok, "One."), false);
+            serve(&mut t, &tok, &p2, &reply(&tok, "Two."), false);
+            if went_on {
+                serve(&mut t, &tok, &p3, &reply(&tok, "Three."), false);
+            }
+            let own = serve(&mut t, &tok, &p1, &reply(&tok, "One."), false);
+            assert_eq!(own.base_session_id, first.session_id, "fixture: a conversation of its own");
+            if !went_on {
+                let (busy, _) = t.plan_text(&p2, &tok, 1, false);
+                assert_eq!((busy.session_id, busy.base_session_id), (first.session_id, 0));
+            }
+            let (p, _) = t.plan_text(&p2, &tok, 1, false);
+            if went_on {
+                assert_eq!((p.session_id, p.base_session_id), (own.session_id, 0), "a fork would start at 1,024 ids and save less than a step");
+            } else {
+                assert_eq!(p.base_session_id, first.session_id, "a fork starts at the prompt's end");
+            }
+        }
     }
 
     /// The base is chosen among the sessions of the request's own weights path and factor only.
