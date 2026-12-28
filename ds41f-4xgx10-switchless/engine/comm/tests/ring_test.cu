@@ -1051,6 +1051,50 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
       CUDA_CHECK(cudaFree(dout[g]));
     }
   }
+  // the all-to-all of stretches (two passes' Engram cells) of two arrays: rank k's stretch for rank r starts at 16 (1000 r + 7 k) of its array, and the last 640 bytes
+  // of the one for rank 3 lie past the array's end: its last 16 bytes come instead
+  {
+    const int blocks = 8, nseg = 2;
+    const size_t len[nseg] = {(piece * 3 / 2) & ~(size_t)15, piece & ~(size_t)15};
+    auto at_of = [](int k, int d) { return (size_t)16 * (1000 * d + 7 * k); };
+    auto end_of = [&](int g, int k) { return at_of(k, 3) + len[g] - 640 - 16; };
+    ++salt;
+    auto val = [&](int g, int k, size_t w) { return mix(((uint64_t)salt << 40) ^ ((uint64_t)k << 32) ^ ((uint64_t)g << 28) ^ w); };
+    uint32_t *in[nseg], *out[nseg];
+    std::vector<uint32_t> hout[nseg];
+    comm::A2aPart part[nseg];
+    size_t total = 0;
+    for (int g = 0; g < nseg; ++g) {
+      std::vector<uint32_t> h((at_of(3, 3) + len[g]) / 4);
+      for (size_t w = 0; w < h.size(); ++w) h[w] = val(g, r, w);
+      CUDA_CHECK(cudaMalloc(&in[g], h.size() * 4));
+      CUDA_CHECK(cudaMalloc(&out[g], 4 * len[g]));
+      CUDA_CHECK(cudaMemcpy(in[g], h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+      hout[g].resize(len[g]);
+      part[g] = {in[g], {at_of(r, 0), at_of(r, 1), at_of(r, 2), at_of(r, 3)}, end_of(g, r), out[g], len[g]};
+      total += len[g];
+    }
+    for (int stall = 0; stall < 2; ++stall) {
+      comm::test_stall(stall ? stall_us * 1000 : 0, 1, -1, st);
+      for (int g = 0; g < nseg; ++g) CUDA_CHECK(cudaMemsetAsync(out[g], 0, 4 * len[g], st));
+      comm::alltoall_parts(ch, part, nseg, st, blocks);
+      for (int g = 0; g < nseg; ++g) CUDA_CHECK(cudaMemcpyAsync(hout[g].data(), out[g], 4 * len[g], cudaMemcpyDeviceToHost, st));
+      sync_or_die(ring, st, 30, "race: all-to-all of stretches");
+      size_t bad = 0;
+      for (int g = 0; g < nseg; ++g)
+        for (int k = 0; k < 4; ++k)
+          for (size_t x = 0; x < len[g]; x += 16)
+            for (int i = 0; i < 4; ++i) bad += hout[g][(k * len[g] + x) / 4 + i] != val(g, k, std::min(at_of(k, r) + x, end_of(g, k)) / 4 + i);
+      char w[120];
+      std::snprintf(w, sizeof w, "all-to-all of stretches of %zu and %zu B, %s", len[0], len[1], stall_name(stall, 3).c_str());
+      failures += report(w, bad, total);
+    }
+    comm::test_stall(0, 1, -1, st);
+    for (int g = 0; g < nseg; ++g) {
+      CUDA_CHECK(cudaFree(in[g]));
+      CUDA_CHECK(cudaFree(out[g]));
+    }
+  }
   // the multi-buffer all-gather (prefill's input gathers: rows of 5120 + 160 B, 16 blocks of 1024 threads), 4
   // chunks of cap, the last short: it copies two chunks ahead with no wait, safe only because each unit of its
   // send buffer is written and read by one thread; this case keeps it so
@@ -1108,6 +1152,72 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
 #endif
 }
 
+// placed: all-gathers of two arrays that live in the ring's room (comm::allgather_placed): every round each rank writes new values into its own parts, then every byte of
+// all four ranks' parts is compared on the device; then the times of it and of allgather_multi on the same bytes. fault: one rank leaves one value of its part as it was.
+constexpr size_t kPlA = (size_t)4096 * 5120, kPlB = (size_t)4096 * 160, kPlRoom = 4 * (kPlA + kPlB);
+__device__ __forceinline__ uint32_t placed_value(int rank, int arr, uint32_t round, size_t i) { return (uint32_t)(i * 2654435761u) ^ (round * 0x9E3779B9u + rank * 0x85EBCA6Bu + arr * 0xC2B2AE35u); }
+__global__ void placed_fill(uint32_t* p, size_t n, int rank, int arr, uint32_t round, long skip) {
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+    if ((long)i != skip) p[i] = placed_value(rank, arr, round, i);
+}
+__global__ void placed_check(const uint32_t* p, size_t n, int arr, uint32_t round, unsigned* bad) {  // [4][n]
+  unsigned b = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < 4 * n; i += (size_t)gridDim.x * blockDim.x) b += p[i] != placed_value((int)(i / n), arr, round, i % n);
+  if (b) atomicAdd(bad, b);
+}
+int test_placed(comm::Ring& ring, cudaStream_t st, bool fault) {
+  const comm::DevChannel& ch = ring.dev();
+  if (ch.room_bytes < kPlRoom) return std::printf("placed: no room (direct mode, no repair)\n"), 1;
+  uint8_t *a = ch.room, *b = ch.room + 4 * kPlA;
+  unsigned* bad;
+  CUDA_CHECK(cudaMalloc(&bad, 8));
+  unsigned* const junk = bad + 1;
+  int fails = 0;
+  const int rounds = 60, r = ring.rank();
+  auto segs = [&](uint8_t* x, uint8_t* y, comm::AgSeg* s) { s[0] = {x + r * kPlA, x, kPlA}, s[1] = {y + r * kPlB, y, kPlB}; };
+  comm::AgSeg s[2];
+  segs(a, b, s);
+  for (int k = 0; k < rounds; ++k) {
+    CUDA_CHECK(cudaMemsetAsync(bad, 0, 4, st));
+    // a little of every peer's part, read just before it is written over: its lines lie in this GPU's cache when the card writes the memory under them
+    for (int q = 0; q < 4 && k; ++q) placed_check<<<8, 256, 0, st>>>((const uint32_t*)(a + q * kPlA), 1 << 16, 0, k - 1, junk);
+    placed_fill<<<512, 256, 0, st>>>((uint32_t*)(a + r * kPlA), kPlA / 4, r, 0, k, fault && r == 2 && k == 7 ? 12345 : -1);
+    placed_fill<<<64, 256, 0, st>>>((uint32_t*)(b + r * kPlB), kPlB / 4, r, 1, k, -1);
+    if (!comm::allgather_placed(ch, s, 2, st)) return std::printf("placed: refused\n"), 1;
+    placed_check<<<512, 256, 0, st>>>((const uint32_t*)a, kPlA / 4, 0, k, bad);
+    placed_check<<<64, 256, 0, st>>>((const uint32_t*)b, kPlB / 4, 1, k, bad);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    unsigned n = 0;
+    CUDA_CHECK(cudaMemcpy(&n, bad, 4, cudaMemcpyDeviceToHost));
+    if (n) ++fails, std::printf("rank %d placed round %d: %u values wrong\n", r, k, n);
+    ring.barrier();  // a rank's next values go over the others' only when these have been read
+  }
+  std::printf("rank %d placed: %d rounds of %zu + %zu bytes a rank, %d with wrong values\n", r, rounds, kPlA, kPlB, fails);
+  uint8_t* dev;  // the same bytes through the buffer sets, in place in device memory
+  CUDA_CHECK(cudaMalloc(&dev, kPlRoom));
+  comm::AgSeg t[2];
+  segs(dev, dev + 4 * kPlA, t);
+  for (int form = 0; form < 2; ++form) {
+    std::vector<double> v;
+    for (int k = 0; k < 7; ++k) {
+      ring.barrier();
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < 20; ++i)
+        if (form) comm::allgather_placed(ch, s, 2, st);
+        else comm::allgather_multi(ch, t, 2, st, 8);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      v.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
+    }
+    std::sort(v.begin(), v.end());
+    std::printf("rank %d %s: %.0f us each, %.1f GB/s received\n", r, form ? "placed" : "through the buffers", v[3], 3 * (kPlA + kPlB) / v[3] / 1e3);
+  }
+  CUDA_CHECK(cudaFree(dev));
+  CUDA_CHECK(cudaFree(bad));
+  return fault ? !fails : fails;
+}
+
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1146,6 +1256,8 @@ int main(int argc, char** argv) {
     else tests.push_back(a);
   }
   if (tests.empty()) tests = {"correct", "race", "integrity", "latency", "graph"};
+  for (const auto& t : tests)
+    if (t.rfind("placed", 0) == 0) o.room = kPlRoom;
   Ring ring(o);
   cudaStream_t st;
   CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -1169,6 +1281,7 @@ int main(int argc, char** argv) {
     else if (t == "bulk-integrity") failures += test_bulk_integrity(ring, st, integrity_n / 30, bulk_max, bulk_blocks);
     else if (t == "graph") test_graph(ring, st, graph_steps);
     else if (t == "wake") test_wake(ring, st, 2.0);
+    else if (t == "placed" || t == "placed-fault") failures += test_placed(ring, st, t == "placed-fault");
     else if (t == "loop") test_loop(ring, st, o.mode);
     else die("unknown test %s", t.c_str());
     std::fflush(stdout);

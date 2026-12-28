@@ -32,6 +32,13 @@ inline uint8_t break_byte(uint8_t b) { return uint8_t((b & 0x7f) == 0x7e ? b ^ 2
 
 // ---- hashing --------------------------------------------------------------------------------
 
+// x mod p without a division: inv = prime_inv(p) = floor(2^64 / p), whose estimate of the quotient is right or one too small (p >= 2)
+inline uint64_t prime_inv(uint64_t p) { return uint64_t(((unsigned __int128)1 << 64) / p); }
+inline uint64_t mod_prime(uint64_t x, uint64_t p, uint64_t inv) {
+  const uint64_t r = x - uint64_t((unsigned __int128)(x) * inv >> 64) * p;
+  return r >= p ? r - p : r;
+}
+
 // The model constants hashing needs, from engram_hashmap.bin (engine/engram/py/make_hashmap_stdlib.py,
 // or make_hashmap.py with the reference).
 struct HashMap {
@@ -39,6 +46,7 @@ struct HashMap {
   int64_t pad = 0;  // compressed id that fills n-gram slots with no history
   int64_t layer_ids[kLayers] = {}, num_embeddings[kLayers] = {};
   int64_t mult[kLayers][kMaxNgram] = {};
+  uint64_t inv[kLayers][kOrders][kHeads] = {};  // floor(2^64 / prime): the remainder without a division (mod_prime)
   int64_t prime[kLayers][kOrders][kHeads] = {};
   int64_t offset[kLayers][kCols] = {};
   std::vector<int32_t> token_map;  // token id -> compressed id
@@ -107,6 +115,7 @@ struct StoreConfig {
   size_t cache_max_bytes = 0;
   uint8_t* display_region = nullptr;     // the cache's first slots live here (display.h's mapping), the rest in
   size_t display_bytes = 0;              //   ordinary memory; the caller keeps it mapped until the store is gone
+  int copy_threads = 4;                  // helpers on the small cores that copy a prompt's rows out of display_region (copier.h); 0: the worker does
   int queue_depth = 192;              // reads in flight: a new prompt waits for some 6 a token and layer. A GB10's drive: 549k
                                       // reads a second at 128, 635k at 192, no more and longer tails from 256 on
   int spin_us = 1000000;              // the worker busy-polls this long after its last work before it

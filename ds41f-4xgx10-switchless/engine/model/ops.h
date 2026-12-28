@@ -246,12 +246,11 @@ void sample_check_resident();
 // x [R][4][5120] = the summed rows in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed_part(const bf16* shard, int rank, const int* tokens, int R, bf16* slot, cudaStream_t s);
 void embed_fan(const bf16* rows, int R, bf16* x, float* pre_mix, cudaStream_t s);
-// Prefill's form: part [4 quarters][rq][5120] for a chunk of M rows whose ids are tokens [0, M): row i = q * rq + t goes
-// to rank q at its row t; embed_send writes row i where this rank's shard holds its token (the rest of part is not read).
-// The all-to-all (rows = rq) then lands rank k's rows for this rank's at recv [k][rq]; embed_pick: x [n][4][5120] from
-// the owner's slot for each of this rank's rows (tokens + r0), pre_mix [n][4] = (1, 0, 0, 0).
-void embed_send(const bf16* shard, int rank, const int* tokens, int M, bf16* part, cudaStream_t s);
-void embed_pick(const bf16* recv, int rq, const int* tokens, int n, bf16* x, float* pre_mix, cudaStream_t s);
+// Prefill's form, by the lists of own_rows.h: embed_send: part [4][most][5120], the rows of this rank's shard that each rank needs, one behind the other (tokens
+// [4 most], -1 behind a list's end: that row of part is not read). The all-to-all (rows = most) lands rank k's list for this rank at recv [k][most]; embed_pick:
+// x [n][4][5120], row t from recv's row from[t], pre_mix [n][4] = (1, 0, 0, 0).
+void embed_send(const bf16* shard, int rank, const int* tokens, int rows, bf16* part, cudaStream_t s);
+void embed_pick(const bf16* recv, const int* from, int n, bf16* x, float* pre_mix, cudaStream_t s);
 // vision: rows [R][kDim] (bf16, may be pinned host memory) into the 4 hc copies of x's first R rows
 void inject_rows(const bf16* rows, int R, bf16* x, cudaStream_t s);
 // vision: rows j0 .. j0 + R of this rank's rows from their four quarters, q = the all-to-all's output (rank k's block
@@ -277,6 +276,9 @@ void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, u
 void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s);
 // y = bf16(h + gate * value) from the gathered parts [4][R][kEngramPartBytes]; y may alias x.
 void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s);
+// A prompt's rows, in place: x [R][4][5120] and, for row p, row[p]'s keys and value in kv ([rows][6400] of every rank, ld elements apart; -1: none, its value is 0): the
+// bytes that engram_partial of every rank and engram_combine give
+void engram_rows(bf16* x, const bf16* kv, size_t ld, const float* w, const int* row, int R, cudaStream_t s);
 
 // allreduce_hc in two rounds (a reduce-scatter of the partials, an all-gather of the summed bf16 quarters): two collectives, about a third of the bytes with fp32
 // partials, one more trip. For steps of many rows. The same bits.

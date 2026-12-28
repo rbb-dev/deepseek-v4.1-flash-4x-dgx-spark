@@ -168,7 +168,7 @@ struct Pass {
     ra::queries(w, B(norm), n, Q, B(qa.p) + (size_t)r0 * kQLora, B(qr.p) + (size_t)r0 * kQLora, qq.p + (size_t)r0 * kQLora,
                 qs.p + (size_t)r0 * (kQLora / 32), B(q.p), 0);
     ra::attend(w, n, Q, B(q.p), pos.p + (at0 ? 0 : r0), tab(), win(), comp(), tk(r0), kmax, B(o.p), 0, wide.p);
-    ra::output(w, n, Q, B(o.p), oqa.p, osa.p, B(part.p), B(rows.p) + (size_t)r0 * kDim, 0);
+    ra::output(w, n, Q, B(o.p), oqa.p, osa.p, B(part.p), B(rows.p) + (size_t)r0 * kDim, 0, wide.p != nullptr);
   }
   void by_rows(const ra::Weights& w, const uint16_t* norm, bool at0 = false) {
     auto scrub = [](auto& d) { CUDA_CHECK(cudaMemset(d.p, 0x5A, d.n * sizeof(*d.p))); };
@@ -227,7 +227,7 @@ void time_pass(const Layer& l, int M, int kmax) {
     ra::queries(w, B(l.norm.p), n, Q, B(p.qa.p), B(p.qr.p), p.qq.p, p.qs.p, B(p.q.p), 0);
   });
   const float r_att = ms_of([&] { ra::attend(w, n, Q, B(p.q.p), p.pos.p, p.tab(), p.win(), p.comp(), p.tk(0), p.kmax, B(p.o.p), 0, p.wide.p); });
-  const float r_out = ms_of([&] { ra::output(w, n, Q, B(p.o.p), p.oqa.p, p.osa.p, B(p.part.p), B(p.rows.p), 0); });
+  const float r_out = ms_of([&] { ra::output(w, n, Q, B(p.o.p), p.oqa.p, p.osa.p, B(p.part.p), B(p.rows.p), 0, p.wide.p != nullptr); });
   const float qb4 = ms_of([&] {
     for (int k = 0; k < kRanks; ++k) {
       const dsk::Fp8Seg s{w.wqb + k * ra::kQb, w.sqb + k * ra::kQbS, B(p.q.p) + (size_t)k * Q * kQ, kQ};

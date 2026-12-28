@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -53,10 +54,11 @@ enum FlagIdx { kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1, kPo
 // Byte offsets inside the region; identical on every rank, so remote address = peer base + offset.
 struct Layout {
   size_t cap = 0, send[kSlots], from_prev[kSlots], from_next[kSlots], opp[kSlots], flags = 0, total = 0;
+  size_t room = 0;  // bytes of the placed posts' room, a region of its own
   size_t flag(int p, int k) const { return flags + (size_t)(p * kFlagsPerParity + k) * sizeof(Flag); }
 };
 
-Layout make_layout(size_t cap) {
+Layout make_layout(size_t cap, size_t room) {
   Layout L;
   L.cap = (cap + 4095) & ~size_t(4095);
   for (int p = 0; p < kSlots; p++) {
@@ -67,6 +69,7 @@ Layout make_layout(size_t cap) {
   }
   L.flags = 4 * kSlots * L.cap;
   L.total = L.flags + kSlots * kFlagsPerParity * sizeof(Flag);
+  L.room = room;
   return L;
 }
 
@@ -126,8 +129,8 @@ Seg relay_seg(uint32_t op, int rank, bool to_prev, uint32_t n, int slow_pct) {
 }
 
 struct PeerInfo {
-  uint32_t qpn, psn, rkey, pad;
-  uint64_t base;
+  uint32_t qpn, psn, rkey, room_rkey;
+  uint64_t base, room_base;
   uint8_t gid[16];
 };
 
@@ -137,7 +140,7 @@ struct Link {
   ibv_pd* pd = nullptr;
   ibv_cq* cq = nullptr;
   ibv_qp* qp = nullptr;
-  ibv_mr* mr = nullptr;
+  ibv_mr *mr = nullptr, *room_mr = nullptr;  // the buffer sets and flags; the placed posts' room
   ibv_mtu mtu = IBV_MTU_4096;
   PeerInfo me{}, peer{};
   uint32_t max_inline = 0;
@@ -249,7 +252,7 @@ void qp_init(Link& L, const char* devname) {
 // file describes this box, before anything waits on a neighbour. The fleet's GID index is where it is looked for
 // first; the kernel's table can hold it at another index (comm/gid_pick.h), and then that index is used.
 void open_link(Link& L, const char* devname, int gid_index, const std::string& ip, const std::string& key,
-               const std::string& fleet_file, void* region, size_t bytes, uint32_t psn) {
+               const std::string& fleet_file, void* region, size_t bytes, void* room, size_t room_bytes, uint32_t psn) {
   int n = 0;
   ibv_device** list = ibv_get_device_list(&n);
   for (int i = 0; i < n && !L.ctx; i++)
@@ -276,6 +279,10 @@ void open_link(Link& L, const char* devname, int gid_index, const std::string& i
   // No relaxed ordering: a flag written after its data must not become visible first.
   L.mr = ibv_reg_mr(L.pd, region, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
   if (!L.mr) die("%s: ibv_reg_mr(%zu bytes): %s", devname, bytes, strerror(errno));
+  if (room_bytes) {
+    L.room_mr = ibv_reg_mr(L.pd, room, room_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (!L.room_mr) die("%s: ibv_reg_mr(%zu bytes of the room): %s", devname, room_bytes, strerror(errno));
+  }
   ibv_port_attr pa{};
   if (ibv_query_port(L.ctx, 1, &pa)) die("%s: query_port", devname);
   L.mtu = pa.active_mtu;
@@ -316,6 +323,7 @@ void open_link(Link& L, const char* devname, int gid_index, const std::string& i
   L.me.psn = psn & 0xffffff;
   L.me.rkey = L.mr->rkey;
   L.me.base = (uint64_t)region;
+  L.me.room_rkey = L.room_mr ? L.room_mr->rkey : 0, L.me.room_base = (uint64_t)room;
   memcpy(L.me.gid, want, 16);
 }
 
@@ -395,6 +403,7 @@ bool link_back(Link& L, int fleet_gid_index) {
 void close_link(Link& L) {
   if (L.qp) ibv_destroy_qp(L.qp);
   if (L.mr) ibv_dereg_mr(L.mr);
+  if (L.room_mr) ibv_dereg_mr(L.room_mr);
   if (L.cq) ibv_destroy_cq(L.cq);
   if (L.pd) ibv_dealloc_pd(L.pd);
   if (L.ctx) ibv_close_device(L.ctx);
@@ -410,7 +419,31 @@ struct HostRegion {
   void* ptr = nullptr;
   size_t size = 0;
   CUmemGenericAllocationHandle handle = 0;
+  bool pages = false;  // locked pages of this process (alloc_pages), not cuMemCreate's
 };
+
+// The process's own pages, huge, locked and registered with CUDA: at one address for the CPU, the GPU and the NIC too. For what the GPU reads more than once: the
+// second read comes from its L2, as from its own memory (1,590 GB/s); of the kind below every read goes to memory (265 GB/s), but a first read is faster there
+// (236 GB/s against 162). The experts' first half with its inputs in each, 32K rows: here 14.7 ms, in GPU memory 14.6, below 22.3.
+HostRegion alloc_pages(size_t bytes) {
+  constexpr size_t two = size_t(2) << 20;
+  HostRegion R;
+  R.pages = true, R.size = (bytes + two - 1) / two * two;
+  // mapped by itself, not from the heap (the heap has a cap of its own in the memory plan); the ends of the mapping outside whole huge pages go back
+  char* m = static_cast<char*>(mmap(nullptr, R.size + two, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (m == MAP_FAILED) die("ring: %zu bytes of locked pages: %s", R.size, strerror(errno));
+  char* const q = reinterpret_cast<char*>(((uintptr_t)m + two - 1) / two * two);
+  if (q > m) munmap(m, q - m);
+  if (m + two > q) munmap(q + R.size, m + two - q);
+  madvise(q, R.size, MADV_HUGEPAGE);  // advice: small pages work too, and cost a few percent
+  memset(q, 0, R.size);
+  CUDA_CHECK(cudaHostRegister(q, R.size, cudaHostRegisterMapped));  // locks them
+  void* d = nullptr;
+  CUDA_CHECK(cudaHostGetDevicePointer(&d, q, 0));
+  if (d != q) die("ring: the GPU sees the locked pages at another address");
+  R.ptr = q;
+  return R;
+}
 
 HostRegion alloc_region(size_t bytes) {
   CUmemAllocationProp prop{};
@@ -442,6 +475,12 @@ HostRegion alloc_region(size_t bytes) {
 
 void free_region(HostRegion& R) {
   if (!R.ptr) return;
+  if (R.pages) {
+    cudaHostUnregister(R.ptr);
+    munmap(R.ptr, R.size);
+    R = HostRegion{};
+    return;
+  }
   cuMemUnmap((CUdeviceptr)R.ptr, R.size);
   cuMemAddressFree((CUdeviceptr)R.ptr, R.size);
   cuMemRelease(R.handle);
@@ -469,7 +508,7 @@ struct Ring::Impl {
   const Fleet* F = nullptr;  // the fleet file (ring mode, or to find the rank)
   int rank = 0, next = 0, prev = 0;
   Layout L;
-  HostRegion region;
+  HostRegion region, room_region;
   uint8_t* base = nullptr;
   Link to_next[kDomains], to_prev[kDomains];
   Link to_opp[kDomains];  // direct mode only: straight to the opposite rank
@@ -550,6 +589,7 @@ struct Ring::Impl {
   int poll(Link& l);
   enum : unsigned { kPeerNext = 1, kPeerPrev = 2, kPeerOpp = 4, kPeersAll = 7 };
   void post_direct(uint64_t seq, uint32_t n, uint32_t op, unsigned peers = kPeersAll);
+  void post_placed(uint64_t seq, uint32_t n, const PlacedSeg* segs);
   void post_opp(uint64_t seq, uint32_t n, uint32_t op);
   void post_relay(bool to_prev, uint64_t seq, uint32_t n, uint32_t op);
   void loopback_loop();
@@ -726,9 +766,12 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
   I.prev = (I.rank + kRanks - 1) % kRanks;
   CUDA_CHECK(cudaFree(nullptr));  // create the primary context the driver calls below use
   CU_CHECK(cuInit(0));
-  I.L = make_layout(o.cap);
+  const size_t room = I.direct && !I.repair ? (o.room + 4095) & ~size_t(4095) : 0;  // a repair resends from the buffer sets alone
+  I.L = make_layout(o.cap, room);
   I.region = alloc_region(I.L.total);
   I.base = (uint8_t*)I.region.ptr;
+  if (room) I.room_region = alloc_pages(room);
+  uint8_t* const room_at = (uint8_t*)I.room_region.ptr;
   if (net) {
     const Fleet& F = *I.F;
     const RankAddr& me = F.rank[I.rank];
@@ -737,13 +780,13 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     for (int d = 0; d < kDomains; d++) {
       const std::string dd = std::to_string(d);
       open_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
-                I.region.ptr, I.region.size, rd());
+                I.region.ptr, I.region.size, room_at, room, rd());
       open_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F.file,
-                I.region.ptr, I.region.size, rd());
+                I.region.ptr, I.region.size, room_at, room, rd());
       // The opposite rank is reached through the next-facing device: in a switched fleet every peer is on it.
       if (I.direct)
         open_link(I.to_opp[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
-                  I.region.ptr, I.region.size, rd());
+                  I.region.ptr, I.region.size, room_at, room, rd());
     }
     I.fleet_gid = F.gid_index;
     I.bootstrap();
@@ -783,6 +826,7 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
   D.ready = I.d_seq + 1;
   D.arrive = I.d_counters;
   D.depart = I.d_counters + 1;
+  if (room) D.room = room_at, D.room_bytes = room;
 
   I.tr.assign(o.trace > 0 ? o.trace + 2 : 0, TraceRec{});
   barrier();  // every QP is ready to receive before anyone sends
@@ -833,6 +877,7 @@ Ring::~Ring() {
     if (I.to_opp[d].ctx) close_link(I.to_opp[d]);
   }
   free_region(I.region);
+  free_region(I.room_region);
   cudaFree(I.d_seq);
   cudaFree(I.d_counters);
   if (I.sock_next >= 0) close(I.sock_next);
@@ -858,7 +903,7 @@ void Ring::Impl::bootstrap() {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
-  int32_t hello[4] = {rank, (int32_t)L.cap, direct ? 1 : 0, repair ? 1 : 0}, got_n[4], got_p[4];
+  int32_t hello[5] = {rank, (int32_t)L.cap, direct ? 1 : 0, repair ? 1 : 0, (int32_t)(L.room >> 12)}, got_n[5], got_p[5];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
   recv_all(sock_next, got_n, sizeof got_n);
@@ -867,6 +912,7 @@ void Ring::Impl::bootstrap() {
   if (got_n[1] != (int32_t)L.cap || got_p[1] != (int32_t)L.cap) die("comm: ranks disagree on cap");
   if (got_n[2] != hello[2] || got_p[2] != hello[2]) die("comm: ranks disagree on direct mode (DSGB10_RING_DIRECT)");
   if (got_n[3] != hello[3] || got_p[3] != hello[3]) die("comm: ranks disagree on ring repair (DSGB10_RING_REPAIR)");
+  if (got_n[4] != hello[4] || got_p[4] != hello[4]) die("comm: ranks disagree on the room for placed posts (DSGB10_PF_PLACED, --prefill-rows-max)");
   send_all(sock_next, mine_next, sizeof mine_next);
   send_all(sock_prev, mine_prev, sizeof mine_prev);
   recv_all(sock_next, theirs_next, sizeof theirs_next);
@@ -1041,6 +1087,12 @@ struct Chain {
     w.wr.rdma.rkey = l.peer.rkey;
     n++;
   }
+  void write_room(const Link& l, const uint8_t* room, uint32_t len, uint64_t at) {  // [at, at + len) of the room to the same place of the peer's
+    if (!len) return;
+    write(l, room + at, len, 0);
+    sg[n - 1].lkey = l.room_mr->lkey;
+    wr[n - 1].wr.rdma.remote_addr = l.peer.room_base + at, wr[n - 1].wr.rdma.rkey = l.peer.room_rkey;
+  }
   void set_flag(const Link& l, int slot, uint64_t seq, uint32_t nbytes, uint32_t op, uint64_t remote_off) {
     flagword::stamp(flag[slot], seq, nbytes, op);  // and the check word: the relay reader's (flag_word.h)
     ibv_send_wr& w = wr[n];
@@ -1180,6 +1232,36 @@ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
     post_chain(to_opp[0], c0.wr, c0.n);
     post_chain(to_opp[1], c1.wr, c1.n);
   }
+}
+
+// A placed post: this rank's part of each array, from its place in the room straight into the same place at the three others, half of every part on each PCI domain;
+// then the two flags the peer waits on for this rank, one behind each domain's writes.
+void Ring::Impl::post_placed(uint64_t seq, uint32_t n, const PlacedSeg* segs) {
+  if (!direct || !L.room) die("comm: a placed post without a room for it");
+  const int p = seq % kSlots;
+  struct To {
+    Link* l[2];
+    size_t flag[2];
+  } const to[3] = {{{&to_next[0], &to_next[1]}, {L.flag(p, kFromPrevA), L.flag(p, kFromPrevB)}},
+                   {{&to_prev[0], &to_prev[1]}, {L.flag(p, kFromNextA), L.flag(p, kFromNextB)}},
+                   {{&to_opp[0], &to_opp[1]}, {L.flag(p, kOpp0), L.flag(p, kOpp1)}}};
+  static_assert(kMaxPlaced + 1 <= 4, "a chain holds a write an array and the flag");
+  for (const To& t : to)
+    for (int d = 0; d < 2; d++) {
+      Chain c;
+      for (int g = 0; g < kMaxPlaced; g++) {
+        const PlacedSeg& s = segs[g];
+        if (!s.len) continue;
+        const uint64_t at = s.off + (uint64_t)rank * s.step;
+        if (at + s.len > L.room) die("comm: a placed part of %u bytes at %lu, past the room of %zu", s.len, (unsigned long)at, L.room);
+        const uint32_t h = split_at(s.len), a = d ? h : 0, len = d ? s.len - h : h;
+        c.write_room(*t.l[d], (const uint8_t*)room_region.ptr, len, at + a);
+      }
+      c.set_flag(*t.l[d], 0, seq, n, kOpPlaced, t.flag[d]);
+      stat_sig(c.wr[c.n - 1], seq);
+      post_chain(*t.l[d], c.wr, c.n);
+    }
+  st.posted++;
 }
 
 // Forward a neighbour's part A to the other neighbour, for whom it comes from the opposite rank:
@@ -1328,7 +1410,8 @@ void Ring::Impl::proxy_loop() {
           P.nbytes = load_relaxed(&f->nbytes), P.op = load_relaxed(&f->op);
         }
         if (repair) rep.record_post(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op), *rh);
-        post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));
+        if (load_relaxed(&f->op) == kOpPlaced) post_placed(next_post, load_relaxed(&f->nbytes), reinterpret_cast<const PlacedSeg*>(f->pad));
+        else post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));
         next_post++;
         did = true;
       }

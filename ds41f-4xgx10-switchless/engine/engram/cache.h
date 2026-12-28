@@ -28,6 +28,15 @@ inline uint64_t mix64(uint64_t k) {
   return k;
 }
 
+// Loads p's line ahead of its use. The instruction itself: GCC 13 takes a function that only calls __builtin_prefetch for one without effect and drops the calls to it.
+__attribute__((always_inline)) inline void load_ahead(const void* p) {
+#ifdef __aarch64__
+  asm volatile("prfm pldl1keep, [%0]" ::"r"(p));
+#else
+  __builtin_prefetch(p);
+#endif
+}
+
 inline void* big_alloc(size_t bytes) {
   if (!bytes) return nullptr;
   const alloc_seal::Scoped seal(alloc_seal::kSide);
@@ -134,7 +143,13 @@ class ClockIndex {
   size_t slots() const { return cap_; }
   // Loads the table's line for `key` ahead of its find or insert, and that of the row the insert `ahead` inserts from now is likely to drop
   void prefetch(uint64_t key) const {
-    if (table_.t) __builtin_prefetch(&table_.t[mix64(key) & table_.mask]);
+    if (table_.t) load_ahead(&table_.t[mix64(key) & table_.mask]);
+  }
+  // Loads what find(key) will read behind the table's line, which prefetch() loaded before: the keys of the slots the table names from the key's place on, up to a free one
+  void prefetch_slot(uint64_t key) const {
+    if (!table_.t) return;
+    size_t h = mix64(key) & table_.mask;
+    for (int i = 0; i < 6 && table_.t[h] != kNoSlot; ++i, h = (h + 1) & table_.mask) load_ahead(&keys_[table_.t[h]]);
   }
   void prefetch_drop(size_t ahead) const {
     if (!cap_ || !table_.t) return;

@@ -708,7 +708,15 @@ struct G16Args {
   GemmGroups grp = {};  // GRP: one group a grid layer (blockIdx.z)
 };
 
-template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN, bool GRP = false>
+// TURN: x's words stand in the order the MMAs take them (sparse_attn_p64's rows): of every 32 k (16 words of two) word 4 t + c at place 4 c + t. ldmatrix then
+// brings an MMA's four registers in order, where 16-byte loads need four copies an MMA; the same 16 products meet in each MMA either way.
+__device__ __forceinline__ uint4 ldsm_x4(uint32_t p) {
+  uint4 r;
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "r"(p) : "memory");
+  return r;
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN, bool GRP = false, bool TURN = false>
 __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) {
   constexpr int NWM = BM / WM, NWN = BN / WN, NTH = NWM * NWN * 32;
   constexpr int MI = WM / 16, NI = WN / 8;
@@ -736,7 +744,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
     const int i = tid + j * NTH, r = i >> 3, c = i & 7, row = m0 + r;
     aok[j] = row < M;
     asrc[j] = reinterpret_cast<const uint8_t*>(a.x + (size_t)(aok[j] ? row : 0) * a.lda + xoff + 8 * c);
-    adst[j] = r * 128 + 16 * (c ^ ((r & 1) << 2));
+    adst[j] = r * 128 + 16 * (TURN ? c ^ (r & 7) : c ^ ((r & 1) << 2));
   }
   const uint8_t* bsrc[BCH];
   uint32_t bdst[BCH];
@@ -814,9 +822,15 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
       for (int ni = 0; ni < NI; ++ni) part[mi][ni][0] = part[mi][ni][1] = part[mi][ni][2] = part[mi][ni][3] = 0.f;
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
-      uint4 xa[MI], xb[MI];
+      uint4 xa[MI], xb[MI];  // TURN: the first and the second MMA's registers
 #pragma unroll
       for (int mi = 0; mi < MI; ++mi) {
+        if constexpr (TURN) {
+          const int r = wm * WM + mi * 16 + 8 * ((lane >> 3) & 1) + (lane & 7), c = 4 * q + (lane >> 4);  // the row and the 16 bytes this lane names
+          const uint32_t p = s_base + (kt % STAGES) * STG + r * 128;
+          xa[mi] = ldsm_x4(p + 16 * (c ^ (r & 7))), xb[mi] = ldsm_x4(p + 16 * ((c + 2) ^ (r & 7)));
+          continue;
+        }
         const int r = wm * WM + mi * 16 + g;
         const int off = 16 * ((4 * q + t) ^ ((r & 1) << 2));
         xa[mi] = *reinterpret_cast<const uint4*>(sa0 + r * 128 + off);
@@ -836,8 +850,13 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
 #pragma unroll
         for (int mi = 0; mi < MI; ++mi) {
           float* d = PART ? part[mi][ni] : acc[mi][ni];
-          mma_bf16(d, xa[mi].x, xb[mi].x, xa[mi].y, xb[mi].y, w[0], w[1]);
-          mma_bf16(d, xa[mi].z, xb[mi].z, xa[mi].w, xb[mi].w, w[2], w[3]);
+          if constexpr (TURN) {
+            mma_bf16(d, xa[mi].x, xa[mi].y, xa[mi].z, xa[mi].w, w[0], w[1]);
+            mma_bf16(d, xb[mi].x, xb[mi].y, xb[mi].z, xb[mi].w, w[2], w[3]);
+          } else {
+            mma_bf16(d, xa[mi].x, xb[mi].x, xa[mi].y, xb[mi].y, w[0], w[1]);
+            mma_bf16(d, xa[mi].z, xb[mi].z, xa[mi].w, xb[mi].w, w[2], w[3]);
+          }
         }
       }
     }
@@ -908,7 +927,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
   }
 }
 
-template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
+template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN, bool TURN = false>
 void launch_gemm16(const G16Args& a, cudaStream_t st) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
   if (BN < 32 && a.q) die("launch_gemm16: act_quant needs 32 columns a tile (BN=%d)", BN);
@@ -918,12 +937,12 @@ void launch_gemm16(const G16Args& a, cudaStream_t st) {
   if constexpr (WIDEN && BM == 128)
     if (a.grp.n > 1) {
       static bool gattr = false;
-      if (!gattr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, true>, smem), gattr = true;
-      return launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, true>, dim3(a.N / BN, (a.M + BM - 1) / BM, a.grp.n), dim3(NTH), smem, st, true, a);
+      if (!gattr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, true, TURN>, smem), gattr = true;
+      return launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, true, TURN>, dim3(a.N / BN, (a.M + BM - 1) / BM, a.grp.n), dim3(NTH), smem, st, true, a);
     }
   if (a.grp.n > 1) die("gemm_woa_p: groups in this tile shape");
-  if (!attr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, smem), attr = true;
-  launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true,
+  if (!attr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, false, TURN>, smem), attr = true;
+  launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, false, TURN>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true,
              a);
 }
 
@@ -2500,7 +2519,7 @@ void launch_up_ws_shape(const MoePArgs& a, int maxt, bool h, bool cs, cudaStream
 
 // k_moe_up_pipe: its tiles, then one block an SM. room: pipe_room_bytes(P, E), 128-byte aligned
 constexpr int kUpPipe = 7;  // PrefillTuning::upk
-constexpr int kUpPipeRows = 14336;  // below, its one block an SM has too few pieces (ds41-fast's limit); a test of the kernels sets kUpPipe with more
+constexpr int kUpPipeRows = 4096;  // below, its one block an SM has too few pieces (level at 4,096 rows, 5 % faster at 8,192); a test of the kernels sets kUpPipe with fewer
 void launch_up_pipe(const MoePArgs& a, void* room, bool cs, cudaStream_t st) {
   using K = void (*)(MoePArgs, PipeHead*, const int4*);
   static const K ks[2] = {k_moe_up_pipe<false>, k_moe_up_pipe<true>};
@@ -2693,7 +2712,7 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 }
 
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
-                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st, const GemmGroups& grp) {
+                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st, const GemmGroups& grp, bool turned) {
   if (M < 1 || K % 64 || N % 128 || group_rows % 128) die("gemm_woa_p: M=%d N=%d K=%d", M, N, K);
   G16Args a{x, K * (N / group_rows), M, K, W, S, N, group_rows, nullptr, y, q, qs};
   a.grp = grp;
@@ -2701,6 +2720,11 @@ void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* 
   // 128x256 tiles while they make two waves or more; smaller tiles for short chunks
   const int mtiles = (M + 127) / 128;
   const bool t256 = N % 256 == 0 && group_rows % 256 == 0;
+  if (turned) {
+    if (t256 && N / 256 * mtiles * grp.n >= 96) return launch_gemm16<128, 256, 64, 64, 3, true, true>(a, st);
+    if (N / 128 * mtiles >= 96 || grp.n > 1) return launch_gemm16<128, 128, 64, 32, 3, true, true>(a, st);
+    return launch_gemm16<64, 64, 32, 32, 4, true, true>(a, st);
+  }
   if (g_tune.small == 1) return launch_gemm16<32, 64, 32, 32, 4, true>(a, st);
   if (g_tune.small == 2) return launch_gemm16<32, 32, 32, 16, 4, true>(a, st);
   if (g_tune.w16 == 4 && t256) return launch_gemm16<128, 256, 64, 32, 3, true>(a, st);  // 16 warps: four a sub-core take turns at its MMAs, not two
@@ -2879,7 +2903,7 @@ void moe_band_up(const uint8_t* xq, const uint8_t* xs, int MA, int MB, int QA, i
   const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
   const MoePArgs a{xq, xs, idx, wts, M, E, w, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.perm_tok, b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, 0,
                    kColBlocks, l2, 0, g_tune.upf >= 0 ? g_tune.upf : kUpPrefetch, b.room};
-  launch_up_ws(a, g_tune.upk > 0 ? g_tune.upk : kUpPipe, maxt, l2 != 0, w.c1.code && w.c3.code, st);
+  launch_up_ws(a, g_tune.upk > 0 ? g_tune.upk : M >= kUpPipeRows ? kUpPipe : kUpKernel, maxt, l2 != 0, w.c1.code && w.c3.code, st);
 }
 
 void BandRun::make(cudaStream_t st) {

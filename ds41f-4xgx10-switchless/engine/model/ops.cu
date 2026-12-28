@@ -64,23 +64,20 @@ __global__ void k_embed_fan(const bf16* rows, bf16* x, float* pre_mix) {
   fan_row(rows + (size_t)r * kDim, x + (size_t)r * kHcDim, pre_mix + r * kHc);
 }
 
-// Block i: chunk row i (row t = i % rq of quarter i / rq), written where the all-to-all reads it when this rank's shard holds
-// its token.
+// Block i: the row of the i-th token of this rank's lists (own_rows.h), packed as the all-to-all sends them; -1: the end of a list.
 __global__ void k_embed_send(const bf16* shard, int base, const int* tokens, bf16* part) {
   const int i = blockIdx.x;
   const int id = tokens[i];
-  if (!embed_shard::id_ok(id)) __trap();
-  if (static_cast<unsigned>(id - base) >= static_cast<unsigned>(kVocabPart)) return;
+  if (id < 0) return;
+  if (static_cast<unsigned>(id - base) >= static_cast<unsigned>(kVocabPart)) __trap();
   const uint4* src = reinterpret_cast<const uint4*>(shard + (size_t)(id - base) * kDim);
   uint4* dst = reinterpret_cast<uint4*>(part + (size_t)i * kDim);
   for (int k = threadIdx.x; k < kDim / 8; k += blockDim.x) dst[k] = src[k];
 }
 
-__global__ void k_embed_pick(const bf16* recv, int rq, const int* tokens, bf16* x, float* pre_mix) {
+__global__ void k_embed_pick(const bf16* recv, const int* from, bf16* x, float* pre_mix) {
   const int t = blockIdx.x;
-  const int id = tokens[t];
-  if (!embed_shard::id_ok(id)) __trap();
-  fan_row(recv + ((size_t)embed_shard::owner(id) * rq + t) * kDim, x + (size_t)t * kHcDim, pre_mix + t * kHc);
+  fan_row(recv + (size_t)from[t] * kDim, x + (size_t)t * kHcDim, pre_mix + t * kHc);
 }
 
 // Row r of x from four quarters: quarter k of it at q + (k * rq + j0 + r) * 1280, the all-to-all's block from rank k
@@ -197,6 +194,14 @@ __global__ void k_engram_partial(const bf16* x, const bf16* kv, const float* w, 
   }
 }
 
+// A copy's gate from the sums of its squares, of its dots with the keys and of the keys' squares
+__device__ __forceinline__ float engram_gate(float hs, float dot, float ks) {
+  const float rstd = __fmul_rn(rsqrtf(__fadd_rn(__fdiv_rn(hs, (float)kDim), kNormEps)),
+                               rsqrtf(__fadd_rn(__fdiv_rn(ks, (float)kDim), kNormEps)));
+  const float d = __fmul_rn(__fmul_rn(dot, rstd), 0.013975424859373685f);  // dim ** -0.5
+  return 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d)));
+}
+
 // grid (R, 4): one copy of one row.
 __global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y) {
   __shared__ float red[32];
@@ -214,16 +219,75 @@ __global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16
     dot = r ? __fadd_rn(dot, f[c]) : f[c];
     ks = r ? __fadd_rn(ks, f[4 + c]) : f[4 + c];
   }
-  const float rstd = __fmul_rn(rsqrtf(__fadd_rn(__fdiv_rn(hs, (float)kDim), kNormEps)),
-                               rsqrtf(__fadd_rn(__fdiv_rn(ks, (float)kDim), kNormEps)));
-  const float d = __fmul_rn(__fmul_rn(dot, rstd), 0.013975424859373685f);  // dim ** -0.5
-  const float g = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d)));
+  const float g = engram_gate(hs, dot, ks);
   bf16* yo = y + ((size_t)p * kHc + c) * kDim;
   __syncthreads();  // every h read above happened before y (which may alias x) is written
   for (int j = threadIdx.x; j < kDim; j += blockDim.x) {
     const int r = j / kEngramSeg;
     const bf16* v = reinterpret_cast<const bf16*>(gath + ((size_t)r * R + p) * kEngramPartBytes + 32);
     yo[j] = __float2bfloat16_rn(__fadd_rn(bf(h[j]), __fmul_rn(g, bf(v[j % kEngramSeg]))));
+  }
+}
+
+// Both for a prompt's rows, every rank's keys and value at hand: k_engram_partial's sums and k_engram_combine's row, each number read once. A block takes a row; row[p]:
+// its own among kv's (rank r's quarter ld elements after rank r - 1's), -1: none, the value is 0. The sums go as theirs do, thread by thread and rank by rank.
+__global__ void __launch_bounds__(256) k_engram_rows(bf16* x, const bf16* kv, size_t ld, const float* w, const int* row) {
+  constexpr int kLanes = 256, kMine = kDim / kLanes, kSegMine = kEngramSeg / kLanes;  // 20 numbers of a row a thread, 5 of a rank's quarter
+  static_assert(kDim % kLanes == 0 && kEngramSeg % kLanes == 0);
+  __shared__ float red[9][kLanes / 32];
+  const int p = blockIdx.x, u = row[p], t = threadIdx.x;
+  const bf16* const k0 = kv + (size_t)u * kEngramN;
+  bf16 val[kMine];
+  if (u >= 0)
+#pragma unroll
+    for (int i = 0; i < kMine; ++i) val[i] = k0[(size_t)(i / kSegMine) * ld + 4 * kEngramSeg + (i % kSegMine) * kLanes + t];
+#pragma unroll 1
+  for (int c = 0; c < kHc; ++c) {
+    bf16* const h = x + ((size_t)p * kHc + c) * kDim;
+    bf16 v[kMine];
+    float sum[9];  // the row's squares; each rank's dots; its keys' squares
+    sum[0] = 0.f;
+#pragma unroll
+    for (int i = 0; i < kMine; ++i) {
+      v[i] = h[i * kLanes + t];
+      sum[0] = fmaf(bf(v[i]), bf(v[i]), sum[0]);
+    }
+    if (u < 0) {
+#pragma unroll
+      for (int i = 0; i < kMine; ++i) h[i * kLanes + t] = __float2bfloat16_rn(__fadd_rn(bf(v[i]), 0.f));
+      continue;
+    }
+#pragma unroll
+    for (int r = 0; r < kRanks; ++r) {
+      float dot = 0.f, sq = 0.f;
+#pragma unroll
+      for (int i = 0; i < kSegMine; ++i) {
+        const int j = i * kLanes + t;
+        const float k = bf(k0[(size_t)r * ld + c * kEngramSeg + j]);
+        dot = fmaf(__fmul_rn(bf(v[r * kSegMine + i]), w[c * kDim + r * kEngramSeg + j]), k, dot);
+        sq = fmaf(k, k, sq);
+      }
+      sum[1 + r] = dot, sum[5 + r] = sq;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1)
+#pragma unroll
+      for (int q = 0; q < 9; ++q) sum[q] += __shfl_xor_sync(0xffffffffu, sum[q], o);
+    __syncthreads();
+    if (t % 32 < 9) red[t % 32][t / 32] = sum[t % 32];
+    __syncthreads();
+#pragma unroll
+    for (int q = 0; q < 9; ++q) {
+      float s = 0.f;
+#pragma unroll
+      for (int i = 0; i < kLanes / 32; ++i) s += red[q][i];
+      sum[q] = s;
+    }
+    const float dot = __fadd_rn(__fadd_rn(__fadd_rn(sum[1], sum[2]), sum[3]), sum[4]), ks = __fadd_rn(__fadd_rn(__fadd_rn(sum[5], sum[6]), sum[7]), sum[8]);
+    const float g = engram_gate(sum[0], dot, ks);
+#pragma unroll
+    for (int i = 0; i < kMine; ++i) h[i * kLanes + t] = __float2bfloat16_rn(__fadd_rn(bf(v[i]), __fmul_rn(g, bf(val[i]))));
+    __syncthreads();  // red is the next copy's
   }
 }
 
@@ -262,14 +326,14 @@ void embed_fan(const bf16* rows, int R, bf16* x, float* pre_mix, cudaStream_t s)
   CUDA_CHECK(cudaGetLastError());
 }
 
-void embed_send(const bf16* shard, int rank, const int* tokens, int M, bf16* part, cudaStream_t s) {
-  k_embed_send<<<M, 256, 0, s>>>(shard, rank * kVocabPart, tokens, part);
+void embed_send(const bf16* shard, int rank, const int* tokens, int rows, bf16* part, cudaStream_t s) {
+  k_embed_send<<<rows, 256, 0, s>>>(shard, rank * kVocabPart, tokens, part);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void embed_pick(const bf16* recv, int rq, const int* tokens, int n, bf16* x, float* pre_mix, cudaStream_t s) {
+void embed_pick(const bf16* recv, const int* from, int n, bf16* x, float* pre_mix, cudaStream_t s) {
   if (n <= 0) return;
-  k_embed_pick<<<n, 256, 0, s>>>(recv, rq, tokens, x, pre_mix);
+  k_embed_pick<<<n, 256, 0, s>>>(recv, from, x, pre_mix);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -347,6 +411,11 @@ void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int
 
 void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s) {
   k_engram_combine<<<dim3(R, kHc), 256, 0, s>>>(x, gath, R, y);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void engram_rows(bf16* x, const bf16* kv, size_t ld, const float* w, const int* row, int R, cudaStream_t s) {
+  k_engram_rows<<<R, 256, 0, s>>>(x, kv, ld, w, row);
   CUDA_CHECK(cudaGetLastError());
 }
 

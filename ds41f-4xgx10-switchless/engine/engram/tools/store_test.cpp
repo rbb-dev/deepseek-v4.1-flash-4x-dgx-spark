@@ -91,23 +91,43 @@ size_t wrong(const Split& sp, const Ask& a, int shift = 0) {
 }  // namespace
 
 int main() {
+  {  // the remainder without a division, at random and at both sides of every multiple's edge
+    long bad = 0;
+    for (const uint64_t p : {uint64_t(2), uint64_t(3), uint64_t(7), uint64_t(65537), uint64_t(16000057), uint64_t(16777213), uint64_t(4294967291)}) {
+      const uint64_t inv = prime_inv(p);
+      for (int i = 0; i < 200000; ++i) {
+        const uint64_t x = uint64_t(rnd()) << 32 | rnd(), e = (~uint64_t(0) / p - uint64_t(i)) * p;
+        for (const uint64_t v : {x, e, e - 1, e + 1, uint64_t(i), ~uint64_t(0) - uint64_t(i)}) bad += mod_prime(v, p, inv) != v % p;
+      }
+    }
+    check(bad == 0, "mod_prime is the remainder");
+    check(mod_prime(16000057, 16000057, 0) == 0 && mod_prime(48000171, 16000057, 0) != 0, "control: without the inverse it is not");
+  }
   HashMap m;
   m.layer_ids[0] = 1, m.layer_ids[1] = 14, m.num_embeddings[0] = m.num_embeddings[1] = kRows;
   const Split sp = Split::of(m);
   std::string file[kLayers];
   for (int l = 0; l < kLayers; ++l) file[l] = make_table(l, sp.lo[l][kRank], sp.lo[l][kRank + 1]);
+  struct Kind { int batch, threads; size_t cache, region; };
+  std::vector<Kind> kinds;
   for (const int batch : {1, 8})
-    for (const size_t cache : {size_t(0), size_t(1) << 20, size_t(128) << 20}) {
+    for (const size_t cache : {size_t(0), size_t(1) << 20, size_t(128) << 20}) kinds.push_back({batch, 0, cache, 0});
+  // rows in a region, copied by helpers: all of the cache and small, so that rows leave while they wait to be copied; half of it; all, by the worker itself
+  for (const int threads : {1, 4}) kinds.push_back({8, threads, size_t(1) << 20, size_t(1) << 20}), kinds.push_back({1, threads, size_t(6) << 20, size_t(3) << 20});
+  kinds.push_back({8, 4, size_t(128) << 20, size_t(128) << 20}), kinds.push_back({8, 0, size_t(128) << 20, size_t(128) << 20});
+  for (const auto& [batch, threads, cache, region] : kinds) {
+      std::vector<uint8_t> reg(region);
       StoreConfig c;
       c.rank = kRank, c.shard[0] = file[0], c.shard[1] = file[1], c.cache_bytes = cache, c.read_batch = batch;
+      c.display_region = region ? reg.data() : nullptr, c.display_bytes = region, c.copy_threads = threads;
       Store st(c, m);
-      char what[160];
+      char what[240];
       for (const uint32_t span : {uint32_t(kRows), 3000u}) {
         for (const int n : {1, 7, 255, 256, 257, 1000, 4096, 16384})
           for (int l = 0; l < kLayers; ++l) {
             auto a = make(sp, l, n, span);
             st.submit(a->r), Store::wait(a->r);
-            std::snprintf(what, sizeof what, "batch %d, cache %zu MiB, %d positions of table %d, %u rows: every record", batch, cache >> 20, n, l, span);
+            std::snprintf(what, sizeof what, "batch %d, cache %zu MiB (%zu in a region, %d helpers), %d positions of table %d, %u rows: every record", batch, cache >> 20, region >> 20, threads, n, l, span);
             check(wrong(sp, *a) == 0, what);
             if (n == 4096 && span == uint32_t(kRows)) check(wrong(sp, *a, 1) > 1000, "control: the next record's row is told from a record's own");
           }
@@ -120,7 +140,7 @@ int main() {
         size_t bad = 0, early = 0;
         for (auto& a : step) st.submit(a->r), Store::wait(a->r), bad += wrong(sp, *a), early += big.back()->done.load() == 0;
         for (auto& a : big) Store::wait(a->r), bad += wrong(sp, *a);
-        std::snprintf(what, sizeof what, "batch %d, cache %zu MiB, %u rows: four passes with 60 steps behind them: every record", batch, cache >> 20, span);
+        std::snprintf(what, sizeof what, "batch %d, cache %zu MiB (%zu in a region, %d helpers), %u rows: four passes with 60 steps behind them: every record", batch, cache >> 20, region >> 20, threads, span);
         check(bad == 0, what);
         if (!cache && span == uint32_t(kRows)) check(early == step.size(), "every step's rows are there before the passes' are");
       }
@@ -145,7 +165,7 @@ int main() {
     const StoreStats s0 = st.stats();
     st.submit(a->r), Store::wait(a->r);
     const StoreStats s1 = st.stats();
-    char what[160];
+    char what[240];
     std::snprintf(what, sizeof what, "a warm prompt's %llu reads are rounded up with %llu discarded ones, at most 7", (unsigned long long)(s1.reads - s0.reads),
                   (unsigned long long)(s1.pad_reads - s0.pad_reads));
     check(s1.reads - s0.reads >= 30 && s1.pad_reads - s0.pad_reads <= 7, what);

@@ -1074,6 +1074,33 @@ int main() {
     check(turns::solo_may_launch(1, 2, false) && !turns::solo_may_launch(2, 2, false) && turns::solo_may_launch(5, 0, false),
           "red: a lone run with a count of 2 launches the given step and one verify step, no third; with no count, as today");
     check(!turns::solo_may_launch(1, 0, true) && !turns::solo_may_launch(1, 9, true), "a paused lone run launches nothing more, with a count or without");
+    {  // a bookmark's keys against what a queued step writes, place by place in a ring of 256
+      int bad = 0, without = 0, kept = 0;
+      for (const int reach : {7, 8, 63, 127})
+        for (int rows = 1; rows <= reach + 1; ++rows)
+          for (int next = 1001; next <= 1000 + rows + 1; ++next)  // the bookmarks the step at 1000 can pass, and the one behind them
+            for (int F = next - 1; F < 1000 + rows; ++F) {        // it passes `next` when its last accepted row is F
+              bool hit = false;
+              for (int r = F + 1; r <= F + 1 + reach; ++r) hit = hit || (r - 256 >= next - 128 && r - 256 < next);
+              const bool may = turns::solo_ahead_keeps_window(1000, rows, reach, next);
+              bad += may && hit, without += hit, kept += may;
+            }
+      check(bad == 0 && without > 0 && kept > 0, "no step is queued that would write over the keys of a bookmark still to be made; without the rule some are");
+      check(turns::solo_ahead_keeps_window(1000, 64, 63, 1001) && turns::solo_ahead_keeps_window(1000, 1, 127, 1001) && !turns::solo_ahead_keeps_window(1000, 8, 127, 1001) &&
+                turns::solo_ahead_keeps_window(1000, 128, 127, INT32_MAX),
+            "steps of 64 rows never wait for a bookmark, steps of 128 only near one");
+    // the second set of prompt buffers: who begins on it, and who leaves it when another reader's pass is paused there
+    check(turns::begins_on_set(true, 8193, 8192, 3584, true, false, false) == 1 && turns::begins_on_set(true, 3584, 8192, 3584, true, false, true) == 1 &&
+              turns::begins_on_set(true, 3583, 8192, 3584, true, false, true) == 0 && turns::begins_on_set(false, 30000, 8192, 3584, true, false, false) == 0,
+          "begins_on_set: from the pair's rows on, while the set is there");
+    check(turns::begins_on_set(true, 5000, 8192, 3584, true, true, true) == 0 && turns::begins_on_set(true, 20000, 8192, 3584, true, true, true) == 0 &&
+              turns::begins_on_set(true, 20000, 8192, 3584, true, true, false) == 1 && turns::begins_on_set(true, 20000, 8192, 3584, false, true, true) == 1,
+          "begins_on_set: a brief reader stays off a set that a long prompt may pause in");
+    check(turns::begins_on_set(true, 20000, 8192, 3584, true, false, true) == 1, "begins_on_set: a short prompt on the set keeps nobody off it");
+    check(turns::leaves_second_set(true, 0, 5000, 8192) && !turns::leaves_second_set(true, 0, 8193, 8192) && !turns::leaves_second_set(true, 4096, 5000, 8192) &&
+              !turns::leaves_second_set(false, 0, 5000, 8192),
+          "leaves_second_set: behind another's paused pass, when the rest fits the standing set and no pass of its own is paused");
+    }
     check(!turns::solo_feeds_last(true) && turns::solo_feeds_last(false), "red: its end by the count feeds no last token; a stop id, the length or the word still do");
     {
       const il::Settings s0;

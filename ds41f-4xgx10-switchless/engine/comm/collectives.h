@@ -65,6 +65,10 @@ struct AgSeg {
   size_t step = 0;  // from one rank's part of out to the next (0: bytes, end to end)
 };
 constexpr int kMaxAgSegs = 6;
+// The same for up to kMaxPlaced segments that live in the ring's room with `in` in its place in `out`: every rank writes its parts straight into the others' (ring.h
+// kOpPlaced), nothing is copied at either end. False, and nothing launched, when they do not (or there is no room): the caller then takes allgather_multi. The same on
+// every rank. What the parts overwrite must be done with at every rank when this one gets here.
+bool allgather_placed(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st);
 // chunk_bytes: the ring piece (comm/ag_chunk.h): 0 = the ring's own, the cap; else smaller
 // pieces, so only the last piece's copy-out is exposed. The bytes every rank ends with are
 // the same. shape: Wide (default: 1,024 threads a block) or Thin (comm/ag_shape.h: 256
@@ -95,6 +99,15 @@ struct A2aSeg {
 };
 constexpr int kMaxA2aSegs = 4;
 void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows, cudaStream_t st, int blocks = 32);
+// The same with a stretch of an array for each rank, of up to kMaxA2aSegs arrays: `bytes` from in + at[k] go to rank k, rank k's for this rank land at out + k bytes.
+// bytes and at[] on 16. Past `end`, the last 16 bytes of `in` that may be read, those are sent again: a rank with less for another sends what nobody looks at.
+struct A2aPart {
+  const void* in;
+  size_t at[kRanks], end;
+  void* out;
+  size_t bytes;
+};
+void alltoall_parts(const DevChannel& ch, const A2aPart* parts, int n, cudaStream_t st, int blocks = 32);
 
 #ifdef DSGB10_COMM_TEST_HOOKS
 // Test only (ring_test's copy of this library; compiled out of the engine): for the launches that follow on st,

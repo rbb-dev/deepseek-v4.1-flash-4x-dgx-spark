@@ -33,7 +33,10 @@ engram::HashMap make_map() {
     m.num_embeddings[l] = 1 << 20;
     for (int k = 0; k < kMaxNgram; ++k) m.mult[l][k] = int64_t(rng() % 100000) * 2 + 1;
     for (int k = 0; k < kOrders; ++k)
-      for (int h = 0; h < kHeads; ++h) m.prime[l][k][h] = 100003 + 2 * int64_t(rng() % 5000) + 2 * (k * kHeads + h);
+      for (int h = 0; h < kHeads; ++h) {
+        m.prime[l][k][h] = 100003 + 2 * int64_t(rng() % 5000) + 2 * (k * kHeads + h);
+        m.inv[l][k][h] = prime_inv(uint64_t(m.prime[l][k][h]));
+      }
     for (int c = 0; c < kCols; ++c) m.offset[l][c] = int64_t(c) << 20;
   }
   m.token_map.resize(kVocab);

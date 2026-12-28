@@ -37,7 +37,16 @@ struct alignas(64) Flag {
 // What a post sends. kOpAllExchange: the whole contribution to every rank. kOpReduceScatter: the
 // contribution is four quarters, quarter k for rank k; rank k receives quarter k of every other
 // rank's contribution, at the same offset as in the sender's buffer.
-enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
+// kOpPlaced (direct mode): no buffer set. The post's flag names up to two arrays in the ring's room (DevChannel::room, the same place on every rank); rank r's part of
+// each lies at off + r step, `len` bytes, and is written straight into the same place at every other rank: an all-gather with no copy at either end. What the parts
+// overwrite at a peer must be done with there when a rank posts: the caller's data have to say so (model/prefill_two.cu).
+enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1, kOpPlaced = 2 };
+struct PlacedSeg {
+  uint64_t off, step;  // bytes from the room's start; between two ranks' parts
+  uint32_t len, zero;
+};
+constexpr int kMaxPlaced = 2;
+static_assert(sizeof(PlacedSeg) * kMaxPlaced <= sizeof(Flag::pad), "a placed post's arrays fit the doorbell's line");
 
 // The flags a rank waits on before reading a collective's contributions: both halves of each
 // neighbour's direct write (they may travel on different PCI domains) and the two relayed halves.
@@ -57,6 +66,8 @@ struct DevChannel {
   unsigned long long* ready;           // device memory: last collective whose arrival block 0 has seen
   unsigned int* arrive;                // device memory: grid arrival counter for post_grid
   unsigned int* depart;                // device memory: grid departure counter for finish_grid
+  uint8_t* room = nullptr;             // Options::room bytes of the region for placed posts; null: none (no direct mode, or repair on)
+  size_t room_bytes = 0;
 };
 
 // The bulk collectives cut their streams into pieces for a contribution of 4 MiB, however much larger the ring's cap is (a larger one is for collectives that
@@ -68,6 +79,7 @@ struct Options {
   std::string fleet;                   // the fleet file (ring_config.h); "": fleet.conf beside the executable
   int rank = -1;                       // -1: from the hostname (the fleet's RANK<r>_HOSTNAME)
   size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: 4 * kSlots * cap)
+  size_t room = 0;                     // bytes of registered memory for placed posts (kOpPlaced), behind the buffer sets
   int port = 18620;                    // TCP bootstrap port on the ring-link addresses
   int bootstrap_timeout_s = 600;       // give up if a neighbour has not connected by then
   // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's

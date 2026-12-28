@@ -55,21 +55,21 @@ inline void attend(const Weights& w, int n, int q, const __nv_bfloat16* qo, cons
 }
 
 // o [4][q][8192] -> wo_a a group into oqa / osa [4][q][2048] (where the all-to-all of the path by heads puts them), wo_b a group into part
-// [4][q][5120], and the four added in rank order into sub [n][5120].
+// [4][q][5120], and the four added in rank order into sub [n][5120]. turned: attend() ran with `wide`, whose rows stand in wo_a's order (kernels/prefill_attn.h).
 inline void output(const Weights& w, int n, int q, const __nv_bfloat16* o, uint8_t* oqa, uint8_t* osa, __nv_bfloat16* part,
-                   __nv_bfloat16* sub, cudaStream_t st) {
+                   __nv_bfloat16* sub, cudaStream_t st, bool turned = false) {
   if (n <= 0) return;
-  if (n > 1024) {  // a launch for all four groups, wo_b's four parts added as they are made
+  if (n > 128) {  // a launch for all four groups, wo_b's four parts added as they are made
     dsk::GemmGroups ga, gb;  // the groups' strides: wo_a's, wo_b's
     ga.n = kRanks, ga.x = (size_t)q * kQ, ga.W = kOa, ga.S = kOaS, ga.y = (size_t)q * kOPart, ga.ys = (size_t)q * (kOPart / 32);
     gb.n = kRanks, gb.x = (size_t)q * kOPart, gb.xs = (size_t)q * (kOPart / 32), gb.W = kOb, gb.S = kObS, gb.y = (size_t)q * kDim;
-    dsk::gemm_woa_p(o, n, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oqa, osa, st, ga);
+    dsk::gemm_woa_p(o, n, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oqa, osa, st, ga, turned);
     dsk::gemm_fp8_sum4_p(oqa, osa, n, dsk::Fp8Seg{w.wob, w.sob, sub, kDim}, kOPart, gb, reinterpret_cast<float*>(part), st);
     return;
   }
   for (int k = 0; k < kRanks; ++k)
     dsk::gemm_woa_p(o + (size_t)k * q * kQ, n, w.woa + k * kOa, w.soa + k * kOaS, kOPart, kWoaK, kOGroupRows, nullptr,
-                    oqa + (size_t)k * q * kOPart, osa + (size_t)k * q * (kOPart / 32), st);
+                    oqa + (size_t)k * q * kOPart, osa + (size_t)k * q * (kOPart / 32), st, {}, turned);
   for (int k = 0; k < kRanks; ++k) {
     const dsk::Fp8Seg seg{w.wob + k * kOb, w.sob + k * kObS, part + (size_t)k * q * kDim, kDim};
     dsk::gemm_fp8_p(oqa + (size_t)k * q * kOPart, osa + (size_t)k * q * (kOPart / 32), n, &seg, 1, kOPart, st);

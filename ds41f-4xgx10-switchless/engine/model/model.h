@@ -6,6 +6,7 @@
 #pragma once
 #include <pthread.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -183,8 +184,6 @@ struct Options {
   int slots = 1;            // session slots (docs/batching.md): live sessions' states side by side (each one's
                             // window rings, compressed caches, index keys, carries and draft windows), up to
                             // kMaxSlots; ~240 MB a slot at 262,144 positions
-  int big_slots = 0;        // with 0 < big_slots < slots: slots [0, big_slots) cover max_ctx, the others
-                            // max_ctx / kUnitMul (slot_ctx); 0: every slot covers max_ctx
   // The kv sources' arrays (compressed KV, index keys and their scales) as one chunk pool made at the start
   // (docs/engine.md, "The chunk pool"): what the slots would take whole, or slot_gib GiB of it (> 0), or with
   // pool_one_line one line's worth (serve: the pool grows to its chosen size before serving, state_reserve).
@@ -487,7 +486,7 @@ class Model {
   int spec_batch_rows() const;
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
-  unsigned spec_batch_mismatches() const;
+  std::array<unsigned, 3> spec_batch_mismatches() const;  // and how many of them are drafts, and the passes compared
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
@@ -549,6 +548,7 @@ class Model {
   // 1 the set lent by the pool (M <= prefill_rows_cap(1)); a set this rank does not hold stops the engine with a message.
   void prefill_lookup(int a, int M, int rows_set = 0);
   // The rows a set takes at most (0: this rank holds no such set).
+  static int pair_rows();  // from how many rows on a piece in the second set runs as two passes together
   int prefill_rows_cap(int rows_set) const;
   // The lent set (Options::prefill_rows_max): its size in MiB (0: no such set), the groups it takes, and the pool's read-only answers the
   // policy needs: whether the top `groups` groups of the pool hold no number in use, and the free numbers.

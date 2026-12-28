@@ -57,6 +57,7 @@ HashMap HashMap::load(const std::string& path) {
                                         (long long)m.prime[l][o][hd], (long long)p);
         if (m.offset[l][o * kHeads + hd] != sum) die("engram: %s: offset mismatch", path.c_str());
         sum += p;
+        m.inv[l][o][hd] = prime_inv(uint64_t(p));
       }
     if (sum != m.num_embeddings[l]) die("engram: %s: layer %d buckets sum to %lld, table has %lld rows", path.c_str(), l,
                                         (long long)sum, (long long)m.num_embeddings[l]);
@@ -93,7 +94,7 @@ void hash_positions(const HashMap& m, const int32_t* tokens, const uint8_t* live
         rolling ^= uint64_t(t[k] * m.mult[l][k]);
         for (int hd = 0; hd < kHeads; hd++) {
           const int c = (k - 1) * kHeads + hd;
-          o[c] = uint32_t(rolling % uint64_t(m.prime[l][k - 1][hd]) + uint64_t(m.offset[l][c]));
+          o[c] = uint32_t(mod_prime(rolling, uint64_t(m.prime[l][k - 1][hd]), m.inv[l][k - 1][hd]) + uint64_t(m.offset[l][c]));
         }
       }
     }

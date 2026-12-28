@@ -975,11 +975,13 @@ int main(int argc, char** argv) {
   ro.fleet = a.fleet;
   ro.rank = a.rank;
   if (a.ring_cap) ro.cap = a.ring_cap;
+  // DSGB10_PF_PLACED=1: the experts' inputs of two prompt passes in the ring's registered memory, written there by the other ranks (model/prefill_two.cu)
+  if (const char* e = getenv("DSGB10_PF_PLACED"); e && atoi(e) != 0 && a.prefill_rows_max > 0) ro.room = model::detail::placed_room(a.prefill_rows_max) + model::detail::placed_one(a.prefill_rows);
   comm::Ring ring(ro);
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
-    r2.port = ro.port + 1, r2.proxy_cpu = 6;
+    r2.port = ro.port + 1, r2.proxy_cpu = 6, r2.room = 0;
     ring2 = std::make_unique<comm::Ring>(r2);
   }
   // the image encoder beside decode: a ring of its own for its collectives (never interleaved with decode's),

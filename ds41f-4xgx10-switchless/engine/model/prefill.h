@@ -6,6 +6,7 @@
 
 #include "model/coroutine.h"
 #include "model/impl.h"
+#include "model/own_rows.h"
 
 namespace model::detail {
 
@@ -84,12 +85,14 @@ struct Prefill {
     uint32_t* iqsc = nullptr;
     float* iqw = nullptr;
     void* moe_ws = nullptr;
-    int32_t* tok_h = nullptr;  // pinned staging of the chunk's tokens
+    int32_t* tok_h = nullptr;  // pinned staging of tok: the tokens whose rows this rank sends [4 Q], then the places of its own rows among those it receives [Q]
     // Engram: two sets of lookups, so the next chunk's run while this one computes
-    uint8_t *e_send[2][2] = {}, *e_gath = nullptr, *e_xq = nullptr, *e_xs = nullptr, *e_part = nullptr;
+    uint8_t *e_send[2][2] = {}, *e_gath = nullptr, *e_xq = nullptr, *e_xs = nullptr;
     uint32_t* e_off[2][2] = {};
     uint64_t *e_done = nullptr, *e_wait = nullptr;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
-    size_t e_seg[2][2] = {};
+    own::Cells e_cells[2][2] = {};  // what the ranks exchange of them (own_rows.h)
+    int32_t* e_row[2] = {};         // pinned: the row of e_kv each of this rank's rows takes (-1: none, an image's); positions with the same cells share one
+    int e_rows[2] = {0, 0};         // how many rows of e_kv this rank calculates
     int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
     int e_unit[2] = {-1, -1};                    // and the unit and token epoch they were hashed from: a chunk takes a
     uint64_t e_ep[2] = {0, 0};                   // set only for its own unit's current tokens
@@ -142,6 +145,7 @@ struct Prefill {
     int* ridx = nullptr;
     float* rwts = nullptr;
     void* ws = nullptr;
+    bf16* kvx[2] = {};      // each pass's window keys as they travel, in the ring's room; null: the pass's own, through the ring's buffers
     uint8_t* comp[2] = {};  // each pass's compressed entries as they travel (a rank's: its entries, then its last 16 rows' projections)
   } joint;
   dsk::BandRun band;
@@ -159,7 +163,7 @@ struct Prefill {
     std::vector<std::pair<char*, size_t>> spare;
     bool refused = false;      // it does not fit
   } pair;
-  cudaEvent_t ev_two[2][3] = {};
+  cudaEvent_t ev_two[2][4] = {};
   // A chunk paused between two encoder layers (Model::prefill_slice): the call itself stands on a stack of its own, its rows in the set's buffers
   struct Slice {
     Coroutine co;
@@ -182,6 +186,11 @@ struct Prefill {
     Rows made;                         // the thread's result, taken into `big` by the engine thread when it is done
     std::vector<std::pair<void*, bool>> owned;  // every allocation of `made` and then of `big`: pointer, pinned host
   } loan;
+};
+// One pass's Engram lookups: its rows, their set
+struct Lookups {
+  Prefill::Rows* rs;
+  int set;
 };
 
 // One set of the row-sized buffers for chunks of up to M rows (at least the CED replay's kReplay), every buffer made by the
@@ -236,7 +245,7 @@ void rows_alloc(Prefill::Rows& r, int M, A& made) {
   r.osa = a.template d<uint8_t>((size_t)M4 * kOPart / 32);
   r.lin_kv = a.template d<uint8_t>((size_t)(M + 127) * kHead);
   r.lin_sc = a.template d<uint8_t>((size_t)(M + 127) * kHead / 32);
-  r.tok = a.template d<int>(M);
+  r.tok = a.template d<int>((size_t)M4 + Q);
   r.pos = a.template d<int>(M);
   r.ridx = a.template d<int>((size_t)M4 * kTopK);
   r.counters = a.template d<int>(Q);
@@ -249,20 +258,21 @@ void rows_alloc(Prefill::Rows& r, int M, A& made) {
   r.topkey = a.template d<uint16_t>((size_t)Q * kIdxTopk);
   r.poolkey = a.template d<uint16_t>((size_t)Q * kPoolBlocks);
   r.moe_ws = a.template d<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
-  r.tok_h = a.template h<int32_t>(M);
+  r.tok_h = a.template h<int32_t>((size_t)M4 + Q);
   const size_t seg = (size_t)M * kEngramCols * kEngramRow;  // one rank may own every cell
   for (int set = 0; set < 2; ++set)
     for (int e = 0; e < 2; ++e) {
       r.e_send[set][e] = a.template h<uint8_t>(seg);
-      r.e_off[set][e] = a.template h<uint32_t>((size_t)M * kEngramCols);
+      r.e_off[set][e] = a.template h<uint32_t>((size_t)Q * kEngramCols);
     }
+  for (auto& row : r.e_row) row = a.template h<int32_t>(Q);
   r.e_done = a.template h<uint64_t>(4);
   r.e_wait = a.template h<uint64_t>(4);
-  r.e_gath = a.template d<uint8_t>(kRanks * seg);
+  // a rank's rows alone, from four ranks: a quarter of seg each at most, and 16 bytes; twice, for the two passes of a pair
+  r.e_gath = a.template d<uint8_t>(std::max(3 * seg, 2 * kRanks * ((size_t)Q * kEngramCols * kEngramRow + 16)));
   r.e_xq = a.template d<uint8_t>((size_t)Q * kEngramK);
   r.e_xs = a.template d<uint8_t>((size_t)Q * kEngramK / 32);
   r.e_kv = a.template d<bf16>((size_t)kRanks * Q * kEngramN);
-  r.e_part = a.template d<uint8_t>((size_t)kRanks * Q * kEngramPartBytes);
 }
 
 // Counts what rows_alloc asks for: device bytes and pinned host bytes of a set of M rows (nothing is allocated).
@@ -283,6 +293,10 @@ inline uint64_t rows_bytes(int M) {
 // What two passes in a lent set of M rows hold beside it (prefill_two.cu pair_ready, halves_ready), made once and kept: the second pass's host arrays, the arrays
 // that do not halve, the entries as they travel. The store lends the room for it with the set.
 uint64_t two_own_bytes(int M);
+// The ring's room for two passes of up to M rows (DSGB10_PF_PLACED): the experts' inputs with their scales, then the window keys, of every rank's rows.
+inline size_t placed_room(int M) { return (size_t)2 * M * (kDim + kDim / 32 + kHead * sizeof(bf16)); }
+// Behind them the experts' inputs of one pass of up to M rows on the standing set.
+inline size_t placed_one(int M) { return (size_t)kRanks * q_rows(M) * (kDim + kDim / 32); }
 inline uint64_t lent_bytes(int M) { return rows_bytes(M) + (dsk::prefill_two() ? two_own_bytes(M) : 0); }
 
 }  // namespace model::detail

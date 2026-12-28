@@ -38,6 +38,10 @@ target_include_directories(l2pf_skip_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(exact_rule_test tests/exact_rule_test.cpp)
 target_include_directories(exact_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# What a rank needs of a prompt pass's token rows and Engram cells (own_rows.h): four ranks' plans put together, against the whole; host only, no GPU
+add_executable(own_rows_test tests/own_rows_test.cpp)
+target_include_directories(own_rows_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # The prompt attention by rows (row_attn_rule.h: DSGB10_PF_DP, DSGB10_PF_DP_ROWS, which layers and passes, the bytes), each rule with its
 # wrong-rule control; host only, no GPU
 add_executable(row_attn_rule_test tests/row_attn_rule_test.cpp)
@@ -245,6 +249,11 @@ target_link_libraries(tokwin_test PRIVATE engram)
 # slots simulated; host only, no GPU. Built with -DPICO_OLD_RULES the other ranks' slots hold +0.0 and its red rows fail
 add_executable(embed_shard_test tests/embed_shard_test.cpp)
 target_include_directories(embed_shard_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# A prompt's Engram rows in one kernel against the decode step's two, bit for bit, on one GPU (tests/engram_rows_test.cu)
+add_executable(engram_rows_test tests/engram_rows_test.cu)
+target_include_directories(engram_rows_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(engram_rows_test dsmodel)
 
 # The embedding lookup's kernels on a GB10 (stop the engine first: four shards of 331 MB): embed_part over four ranks' shards summed
 # like the ring, embed_fan, and prefill's embed_send / embed_pick, for all 129,280 ids against the replicated row

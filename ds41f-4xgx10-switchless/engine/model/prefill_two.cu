@@ -38,14 +38,24 @@ struct Model::Impl::Half {
   int a = 0, M = 0, set = 0;    // its first position, rows, Engram lookups
   int rq = 0, r0 = 0, n = 0;    // rows a rank, this rank's first row and count
   std::vector<std::pair<int, const std::vector<uint32_t>*>> snaps;
+  bool early = false;             // both passes' Engram lookups were asked for before this piece began
   int which = 0, jm = 0, jr = 0;  // the first or the second pass, the rows of both, this one's first among them
   bool halves = false;            // the FFN's inputs go out in two halves of this rank's rows
   bool local = false;             // each rank compresses its own rows and sends the entries (layers of ratio 2); else the projections travel
   uint8_t* comp = nullptr;        // the entries as they travel
-  cudaEvent_t keys = nullptr, routes = nullptr, sums = nullptr;  // the comm stream has passed its keys' gather, its routes', its experts' last sums
+  cudaEvent_t keys = nullptr, routes = nullptr, sums = nullptr, cells = nullptr;  // the comm stream has passed its keys' gather, its routes', its experts' last sums
 };
 
 bool Model::Impl::two_ready() { return pair_ready(); }
+
+// Two passes of M rows each in the ring's room, where it holds them: false, and nothing set, where it does not.
+static bool in_room(Prefill::Joint& j, const comm::DevChannel& ch, int M) {
+  if (ch.room_bytes < placed_room(M)) return false;
+  const size_t J = (size_t)2 * M;
+  j.yq = ch.room, j.ys = ch.room + J * kDim;
+  for (int k = 0; k < 2; ++k) j.kvx[k] = reinterpret_cast<bf16*>(ch.room + J * (kDim + kDim / 32)) + (size_t)k * M * kHead;
+  return true;
+}
 
 bool Model::Impl::pair_ready() {
   if (!pf || !row_attn.on || !pf_big_ready() || pf->big.blocks.empty()) return false;
@@ -75,19 +85,25 @@ bool Model::Impl::pair_ready() {
   take(r.pm, (size_t)Q * kHc), take(r.f_post, (size_t)Q * kHc), take(r.f_comb, (size_t)Q * kHc * kHc);
   take(r.qa, (size_t)4 * Q * kQLora), take(r.kvx, (size_t)4 * Q * kHead);
   take(r.ckvf, (size_t)4 * Q * kHead), take(r.cscf, (size_t)4 * Q * kHead);  // passes from an odd position gather their projections, one while the other writes its own
-  take(r.tok, M), take(r.pos, M), take(r.counters, Q);
+  take(r.tok, (size_t)5 * Q), take(r.pos, M), take(r.counters, Q);
   for (int L = 0; L < kEncoderLayers; ++L)
     if (idx_src(L)) take(r.topk[idx_slot(L)], (size_t)4 * Q * kIdxTopk);
   Prefill::Joint j;
-  take(j.yq, (size_t)J * kDim), take(j.ys, (size_t)J * (kDim / 32)), take(j.ridx, (size_t)J * kTopK), take(j.rwts, (size_t)J * kTopK);
+  // the experts' inputs in the ring's room where it has one: every rank writes its rows straight into the others' (comm::allgather_placed). A pass's rows of a layer are
+  // overwritten only after its sums of the layer before have come from every rank, which each sends when its experts have read them.
+  // The window keys likewise: a rank writes a layer's into its own ring before its experts run.
+  if (!in_room(j, ch, M)) take(j.yq, (size_t)J * kDim), take(j.ys, (size_t)J * (kDim / 32));
+  take(j.ridx, (size_t)J * kTopK), take(j.rwts, (size_t)J * kTopK);
   for (auto& c : j.comp) take(c, kRanks * comp_piece(Q));
   uint8_t* ws = nullptr;
   take(ws, dsk::moe_prefill_workspace_bytes(J, kExperts, true));
   j.ws = ws;
   const size_t seg = (size_t)M * kEngramCols * kEngramRow;  // of e_send; the lent set's pass uses the first half, this one the second
-  own(r.tok_h, M);
+  own(r.tok_h, (size_t)5 * Q);
+  r.e_gath = p.big.e_gath + seg / 2 * 3;  // both passes' cells lie there at once
   for (int s = 0; s < 2; ++s)
-    for (int e = 0; e < 2; ++e) r.e_send[s][e] = p.big.e_send[s][e] + seg / 2, own(r.e_off[s][e], (size_t)M * kEngramCols);
+    for (int e = 0; e < 2; ++e) r.e_send[s][e] = p.big.e_send[s][e] + seg / 2, own(r.e_off[s][e], (size_t)Q * kEngramCols);
+  for (auto& row : r.e_row) own(row, Q);
   const bool fresh = p.pair.spare.size() <= k;
   own(r.e_done, 4), own(r.e_wait, 4);
   if (fresh) std::fill(r.e_done, r.e_done + 4, 0), std::fill(r.e_wait, r.e_wait + 4, 0);
@@ -121,7 +137,7 @@ uint64_t detail::two_own_bytes(int M) {
   SizeAlloc set, half;
   Prefill::Rows r;
   rows_alloc(r, M, set), rows_alloc(r, M / 2, half);
-  uint64_t own = (uint64_t)M * sizeof(*r.tok_h) + 4 * (uint64_t)M * kEngramCols * sizeof(**r.e_off[0]) + 4 * sizeof(*r.e_done) + 4 * sizeof(*r.e_wait);  // pair_ready's
+  uint64_t own = (uint64_t)5 * q_rows(M) * sizeof(*r.tok_h) + 4 * (uint64_t)q_rows(M) * kEngramCols * sizeof(**r.e_off[0]) + 2 * (uint64_t)q_rows(M) * sizeof(**r.e_row) + 4 * sizeof(*r.e_done) + 4 * sizeof(*r.e_wait);  // pair_ready's
   for (size_t k = 0; k < half.v.size(); ++k)
     for (int h = 0; h < 2; ++h)
       if (half.v[k] <= kHalfOwnMax && half_at(half.v[k], set.v[k], h) < 0) own += half.v[k];
@@ -223,9 +239,10 @@ bool Model::Impl::pair_lookups(int a, int M) {
   return fits;
 }
 
-constexpr int kHalvesMin = 6144;  // rows
+// Measured: 2,600 rows are 3 % slower as two passes, 3,700 3 % faster, 5,200 7 %
+int Model::pair_rows() { return 3584; }
 int Model::Impl::halves_first(int M, bool ced) {
-  if (!dsk::prefill_two() || !ced || M < kHalvesMin || opt.wave_probe) return 0;  // the probe times a single pass
+  if (!dsk::prefill_two() || !ced || M < pair_rows() || opt.wave_probe) return 0;  // the probe times a single pass
   if (!halves_ready()) return 0;
   const Prefill& p = *pf;
   const int A = (M / 2 + 63) & ~63, B = M - A, cap = p.hv.h[0].cap;
@@ -283,8 +300,8 @@ void Model::Impl::half_pre(Half& h, int L) {
   }
   if (L == kEncoderLayers) return;
   if (eng) {
-    comm_join();  // its gather runs on the main stream
-    engram_apply_p(L, h.M, h.set);
+    CUDA_CHECK(cudaStreamWaitEvent(st, h.cells, 0));
+    engram_apply_p(L, h.set);
   }
   if ((L == 0 || eng) && n > 0) boundary_p(n, nullptr, r.x, nullptr, nullptr, r.pm, nullptr, L, 0, r.a_pre, r.a_post, r.a_comb);
   const LayerW& w = lw[L];
@@ -318,8 +335,10 @@ void Model::Impl::half_pre(Half& h, int L) {
                              {r.ckvf + r0 * kHead, r.ckvf, (size_t)Q * kHead * 4},
                              {r.cscf + r0 * kHead, r.cscf, (size_t)Q * kHead * 4}};
   comm_after();
-  if (local) comm::allgather_multi(ch, agl, 2, p.cs, dsk::prefill_rs_blocks());
-  else comm::allgather_multi(ch, ag, 1 + ncomp, p.cs, dsk::prefill_rs_blocks());
+  const comm::AgSeg* const s = local ? agl : ag;
+  const int segs = local ? 2 : 1 + ncomp;
+  const int placed = comm::allgather_placed(ch, s, 1, p.cs);  // the window keys, straight into place
+  if (segs > placed) comm::allgather_multi(ch, s + placed, segs - placed, p.cs, dsk::prefill_rs_blocks());
   CUDA_CHECK(cudaEventRecord(h.keys, p.cs));
 }
 
@@ -370,7 +389,7 @@ void Model::Impl::half_rest(Half& h, int L) {
   // rows [o, o + m) of this rank's: the output projections, the boundary into y; then the gate and the routes
   auto out = [&](size_t o, int m) {
     if (m < 1) return;
-    rowattn::output(rw, m, Q, r.o + o * kQ, r.oqa + o * kOPart, r.osa + o * (kOPart / 32), r.part, r.sub + o * kDim, st);
+    rowattn::output(rw, m, Q, r.o + o * kQ, r.oqa + o * kOPart, r.osa + o * (kOPart / 32), r.part, r.sub + o * kDim, st, wide != nullptr);
     ablit::rows_bf16_lam(U(r.sub + o * kDim), m, kDim, ab, L, pf_ablit, st);
     boundary_p(m, r.sub + o * kDim, r.x + o * kHcDim, r.a_post + o * 4, r.a_comb + o * 16, r.a_pre + o * 4, nullptr, L, 1, r.pm + o * 4, r.f_post + o * 4, r.f_comb + o * 16,
                nullptr, (int)o);
@@ -398,7 +417,8 @@ void Model::Impl::half_rest(Half& h, int L) {
       };
       const comm::AgSeg s[4] = {seg(r.yq, kDim, o), seg(r.ys, kDim / 32, o), seg(r.ridx, kTopK, 0), seg(r.rwts, kTopK, 0)};
       comm_after();
-      comm::allgather_multi(ch, s, i ? 4 : 2, p.cs, dsk::prefill_rs_blocks());  // with the second half the first one's routes
+      if (!comm::allgather_placed(ch, s, 2, p.cs)) comm::allgather_multi(ch, s, i ? 4 : 2, p.cs, dsk::prefill_rs_blocks());  // with the second half the first one's routes
+      else if (i) comm::allgather_multi(ch, s + 2, 2, p.cs, dsk::prefill_rs_blocks());
       route(o, m);
       if (i == 0) continue;
       const comm::AgSeg t[2] = {seg(r.ridx, kTopK, o), seg(r.rwts, kTopK, o)};
@@ -413,7 +433,7 @@ void Model::Impl::half_rest(Half& h, int L) {
   // the FFN's input goes out; under it the router and the shared expert for this rank's rows; then the routes
   const comm::AgSeg agy[2] = {{r.yq + r0 * kDim, r.yq, (size_t)Q * kDim}, {r.ys + r0 * (kDim / 32), r.ys, (size_t)Q * (kDim / 32)}};
   comm_after();
-  comm::allgather_multi(ch, agy, 2, p.cs, dsk::prefill_rs_blocks());
+  if (!comm::allgather_placed(ch, agy, 2, p.cs)) comm::allgather_multi(ch, agy, 2, p.cs, dsk::prefill_rs_blocks());
   route(0, n);
   dsk::moe_shared_rows(p.joint.yq, p.joint.ys, h.jr + (int)r0, n, h.jm, kExperts, w.moe, p.joint.ws, st, true);
   const comm::AgSeg agr[2] = {{r.ridx + r0 * kTopK, r.ridx, (size_t)Q * kTopK * 4}, {r.rwts + r0 * kTopK, r.rwts, (size_t)Q * kTopK * 4}};
@@ -427,6 +447,17 @@ void Model::Impl::ablit_ffn(int L, bf16* y, int n, int row, int rows) {
   const int slot = ablit::slot_of(pf_ablit);
   if (ab.slot_shexp(slot, L)) ablit::shexp_apply_bf16(U(y), n, kDim, row, rows, ab, L, pf_ablit, st);
   if (ab.slot_ffn_all(slot, L)) ablit::ffn_rows_bf16_lam(U(y), n, kDim, ab, L, pf_ablit, st);
+}
+
+// Layer L's Engram cells of both passes, where it takes any, while the experts of the layer before work. In one exchange that starts before them: a second kernel would
+// find no room beside their first half, and the bands wait for it.
+void Model::Impl::both_cells(Half& A, Half& B, int L) {
+  if (L >= kEncoderLayers || !engram_layer(L) || !store) return;
+  Prefill& p = *pf;
+  comm_after();
+  const Lookups of[2] = {{A.rs, A.set}, {B.rs, B.set}};
+  engram_fetch(L, of, 2, p.cs, dsk::prefill_rs_blocks());
+  for (Half* h : {&A, &B}) CUDA_CHECK(cudaEventRecord(h->cells, p.cs));
 }
 
 // The experts' first half for both passes: one read of its weights
@@ -447,6 +478,7 @@ void Model::Impl::both_up(Half& A, Half& B, int L) {
     comm_after();
     comm::allgather(ch, ab.c_part, ab.c_all, (size_t)((A.jm + 1) & ~1) * ablit::kK * 4, p.cs);
   }
+  if (L > 0 || A.early) both_cells(A, B, L + 1);
   p.band.begin(ch, p.joint.ws, A.M + B.M, kExperts, st, p.cs);
   dsk::moe_band_up(p.joint.yq, p.joint.ys, A.M, B.M, A.rq, B.rq, p.joint.ridx, p.joint.rwts, kExperts, w.moe, p.joint.ws, st);
 }
@@ -466,13 +498,17 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
   Prefill::Rows* const set[2] = {half ? &p.hv.h[0] : &p.big, half ? &p.hv.h[1] : &p.two};
   const int first = half ? half : p.big.cap;
   const Prefill::Joint whole = p.joint;
-  if (half) p.joint = {p.big.yq, p.big.ys, p.big.ridx, p.big.rwts, p.big.moe_ws, {p.hv.comp[0], p.hv.comp[1]}};
+  if (half) {
+    p.joint = {p.big.yq, p.big.ys, p.big.ridx, p.big.rwts, p.big.moe_ws, {}, {p.hv.comp[0], p.hv.comp[1]}};
+    in_room(p.joint, ch, p.big.cap / 2);
+  }
   same_set();
   Half h[2];
   struct Own {  // each set's own arrays while the joint ones stand in for them
     uint8_t *yq, *ys;
     int* ridx;
     float* rwts;
+    bf16* kvx;
   } own[2];
   std::vector<engram::Request> later;
   for (int k = 0; k < 2; ++k) {
@@ -480,10 +516,11 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
     x.rs = set[k];
     x.a = k ? a + first : a, x.M = k ? M - first : first;
     x.rq = q_rows(x.M), x.r0 = rank * x.rq, x.n = std::max(0, std::min(x.rq, x.M - x.r0));
-    x.keys = p.ev_two[k][0], x.routes = p.ev_two[k][1], x.sums = p.ev_two[k][2];
+    x.keys = p.ev_two[k][0], x.routes = p.ev_two[k][1], x.sums = p.ev_two[k][2], x.cells = p.ev_two[k][3];
     for (const auto& sn : snaps)
       if (sn.first > x.a && sn.first <= x.a + x.M) x.snaps.push_back(sn);
-    own[k] = {x.rs->yq, x.rs->ys, x.rs->ridx, x.rs->rwts};
+    own[k] = {x.rs->yq, x.rs->ys, x.rs->ridx, x.rs->rwts, x.rs->kvx};
+    if (p.joint.kvx[k]) x.rs->kvx = p.joint.kvx[k];
     x.which = k, x.jm = M, x.jr = k ? first : 0;
     const size_t j = x.jr;
     x.rs->yq = p.joint.yq + j * kDim, x.rs->ys = p.joint.ys + j * (kDim / 32), x.rs->ridx = p.joint.ridx + j * kTopK, x.rs->rwts = p.joint.rwts + j * kTopK;
@@ -492,6 +529,7 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
     rows_in(x.a, x.M);
   }
   for (const engram::Request& rq : later) store->submit(rq);
+  h[0].early = later.empty();  // every rank's: the same commands
   p.big.e_last = set[0]->e_last;  // now, not at the end: the next piece's lookups come while this one is paused, and take the other set
   same_set();
   Half &A = h[0], &B = h[1];
@@ -503,6 +541,17 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
   for (int L = 0; L < kEncoderLayers; ++L) {
     pause_at(L);
     both_up(A, B, L), both_down(A, B, L);
+    if (L == 0 && !A.early && engram_layer(1) && store) {
+      // a prompt's first lookups are still being read: the first pass goes through its attention with its own while the second one's arrive
+      for (Half* h : {&A, &B}) {
+        comm_after();
+        const Lookups of{h->rs, h->set};
+        engram_fetch(1, &of, 1, p.cs, dsk::prefill_rs_blocks());
+        CUDA_CHECK(cudaEventRecord(h->cells, p.cs));
+        half_pre(*h, 1), half_rest(*h, 1);
+      }
+      continue;
+    }
     half_pre(A, L + 1), half_pre(B, L + 1);
     if (L + 1 < kEncoderLayers) half_rest(A, L + 1), half_rest(B, L + 1);
   }
@@ -513,7 +562,7 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
     ced_project(x.M);
     ced_keep(x.a, x.M);
   }
-  for (int k = 0; k < 2; ++k) h[k].rs->yq = own[k].yq, h[k].rs->ys = own[k].ys, h[k].rs->ridx = own[k].ridx, h[k].rs->rwts = own[k].rwts;
+  for (int k = 0; k < 2; ++k) h[k].rs->yq = own[k].yq, h[k].rs->ys = own[k].ys, h[k].rs->ridx = own[k].ridx, h[k].rs->rwts = own[k].rwts, h[k].rs->kvx = own[k].kvx;
   p.joint = whole;
   p.rs = &p.big;  // the replay and the head use the whole set
 }

@@ -2674,7 +2674,8 @@ class Server {
         const bool second = push_ && !pull_waits(*push_) && (pull_waits(L) || il::second_first(push_->r.n - push_->r.pos, L.r.n - L.r.pos));
         Long& Q = burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : second ? *push_ : L);
         // a paused pass keeps its rows in the lent set: another prompt that is read there waits for the pass's end, not for the prompt's
-        Long* const held = Q.r.rows_set == 1 ? paused_read() : nullptr;
+        Long* held = Q.r.rows_set == 1 ? paused_read() : nullptr;
+        if (turns::leaves_second_set(held && held != &Q, Q.r.mid_rows, Q.r.n - Q.r.pos, o_.prefill_rows)) Q.r.rows_set = 0, Q.r.cap = m_.prefill_rows_cap(0), held = nullptr;
         Long& P = held ? *held : Q;
         Reader& r = P.r;
         const bool dec = !rot_.empty();
@@ -4283,7 +4284,7 @@ class Server {
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     r.S = S, r.s = s, r.n = n, r.q = q, r.ced = ced, r.pos = q;
-    r.rows_set = n - q > o_.prefill_rows ? pick_rows_set(r) : 0;  // a prompt that fits the standing buffers never holds the lent set
+    r.rows_set = pick_rows_set(r, n - q);
     loan_used_ = loan_used_ || r.rows_set == 1;
     r.cap = m_.prefill_rows_cap(r.rows_set);
     return Begin::Began;
@@ -4314,12 +4315,13 @@ class Server {
   // it back, else the standing one. (Cmd::rows_set; the same value goes to every rank in the piece's command.)
   // A paused pass keeps its rows in the lent set. A second long prompt takes the set all the same and is read between the first one's passes; a short one, which
   // should not wait for a pass, is read on the standing set.
-  int pick_rows_set(const Reader& r) const {
-    if (loan_goal_ != 1 || m_.prefill_rows_cap(1) <= 0) return 0;
-    if (!slices_on() || !loan_in_use()) return 1;
-    for (const auto& q : pfq_)
-      if (&q->r == &r) return !q->brief;
-    return 0;
+  int pick_rows_set(const Reader& r, int rest) const {
+    bool brief = true, there = false;
+    for (const auto& q : pfq_) {
+      if (&q->r == &r) brief = q->brief;
+      else there |= q->begun && q->r.rows_set == 1 && q->r.n - q->r.q > o_.prefill_rows;
+    }
+    return turns::begins_on_set(loan_goal_ == 1 && m_.prefill_rows_cap(1) > 0, rest, o_.prefill_rows, model::Model::pair_rows(), slices_on(), there, brief);
   }
   static bool slices_on() {  // DSGB10_PF_SLICE=0: pieces of few rows beside decoders, as without them
     static const bool on = [] {
@@ -5316,7 +5318,6 @@ class Server {
   int pick_slot(const std::set<uint64_t>& keep, int need = 0, uint64_t sid = 0, uint64_t base = 0,
                 PromptRef pr = {}) const {
     const int ns = (int)slot_.size();
-    const int big = m_.slot_ctx(0);
     MemCache mc;
     for (int pass = 0; pass < 2; ++pass)  // small slots first (big_slots), so that the big ones stay for long requests
       for (int s = 0; s < ns; ++s)

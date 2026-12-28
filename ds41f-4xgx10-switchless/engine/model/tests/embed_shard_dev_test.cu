@@ -15,6 +15,7 @@
 #include "common/check.h"
 #include "common/embed_shard.h"
 #include "model/ops.h"
+#include "model/own_rows.h"
 
 using namespace model;
 
@@ -120,13 +121,22 @@ int main(int argc, char** argv) {
     }
     // prefill's form for chunks of kMaxRows rows over four ranks: rq rows each, rank r's rows [r rq, +rq)
     const int rq = (R + 3) / 4;
-    for (int r = 0; r < kRanks; r++) ops::embed_send(shard[r], r, tok, R, part[r], st);
-    for (int r = 0; r < kRanks; r++) {  // the all-to-all's layout at rank r: recv[k][t] = rank k's part row r * rq + t
+    int most = 0;
+    std::vector<int32_t> send((size_t)4 * rq), from[kRanks];
+    for (int r = 0; r < kRanks; r++) {
+      from[r].resize(rq);
+      most = model::own::token_rows(ids.data(), R, rq, r, kVocab, embed_shard::owner, send.data(), from[r].data());
+      CUDA_CHECK(cudaMemcpy(tok, send.data(), (size_t)4 * most * 4, cudaMemcpyHostToDevice));
+      ops::embed_send(shard[r], r, tok, 4 * most, part[r], st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+    for (int r = 0; r < kRanks; r++) {  // the all-to-all's layout at rank r: recv[k][s] = rank k's part row r * most + s
       for (int k = 0; k < kRanks; k++)
-        CUDA_CHECK(cudaMemcpyAsync(recv + (size_t)(k * rq) * kDim, part[k] + (size_t)(r * rq) * kDim,
-                                   (size_t)rq * kDim * 2, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(recv + (size_t)(k * most) * kDim, part[k] + (size_t)(r * most) * kDim,
+                                   (size_t)most * kDim * 2, cudaMemcpyDeviceToDevice, st));
       const int n = std::max(0, std::min(rq, R - r * rq));
-      ops::embed_pick(recv, rq, tok + r * rq, n, x, pm, st);
+      CUDA_CHECK(cudaMemcpy(tok, from[r].data(), (size_t)rq * 4, cudaMemcpyHostToDevice));
+      ops::embed_pick(recv, tok, n, x, pm, st);
       CUDA_CHECK(cudaStreamSynchronize(st));
       CUDA_CHECK(cudaMemcpy(h_x.data(), x, (size_t)std::max(n, 1) * kHcDim * 2, cudaMemcpyDeviceToHost));
       for (int t = 0; t < n; t++)

@@ -20,6 +20,7 @@
 
 #include "common/check.h"
 #include "common/nap.h"
+#include "engram/copier.h"
 #include "engram/cache.h"
 #include "engram/rowcache.h"
 #include "engram/engram.h"
@@ -112,7 +113,7 @@ struct Store::Impl {
   // reads in flight are always spread over the whole table. A drive answers those evenly, whatever its state; read as asked, or strictly by place, it is slower
   // in some (docs/findings.md). The slices: the first reads leave at once (all lookups of a full pass take some 20 ms), the tables in use stay small, and a
   // step's lookups wait for a slice, not for the whole pass.
-  static constexpr uint32_t kAhead = 512, kSlice = 96, kFetch = 16;  // kFetch: cells ahead whose table lines are loaded
+  static constexpr uint32_t kAhead = 512, kSlice = 96, kFetch = 16;  // kFetch: cells ahead whose keys are loaded, and twice that whose table lines are
   static constexpr int kPromptRows = 16384;                          // the most positions a request of the engine has
   static constexpr uint32_t kStrata = 8192;
   static constexpr int kPlaceShift = 14;                             // rows of one place: 16,384, 4.1 MiB
@@ -132,6 +133,7 @@ struct Store::Impl {
   std::vector<uint32_t> free_waiters;
 
   RowCache cache;
+  Copier copier;  // a prompt's rows from the cache's display slots
 
   // requests: a single-producer ring; the worker scans them in order and they complete in any order
   static constexpr uint32_t kQ = 256;
@@ -214,6 +216,7 @@ struct Store::Impl {
 #ifdef DSGB10_TEST_FAULTS
     read_break();
 #endif
+    copier.start(cfg.display_region, cache.split, kRowBytes, cfg.copy_threads);
     worker = std::thread([this] { run(); });
   }
 
@@ -299,13 +302,33 @@ struct Store::Impl {
     a.r.done->store(a.r.seq, std::memory_order_release);
   }
 
+  // The copies the helpers have made since the last pass. True while some are out: the worker does not sleep then
+  bool copied() {
+    if (!copier.on() || !copier.out()) return false;
+    copier.collect([this](uint32_t at) {
+      Active& a = q[at % kQ];
+      if (--a.pending == 0 && a.scanned) complete(a);
+    });
+    retire();
+    return true;
+  }
+#ifdef DSGB10_TEST_FAULTS
+  bool direct(uint64_t key) const { return broken(key); }  // its byte is flipped where the row is copied
+#else
+  static constexpr bool direct(uint64_t) { return false; }
+#endif
+
   uint64_t lookups = 0, hits = 0, joined = 0;  // of the scan in progress
   // Row `key` for `dest`, of request number `at`: from the cache, or its read is asked for in line `line` (or joined). False: out of misses or waiters (`keep` stay free)
   bool take(uint32_t at, uint64_t key, uint8_t* dest, int line, size_t keep) {
-    if (const uint8_t* hit = cache.find(key)) {
-      std::memcpy(dest, hit, kRowBytes);
+    if (const uint32_t s = cache.idx.find(key); s != kNoSlot) {
+      if (line == 1 && copier.on() && s < cache.split && !direct(key)) {
+        if (copier.add(s, dest, at)) q[at % kQ].pending++;
+      } else {
+        std::memcpy(dest, cache.slot(s), kRowBytes);
+      }
 #ifdef DSGB10_TEST_FAULTS
-      serve_break(key, dest);
+      if (direct(key)) serve_break(key, dest);
 #endif
       hits++;
     } else {
@@ -383,12 +406,14 @@ struct Store::Impl {
     const uint32_t end = std::min(n_cells, a.k + kSlice);
     for (; a.k < end; ++a.k) {
       if (n_pend[1] >= kAhead) return true;
-      if (a.k + kFetch < n_cells) cache.idx.prefetch(key_of(r.layer, nth(a.k + kFetch).row));
+      if (a.k + 2 * kFetch < n_cells) cache.idx.prefetch(key_of(r.layer, nth(a.k + 2 * kFetch).row));
+      if (a.k + kFetch < n_cells) cache.idx.prefetch_slot(key_of(r.layer, nth(a.k + kFetch).row));
       const Cell& c = nth(a.k);
       if (!take(at, key_of(r.layer, c.row), r.out + size_t(c.k) * kRowBytes, 1, kKeep)) return true;
       did = true;
     }
     if (a.k < n_cells) return true;
+    if (copier.on() && copier.post()) a.pending++;
     a.scanned = did = true;
     if (a.pending == 0) complete(a);
     return false;
@@ -496,7 +521,7 @@ struct Store::Impl {
         if (c.user_data & kDiscard) continue;
         const uint32_t si = uint32_t(c.user_data >> 1);
         const Miss& m = misses[slots[si].miss];
-        __builtin_prefetch(bounce + size_t(si) * 2 * kWin + slots[si].rec_off[0]);
+        load_ahead(bounce + size_t(si) * 2 * kWin + slots[si].rec_off[0]);
         cache.idx.prefetch(m.key), cache.idx.prefetch_drop(i);
         const uint8_t* d = waiters[m.waiters].dest;
         for (unsigned k = 0; k < unsigned(kRowBytes); k += 64) __builtin_prefetch(d + k, 1);
@@ -531,7 +556,12 @@ struct Store::Impl {
       rec = tmp;
     }
     Miss& m = misses[s.miss];
-    if (cache.insert(m.key, rec)) st_evictions.fetch_add(1, std::memory_order_relaxed);
+    bool evicted = false;
+    if (const uint32_t to = cache.idx.insert(m.key, &evicted); to != kNoSlot) {
+      if (to < cache.split && copier.busy(to)) copier.wait_slot(to, [this] { q[copier.request() % kQ].pending++; });  // the row that leaves is still to be copied
+      std::memcpy(cache.slot(to), rec, kRowBytes);
+    }
+    if (evicted) st_evictions.fetch_add(1, std::memory_order_relaxed);
     for (uint32_t wi = m.waiters; wi != kNone;) {
       const Waiter w = waiters[wi];
       std::memcpy(w.dest, rec, kRowBytes);
@@ -601,6 +631,7 @@ struct Store::Impl {
         did = true;
       }
       did |= reap();
+      did |= copied();
       if (did) {
         last = now_ns();
         continue;

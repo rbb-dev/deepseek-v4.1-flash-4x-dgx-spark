@@ -167,6 +167,7 @@ struct RouteRec {
 };
 
 struct Prefill;  // prefill.cu's buffers
+struct Lookups;
 struct Store;    // state.cu's sessions
 struct Spec;     // spec.cu's draft module and spec steps
 extern bool g_xbody;  // model.cu: an exact body of the one-session step graph is being captured (long copy steps)
@@ -768,7 +769,8 @@ struct Model::Impl {
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_use(int rows_set);  // the set of row-sized buffers the next command runs on (stops when this rank holds none)
   void prefill_engram(int a, int M, int set, std::vector<engram::Request>* later = nullptr);  // the Engram lookups of positions [a, a + M) (hist's tokens)
-  void engram_apply_p(int L, int M, int set);
+  void engram_fetch(int L, const detail::Lookups* of, int n, cudaStream_t s, int blocks = 32);
+  void engram_apply_p(int L, int set);
   struct Before { const bf16* sub; const float *post, *comb; bool x_dead = false; };  // the sublayer before, whose boundary wrote no stream (HcBoundary::sub0)
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
                   bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, const Before* before = nullptr, int off = 0);
@@ -793,6 +795,7 @@ struct Model::Impl {
   void half_pre(Half& h, int L);
   void half_rest(Half& h, int L);
   void ablit_ffn(int L, bf16* y, int n, int row, int rows);
+  void both_cells(Half& A, Half& B, int L);
   void both_up(Half& A, Half& B, int L);
   void both_down(Half& A, Half& B, int L);
   void comm_after();

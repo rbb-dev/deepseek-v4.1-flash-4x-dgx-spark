@@ -490,6 +490,8 @@ struct A2aArgs {
   size_t ld_in[kMaxA2aSegs], ld_out[kMaxA2aSegs], rb[kMaxA2aSegs];
   size_t off[kMaxA2aSegs + 1];  // stream offset of each segment's rows within a quarter; off[nseg] = total
   int nseg, rows;
+  bool parts;               // alltoall_parts: of segment g, what goes to rank k starts at at[g][k], and nothing past end[g] is read
+  size_t at[kMaxA2aSegs][kRanks], end[kMaxA2aSegs];
 };
 
 constexpr int kA2aThreads = 256;
@@ -517,7 +519,7 @@ __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel c
       const size_t qs = (size_t)a.rows * a.ld_in[g];
       uint4 v[kRanks];
 #pragma unroll
-      for (int k = 0; k < kRanks; k++) v[k] = *(const uint4*)(a.in[g] + k * qs + oi);
+      for (int k = 0; k < kRanks; k++) v[k] = *(const uint4*)(a.in[g] + (a.parts ? min(a.at[g][k] + oi, a.end[g]) : k * qs + oi));
 #pragma unroll
       for (int k = 0; k < kRanks; k++) sb[(size_t)k * pl + j] = v[k];
     }
@@ -763,6 +765,38 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
   CUDA_CHECK(cudaGetLastError());
 }
 
+// An all-gather of arrays that live in the ring's room: one block posts and waits, the bytes go from place to place (ring.h kOpPlaced).
+struct PlacedArgs {
+  PlacedSeg s[kMaxPlaced];
+};
+static __global__ void allgather_placed_kernel(DevChannel ch, const __grid_constant__ PlacedArgs a) {
+  const uint64_t s = next_seq(ch);
+  if (threadIdx.x == 0) {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");  // the kernels that wrote this rank's parts are done; the card reads them now
+    ring_bell_placed(ch, s, a.s);
+  }
+  __syncthreads();
+  poll_arrived(ch, s);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    st_release_gpu(ch.ready, s);
+    *(volatile unsigned long long*)ch.seq = s;
+  }
+}
+bool allgather_placed(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st) {
+  if (!ch.room || nseg < 1 || nseg > kMaxPlaced) return false;
+  PlacedArgs a{};
+  for (int g = 0; g < nseg; ++g) {
+    const size_t step = segs[g].step ? segs[g].step : segs[g].bytes;
+    const uint8_t *out = static_cast<const uint8_t*>(segs[g].out), *in = static_cast<const uint8_t*>(segs[g].in);
+    if (out < ch.room || out + (kRanks - 1) * step + segs[g].bytes > ch.room + ch.room_bytes || in != out + ch.rank * step || !segs[g].bytes || segs[g].bytes > 0x7fffffff) return false;
+    a.s[g] = {(uint64_t)(out - ch.room), step, (uint32_t)segs[g].bytes, 0};
+  }
+  allgather_placed_kernel<<<1, 32, 0, st>>>(ch, a);
+  CUDA_CHECK(cudaGetLastError());
+  return true;
+}
+
 void allgather_multi_quiet(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks, uint32_t sleep_ns) {
   // An SM runs blocks of one L1 / shared-memory split at a time. This kernel uses no shared memory, so by default its blocks
   // are placed under a small split, and while one waits on an SM no block that needs a large split (the encoder's GEMM:
@@ -794,6 +828,30 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
     a.off[g + 1] = a.off[g] + (size_t)rows * e.rb;
   }
   blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
+  alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (piece_cap(ch) / 4) & ~63u);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void alltoall_parts(const DevChannel& ch, const A2aPart* parts, int n, cudaStream_t st, int blocks) {
+  static const bool once = [] {  // it may run beside kernels that need an SM's shared memory: waiting there it must not take it from them
+    CUDA_CHECK(cudaFuncSetAttribute((const void*)alltoall_rows_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
+    return true;
+  }();
+  (void)once;
+  if (n < 1 || n > kMaxA2aSegs) die("comm: all-to-all of stretches of %d arrays", n);
+  A2aArgs a{};
+  a.nseg = n, a.rows = 1, a.parts = true;
+  for (int g = 0; g < n; ++g) {
+    const A2aPart& e = parts[g];
+    if (!e.bytes || e.bytes % 16 || e.end % 16) die("comm: all-to-all of stretches of %zu bytes, the end at %zu (multiples of 16)", e.bytes, e.end);
+    a.in[g] = (const uint8_t*)e.in, a.out[g] = (uint8_t*)e.out, a.end[g] = e.end;
+    a.ld_in[g] = a.ld_out[g] = a.rb[g] = e.bytes, a.off[g + 1] = a.off[g] + e.bytes;
+    for (int k = 0; k < kRanks; ++k) {
+      if (e.at[k] % 16) die("comm: a stretch from byte %zu (a multiple of 16)", e.at[k]);
+      a.at[g][k] = e.at[k];
+    }
+  }
+  blocks = launch_blocks(blocks, st);
   alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (piece_cap(ch) / 4) & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -843,7 +901,7 @@ int load_kernels(double* ms) {
       (const void*)allgather_bulk_kernel,             (const void*)reduce_scatter_bulk_kernel<true>,
       (const void*)reduce_scatter_bulk_kernel<false>, (const void*)allgather_multi_kernel,
       (const void*)allgather_multi_quiet_kernel,      (const void*)allgather_multi_thin_kernel, (const void*)alltoall_rows_kernel,
-      (const void*)argmax_kernel,
+      (const void*)allgather_placed_kernel,           (const void*)argmax_kernel,
       (const void*)argmax_row_kernel,
 #ifdef DSGB10_COMM_TEST_HOOKS
       (const void*)stamp_kernel,  // the test hooks' stamp (test_stamp): launched beside spinning gathers too

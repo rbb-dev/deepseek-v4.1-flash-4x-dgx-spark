@@ -72,6 +72,26 @@ __device__ __forceinline__ void ring_bell(const DevChannel& ch, uint64_t s, uint
   st_release_sys(&f->seq, s);
 }
 
+// The same post by a thread that has not yet ordered the contribution at system scope: length and kind first, then one fence for them and for the contribution,
+// then the number. (ring_bell behind a fence of its own orders twice: 0.37 us a post.)
+__device__ __forceinline__ void fence_and_bell(const DevChannel& ch, uint64_t s, uint32_t nbytes, Op op) {
+  Flag* f = ch.post[slot(s)];
+  st_relaxed_sys_u32(&f->nbytes, nbytes);
+  st_relaxed_sys_u32(&f->op, op);
+  asm volatile("fence.acq_rel.sys;" ::: "memory");
+  asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(&f->seq), "l"(s) : "memory");
+}
+
+// A placed post (ring.h kOpPlaced): the arrays named in the doorbell's line, then the bell. One thread, once every byte of this rank's parts is written and ordered before it.
+__device__ __forceinline__ void ring_bell_placed(const DevChannel& ch, uint64_t s, const PlacedSeg* segs) {
+  Flag* f = ch.post[slot(s)];
+  const uint32_t* w = reinterpret_cast<const uint32_t*>(segs);
+  uint32_t n = 0;
+  for (int i = 0; i < (int)(sizeof(PlacedSeg) * kMaxPlaced / 4); ++i) st_relaxed_sys_u32(f->pad + i, w[i]);
+  for (int g = 0; g < kMaxPlaced; ++g) n += segs[g].len;
+  ring_bell(ch, s, n, kOpPlaced);
+}
+
 // The first warp of a block (all 32 lanes call it) returns once the four contributions to collective s are complete: lanes 0-5
 // poll the six arrival flags, lane 6 this rank's own post flag. No barrier: the caller orders what follows (wait_all's
 // __syncthreads, or post_grid's in a kernel that posts s + 1 only once s has arrived, ring.h's rule).
@@ -87,7 +107,7 @@ __device__ __forceinline__ void poll_arrived(const DevChannel& ch, uint64_t s) {
 // Producer: every block calls this after writing its part of send_buf. The last block to arrive
 // publishes {s, nbytes, op} to the proxy. A single-block grid needs only the release store; with
 // more blocks each one fences its stores at GPU scope before counting itself in, and the last one
-// fences at system scope (cumulative over what it acquired) before publishing.
+// fences at system scope (cumulative over what it acquired) before it stores the number.
 __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint32_t nbytes, Op op = kOpAllExchange) {
   __syncthreads();
   if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
@@ -96,12 +116,9 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
     if (!last) {
       asm volatile("fence.acq_rel.gpu;" ::: "memory");
       last = atomicAdd(ch.arrive, 1u) == total - 1;
-      if (last) {
-        *ch.arrive = 0;
-        asm volatile("fence.acq_rel.sys;" ::: "memory");
-      }
+      if (last) *ch.arrive = 0;
     }
-    if (last) ring_bell(ch, s, nbytes, op);
+    if (last) fence_and_bell(ch, s, nbytes, op);
   }
 }
 

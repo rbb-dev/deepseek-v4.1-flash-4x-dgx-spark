@@ -22,8 +22,9 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, attn::Rope t
                    int win_lo = 0);
 // The same for a rank that holds its rows whole: all 64 heads of a row in one pass, its keys read and widened once (prefill_attn64.cu). q_pre and
 // out are four arrays [rows][16][512], `stride` elements apart, sink [64]: the bits of four sparse_attn_p calls, one a group of 16 heads. The rows
-// are consecutive positions; wide: scratch of sparse_attn_p64_scratch(rows) bytes.
-inline size_t sparse_attn_p64_scratch(int rows) { return ((size_t)rows + 127) * 1024; }
+// are consecutive positions; wide: scratch of sparse_attn_p64_scratch(rows) bytes. out's words stand in the order gemm_woa_p's MMAs take them (its `turned`): of
+// every 32 values, 16 words of two, word 4 t + c is at place 4 c + t (t, c < 4).
+inline size_t sparse_attn_p64_scratch(int rows) { return ((size_t)rows + 127) * 1024 + ((size_t)rows + 1) * 4; }  // the widened window, then the rows done again
 void sparse_attn_p64(const uint16_t* q_pre, size_t stride, const int* pos, int rows, attn::Rope table, attn::Window win, attn::Compressed ckv,
                      const int* topk, int kmax, const float* sink, uint8_t* wide, uint16_t* out, cudaStream_t s, int win_lo = 0);
 

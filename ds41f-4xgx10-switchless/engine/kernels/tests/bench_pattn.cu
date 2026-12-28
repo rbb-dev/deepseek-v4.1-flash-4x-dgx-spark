@@ -3,7 +3,7 @@
 // (TP=4). Every timed replay is a CUDA graph launched after an L2 flush (median of N), as attn's bench.
 //   bench_pattn [--rows R] [--iters N] [--only attn|index|comp|mhc|mhcr|mhcs|dec|layer] [--ref] [--kmax 0,512]
 //               [--batch 64,128] [--gemm-ms G] [--deepselect] [--late] ctx...
-// --deepselect also times the Full layer's top-512 with DeepSelect (index_deepselect(2): at any length) beside each batch's time.
+// --deepselect also times the Full layer's top-512 with DeepSelect (index_deepselect(1)) beside each batch's time.
 // --late (needs cmake -DDSK_PATTN_LATE=ON) also times sparse_attn_p with the early fp4 key load off (kEarlyFp4 = false,
 // pattn_late.h) beside each sparse_attn_p time, alternately: sparse_attn_p, off, sparse_attn_p, off (four medians), so
 // neither is favoured by the clock state.
@@ -184,17 +184,21 @@ int bench_attn64(Timer& T, int R, int ctx) {
   Dev<int> topk((size_t)R * 512);
   Dev<uint8_t> wide(dsk::sparse_attn_p64_scratch(R));
   rnd_u8(wkv, 0x77, 0), rnd_u8(wsc, 7, 120), rnd_u8(ckv, 0xFF, 0), rnd_u8(csc, 0x1F, 0x28), rnd_f32(sink, 1.0f);
+  Dev<uint8_t> wsc2((size_t)(R + 128) * 16);  // a window of small keys: the picks' scores are the ones that move the maximum, and only they send a row back
+  rnd_u8(wsc2, 7, 112);
   attn::Window win{wkv.p, wsc.p, -1, ctx - R - 128};
   const attn::Compressed cc = listed(attn::Compressed{ckv.p, csc.p, cap}, cap);
   fill_topk<<<R, 256>>>(topk.p, R, 512, pos.p, 2, 0, 77);
   CUDA_CHECK(cudaDeviceSynchronize());
   int fails = 0;
-  for (const float qs : {1.0f, 8.0f})  // small scores, and scores that move the running maximum in later blocks too
+  size_t once = 0, again = 0;  // rows whose maximum stayed where the first 64 keys put it, and rows done again
+  for (const float qs : {0.02f, 0.2f, 1.0f, 8.0f})  // scores that leave the running maximum where the first block put it, and scores that move it in later blocks
     for (const int kmax : {0, 512})
       for (const int rows : {1, 47, 48, 49, 1000, R})
         for (const int lo : {0, ph[0] + rows / 2 - 60}) {
           if (rows > R || lo < 0) continue;
           rnd_bf16(q, qs);
+          win.sc = qs == 8.0f && kmax ? wsc2.p : wsc.p;
           CUDA_CHECK(cudaMemset(o4.p, 0xAB, o4.n * 2));
           CUDA_CHECK(cudaMemset(o1.p, 0xAB, o1.n * 2));
           CUDA_CHECK(cudaDeviceSynchronize());  // T.s does not wait for the default stream
@@ -206,27 +210,36 @@ int bench_attn64(Timer& T, int R, int ctx) {
           std::vector<uint16_t> h4(o4.n), h1(o1.n);
           CUDA_CHECK(cudaMemcpy(h4.data(), o4.p, o4.n * 2, cudaMemcpyDeviceToHost));
           CUDA_CHECK(cudaMemcpy(h1.data(), o1.p, o1.n * 2, cudaMemcpyDeviceToHost));
+          int redo;
+          CUDA_CHECK(cudaMemcpy(&redo, wide.p + ((size_t)rows + 127) * 1024, 4, cudaMemcpyDeviceToHost));
+          if (lo == 0) again += redo, once += rows - redo;  // win_lo in the pass: rows without a key are no proof
           size_t d = 0, set = 0, first = 0;
           for (size_t i = 0; i < h4.size(); ++i) {
-            if (h4[i] != h1[i] && !d++) first = i;
+            const size_t w = i / 2 % 16, at = i - i % 32 + 2 * (w % 4 * 4 + w / 4) + i % 2;  // the one pass writes in wo_a's order
+            if (h4[i] != h1[at] && !d++) first = i;
             set += h4[i] != 0xABAB;
           }
           const bool bad = d || set < (size_t)rows * 64 * 512 * 9 / 10;
           if (bad || rows == R)
-            std::printf("  bits: q x%.0f window+%d rows %d win_lo %d: %s (%zu of %zu differ, first at group %zu row %zu head %zu dim %zu)\n", qs, kmax, rows, lo,
+            std::printf("  bits: q x%.2f window+%d rows %d (%d done again) win_lo %d: %s (%zu of %zu differ, first at group %zu row %zu head %zu dim %zu)\n", qs, kmax, rows, redo, lo,
                         d ? "DIFFER" : set < (size_t)rows * 64 * 512 * 9 / 10 ? "BLIND" : "same", d, set, first / S1, first % S1 / 8192, first % S1 % 8192 / 512,
                         first % 512);
           fails += bad;
         }
-  rnd_bf16(q, 1.0f);
+  if (!getenv("DSK_ATTN_P32") && (once < 1000 || again < 1000)) std::printf("  BLIND: %zu rows once, %zu again: one of the two kernels was not tested\n", once, again), ++fails;
+  win.sc = wsc.p;
+  for (const float qs : {0.02f, 1.0f})
   for (const int kmax : {0, 512}) {
+    rnd_bf16(q, qs);
     auto four = [&] {
       for (int k = 0; k < 4; ++k) dsk::sparse_attn_p(q.p + k * S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p + 16 * k, o4.p + k * S1, T.s);
     };
     auto one = [&] { dsk::sparse_attn_p64(q.p, S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, wide.p, o1.p, T.s); };
     const float a = T.us(four), b = T.us(one), a2 = T.us(four), b2 = T.us(one);
     const double gf = 2.0 * 2 * 64 * 512 * (128.0 + kmax) * R * 1e-9;
-    std::printf("attn64 ctx %d rows %d window+%d: four calls %.1f, %.1f us (%.1f TFLOPS); one pass %.1f, %.1f us (%.1f TFLOPS): %+.1f %%\n", ctx, R, kmax, a, a2,
+    int redo;
+    CUDA_CHECK(cudaMemcpy(&redo, wide.p + ((size_t)R + 127) * 1024, 4, cudaMemcpyDeviceToHost));
+    std::printf("attn64 ctx %d rows %d (%d done again) window+%d: four calls %.1f, %.1f us (%.1f TFLOPS); one pass %.1f, %.1f us (%.1f TFLOPS): %+.1f %%\n", ctx, R, redo, kmax, a, a2,
                 gf / a * 1e3, b, b2, gf / b * 1e3, 100 * ((b + b2) / (a + a2) - 1));
   }
   std::printf("attn64: %s\n", fails ? "FAILED" : "every output has the bits of the four calls");
@@ -293,7 +306,7 @@ void bench_index(Timer& T, int R, int ctx, bool ref, const std::vector<int>& bat
       });
       std::printf("index ctx %6d %-34s       scores + top-k in batches of %4d rows: %8.1f us\n", ctx, nm, b, tb);
       if (g_ds && !pool && b <= rows) {  // DeepSelect: the same picks from the same buffer, no scores written
-        dsk::index_deepselect(2);
+        dsk::index_deepselect(1);
         const float td = T.us([&] {
           dsk::index_topk_p(q, pos.p, rows, ratio, ik, n, b, keys.p, stride, K, top.p, ky.p, nullptr, KB, pl.p, pk.p, T.s);
         });

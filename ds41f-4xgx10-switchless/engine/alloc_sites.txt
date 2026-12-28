@@ -4,6 +4,8 @@
 # it), Store numbers, Store regions (whole groups lent). To accept a change: tools/alloc_audit.py --accept, then set the class
 # and line of every `unclassified` entry it adds.
 Fixed	ring buffers (registered)	comm/ring.cpp	qp_init	1	ibv_reg_mr(L.pd, region, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE)
+Fixed	ring buffers (registered)	comm/ring.cpp	qp_init	1	ibv_reg_mr(L.pd, room, room_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE)
+Fixed	ring buffers (registered)	comm/ring.cpp	alloc_pages	1	mmap(nullptr, R.size + two, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
 Fixed	ring buffers (registered)	comm/ring.cpp	alloc_region	1	cuMemCreate(&R.handle, R.size, &prop, 0)
 Fixed	ring buffers (registered)	comm/ring.cpp	alloc_region	1	cuMemAddressReserve(&va, R.size, gran, 0, 0)
 Fixed	ring buffers (registered)	comm/ring.cpp	Ring::Ring	1	cudaMalloc(&I.d_seq, 2 * sizeof(unsigned long long))

@@ -445,7 +445,7 @@ void check_kept_helpers() {
   } files[] = {{"../pa_common.cuh", 0x3dabb7f3c0626397ull},
                {"../../attn/attn_common.cuh", 0x7648e61c0843c8deull},
                {"../../attn/rope_calc.cuh", 0x3d51a1d07f055029ull},
-               {"../../attn/attn.h", 0xd04b812645170236ull}};
+               {"../../attn/attn.h", 0x03a32be524f84913ull}};
   for (const auto& f : files) {
     bool found = false;
     const uint64_t h = file_hash(dir + f.rel, found);
@@ -761,12 +761,12 @@ __global__ void fill_positions(uint8_t* kk, uint8_t* ksc, const uint32_t* list, 
     for (int b = 0; b < 4; ++b) ksc[e * 4 + b] = sb;
   }
 }
-void test_index_deepselect_case(int n, int kind, int R, int batch) {
-  const int ratio = 2, ctx = n * ratio, K = 512, stride = (n + 255) / 256 * 256;
+void test_index_deepselect_case(int n, int kind, int R, int batch, bool from0 = false) {
+  const int ratio = 2, ctx = n * ratio, K = 512, stride = (std::max(n, 32768) + 255) / 256 * 256;  // short scans too get the room of a longer one, as in the engine
   const int nch = attn_test::whole_chunks(n + 64);
   const size_t cap = (size_t)nch * attn::kChunkEntries;
   std::vector<int> ph(R);
-  for (int r = 0; r < R; ++r) ph[r] = ctx - R + r;
+  for (int r = 0; r < R; ++r) ph[r] = from0 ? r * 3 : ctx - R + r;  // from0: the first rows of a prompt, with 0 to some 380 positions before them
   Dev<int> pos(ph.data(), R);
   Dev<uint8_t> qq((size_t)R * 32 * 64), kk(cap * 64), ksc(cap * 4), qsc8((size_t)R * 32 * 4);
   Dev<float> qw((size_t)R * 32);
@@ -798,14 +798,14 @@ void test_index_deepselect_case(int n, int kind, int R, int batch) {
   dsk::index_deepselect(0);
   dsk::index_topk_p(q, pos.p, R, ratio, ik, n, batch, scratch.p, stride, K, top0.p, key0.p, nullptr, 0, nullptr, nullptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
-  dsk::index_deepselect(2);
+  dsk::index_deepselect(1);
   CUDA_CHECK(cudaMemset(scratch.p, 0xAB, scratch.n * 2));  // the room: nothing of the scores may be read
   dsk::index_topk_p(q, pos.p, R, ratio, ik, n, batch, scratch.p, stride, K, top1.p, key1.p, nullptr, 0, nullptr, nullptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const int ovf = dsk::index_deepselect_overflow_rows(scratch.p, R, batch, stride, 0);
   dsk::index_deepselect(0);
   char nm[96];
-  std::snprintf(nm, sizeof nm, "deepselect n=%d %s R=%d", n, kind == 0 ? "random" : kind == 1 ? "all equal" : kind == 2 ? "equal maxima" : "ties", R);
+  std::snprintf(nm, sizeof nm, "deepselect n=%d%s %s R=%d", n, from0 ? " from 0" : "", kind == 0 ? "random" : kind == 1 ? "all equal" : kind == 2 ? "equal maxima" : "ties", R);
   int bad;
   const int okp = rows_equal(top1.host(), top0.host(), R, K, &bad);
   auto k1 = key1.host(), k0 = key0.host();
@@ -821,6 +821,9 @@ void test_index_deepselect_case(int n, int kind, int R, int batch) {
 void test_index_deepselect() {
   for (int n : {32768, 131072, 524288, 1048576, 2097152})
     for (int kind = 0; kind < 4; ++kind) test_index_deepselect_case(n, kind, 256, 128);
+  for (int n : {4096, 8192, 16384})  // the shortest scans it takes, up to one wave; and rows with fewer positions than they pick
+    for (int kind : {0, 1, 3})
+      for (bool from0 : {false, true}) test_index_deepselect_case(n, kind, 256, 128, from0);
 }
 
 // The prefill call of the case's index-source layers: keys against attn's, top-k against model.py's

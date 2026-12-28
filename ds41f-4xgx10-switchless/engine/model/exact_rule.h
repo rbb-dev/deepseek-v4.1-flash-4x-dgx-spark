@@ -297,7 +297,7 @@ inline int env_error(char* msg, size_t n) {
   if (pf_wob_dist(std::getenv("DSGB10_PF_WOB_DIST")) < 0)
     return std::snprintf(msg, n, "DSGB10_PF_WOB_DIST=%s: 0, or 1..128 (the most rows of a pass)", std::getenv("DSGB10_PF_WOB_DIST")), 1;
   if (dsk::deepselect::mode(std::getenv("DSGB10_PF_DEEPSELECT")) < 0)
-    return std::snprintf(msg, n, "DSGB10_PF_DEEPSELECT=%s: 0, 1 or 2", std::getenv("DSGB10_PF_DEEPSELECT")), 1;
+    return std::snprintf(msg, n, "DSGB10_PF_DEEPSELECT=%s: 0 or 1", std::getenv("DSGB10_PF_DEEPSELECT")), 1;
   if (narrow_moe(std::getenv("DSGB10_NARROW_MOE")) < 0)
     return std::snprintf(msg, n, "DSGB10_NARROW_MOE=%s: 0, or 2..16 (the fewest rows), plus 32 for the one-group build",
                          std::getenv("DSGB10_NARROW_MOE")), 1;

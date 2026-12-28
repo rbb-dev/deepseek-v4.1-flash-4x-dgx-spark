@@ -66,12 +66,12 @@ struct StandingAlloc {
 void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (pf) return;
   dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
-  {  // DSGB10_PF_DEEPSELECT: a value outside 0 to 2 stops the start (exact::env_error)
+  {  // DSGB10_PF_DEEPSELECT: a value other than 0 and 1 stops the start (exact::env_error)
     const int ds = std::max(0, dsk::deepselect::mode(std::getenv("DSGB10_PF_DEEPSELECT")));
     dsk::index_deepselect(ds);
     if (ds)
       std::printf("rank %d: the indexer's top 512 by DeepSelect (DSGB10_PF_DEEPSELECT=%d): scans of %d positions or more\n", rank, ds,
-                  ds == 2 ? dsk::deepselect::kMinPositionsAny : dsk::deepselect::kMinPositions);
+                  dsk::deepselect::kMinPositions);
   }
   size_t free0 = 0, free1 = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
@@ -80,7 +80,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   const int M = std::max(opt.prefill_rows, kReplay);  // CED replays 128 rows
   StandingAlloc sa;
   rows_alloc(p.rows, M, sa);
-  const int Q = p.rows.Q;
+  if (ch.room_bytes >= placed_room(opt.prefill_rows_max) + placed_one(M)) {
+    // the experts' inputs of a pass on the standing set in the ring's room, behind the pairs' (a paused pair's stay there): a rank writes its rows of a layer into the
+    // others' after their sums of the layer before have come, which each sends when its experts have read them
+    p.rows.yq = ch.room + placed_room(opt.prefill_rows_max), p.rows.ys = p.rows.yq + (size_t)kRanks * p.rows.Q * kDim;
+  }
   if (opt.prefill_rows_max > p.rows.cap && !tenants.find(lend::kTenantPrefill))
     tenants.add(lend::kTenantPrefill, lend::kKindDevice, lend::kOnDemand);  // the lent set (rows_lend.cu): never evicts, the first to give way
   if (dsk::prefill_two() && opt.prefill_rows_max > p.rows.cap) p.band.make(st);
@@ -215,11 +219,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
 }
 
 #ifdef DSGB10_NVTX
-// Profiling builds: DSGB10_ROUTE_DUMP=<dir> has rank 0 write each pass's routes (every row, after the
+// Profiling builds: DSGB10_PF_ROUTE_DUMP=<dir> has rank 0 write each pass's routes (every row, after the
 // FFN's all-gather) to <dir>/a<pos>.m<M>.L<LL>.i32, int32 [M][6] (bench_kernels moereal's layout). It
 // synchronizes the stream once a layer: for counting the experts a turn touches, never for timing.
 static const char* route_dump_dir() {
-  static const char* d = std::getenv("DSGB10_ROUTE_DUMP");
+  static const char* d = std::getenv("DSGB10_PF_ROUTE_DUMP");
   return d && *d ? d : nullptr;
 }
 static int g_dump_a = -1;  // the pass's first position (the replay's: P - 128)
@@ -324,12 +328,15 @@ void Model::Impl::prefill_engram(int a, int M, int set, std::vector<engram::Requ
   if (hist.base > 0 && a < hist.base + 3) die("prefill: Engram lookups from %d, history held from %d", a, hist.base);
   p.rs->ids[set].resize((size_t)M * 2 * kEngramCols);
   engram::hash_positions(*emap, hist.data(), nullptr, a, M, p.rs->ids[set].data(), hist.base);
+  int first[kRanks + 1];
+  own::distinct(p.rs->ids[set].data(), M, 2 * kEngramCols, q_rows(M), rank, p.rs->e_row[set], first);
+  const int U = first[kRanks];
+  p.rs->e_rows[set] = first[rank + 1] - first[rank];
   bool over = false;
   for (int e = 0; e < 2; ++e) {
     engram::CellMap cm;
-    cm.build(store->split(), e, p.rs->ids[set].data(), M);
-    cm.offsets(p.rs->e_off[set][e]);
-    p.rs->e_seg[set][e] = cm.seg_bytes();
+    cm.build(store->split(), e, p.rs->ids[set].data(), U);
+    p.rs->e_cells[set][e] = own::cells(cm.owner.data(), cm.index.data(), first, kEngramCols, kEngramRow, rank, p.rs->e_off[set][e]);
     over |= cm.seg_bytes() > (size_t)p.rs->cap * kEngramCols * kEngramRow / 2;
   }
   // The two passes of a pair have half of every send buffer each. It is made for the case that one rank owns every row of a pass; with more than half of them the
@@ -343,7 +350,7 @@ void Model::Impl::prefill_engram(int a, int M, int set, std::vector<engram::Requ
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.rs->ids[set].data();
-    rq.n_pos = M;
+    rq.n_pos = U;
     rq.out = p.rs->e_send[set][e];
     rq.done = reinterpret_cast<std::atomic<uint64_t>*>(&p.rs->e_done[2 * set + e]);
     rq.seq = p.rs->e_wait[2 * set + e] = ++e_seq;
@@ -352,35 +359,37 @@ void Model::Impl::prefill_engram(int a, int M, int set, std::vector<engram::Requ
   }
 }
 
-// This rank's rows: the lookups (every rank's cells, all-gathered), then every rank's quarter of the
-// keys and the value with every rank's weights (one GEMM of four segments), the partial dots in the
-// decode step's per-rank pieces, and the combine summing them in rank order.
-void Model::Impl::engram_apply_p(int L, int M, int set) {
+// The lookups of this rank's rows, of one pass or both of a pair: from every rank the cells it holds of them
+void Model::Impl::engram_fetch(int L, const Lookups* of, int n, cudaStream_t s, int blocks) {
+  const int e = engram_index(L);
+  comm::A2aPart part[2];
+  if (n > 2) die("model: the lookups of %d passes at once", n);
+  for (int i = 0; i < n; ++i) {
+    Prefill::Rows& r = *of[i].rs;
+    const int set = of[i].set;
+    const own::Cells& c = r.e_cells[set][e];
+    ops::wait_seq(&r.e_done[2 * set + e], &r.e_wait[2 * set + e], s);
+    part[i] = {r.e_send[set][e], {c.at[0], c.at[1], c.at[2], c.at[3]}, c.end, r.e_gath, c.bytes};
+  }
+  comm::alltoall_parts(ch, part, n, s, blocks);
+}
+
+// This rank's rows from their cells (engram_fetch): the keys and the value of each distinct one with every rank's weights (one GEMM of four segments), then each row of
+// the stream with its own's
+void Model::Impl::engram_apply_p(int L, int set) {
   NVTX_RANGE("engram L%02d", L);
   Prefill& p = *pf;
-  const int e = engram_index(L);
-  const LayerW& w = lw[L];
+  const int e = engram_index(L), n = p.n, u = p.rs->e_rows[set];
   const PLayer& g = p.pl[L];
-  ops::wait_seq(&p.rs->e_done[2 * set + e], &p.rs->e_wait[2 * set + e], st);
-  comm::allgather(ch, p.rs->e_send[set][e], p.rs->e_gath, p.rs->e_seg[set][e], st);
-  const int n = p.n;
   if (n == 0) return;
-  ops::engram_pack(p.rs->e_gath, p.rs->e_off[set][e] + (size_t)p.r0 * kEngramCols, n, p.rs->e_xq, p.rs->e_xs, st);
-  const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32);
+  ops::engram_pack(p.rs->e_gath, p.rs->e_off[set][e], u, p.rs->e_xq, p.rs->e_xs, st);
+  const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32), ld = (size_t)p.rs->Q * kEngramN;
   dsk::Fp8Seg seg[kRanks];
-  for (int r = 0; r < kRanks; ++r) seg[r] = {g.ewkv + r * wb, g.eskv + r * sb, p.rs->e_kv + (size_t)r * p.rs->Q * kEngramN, kEngramN};
-  dsk::gemm_fp8_p(p.rs->e_xq, p.rs->e_xs, n, seg, kRanks, kEngramK, st);
-  for (int r = 0; r < kRanks; ++r)
-    ops::engram_partial(p.rs->x, p.rs->e_kv + (size_t)r * p.rs->Q * kEngramN, w.e_w, r, n, p.rs->e_part + (size_t)r * n * kEngramPartBytes,
-                        st);
+  for (int r = 0; r < kRanks; ++r) seg[r] = {g.ewkv + r * wb, g.eskv + r * sb, p.rs->e_kv + r * ld, kEngramN};
+  dsk::gemm_fp8_p(p.rs->e_xq, p.rs->e_xs, u, seg, kRanks, kEngramK, st);
   if (!img_span.empty())  // vision: image rows pass through (gate * 0), as model.py's token_mask
-    img_runs(p.a_cur + p.r0, n, [&](size_t, int i0, int i1) {
-      for (int r = 0; r < kRanks; ++r)
-        CUDA_CHECK(cudaMemset2DAsync(p.rs->e_part + ((size_t)r * n + i0) * kEngramPartBytes + 32, kEngramPartBytes, 0,
-                                     (size_t)kEngramSeg * 2, i1 - i0, st));
-    });
-  ops::engram_combine(p.rs->x, p.rs->e_part, n, p.rs->x, st);
-  (void)M;
+    img_runs(p.a_cur + p.r0, n, [&](size_t, int i0, int i1) { std::fill(p.rs->e_row[set] + i0, p.rs->e_row[set] + i1, -1); });
+  ops::engram_rows(p.rs->x, p.rs->e_kv, ld, lw[L].e_w, p.rs->e_row[set], n, st);
 }
 
 // ---- mHC -------------------------------------------------------------------------------------------
@@ -570,7 +579,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   // the sums a reduce-scatter of every row's partials gives, for a fifth of its traffic. Then the
   // boundary on this rank's rows: mid and the FFN's input
   if (rows) {  // by rows: every group's wo_a and wo_b are this rank's work, nothing travels
-    rowattn::output(rw, n, Q, p.rs->o, p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st);
+    rowattn::output(rw, n, Q, p.rs->o, p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st, Q >= 128);
   } else {
     dsk::gemm_woa_p(p.rs->o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.rs->oq, p.rs->os, st);
     // DSGB10_PF_WOB_DIST (Adapted from tu95/tu95-dgx-ds4.1, MIT), passes of up to p.wob_dist rows: each rank multiplies EVERY row of its wo_a
@@ -644,7 +653,7 @@ void Model::Impl::ffn_p(int L, int M) {
     const comm::AgSeg agy[2] = {{p.rs->yq + (size_t)r0 * kDim, p.rs->yq, (size_t)Q * kDim},
                                 {p.rs->ys + (size_t)r0 * (kDim / 32), p.rs->ys, (size_t)Q * (kDim / 32)}};
     cs_after(p, st, 0);  // the comm stream continues after the boundary that produced yq / ys
-    comm::allgather_multi(ch, agy, 2, p.cs, dsk::prefill_rs_blocks());
+    if (!comm::allgather_placed(ch, agy, 2, p.cs)) comm::allgather_multi(ch, agy, 2, p.cs, dsk::prefill_rs_blocks());
     route();
     if (n > 0) dsk::moe_shared_rows(p.rs->yq, p.rs->ys, r0, n, M, kExperts, w.moe, p.rs->moe_ws, st);
     rs_join(p, st, 2);  // every row's yq / ys are here
@@ -662,7 +671,7 @@ void Model::Impl::ffn_p(int L, int M) {
                                {p.rs->ys + (size_t)r0 * (kDim / 32), p.rs->ys, (size_t)Q * (kDim / 32)},
                                {p.rs->ridx + (size_t)r0 * kTopK, p.rs->ridx, (size_t)Q * kTopK * 4},
                                {p.rs->rwts + (size_t)r0 * kTopK, p.rs->rwts, (size_t)Q * kTopK * 4}};
-    comm::allgather_multi(ch, ag, 4, st);
+    comm::allgather_multi(ch, ag, 4, st);  // one trip: short passes wait for the round trip, not for the bytes
   }
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
@@ -675,15 +684,19 @@ void Model::Impl::ffn_p(int L, int M) {
   mc.phases = ovl ? 1 | 4 : 1 | 2 | 4;  // the shared expert is done when the gather was overlapped
   dsk::moe_prefill(p.rs->yq, p.rs->ys, M, p.rs->ridx, p.rs->rwts, kExperts, w.moe, p.rs->moe_ws, p.ymoe, st, mc);
   const bool fuses = dsk::moe_prefill_fuses(M);
-  for (int c = 0; c < kColGroups; ++c) {
-    mc.phases = fuses ? 8 | 16 : 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;
+  // The groups' columns. A group's sums travel under the next group's down, in about half its time: the last group is small, as nothing hides its trip. Where the
+  // combine goes with the sums it is the longer of the two: the first group is small, so that the chain starts early. Below some 1,200 rows a trip is all round trip and no
+  // bytes: equal groups.
+  static constexpr int kFused[kColGroups] = {2176, 1664, 896, 384}, kSplit[kColGroups] = {384, 1152, 1664, 1920};
+  for (int c = 0, col = 0; c < kColGroups; col += mc.cols, ++c) {
+    mc.phases = fuses ? 8 | 16 : 8, mc.col0 = col, mc.cols = M > 4096 || M < 1200 ? kGroupCols : fuses ? kFused[c] : kSplit[c];
     dsk::moe_prefill(p.rs->yq, p.rs->ys, M, p.rs->ridx, p.rs->rwts, kExperts, w.moe, p.rs->moe_ws, p.ymoe, st, mc);
     cs_after(p, st, c);
     if (fuses)
-      comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, kGroupCols, p.cs,
+      comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, mc.cols, p.cs,
                                     dsk::prefill_rs_blocks());
     else
-      dsk::moe_combine_rs(ch, p.rs->moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.rs->sub, kDim, p.cs, dsk::prefill_comb_blocks());
+      dsk::moe_combine_rs(ch, p.rs->moe_ws, M, kExperts, Q, mc.col0, mc.cols, p.rs->sub, kDim, p.cs, dsk::prefill_comb_blocks());
   }
   rs_join(p, st, 1);
   // the abliteration's shared-expert share: every rank's dot products of every row (each rank holds its 576 of the
@@ -834,20 +847,21 @@ int Model::Impl::prefill_set(int a, int M, std::vector<engram::Request>* later) 
 
 void Model::Impl::rows_in(int a, int M) {
   Prefill& p = *pf;
-  std::memcpy(p.rs->tok_h, hist.data() + (a - hist.base), (size_t)M * 4);
+  std::vector<int32_t> tok(hist.data() + (a - hist.base), hist.data() + (a - hist.base) + M);
   p.a_cur = a;
   if (!img_span.empty())  // vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
-    for (int i = 0; i < M; ++i)
-      if (p.rs->tok_h[i] < 0) p.rs->tok_h[i] = 129264;
-  CUDA_CHECK(cudaMemcpyAsync(p.rs->tok, p.rs->tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
+    for (int32_t& t : tok)
+      if (t < 0) t = 129264;
   ops::iota(p.rs->pos, a, M, st);
-  {  // the embedding: every rank sends the rows its shard holds to the rank whose rows they are, and each rank takes its own
-    const int bad = embed_shard::first_bad_id(p.rs->tok_h, M);
-    if (bad >= 0) die("model: prefill [%d, +%d): token id %d at row %d is outside the vocabulary", a, M, p.rs->tok_h[bad], bad);
-    ops::embed_send(embed, rank, p.rs->tok, M, p.rs->part, st);
+  {  // the embedding: every rank sends each rank the rows of its shard that one's tokens need, each once (own_rows.h)
+    const int bad = embed_shard::first_bad_id(tok.data(), M), Q4 = kRanks * p.rs->Q;
+    if (bad >= 0) die("model: prefill [%d, +%d): token id %d at row %d is outside the vocabulary", a, M, tok[bad], bad);
+    const int most = own::token_rows(tok.data(), M, p.rq, rank, kVocab, embed_shard::owner, p.rs->tok_h, p.rs->tok_h + Q4);
+    CUDA_CHECK(cudaMemcpyAsync(p.rs->tok, p.rs->tok_h, (size_t)(Q4 + p.rs->Q) * 4, cudaMemcpyHostToDevice, st));
+    ops::embed_send(embed, rank, p.rs->tok, kRanks * most, p.rs->part, st);
     const comm::A2aSeg es{p.rs->part, (size_t)kDim * 2, p.rs->mid, (size_t)kDim * 2, (size_t)kDim * 2};
-    comm::alltoall_rows(ch, &es, 1, p.rq, st);
-    ops::embed_pick(p.rs->mid, p.rq, p.rs->tok + p.r0, p.n, p.rs->x, p.rs->pm, st);
+    comm::alltoall_rows(ch, &es, 1, most, st);
+    ops::embed_pick(p.rs->mid, p.rs->tok + Q4, p.n, p.rs->x, p.rs->pm, st);
   }
   // vision: each rank holds its quarter of every image row (img_rows.h), and a row is injected on the rank whose row of the
   // piece it is. As the embedding's rows go to their ranks: every rank packs its quarter of each image row of the piece at that row's
@@ -966,7 +980,9 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     NVTX_RANGE("%s L%02d", ced ? "enc" : "ex", L);
     bool fresh = L == 0;
     if (engram_layer(L) && store) {
-      engram_apply_p(L, M, set);
+      const Lookups of{p.rs, set};
+      engram_fetch(L, &of, 1, st);
+      engram_apply_p(L, set);
       fresh = true;
     }
     if (fresh && p.n > 0)

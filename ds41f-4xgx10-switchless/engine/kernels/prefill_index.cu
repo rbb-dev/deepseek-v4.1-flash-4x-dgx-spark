@@ -905,9 +905,9 @@ void ds_run(const attn::IndexQ& q, const int* pos, int rows, int ratio, const at
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s) {
-  // DeepSelect: a long dense scan's top-512, with no scores written (the same picks, bit for bit)
+  // DeepSelect: a dense scan's top-512, with no scores written (the same picks, bit for bit)
   if (g_ds_mode > 0 && !bkeys && kmax == kDsK && rows > 0 && !ik.slot &&
-      max_n >= (g_ds_mode == 2 ? deepselect::kMinPositionsAny : deepselect::kMinPositions) && max_n <= deepselect::kMaxPositions) {
+      max_n >= deepselect::kMinPositions && max_n <= deepselect::kMaxPositions) {
     const DsPlan pl = ds_plan(rows, batch, keys_stride);
     if (pl.chunk > 0) {
       attn::check_slots(ik, "index_topk_p");
