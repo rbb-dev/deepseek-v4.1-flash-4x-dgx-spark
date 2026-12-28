@@ -8,6 +8,9 @@
 #include "model/copy_run.h"
 #include "model/ops.h"
 
+namespace model::ops {
+struct Trust;  // spec_batch.h
+}
 namespace model::copy {
 
 static_assert(kMaxDrafts == ops::kCopyDrafts && kShareDrafts == ops::kShareDrafts, "ops.h's kCopyDrafts and kShareDrafts are copy.h's and copy_run.h's");
@@ -31,9 +34,9 @@ struct Args {
 // Test hooks (tests/copy_gate_test.cu): the two gate kernels of spec.cu launched on their own, with the arguments a spec step gives them
 // (k_spec_next; k_spec_gate_batch_all with no calibration, dump or trims past the row budget).
 namespace test {
-void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s);
+void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr = nullptr);
 void gate_batch(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride, const float* surv0, int surv_stride,
-                ops::SampleOut* outs, Args cp, cudaStream_t s);
+                ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr = nullptr);
 }  // namespace test
 
 class Index {

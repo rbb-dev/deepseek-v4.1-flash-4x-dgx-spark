@@ -39,6 +39,7 @@ enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
 // of one run, so up to this many requests decode with no turns; each step takes as many of them as the cost table says (server/turns.h). A
 // step of up to 16 entries runs the bodies it always ran. The control word has a cancel bit for each (server/ctl_word.h: bit 32 + k).
 constexpr int kMaxSess = 32;
+constexpr int kPriceBodies = 28;  // spec_batch.h's switch bodies: 1 to 16 rows, then the 12 wide buckets
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for the step's budget past them (row_budget below, as dsk's):
 // a step of at most 8 rows runs the kernels and launches it ran.
@@ -111,6 +112,9 @@ struct StepIn {
   // the measured prices of the bodies past 96 rows (DSGB10_WIDE_PRICE, spec_batch.h wide_step_price): the full step's ms in the 112- and
   // the 128-row body over its ms in the 96-row body, at 24 sessions (wbig[0], [1]) and at 32 (wbig[2], [3]); zeros: the line of wcost
   float wbig[4];
+  // the switch bodies' prices learned from the steps' own GPU times (server/step_prices.h): [spec_body(R)], ms; price[0] 0: the lines above
+  float price[kPriceBodies];
+  int32_t nudge;  // a trial: the next step runs one body smaller (-1) or larger (1) than the gate picks, where it can (server/step_prices.h); 0: none
   // Each entry's offset into the YaRN table (attn::Rope::roff; rope_offsets below), made where pos is made (the host's steps,
   // k_spec_in, k_spec_in_batch), for every entry, those past rows included.
   int32_t roff[kMaxRows];
@@ -196,6 +200,8 @@ struct SampleOut {
   uint32_t copy_chance[4];
   uint32_t ctl_hi;  // the control word's high half (the entries' cancel bits, server/ctl_word.h); a new field goes at the end
   uint32_t whole;   // the step's rows drawn, or their top logprobs listed, from the whole vocabulary (samp_whole.h)
+  // the wide trim's choice for the next step (0: it had none to make): the rows before it, those it picked, those the step gets (StepIn::nudge)
+  int32_t trim_from, trim_pick, trim_rows;
 };
 // The device's side of speculative steps (spec.cu), in device memory: what a spec step's sampling
 // decided, and the rows of the verify step after it.

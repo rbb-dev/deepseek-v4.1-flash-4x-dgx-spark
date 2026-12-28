@@ -958,6 +958,15 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
   return ms;
 }
 
+void step_prices_start(StepPrices& p, const model::Model& m) {
+  float set[4];
+  m.spec_set_prices(set);
+  p.init(set);
+  if (const char* e = getenv("DSGB10_STEP_LEARN"); e && *e) p.on = std::atoi(e) != 0;
+  if (const char* e = getenv("DSGB10_STEP_TRIAL"); e && *e) p.trial = std::atoi(e);
+  if (const char* e = getenv("DSGB10_STEP_LOG"); e && *e) p.log = std::atoi(e) != 0;
+  if (const char* e = getenv("DSGB10_STEP_PRICES"); !p.load(e)) die("DSGB10_STEP_PRICES=%s: sessions:rows=ms,rows=ms/sessions:..", e);
+}
 // kCmdSpecBatch (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, const OnStep& step) {
@@ -968,6 +977,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   static const bool copy_rows_on = (model::copy::mode() & model::copy::kRows) != 0;
   static const int kBlock = model::copy::verify_reach(kD, copy_rows_on);
   static const int kR = copy_rows_on && model::copy::long_share(model::copy::long_bits()) ? model::copy::kShareDrafts : kBlock;
+  static uint64_t tick = 0;  // the engine's shared steps so far, the same on every rank
   Weave weave(m, c);
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
@@ -975,6 +985,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     die("spec batch: %d entries (the model takes %d)", n, m.spec_batch_entries());
   std::vector<DecodeEnd> end(n);
   SpecBatchStats stats;
+  if (st) stats.prices = st->prices;
   // per entry: the rows' bounds (spec_loop's pos_end and feed), live (not finished), ending (stopped, its
   // rows of one more step still to run: queued already (pend), or in the next step launched), the rows
   // of its next step as the last result chose them (nx), the drafts' rate, its history and snapshots
@@ -1024,6 +1035,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     uint64_t id = 0;
     bool late = false;  // a verify step whose Engram lookups wait for its rows (engram_late_rows)
     char on[model::ops::kMaxSess] = {};
+    int S = 0, g = 0;  // the entries on; their group
   };
   std::deque<Step> q;  // launched, not yet waited for: the one running, then the one queued behind it
   auto on_now = [&](int k) { return live[k] && !(ending[k] && pend[k]); };
@@ -1099,6 +1111,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
+    std::copy(c.price, c.price + model::ops::kPriceBodies, b.price);
+    b.nudge = given ? 0 : StepPrices::nudge(tick, c.trial_every);
+    ++tick;
+    s.S = S, s.g = std::max(cur, 0) & 1;
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = takes(k) ? 1 : 0;
       b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
@@ -1139,7 +1155,15 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     if (c.ahead && fits() && may_launch()) launch(false, true);
   }
   uint64_t prev_id = 0;
-  int prev_R = 0;
+  int prev_R = 0, prev_S = 0, prev_emitted = 0;
+  StepPrices* const prices = st ? st->prices : nullptr;
+  struct Pick {
+    int from = 0, pick = 0, rows = 0, S = 0;  // SampleOut::trim_*, the sessions it was made for
+  } picks[2], prev_pick;               // each group's for its next step; the one the step before ran on
+  auto learn = [&](float t) {
+    if (prev_pick.rows == prev_R && prev_pick.S == prev_S) prices->add(prev_S, prev_R, prev_pick.from, prev_pick.pick, t);
+    if (prices->log) prices->steps.push_back({(int16_t)prev_S, (int16_t)prev_pick.from, (int16_t)prev_pick.pick, (int16_t)prev_R, (int16_t)(stats.emitted - prev_emitted), t});
+  };
   for (int i = 0; !q.empty(); ++i) {
     const Step s = q.front();
     q.pop_front();
@@ -1154,9 +1178,13 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     if (!q.empty() && q.front().late) late_rows(q.front());  // the step queued ahead: its rows are known now
     if (g_log_detail) g_t_late.push_back(now_s());
-    if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
-      stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
-    prev_id = s.id, prev_R = o.step_rows;
+    if (i > 1 && prices) learn(m.gpu_ms(prev_id));  // the step before is done (the first is the given one)
+    if (i > 4) {  // past the graphs' captures: its GPU time by its rows
+      const float t = m.gpu_ms(prev_id);
+      stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += t, ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
+    }
+    prev_emitted = stats.emitted, prev_pick = picks[s.g], picks[s.g] = {o.trim_from, o.trim_pick, o.trim_rows, s.S};
+    prev_id = s.id, prev_R = o.step_rows, prev_S = s.S;
     ++stats.steps, stats.rows += o.step_rows;
     if (keep_q && (o.ctl & kCtlPause)) paused = true;  // every rank reads the same word: the same step
     const bool turn_over = c.turn_steps > 0 && launched_n >= c.turn_steps;
@@ -1260,6 +1288,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   for (int k = 0; k < n; ++k)
     if (live[k]) die("spec batch: entry %d is still live at the end of the run", k);
   m.use_slot(slot0);
+  if (prices && stats.steps > 1) learn(m.gpu_ms(prev_id));  // the run's last step
   if (st) *st = stats;
   return end;
 }

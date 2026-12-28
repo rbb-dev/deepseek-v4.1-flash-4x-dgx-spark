@@ -54,6 +54,7 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_DRAFT1", "4"},           {"DSGB10_WIDE", "128"},
     {"DSGB10_WIDE_COST", "15.5,3.33,57,1.1"},                           {"DSGB10_HEAD4_C1", "1"},
     {"DSGB10_CF_ALPHA", "1.0"},    {"DSGB10_BATCH_CF", "1"},         {"DSGB10_BATCH_TRIM", "1"},
+    {"DSGB10_TRUST", "3"},         // the drafter's confidence put right by what came of the checked drafts (docs/batching.md)
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                            {"DSGB10_CERT", "1"},
     {"DSGB10_RING_DIRECT", "2"},   {"DSGB10_WIDE_SH", "1"},          {"DSGB10_WIDE_AR", "2"},
     {"DSGB10_HEADG", "2"},         {"DSGB10_COPY_ROWS", "128"},      {"DSGB10_REUSE_EXACT", "1"},

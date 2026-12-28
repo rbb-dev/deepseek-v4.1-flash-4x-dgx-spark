@@ -11,6 +11,7 @@
 //  4. Cost: both kernels with and without the learner, 2,000 launches each in a graph, per-launch microseconds (a measurement, no pass bar).
 // Settings it needs: none (the kernel's mode bits are passed in the step's input, as the engine passes copy::mode()); a GPU not in use by
 // a benchmark when the timing is read.
+#include <memory>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "model/spec_batch.h"
 #include "common/check.h"
 #include "model/copy_dev.h"
 
@@ -400,6 +402,104 @@ void time_kernels(cudaStream_t st) {
 
 }  // namespace
 
+// The confidence put right by what came of the checked drafts (spec_batch.h Trust): both gate kernels against the same rule on the host, step after step; high units
+// as well, sessions of the three kinds, a session that leaves the step for a while. Which drafts are checked, what is learned and what waits.
+void run_trust(cudaStream_t st, bool batch) {
+  const int kE = batch ? 6 : 1, units[6] = {batch ? 3 : 90, 70, 0, 100, 127, 64};
+  ops::StepIn* din;
+  ops::SpecState* dss;
+  int *dtok, *drow0;
+  float* dsurv;
+  ops::Trust* dtr;
+  ops::SampleOut* outs;
+  CUDA_CHECK(cudaMalloc(&din, sizeof(ops::StepIn)));
+  CUDA_CHECK(cudaMalloc(&dss, sizeof(ops::SpecState) * ops::kMaxSess));
+  CUDA_CHECK(cudaMalloc(&dtok, sizeof(int) * ops::kMaxSess * 8));
+  CUDA_CHECK(cudaMalloc(&dsurv, sizeof(float) * ops::kMaxSess * 8));
+  CUDA_CHECK(cudaMalloc(&drow0, sizeof(int) * ops::kMaxSess));
+  CUDA_CHECK(cudaMalloc(&dtr, sizeof(ops::Trust)));
+  CUDA_CHECK(cudaMallocHost(&outs, sizeof(ops::SampleOut) * ops::kOutSlots));
+  CUDA_CHECK(cudaMemset(dss, 0, sizeof(ops::SpecState) * ops::kMaxSess));
+  CUDA_CHECK(cudaMemset(dtok, 0, sizeof(int) * ops::kMaxSess * 8));
+  CUDA_CHECK(cudaMemset(drow0, 0, sizeof(int) * ops::kMaxSess));
+  auto h = std::make_unique<ops::Trust>(), d = std::make_unique<ops::Trust>();
+  std::memset(h.get(), 0, sizeof *h);
+  ops::trust_start(*h);
+  CUDA_CHECK(cudaMemcpy(dtr, h.get(), sizeof *h, cudaMemcpyHostToDevice));
+  const int made = batch ? ops::kBatchDrafts : ops::kDrafts;
+  const float thresh = .4f;
+  int pos[6] = {100, 200, 300, 400, 500, 600}, rows[6] = {1, 1, 1, 1, 1, 1};
+  bool same_rows = true, same_cells = true, same_pend = true;
+  for (int i = 0; i < 400; ++i) {
+    ops::StepIn in{};
+    std::vector<ops::SpecState> ss(ops::kMaxSess);
+    std::vector<float> sv(ops::kMaxSess * 8, 0.f);
+    int r = 0, want[6] = {};
+    bool on[6] = {};
+    ops::TrustSum sum[ops::Trust::kKinds]{};
+    ops::Trust next = *h;
+    for (int k = 0; k < kE; ++k) {
+      if (batch && rnd() % 5 == 0) continue;
+      on[k] = true;
+      ss[k].pos0 = pos[k], ss[k].count = 1 + (int)(rnd() % rows[k]), ss[k].bonus = 5;
+      for (int j = 0; j < rows[k]; ++j, ++r) in.tokens[r] = 9, in.pos[r] = pos[k] + j, in.sess[r] = k, in.slot[r] = units[k];
+      const int P = ss[k].pos0 + ss[k].count, kind = batch ? k % 3 : i / 140;
+      in.samp[k].temperature = kind ? 1.f : 0.f, in.samp[k].top_k = kind == 1 ? ops::kSampGumbel : 0;
+      float s = 1.f, x[ops::kLongDrafts], c[ops::kLongDrafts];
+      for (int j = 0; j < made; ++j) c[j] = sv[8 * k + j] = s *= .55f + .0044f * (float)(rnd() % 100);
+      const ops::Trust::Pend& pd = h->pend[units[k]];
+      if (pd.n > 0 && pd.pos == ss[k].pos0) ops::trust_seen(h->c[pd.kind], pd.x, pd.n, ss[k].count - 1, sum[pd.kind]);
+      ops::trust_apply(*h, kind, c, made, x);
+      while (want[k] < made && c[want[k]] >= thresh) ++want[k];
+      ops::Trust::Pend& np = next.pend[units[k]];
+      np.pos = P, np.n = want[k], np.kind = kind;
+      for (int j = 0; j < ops::kLongDrafts; ++j) np.x[j] = j < want[k] ? x[j] : 0.f;
+      in.sess_on[k] = 1;
+    }
+    if (!r) continue;
+    in.rows = r, in.nsess = kE, in.step = (uint32_t)(900 + i), in.spec = ops::kSpecVerify, in.sbatch = batch, in.force = -1, in.gate = ops::kGateThresh, in.thresh = thresh;
+    in.max_drafts = ops::kDrafts, in.pos_end = 1 << 20;
+    const bool tight = batch && i % 3 == 0;  // fewer rows than the drafts want: the budget drops the least likely ones, and only the checked ones wait for an outcome
+    in.rbudget = tight ? 12 : 0;
+    for (int k = 0; k < kE; ++k) in.sess_slot[k] = units[k], in.scap[k] = ops::kLongDrafts, in.spos_end[k] = 1 << 20, in.sthresh[k] = thresh;
+    put_in(din, in);
+    for (int k = 0; k < kE; ++k)
+      if (on[k]) CUDA_CHECK(cudaMemcpy(dss + k, &ss[k], sizeof(ops::SpecState), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dsurv, sv.data(), sv.size() * 4, cudaMemcpyHostToDevice));
+    if (batch) test::gate_batch(din, dss, dtok, 8, dsurv, 8, outs, Args{}, st, dtr);
+    else test::gate_one(din, dss, dtok, dsurv, outs, Args{}, st, dtr);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    for (int kd = 0; kd < ops::Trust::kKinds; ++kd) ops::trust_learn(next.c[kd], sum[kd]);
+    *h = next;
+    CUDA_CHECK(cudaMemcpy(d.get(), dtr, sizeof *d, cudaMemcpyDeviceToHost));
+    const ops::SampleOut& o = outs[in.step % ops::kOutSlots];
+    int total = 0;
+    for (int kd = 0; kd < ops::Trust::kKinds; ++kd)
+      for (int j = 0; j < ops::Trust::kDepths; ++j) same_cells = same_cells && std::fabs(d->c[kd][j].b - h->c[kd][j].b) < 2e-3f && std::fabs(d->c[kd][j].h - h->c[kd][j].h) < .05f * h->c[kd][j].h;
+    for (int k = 0; k < kE; ++k) {
+      if (!on[k]) continue;
+      const int got = batch ? o.next_srows[k] : o.next_rows;
+      ops::Trust::Pend& b = h->pend[units[k]];
+      const ops::Trust::Pend& a = d->pend[units[k]];
+      total += got;
+      same_rows = same_rows && (tight ? got >= 1 && got <= 1 + want[k] : got == 1 + want[k]);
+      b.n = got - 1;
+      for (int j = b.n; j < ops::kLongDrafts; ++j) b.x[j] = 0.f;
+      same_pend = same_pend && a.pos == b.pos && a.n == b.n && a.kind == b.kind;
+      for (int j = 0; j < b.n; ++j) same_pend = same_pend && std::fabs(a.x[j] - b.x[j]) < 1e-3f;
+      pos[k] += ss[k].count, rows[k] = got;
+    }
+    same_rows = same_rows && (!tight || total <= 12);
+    if (!same_rows || !same_cells || !same_pend) break;
+  }
+  const char* w = batch ? "shared steps" : "one session's steps";
+  std::printf("trust, %s: offsets %+.2f %+.2f %+.2f\n", w, h->c[0][0].b, h->c[1][0].b, h->c[2][0].b);
+  check(same_rows, "trust: the drafts checked equal the host's", batch);
+  check(same_pend, "trust: what waits for its outcome equals the host's, by unit", batch);
+  check(same_cells, "trust: what is learned equals the host's", batch);
+  check(std::fabs(h->c[1][0].b - .42f) > .01f, "trust: something was learned", batch);
+}
+
 int main() {
   cudaStream_t st;
   CUDA_CHECK(cudaStreamCreate(&st));
@@ -414,6 +514,7 @@ int main() {
     run_batch(st, entries);
   }
   run_attach(st);
+  run_trust(st, true), run_trust(st, false);
   time_kernels(st);
   std::printf("copy_gate_test: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;

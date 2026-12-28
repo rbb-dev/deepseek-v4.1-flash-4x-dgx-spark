@@ -9,6 +9,7 @@
 // this one ends; every rank decides the same from the same bits.
 #include "model/spec.h"
 
+#include <memory>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -300,11 +301,25 @@ __global__ void k_spec_dyn(const ops::StepIn* in, const ops::SpecState* ss, copy
 //
 // Copy drafting (copy.h; cp.dev non-null, in->copy set): the step's tokens go into the unit's history first, then the
 // proposal after the chain's k kept drafts is looked up and, in rows mode, the rows the gate keeps follow the chain's.
-__global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv,
-                            ops::SampleOut* outs, const float* cf, copy::Args cp) {
+__global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv_in,
+                            ops::SampleOut* outs, const float* cf, copy::Args cp, ops::Trust* tr = nullptr) {
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
   const int P = ss->pos0 + ss->count;
+  float surv[ops::kDrafts], tx[ops::kDrafts];
+  for (int j = 0; j < ops::kDrafts; ++j) surv[j] = surv_in[j];
+  ops::Trust::Pend* const pend = tr ? &tr->pend[min(max(in->slot[0], 0), kMaxUnits - 1)] : nullptr;
+  int tkind = 0;
+  if (tr) {  // the gate below reads what was known before this step's outcome, as the shared steps' does
+    const ops::Trust::Pend was = *pend;
+    tkind = ops::trust_kind(in->samp[0].temperature, in->samp[0].top_k);
+    ops::trust_apply(*tr, tkind, surv, min((int)ops::kDrafts, in->max_drafts), tx);
+    if (was.n > 0 && in->spec == ops::kSpecVerify && in->force < 0 && ss->pos0 == was.pos && ss->count >= 1) {
+      ops::TrustSum t{};
+      ops::trust_seen(tr->c[was.kind], was.x, was.n, ss->count - 1, t);
+      ops::trust_learn(tr->c[was.kind], t);
+    }
+  }
   const int maxk = min(min(ops::kDrafts, in->max_drafts), in->pos_end - 1 - P);
   int k = 0;
   if (in->gate == ops::kGateRatio) {
@@ -379,6 +394,10 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   if (n_long > 0) k = 0;  // a long step is the cursor's rows alone: no chain drafts, no short proposal (its learner record above is void)
   k += n_copy;  // the chain's kept drafts, then the copy rows: the step's drafts
   const int kc = k - n_copy;
+  if (tr) {
+    pend->pos = P, pend->n = n_long > 0 ? 0 : kc, pend->kind = tkind;
+    for (int j = 0; j < ops::kLongDrafts; ++j) pend->x[j] = j < pend->n ? tx[j] : 0.f;
+  }
   ss->next_rows = 1 + (n_long > 0 ? n_long : k);
   ss->next_pos0 = P;
   ss->next_tok[0] = ss->bonus;
@@ -387,7 +406,7 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   o.next_rows = ss->next_rows;
   o.next_pos0 = P;
   for (int j = 0; j < kMaxRows; ++j) o.next_tok[j] = ss->next_tok[j];
-  for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = drafts[j], o.survival[j] = surv[j];
+  for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = drafts[j], o.survival[j] = surv_in[j];  // the drafter's own chances: the tools fit on them
   if (cf)
     for (int j = 0; j < 16; ++j) o.cf[j] = cf[j];
   __threadfence_system();
@@ -465,8 +484,9 @@ __device__ inline float gate_logit(float p) {
 // after the chain's: [chain 1..n, copy 1..m], survival non-increasing, so the trims drop copy rows first.
 __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride,
                                       const float* surv0, int surv_stride, ops::SampleOut* outs, GateOpt opt,
-                                      copy::Args cp, ops::DraftDepth* dd, ops::DepthTimes dt) {
+                                      copy::Args cp, ops::DraftDepth* dd, ops::DepthTimes dt, ops::Trust* tr = nullptr) {
   const int k = threadIdx.x;
+  int trim[3] = {}, full[ops::kMaxSess];  // thread 0: SampleOut::trim_from, trim_pick, trim_rows; the drafts before the wide trim
   __shared__ int sn[ops::kMaxSess];
   __shared__ int snc[ops::kMaxSess];  // the chain's kept drafts of entry k (the copy rows follow them)
   __shared__ float ssv[ops::kMaxSess][ops::kShareDrafts];
@@ -475,6 +495,11 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   __shared__ copy::Taken stk[ops::kMaxSess];                   // the outcome each entry took from its last proposal
   __shared__ int8_t smm[ops::kMaxSess], sbk[ops::kMaxSess];    // the tokens proposed and their match bucket
   __shared__ float srho[ops::kMaxSess];                        // the entry's ratio
+  __shared__ ops::TrustSum stu[ops::kMaxSess];                 // what came of the entry's checked drafts
+  __shared__ int8_t skd[ops::kMaxSess];                        // of which kind they were (-1: none)
+  float tx[ops::kLongDrafts];                                  // the entry's logits as the drafter gave them
+  int tkind = 0;
+  if (tr && k < ops::kMaxSess) stu[k] = ops::TrustSum{}, skd[k] = -1;
   const bool adapt = cp.dev && (in->copy & copy::kAdapt);
   if (k < ops::kMaxSess) {
     stk[k] = copy::Taken{}, smm[k] = 0, sbk[k] = 0, srho[k] = 1.f;
@@ -521,6 +546,12 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     }
     const ops::SpecState& s = ss[k];
     const int P = s.pos0 + s.count;
+    if (tr) {
+      const ops::Trust::Pend& pd = tr->pend[min(max(in->sess_slot[k], 0), kMaxUnits - 1)];
+      if (pd.n > 0 && in->spec == ops::kSpecVerify && in->force < 0 && s.pos0 == pd.pos && s.count >= 1) skd[k] = (int8_t)pd.kind, ops::trust_seen(tr->c[pd.kind], pd.x, pd.n, s.count - 1, stu[k]);
+      tkind = ops::trust_kind(in->samp[k].temperature, in->samp[k].top_k);
+      ops::trust_apply(*tr, tkind, surv, made, tx);
+    }
     const int maxk = min(min(made, in->scap[k]), in->spos_end[k] - 1 - P);
     const float thresh = in->sthresh[k];
     if (in->gate == ops::kGateRatio) {
@@ -585,6 +616,14 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   }
   if (k < ops::kMaxSess) sn[k] = on ? n : -1, snc[k] = nchain;
   __syncthreads();
+  auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
+    int bq = -1;
+    float bv = 2.f;
+    for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
+      if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
+    *v = bv;
+    return bq;
+  };
   // night T2/T4: a row budget across the entries: while the rows exceed it, drop the draft with the least
   // survival among the entries' last kept drafts (survival falls along a session's drafts, so this keeps the
   // drafts with the most expected tokens). Ties: the higher entry. Every rank computes the same.
@@ -611,16 +650,8 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
       int nses = 0;  // the entries on: a body past 96 rows is priced by them (DSGB10_WIDE_PRICE)
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q) nses += sn[q] >= 0;
       auto cost = [&](int R) {
-        if (narrow) return opt.tc0 + opt.tc1 * R;
-        return ops::wide_step_price(in->wcost, in->wbig, nses, R);
-      };
-      auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
-        int bq = -1;
-        float bv = 2.f;
-        for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-          if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
-        *v = bv;
-        return bq;
+        if (narrow || (!(in->price[0] > 0.f) && opt.trim16 > 1 && R <= kDecodeRows)) return opt.tc0 + opt.tc1 * R;
+        return ops::wide_step_price(in->wcost, in->wbig, nses, R, in->price);
       };
       float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
@@ -634,18 +665,21 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
         --sn[q], --rows, etok -= v;
       }
       int keep[ops::kMaxSess];
-      for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = sn[q];
+      for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = full[q] = sn[q];
+      const int from = rows;
+      int pick = rows;
       float best = etok / cost(rows);
       for (float v; rows > floor_rows;) {
         const int q = low(&v);
         if (q < 0) break;
         --sn[q], --rows, etok -= v;
         if (etok / cost(rows) > best) {
-          best = etok / cost(rows);
+          best = etok / cost(rows), pick = rows;
           for (int k2 = 0; k2 < ops::kMaxSess; ++k2) keep[k2] = sn[k2];
         }
       }
       for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
+      if (!narrow) trim[0] = from, trim[1] = trim[2] = pick;
     }
   }
   if (k == 0 && dd) {  // what drafts 4 and 5 (and 6 and 7) were worth, against the tokens the step's pace gives in their time
@@ -660,6 +694,21 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     ops::draft_depth_step(*dd, min(ops::kMaxSess, in->nsess), [&](int q, int j) { return ssv[q][j]; }, [&](int q) { return min(sn[q], snc[q]); }, least,
                           etok / ms * (dt.late[0] + dt.late[1] * S), etok / ms * (dt.deep[0] + dt.deep[1] * S), dt.longs);
   }
+  if (k == 0) {
+    const int to = trim[0] ? ops::nudged_rows(trim[0], trim[1], in->nudge) : 0;
+    if (to != trim[1]) {  // a trial: the same order of drafts, one body off (after the depth rule has read the pick)
+      int rows = trim[0];
+      for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = full[q];
+      for (float v; rows > to; --rows) {
+        const int q = low(&v);
+        if (q < 0) break;
+        --sn[q];
+      }
+      trim[2] = rows;
+    }
+    ops::SampleOut& o = outs[in->step % ops::kOutSlots];
+    o.trim_from = trim[0], o.trim_pick = trim[1], o.trim_rows = trim[2];
+  }
   __syncthreads();
   if (on) {
     n = sn[k];
@@ -668,6 +717,11 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     ops::SampleOut& o = outs[in->step % ops::kOutSlots];
     ops::SpecState& s = ss[k];
     const int P = s.pos0 + s.count;
+    if (tr) {
+      ops::Trust::Pend& pd = tr->pend[min(max(in->sess_slot[k], 0), kMaxUnits - 1)];
+      pd.pos = P, pd.n = min(n, nc), pd.kind = tkind;
+      for (int j = 0; j < ops::kLongDrafts; ++j) pd.x[j] = j < pd.n ? tx[j] : 0.f;
+    }
     s.next_rows = 1 + n;
     s.next_pos0 = P;
     s.next_tok[0] = s.bonus;
@@ -690,6 +744,14 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     for (int j = 0; j < ops::kSessTok; ++j) o.next_stok[k][j] = s.next_tok[j];
   }
   __syncthreads();
+  if (k == 0 && tr)  // what this step showed, in entry order, once every entry has gated on what was known before it
+    for (int kd = 0; kd < ops::Trust::kKinds; ++kd) {
+      ops::TrustSum t{};
+      for (int q = 0; q < ops::kMaxSess; ++q)
+        if (skd[q] == kd)
+          for (int d = 0; d < ops::Trust::kDepths; ++d) t.e[d] += stu[q].e[d], t.w[d] += stu[q].w[d];
+      ops::trust_learn(tr->c[kd], t);
+    }
   if (k == 0 && cp.dev && in->copy && adapt) {  // the entries' outcomes into the shared cells in entry order, after every thread has gated on them as they stood
     ops::SampleOut& od = outs[in->step % ops::kOutSlots];
     copy::fold_all(cp.dev->learn, stk, min(in->nsess, (int)ops::kMaxSess));
@@ -1218,6 +1280,15 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     if (l && *l && std::strcmp(l, "0") && (std::sscanf(l, "%f,%f,%d", &sp.dt.deep[0], &sp.dt.deep[1], &sp.dt.longs) < 2 || !(sp.dt.deep[0] >= 0.f) ||
                                            !(sp.dt.deep[1] >= 0.f) || sp.dt.longs < 1 || sp.dt.longs > ops::kLongMax))
       die("spec: DSGB10_DRAFT_LONG=%s: 0, or two times in ms and the most entries (1..%d)", l, ops::kLongMax);
+    if (const char* t = getenv("DSGB10_TRUST"); t && std::atoi(t) > 0 && !opt.bgraph_check) {
+      sp.trust = dalloc<ops::Trust>(1);
+      auto t0 = std::make_unique<ops::Trust>();
+      const char* cal = getenv("DSGB10_BATCH_CAL");
+      const ops::GSettings& gs = gsample_settings();
+      ops::trust_start(*t0, (cal && *cal) || gs.cf_a != 1.f || gs.cf_b != 0.f);
+      sp.trust_shared = std::atoi(t) & 1, sp.trust_one = std::atoi(t) & 2;
+      CUDA_CHECK(cudaMemcpy(sp.trust, t0.get(), sizeof(ops::Trust), cudaMemcpyHostToDevice));
+    }
     if (!opt.bgraph_check) {  // the check compares with five-row drafts
       if (!(e && !std::strcmp(e, "0"))) sp.pbod.shorts = ops::short_bodies(sp.bents);
       if (!(l && !std::strcmp(l, "0")) && dspark::draft_rows() >= ops::kLongDrafts) sp.pbod.longs = std::min(sp.dt.longs, sp.bents);
@@ -1507,7 +1578,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     k_probe_out<<<1, 128, 0, st>>>(in_d, sp.draft->probe_out(), out_h);
   }
   k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(),
-                                copy::Args{sp.copy ? sp.copy->dev() : nullptr, nullptr});
+                                copy::Args{sp.copy ? sp.copy->dev() : nullptr, nullptr}, sp.trust_one ? sp.trust : nullptr);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
@@ -1732,7 +1803,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   const bool use_cf = sp.draft->cf_batch() && getenv("DSGB10_BATCH_CF") && atoi(getenv("DSGB10_BATCH_CF")) > 0;
   k_spec_gate_batch_all<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8,
                                           use_cf ? sp.draft->batch_cf_survival(0) : sp.draft->batch_survival(0), 16, out_h,
-                                          go, copy::Args{sp.copy ? sp.copy->dev() : nullptr, sp.row0}, sp.depth, sp.dt);
+                                          go, copy::Args{sp.copy ? sp.copy->dev() : nullptr, sp.row0}, sp.depth, sp.dt, sp.trust_shared ? sp.trust : nullptr);
   k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -1931,6 +2002,8 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
   // the bodies past 96 rows priced by the measured table (ops::wide_step_price): R112/R96 and R128/R96 at 24 sessions, then at 32
   const std::array<float, 4>& wb = wide_price();
   for (int i = 0; i < 4; ++i) in.wbig[i] = wb[i];
+  std::copy(b.price, b.price + ops::kPriceBodies, in.price);
+  in.nudge = b.nudge;
 }
 
 // The checks a batch spec step needs (every rank passes the same): the entries on, each in a slot of its
@@ -2055,10 +2128,10 @@ const uint16_t* Model::mh_dump(uint64_t n) const {
 void Model::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) { d_->bind_spec(wf, draft); }
 int Model::spec_batch_entries() const { return d_->spec ? d_->spec->bents : 0; }
 int Model::spec_batch_rows() const { return detail::spec_row_cap(); }
-unsigned Model::spec_batch_mismatches() const {
-  if (!d_->spec || !d_->spec->mism) return 0;
-  unsigned n = 0;
-  CUDA_CHECK(cudaMemcpy(&n, d_->spec->mism, sizeof n, cudaMemcpyDeviceToHost));
+void Model::spec_set_prices(float* wcost) const { std::copy_n(detail::wide_cost().begin(), 4, wcost); }
+std::array<unsigned, 3> Model::spec_batch_mismatches() const {
+  std::array<unsigned, 3> n{};
+  if (d_->spec && d_->spec->mism) CUDA_CHECK(cudaMemcpy(n.data(), d_->spec->mism, sizeof n, cudaMemcpyDeviceToHost));
   return n;
 }
 uint64_t Model::launch_spec_batch(const SpecBatch& b) { return d_->launch_spec_batch(b); }
@@ -2074,6 +2147,14 @@ float Model::gpu_ms(uint64_t n) const {
 }
 bool Model::spec() const { return d_->spec != nullptr; }
 int Model::batch_drafts(int entries) const { return d_->spec && entries <= d_->spec->pbod.longs ? ops::kLongDrafts : ops::kBatchDrafts; }
+bool Model::trust(float* b, float* h) const {
+  if (!d_->spec || !d_->spec->trust) return false;
+  constexpr int kD = ops::Trust::kDepths, kN = ops::Trust::kKinds * kD;
+  ops::Trust::Cell c[kN];
+  CUDA_CHECK(cudaMemcpy(c, d_->spec->trust, sizeof c, cudaMemcpyDeviceToHost));
+  for (int i = 0; i < kN; ++i) b[i] = c[i].b, h[i] = c[i].h;
+  return true;
+}
 bool Model::draft_depth(int* passes, float* late, int* longs, float* deep) const {
   if (!d_->spec || !d_->spec->depth) return false;
   ops::DraftDepth d;
@@ -2089,13 +2170,13 @@ uint64_t Model::launch_verify(const Sampling& sp, const SpecCfg& c, int pos_boun
 }
 
 namespace copy::test {
-void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s) {
-  detail::k_spec_next<<<1, 32, 0, s>>>(in, ss, drafts, surv, outs, nullptr, cp);
+void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr) {
+  detail::k_spec_next<<<1, 32, 0, s>>>(in, ss, drafts, surv, outs, nullptr, cp, tr);
 }
 void gate_batch(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride, const float* surv0, int surv_stride,
-                ops::SampleOut* outs, Args cp, cudaStream_t s) {
+                ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr) {
   detail::GateOpt opt{};
-  detail::k_spec_gate_batch_all<<<1, 32, 0, s>>>(in, ss, tok0, tok_stride, surv0, surv_stride, outs, opt, cp, nullptr, ops::DepthTimes{});
+  detail::k_spec_gate_batch_all<<<1, 32, 0, s>>>(in, ss, tok0, tok_stride, surv0, surv_stride, outs, opt, cp, nullptr, ops::DepthTimes{}, tr);
 }
 }  // namespace copy::test
 

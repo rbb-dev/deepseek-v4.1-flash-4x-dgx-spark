@@ -1992,6 +1992,7 @@ int main(int argc, char** argv) {
       x.max_new = a.steps, x.limit = a.max_ctx;
       x.sp.temperature = a.temp, x.sp.top_p = a.top_p, x.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true), x.sp.seed = a.seed;
     }
+    StepPrices prices;
     Cmd c{};
     c.op = a.spec ? kCmdSpecBatch : kCmdBatch;  // with --spec: drafts across the sessions, every one to its end
     c.n = (int)e.size();
@@ -2002,11 +2003,11 @@ int main(int argc, char** argv) {
       std::copy(a.spec_cost, a.spec_cost + 3, c.spec_cost);
       c.spec_gate = a.spec_gate;
       std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
+      step_prices_start(prices, m);
     }
-    bcast(ring, c);
-    bcast_payload(ring, e.data(), e.size() * sizeof(BatchEntry), 0);
+    std::vector<int> id;  // the sessions of the run
     const OnBatch cb = [&](int k, const model::SampleOut& o, int row) {
-      Sess& s = ss[k];
+      Sess& s = ss[id[k]];
       s.out.push_back(o.row[row].token);
       uint32_t bits;
       std::memcpy(&bits, &o.row[row].value, 4);
@@ -2016,11 +2017,42 @@ int main(int argc, char** argv) {
     std::vector<BatchEnd> ends(ss.size());
     std::vector<DecodeEnd> dends;
     SpecBatchStats st;
+    std::vector<double> waits;  // when each step's samples came, all runs
+    // DSGB10_BATCH_TURN=N (test): runs of N steps one after the other, as the server's turns; what a run learns serves the next (step_prices.h)
+    if (const char* t = getenv("DSGB10_BATCH_TURN"); t && *t && a.spec) c.turn_steps = std::atoi(t), c.flags |= kBatchKeep;
     if (a.spec) {
-      dends = spec_batch_loop(m, c, e, wd, cb, &st);
-      for (size_t k = 0; k < ss.size(); ++k)
-        ends[k].sampled = dends[k].sampled, ends[k].fed = dends[k].fed, ends[k].why = dends[k].why;
+      dends.resize(ss.size());
+      std::vector<BatchEntry> r;
+      for (size_t k = 0; k < e.size(); ++k) id.push_back((int)k), r.push_back(e[k]);
+      while (!r.empty()) {
+        c.n = (int)r.size();
+        prices.fill(c.n, c.price), c.trial_every = prices.every(c.n);
+        c = bcast(ring, c);  // rank 0's prices, not this rank's
+        bcast_payload(ring, r.data(), r.size() * sizeof(BatchEntry), 0);
+        SpecBatchStats one;
+        one.prices = &prices;
+        const std::vector<DecodeEnd> d = spec_batch_loop(m, c, r, wd, cb, &one);
+        waits.insert(waits.end(), g_t_wait.begin(), g_t_wait.end());
+        st.steps += one.steps, st.rows += one.rows, st.emitted += one.emitted;
+        for (int i = 0; i <= model::kMaxRows; ++i) st.gpu_ms[i] += one.gpu_ms[i], st.gpu_n[i] += one.gpu_n[i];
+        std::vector<BatchEntry> next;
+        std::vector<int> nid;
+        for (size_t k = 0; k < r.size(); ++k) {
+          const int q = id[k];
+          dends[q] = d[k], ends[q].sampled += d[k].sampled, ends[q].fed += d[k].fed, ends[q].why = d[k].why;
+          if (d[k].why != kEndTurn) continue;
+          BatchEntry x = r[k];
+          x.pos0 += d[k].fed, x.max_new -= d[k].sampled, x.spec_tok = d[k].spec_tok, x.spec_ms = d[k].spec_ms;
+          if (d[k].sampled > 0) x.token = ss[q].out.back();
+          next.push_back(x), nid.push_back(q);
+        }
+        r.swap(next), id.swap(nid);
+      }
+      prices.print("batch: step prices learned");
     } else {
+      for (size_t k = 0; k < e.size(); ++k) id.push_back((int)k);
+      bcast(ring, c);
+      bcast_payload(ring, e.data(), e.size() * sizeof(BatchEntry), 0);
       ends = batch_loop(m, c, e, wd, cb);
     }
     bcast(ring, Cmd{});  // stop
@@ -2035,7 +2067,7 @@ int main(int argc, char** argv) {
       if (a.spec) spec_report(dends[k]);
     }
     // the steps' times, by when each one's samples came (the first ones run eagerly and capture graphs)
-    const std::vector<double>& t = g_t_wait;
+    const std::vector<double>& t = a.spec ? waits : g_t_wait;
     const int ns = (int)t.size(), skip = std::min(8, ns / 4);
     if (ns - 1 - skip > 0) {
       const double ms = 1e3 * (t[ns - 1] - t[skip]) / (ns - 1 - skip);
@@ -2061,7 +2093,14 @@ int main(int argc, char** argv) {
           std::printf("batch: %d draft passes of 3 tokens a session, drafts 4 and 5 add %.2f tokens a step; %d of 7, drafts 6 and 7 add %.2f\n", brief, late, longs, deep);
       }
     }
-    if (a.spec && a.bgraph_check)  // the passes' drafts against each entry's one-session draft
+    if (float b[21], h[21]; a.spec && m.trust(b, h))
+      for (int i = 0; i < 3; ++i) {
+        std::printf("batch: the confidence put right, %s:", i == 0 ? "greedy" : i == 1 ? "shared dice" : "sampled without them");
+        for (int j = 0; j < 7; ++j) std::printf(" %+.2f (%.0f)", b[7 * i + j], h[7 * i + j]);
+        std::printf("\n");
+      }
+    if (a.spec && a.bgraph_check) {  // the passes' drafts against each entry's one-session draft
+      const auto n = m.spec_batch_mismatches();
       std::printf("batch: draft check: %u words of the entries' drafts and confidence differ from their one-session "
                   "drafts (0: the pass over the entries is bit for bit each entry's own); %u of them drafts, in %u passes of an entry\n", n[0], n[1], n[2]);
     }

@@ -5379,6 +5379,7 @@ class Server {
   void first_measured(double ms) { first_ms_ = 0.7 * first_ms_ + 0.3 * ms; }
   // The time between the last two steps of the run that just ended (ms): the plan's step time (0: none yet)
   double last_step_ms_ = 0;
+  StepPrices prices_;  // what a shared step costs by its size, from the steps themselves (step_prices.h)
   size_t last_step_n_ = 0;  // the entries of the run whose last step last_step_ms_ is
   double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : step_model_ms(n); }
   // The prior of a step's ms with n sessions, before a run has given its own: the medians measured on the served engine (batch lines of
@@ -5902,6 +5903,10 @@ class Server {
       std::copy(o_.spec_cost, o_.spec_cost + 3, c.spec_cost);
       c.spec_gate = o_.spec_gate;
       std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
+      if (!(prices_.set[0] > 0.f)) step_prices_start(prices_, m_), prices_.log = false;
+      const int on = c.groups > 1 ? (n + 1) / 2 : n;  // the sessions of a step
+      if (prices_.fill(on, c.price) && prices_.news(on)) prices_.print("serve: what a shared step costs, learned (ms by its rows)");
+      c.trial_every = prices_.every(on);
     }
     {  // the run's bookmarks (one at each multiple of snap_every it can cross before it ends: reclaim::run_reach) need their numbers before the command
       int snaps = 0;
@@ -6017,6 +6022,7 @@ class Server {
     std::vector<BatchEnd> end(n);
     std::vector<DecodeEnd> dend;
     SpecBatchStats st;
+    st.prices = &prices_;
     if (weaving_)  // an arrival ends the run with the step that runs now
       m_.set_wait_hook([&] {
         if (ctl & kCtlPause) return true;

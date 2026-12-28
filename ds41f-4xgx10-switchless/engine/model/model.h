@@ -119,6 +119,8 @@ struct SpecBatch {
   bool per_entry_bound = false;
   int32_t bound[ops::kMaxSess] = {};
   int budget = 0;     // night T2/T4: > 0: the next step's rows across the entries, at most (StepIn::rbudget)
+  float price[ops::kPriceBodies] = {};  // the bodies' learned prices (StepIn::price); [0] 0: none
+  int nudge = 0;                        // StepIn::nudge
 };
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
@@ -484,6 +486,7 @@ class Model {
   int spec_batch_entries() const;
   // wide64: the rows a batch spec step may reach (kDecodeRows, or DSGB10_WIDE's)
   int spec_batch_rows() const;
+  void spec_set_prices(float* wcost) const;  // [4]: the set prices of a shared step (StepIn::wcost)
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
   std::array<unsigned, 3> spec_batch_mismatches() const;  // and how many of them are drafts, and the passes compared
@@ -874,6 +877,7 @@ class Model {
   // Batch draft passes that made three (seven) drafts an entry instead of five so far, and what drafts 4 and 5 (6 and 7) add to a step (spec_batch.h
   // DraftDepth); false without it. Nothing of a step may be running.
   bool draft_depth(int* passes, float* late, int* longs, float* deep) const;
+  bool trust(float* b, float* h) const;  // DSGB10_TRUST: the offsets learned [3][7] (spec_batch.h Trust) and what each stands on
   int batch_drafts(int entries) const;  // the most drafts an entry of a batch step over that many entries may have
   // Step graphs instantiated so far.
   int graph_count() const;

@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <vector>
 
+#include "server/step_prices.h"
+
+#include <random>
 #include "model/spec_batch.h"
 
 using namespace model;
@@ -464,6 +467,110 @@ int main() {
       check(pass_body(S, nd, pn) == b && b < pn.count(), "bodies: each has one count of entries and of drafts", 0);
     }
     check(short_bodies(3) == 0 && short_bodies(4) == 1 && short_bodies(32) == 13, "bodies: none of three drafts for fewer than four entries", 0);
+  }
+  {  // the step prices learned by trial (server/step_prices.h). The world: a step of S sessions and R rows takes 27 + 1.25 body rows + 2.2 S ms; small steps
+     // have fewer sessions, a cut one keeps all of its own. Set prices far off
+    const float set[4] = {15.5f, 3.33f, 57.f, 1.1f};
+    auto body = [](int R) { return spec_body_rows(R); };
+    auto real = [&](int S, int R) { return 27.f + 1.25f * body(R) + 2.2f * S; };
+    StepPrices p;
+    p.init(set);
+    float q[kPriceBodies];
+    check(!p.fill(16, q) && q[0] == 0.f && p.every(16) == StepPrices::kLearn, "prices: nothing tried, the set ones and many trials", 0);
+    std::mt19937 g(3);
+    int tried = 0;
+    for (uint64_t t = 0; t < 1500; ++t) {
+      const int S = 13 + (int)(g() % 4), from = 3 * S + 4 + (int)(g() % 24), pick = std::min(from, S < 15 ? 40 : 48), R = nudged_rows(from, pick, StepPrices::nudge(t, p.every(S)));
+      tried += R != pick;
+      p.add(S, R, from, pick, real(S, R) * (1.f + .04f * std::sin((float)t)));
+    }
+    check(p.fill(16, q) && p.fill(13, q) && !p.fill(32, q) && !p.fill(6, q), "prices: a class goes by its own trials", 0);
+    check(p.every(16) == StepPrices::kServe && tried > 60 && tried < 160, "prices: fewer trials once a class is known", tried);
+    p.fill(16, q);
+    const float d = q[spec_body(48)] - q[spec_body(40)], e = q[spec_body(40)] - q[spec_body(32)];
+    check(std::fabs(d - 10.f) < 2.5f && std::fabs(e - 10.f) < 3.5f, "prices: a size against the next at the same sessions, not as the steps of that size happen to be", (int)(10 * d));
+    bool up = true;
+    for (int b = 1; b < kPriceBodies; ++b) up = up && q[b] > q[b - 1];
+    check(up, "prices: a larger step always costs more", 0);
+    const float was = q[spec_body(48)];
+    p.add(16, 48, 60, 48, 2000.f), p.add(16, 48, 60, 48, NAN), p.add(16, 48, 60, 48, -1.f), p.add(16, 24, 60, 48, 5.f), p.add(16, 12, 12, 0, 40.f), p.fill(16, q);
+    check(std::fabs(q[spec_body(48)] / was - 1.f) < .03f, "prices: one step beside other work moves little, others are not taken", 0);
+    for (uint64_t t = 0; t < 6000; ++t) {
+      const int S = 13 + (int)(g() % 4), from = 3 * S + 4 + (int)(g() % 24), pick = std::min(from, 48), R = nudged_rows(from, pick, StepPrices::nudge(t, 8));
+      p.add(S, R, from, pick, 1.3f * real(S, R));
+    }
+    p.fill(16, q);
+    check(std::fabs(q[spec_body(48)] - q[spec_body(40)] - 13.f) < 2.f, "prices: a slower clock is followed", (int)(10 * (q[spec_body(48)] - q[spec_body(40)])));
+    {  // one trial that stood still while a class is new: no size is priced out; a slowdown while only one kind of trial comes in is not taken for a price
+      StepPrices z;
+      z.init(set);
+      for (int i = 0; i < 6; ++i) z.add(16, 48, 60, 48, real(16, 48));
+      z.add(16, 40, 60, 48, 5.f), z.add(16, 40, 60, 48, 900.f);
+      for (int i = 0; i < 12; ++i) z.add(16, 48, 60, 48, real(16, 48)), z.add(16, 56, 60, 48, i ? real(16, 56) : 900.f);
+      check(z.fill(16, q) && q[spec_body(40)] > .8f * q[spec_body(48)] && q[spec_body(16)] > .4f * q[spec_body(48)] && q[spec_body(56)] < 1.2f * q[spec_body(48)], "prices: a stalled trial prices no size out", (int)q[spec_body(16)]);
+      for (int i = 0; i < 40; ++i) z.add(16, 48, 60, 48, 1.3f * real(16, 48));
+      z.fill(16, q);
+      const float s0 = q[spec_body(48)] - q[spec_body(40)];
+      check(s0 > 6.f && s0 < 20.f, "prices: a general slowdown is not a size's price", (int)(10 * s0));
+    }
+    {  // the first step of a class stood still; later its picks move on to another size
+      StepPrices z;
+      z.init(set);
+      z.add(16, 48, 60, 48, 3000.f);
+      for (int i = 0; i < 60; ++i) z.add(16, 48, 60, 48, real(16, 48)), z.add(16, 40, 60, 48, real(16, 40));
+      check(z.fill(16, q) && std::fabs(q[spec_body(48)] / real(16, 48) - 1.f) < .05f, "prices: a stalled first step is soon forgotten", (int)q[spec_body(48)]);
+      for (int i = 0; i < 200; ++i) z.add(16, 64, 80, 64, real(16, 64));
+      int at = 0;
+      check(z.scale(5) == 0.f && z.scale(4, &at) > 0.f && at == spec_body(64), "prices: the anchor is the size picked most of late", at);
+    }
+    int odd = 0, even = 0, sum = 0;
+    for (uint64_t t = 0; t < 990; ++t) { const int k = StepPrices::nudge(t, 32); sum += k, (t & 1 ? odd : even) += k != 0; }
+    check(!sum && odd == 30 && even == 30 && StepPrices::nudge(1, 0) == 0, "prices: as many smaller as larger, for both of two groups in turn", odd);
+    StepPrices l;
+    l.init(set);
+    check(l.load("8:16=58.9,20=69.2/16:16=66,48=128.3") && l.fill(7, q) && q[spec_body(20)] == 69.2f && l.fill(16, q) && q[spec_body(48)] == 128.3f && q[spec_body(32)] > 66.f && !l.load("8:16") && !l.load("99:16=1") && !l.load("8:20=3,16=2"),
+          "prices: a text of them", 0);
+    // the rows of a trial
+    bool ok = nudged_rows(60, 48, 0) == 48 && nudged_rows(60, 48, -1) == 40 && nudged_rows(60, 48, 1) == 56 && nudged_rows(50, 48, 1) == 50 && nudged_rows(48, 48, 1) == 48 && nudged_rows(30, 20, -1) == 16 &&
+              nudged_rows(30, 16, -1) == 16 && nudged_rows(30, 16, 1) == 20 && nudged_rows(18, 16, 1) == 18 && nudged_rows(14, 14, 1) == 14;
+    for (int from = 17; from <= 128; ++from)
+      for (int pick = 16; pick <= from; ++pick)
+        for (int k : {-1, 1}) {
+          const int r = nudged_rows(from, pick, k);
+          ok = ok && r >= 16 && r <= from && (r == pick || spec_body(r) == spec_body(pick) + k);
+        }
+    check(ok, "trials: one body off, within what the entries brought", 0);
+  }
+  {  // the confidence put right: the world's drafts hold more often than the drafter says (logit + 0.6 at the first, - 0.4 at the third)
+    Trust tr;
+    trust_start(tr);
+    const float off[kLongDrafts] = {.6f, 0.f, -.4f, 0.f, 0.f, 0.f, 0.f};
+    std::mt19937 g(9);
+    std::uniform_real_distribution<float> u(0.f, 1.f), lg(-1.f, 3.f);
+    auto step = [&](int kind, bool turned) {
+      float sv[5], x[kLongDrafts], s = 1.f;
+      for (int j = 0; j < 5; ++j) sv[j] = s *= 1.f / (1.f + std::exp(-lg(g)));
+      trust_apply(tr, kind, sv, 5, x);
+      int held = 0;
+      while (held < 5 && u(g) < 1.f / (1.f + std::exp(-(x[held] + (turned ? -off[held] : off[held]))))) ++held;
+      TrustSum t{};
+      trust_seen(tr.c[kind], x, 5, held, t);
+      trust_learn(tr.c[kind], t);
+    };
+    const float was = tr.c[0][0].b;
+    for (int i = 0; i < 6000; ++i) step(1, false);
+    check(std::fabs(tr.c[1][0].b - .6f) < .15f && std::fabs(tr.c[1][1].b) < .15f && std::fabs(tr.c[1][2].b + .4f) < .2f, "trust: each draft's own offset is found", (int)(1000 * tr.c[1][0].b));
+    check(tr.c[0][0].b == was, "trust: the other kind of session is left alone", 0);
+    for (int i = 0; i < 12000; ++i) step(1, true);
+    check(std::fabs(tr.c[1][0].b + .6f) < .15f, "trust: a change of the text is followed", (int)(1000 * tr.c[1][0].b));
+    float sv[3] = {.9f, .5f, 0.f}, x[kLongDrafts];
+    trust_apply(tr, 0, sv, 3, x);
+    check(std::fabs(sv[0] - .9f) < 1e-4f && std::fabs(sv[1] - .5f) < 1e-4f && sv[2] >= 0.f && sv[2] < 1e-5f, "trust: no offset, no change; a draft not made stays at nothing", 0);
+    TrustSum none{};
+    trust_seen(tr.c[0], x, 0, 0, none);
+    const float b0 = tr.c[0][0].b;
+    trust_learn(tr.c[0], none);
+    check(tr.c[0][0].b == b0, "trust: a step without drafts teaches nothing", 0);
   }
   std::printf("spec_batch_test: %d checks over %d iterations, %d failed\n", checks, kIters, fails);
   return fails ? 1 : 0;

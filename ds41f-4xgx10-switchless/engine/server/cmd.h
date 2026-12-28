@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "comm/ring.h"
+#include "server/step_prices.h"
 #include "common/log_detail.h"
 #include "model/copy.h"
 #include "model/copy_run.h"
@@ -171,6 +172,9 @@ struct Cmd {
   // when the run is formed, from the entries and the row limit, and the command carries it, so every rank takes the same entries in the same
   // step. Entry k is in group k % groups. The run's first step (a given step, one row each) takes every entry.
   int32_t groups = 1;
+  // kCmdSpecBatch: what a step of each body costs, as rank 0 learned it from the steps before this run (step_prices.h); [0] 0: none, the set prices
+  float price[model::ops::kPriceBodies] = {};
+  int32_t trial_every = 0;  // kCmdSpecBatch: of so many steps two run one body off the gate's pick, one smaller, one larger (step_prices.h); 0: none
   // kCmdDecode with drafts, kCmdSpecBatch: a long prompt's paused pass (slot weave_slot) goes on inside the run. Before the run's step number k the pass is
   // brought k x weave_rate / 1024 layers past where the run found it, weave_to at most (20: its end), queued ahead of the step. The count of steps decides, so
   // every rank queues the same layers before the same step. weave_rate 0: none.
@@ -388,7 +392,11 @@ struct SpecBatchStats {
   int emitted = 0;  // tokens emitted, every entry's
   double gpu_ms[model::kMaxRows + 1] = {};  // the steps' GPU ms by their rows, summed (past the first few)
   int gpu_n[model::kMaxRows + 1] = {};
+  StepPrices* prices = nullptr;  // rank 0: learns from the run's steps (their GPU times, read in any case)
 };
+// The learner at a start: the set prices' shape; DSGB10_STEP_LEARN=0: off (rank 0's alone: prices and trials travel in the command).
+// Tests: DSGB10_STEP_PRICES (StepPrices::load), DSGB10_STEP_TRIAL (every so many steps two trials), DSGB10_STEP_LOG=1 (every step printed)
+void step_prices_start(StepPrices& p, const model::Model& m);
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, const OnStep& step = {});
 

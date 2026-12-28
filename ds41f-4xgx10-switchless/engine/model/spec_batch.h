@@ -33,7 +33,9 @@ __host__ __device__ inline int spec_body_rows(int R) {  // the rows that body ru
 // line's price of the 96-row body times that ratio at the step's sessions (linear from 24 to 32, the nearer point outside them). The trim
 // compares prices only by their ratios, so a measured ratio carries over to the line's scale, which reads the wide steps low by a
 // constant share. A table of zeros gives the line: the trims choose as without one. The same values on every rank.
-__host__ __device__ inline float wide_step_price(const float* wcost, const float* wbig, int sessions, int R) {
+static_assert(kPriceBodies == kDecodeRows + kNumWideBuckets, "StepIn::price");
+__host__ __device__ inline float wide_step_price(const float* wcost, const float* wbig, int sessions, int R, const float* price = nullptr) {
+  if (price && price[0] > 0.f) return price[spec_body(R)];  // learned (StepIn::price)
   if (R <= kDecodeRows) return wcost[0] + wcost[1] * R;
   const int rb = spec_body_rows(R);
   const float line = wcost[2] + wcost[3] * rb;
@@ -43,6 +45,17 @@ __host__ __device__ inline float wide_step_price(const float* wcost, const float
   if (!(r24 > 0.f) || !(r32 > 0.f)) return line;
   const float r = sessions <= 24 ? r24 : sessions >= 32 ? r32 : r24 + (r32 - r24) * ((float)(sessions - 24) / 8.f);
   return (wcost[2] + wcost[3] * 96) * r;
+}
+
+// The rows of a trial beside the gate's pick of `pick` rows out of `from` (StepIn::nudge): one body smaller, never below the decode rows, or one larger,
+// up to what the entries brought; `pick` where there is none
+__host__ __device__ inline int nudged_rows(int from, int pick, int nudge) {
+  const int b = spec_body(pick);
+  if (!nudge || pick < kDecodeRows || from <= kDecodeRows) return pick;
+  if (nudge < 0) return b <= spec_body(kDecodeRows) ? pick : spec_body_rows(b == kDecodeRows ? kDecodeRows : wide_bucket_rows(b - kDecodeRows - 1));
+  if (spec_body(from) == b) return pick;
+  const int r = wide_bucket_rows(b + 1 - kDecodeRows);
+  return r < from ? r : from;
 }
 
 // A batch verify step's rows from the entries' spec states: the entries on (sess_on), in entry order,
@@ -84,6 +97,64 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
 __host__ __device__ inline int pass_body(int S) { return S < 1 ? 0 : S - 1; }  // the switch body of S entries on
 __host__ __device__ inline int pass_body_ents(int S) { return S < 1 ? 1 : S; }  // the entries that body runs
 __host__ __device__ inline int pass_bodies(int entries) { return entries; }     // bodies for runs of up to `entries`
+
+// How far the drafter's confidence can be trusted, learned while serving: for each draft of a chain, apart for greedy sessions, those whose drafts are picked with
+// the sampler's own noise (kSampGumbel; more of those hold than their confidence says, the first above all) and other sampled ones, an offset on the logit of "it
+// holds, given the ones before". Every checked draft moves it by what came of it over what is known so far (a Newton step on the log-loss, forgetting). The gates choose which drafts
+// a step checks by the chances so put right; that changes no token. The same on every rank: the same kernels on the same inputs, summed in entry order.
+struct Trust {
+  static constexpr int kDepths = kLongDrafts, kKinds = 3;  // greedy, shared dice, sampled without them
+  static constexpr float kPrior = 40.f;        // what the starting offsets count for, in units of p (1 - p): about 250 checked drafts
+  static constexpr float kMostH = 400.f;       // and the most the past counts: about 2,500
+  struct Cell {
+    float b, h;
+  } c[kKinds][kDepths];
+  struct Pend {  // by session unit: the drafts its next step checks, the logits they came to the gate with
+    int32_t pos, n, kind;
+    float x[kLongDrafts];
+  } pend[kMaxUnits];
+};
+// `corrected`: another setting puts the confidence right already (DSGB10_BATCH_CAL, DSGB10_GCOUPLE_CF): every offset starts at 0
+__host__ __device__ inline void trust_start(Trust& t, bool corrected = false) {
+  const float dice[Trust::kDepths] = {.42f, .13f, .07f, 0.f, 0.f, -.2f, -.4f};  // measured on public questions with shared dice
+  for (int k = 0; k < Trust::kKinds; ++k)
+    for (int d = 0; d < Trust::kDepths; ++d) t.c[k][d] = {k == 1 && !corrected ? dice[d] : 0.f, Trust::kPrior};
+  for (int u = 0; u < kMaxUnits; ++u) t.pend[u].n = 0;
+}
+__host__ __device__ inline int trust_kind(float temperature, int32_t top_k) { return !(temperature > 0.f) ? 0 : (top_k & kSampGumbel) ? 1 : 2; }
+__host__ __device__ inline float trust_logit(float p) {
+  p = p < 1e-6f ? 1e-6f : p > 1.f - 1e-6f ? 1.f - 1e-6f : p;
+  return logf(p / (1.f - p));
+}
+__host__ __device__ inline float trust_p(const Trust::Cell* c, int j, float x) { return 1.f / (1.f + expf(-(x + c[j < Trust::kDepths ? j : Trust::kDepths - 1].b))); }
+// surv [made]: the chances that all drafts up to j hold, put right in place; x: the logits behind them, for the outcome
+__host__ __device__ inline void trust_apply(const Trust& t, int kind, float* surv, int made, float* x) {
+  float in = 1.f, out = 1.f;
+  for (int j = 0; j < made; ++j) {
+    x[j] = trust_logit(surv[j] / (in > 1e-12f ? in : 1e-12f));
+    in = surv[j], out *= trust_p(t.c[kind], j, x[j]), surv[j] = out;
+  }
+}
+// What one step's checked drafts say: `e` the sums of held - believed, `w` of p (1 - p), by depth. held: how many of the chain's `n` held
+struct TrustSum {
+  float e[Trust::kDepths], w[Trust::kDepths];
+};
+__host__ __device__ inline void trust_seen(const Trust::Cell* c, const float* x, int n, int held, TrustSum& s) {
+  for (int j = 0; j < n && j <= held; ++j) {
+    const int d = j < Trust::kDepths ? j : Trust::kDepths - 1;
+    const float p = trust_p(c, j, x[j]);
+    s.e[d] += (held > j ? 1.f : 0.f) - p, s.w[d] += p * (1.f - p);
+  }
+}
+__host__ __device__ inline void trust_learn(Trust::Cell* c, const TrustSum& s) {
+  for (int d = 0; d < Trust::kDepths; ++d) {
+    if (!(s.w[d] > 0.f)) continue;
+    c[d].h += s.w[d];
+    float b = c[d].b + s.e[d] / c[d].h;
+    c[d].b = b < -1.f ? -1.f : b > 1.f ? 1.f : b;
+    if (c[d].h > Trust::kMostH) c[d].h = Trust::kMostH;
+  }
+}
 
 // How many drafts an entry a pass makes: kBatchDrafts, the drafter's own block; kShortDrafts when drafts 4 and 5 were lately worth less than their time
 // (DSGB10_DRAFT_SHORT; passes of kShortMin to kShortMax entries); kLongDrafts when two more would be worth theirs (DSGB10_DRAFT_LONG; passes of few entries, at

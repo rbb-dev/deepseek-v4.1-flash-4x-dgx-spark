@@ -47,6 +47,8 @@ struct Spec {
   int* row0 = nullptr;   // device [kMaxSess]: entry k's first row of the step
   int* stab = nullptr;   // device [kMaxSess][dspark::kMaxAcc]: entry k's slot table (every entry its slot)
   int* bent = nullptr;   // device [kMaxSess]: the entries on, in order (spec_batch_passes)
+  ops::Trust* trust = nullptr;  // device: how far the drafter's confidence can be trusted (spec_batch.h; DSGB10_TRUST: 1 in shared steps, 2 in those of one session, 3 both)
+  bool trust_shared = false, trust_one = false;
   ops::DraftDepth* depth = nullptr;  // device: the drafts an entry a batch pass makes (spec_batch.h; null: always kBatchDrafts)
   ops::DepthTimes dt;                // the time drafts 4 and 5, and 6 and 7, take
   ops::PassBodies pbod{};            // the draft passes' bodies
