@@ -60,7 +60,10 @@ with its licence:
   `kernels/down_band.cuh` (their second half in bands of columns, each band's sums added in the L2 cache and sent as it ends),
   `kernels/prefill_mhc.cu` (`sub0`: a sublayer's stream calculated again in place of a trip to memory), `model/prefill_two.cu` (two passes of a
   prompt that take turns, one read of the experts for both), `model/coroutine.h` and the slices of layers in `server/interleave.h` (a pass that
-  pauses between layers).
+  pauses between layers), `kernels/head4.h` with `model/cert4.cu` (the output head's two 4-bit planes: codec, layout and two-stage bound).
+- `ds41f-4xgx10-switchless/engine/kernels/fp8z.cu`: 8-bit weights packed without loss and unpacked in the kernel, after Aldrise's
+  `include/v2_fp8h.cuh` (https://github.com/Aldrise/aldrise-dsv41-spark; Apache-2.0, Copyright 2026 Aldridge Research in Intelligent
+  Systems Engineering (ALDRISE)). The packed format and the order of the sums are this engine's.
 - Not vendored, fetched at build or run time under their own licences: the Rust crates of
   `frontend/Cargo.lock`; MiaAI-Lab's sparkDash (Apache-2.0), which `bench/sparkdash` drives from a
   separate checkout.

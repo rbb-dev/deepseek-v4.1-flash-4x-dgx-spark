@@ -59,7 +59,7 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_PF_DP", "1"},         // a prompt's attention by rows (model/row_attn_rule.h): the same bits, faster
     // exact shared steps: a request's bits are the same alone and beside others (docs/batching.md)
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},      {"DSGB10_WIDE_EXACT_MT", "2"},
-    {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "1"},    {"DSK_MOE_DOWN", "1"},
+    {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "2"},    {"DSK_MOE_DOWN", "1"},
     // the experts' down kernel of steps of 9..16 rows with one warp a tile (kernels/moe.cu k_moe_down_t16): the same bits, faster
     {"DSK_DOWN16", "1"},
     // steps of 97..128 rows (a build of -DDSK_WIDE_ROWS=128, the default): the down kernel in 7 warps a block there (kernels/moe.cu)
@@ -70,6 +70,8 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_SPIN_NAP", "1"},
     // the exact down kernel in steps of 17 rows and more: the shared expert's part first, a unit's raw scale groups in one batch (kernels/moe.cu)
     {"DSK_DOWN_F2", "1"},          {"DSK_DOWN_F3", "1"},
+    // steps of up to 8 rows read the attention's large 8-bit weights packed without loss, about 84 % of the bytes (kernels/fp8z.cu): the same bits, 0.74 GB more a Spark
+    {"DSGB10_PACK8", "1"},
     // batch draft passes: the 4-bit head read once for all sessions (only drafts change)
     {"DSGB10_DRAFT_HEAD4_BATCH", "160"},
     // a shared step's sessions hand their new rows to the drafter in one call (dspark.h AcceptAll): the same bytes, faster with every session more

@@ -20,6 +20,8 @@
 #include "common/stream_prio.h"
 #include "common/alloc_seal.h"
 #include "model/exact_rule.h"
+#include "kernels/head4.h"
+#include "model/cert_dev.h"
 #include "model/impl.h"
 #include "model/store_trace.h"
 #include "model/prefill.h"
@@ -180,6 +182,9 @@ bool unfused16() {
 }
 // DSGB10_RS_FEW: steps of up to 16 rows, wo_b (1), from 9 rows on wq_b too (2) or from 2 rows on (3, the default) on the slice-serial kernel, which starts 128 blocks where the other starts
 // one for each tile of 8 weight rows: the same bits, less time once the weights are in the L2. 0: neither
+// Whether a step of R rows reads the layer's packed copies (kernels/fp8z.h). Up to 8 rows such a step is 0.1 to 0.8 ms shorter for it; from 9 rows on the fetch ahead
+// has most of the weights in the L2 already, and unpacking costs more than the bytes it saves
+static bool packed(const LayerW& w, int R) { return w.z_wob.data && R <= dsk::kLowRows; }
 static int rs_few() {
   static const int v = [] {
     const char* e = getenv("DSGB10_RS_FEW");
@@ -372,7 +377,6 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     // attn::kChunkEntries entries (KV 2 MiB, KV scales 256 KiB, index keys 512 KiB, key scales 32 KiB a number), made
     // and mapped whole at the start. A slot takes numbers as its session grows, lowest free first, the same on every
     // rank. Number 0 is the guard.
-    if (nunits != nslots) die("model: --big-slots with the chunk pool: every slot holds the whole context");
     for (int L : {2, 8, 14, 20}) kvs0[kv_slot(L)].cap = opt.max_ctx / ratio_of(L) + 64;
     list_len = ((opt.max_ctx + 64) / attn::kChunkEntries + 2 + 7) / 8 * 8;  // layer 20's entries, a guard, rounded
     const int per = numbers_for(0, opt.max_ctx - 1);
@@ -427,9 +431,6 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
                   "mapped once in %.2f s; a slot takes numbers as its session grows, lowest free first\n",
                   n, image / 1048576.0, n * (double)image / 1073741824.0, nslots, full, per, dt);
   }
-  if (rank == 0 && nunits != nslots)
-    std::printf("model: %d session slots, %d of %d positions and %d of %d (%d units)\n", nslots, nbig, opt.max_ctx,
-                nslots - nbig, unit_ctx, nunits);
   {  // the chunk lists (attn.h Compressed): every entry names the guard until a slot grows
     const size_t cnt = (size_t)kKvSlots * nunits * list_len;
     lists_d = dalloc<uint32_t>(cnt);
@@ -852,7 +853,33 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   if (rank == 0 && ab.n_slots > 0)
     std::printf("model: abliteration variants %d, fingerprint %08x (a front end forgets the variant conversations made under another)\n",
                 ab.n_slots, ab.print());
+  // DSGB10_PACK8=1: the 8-bit weights of wq_b (the indexer's too) and wo_b a second time, packed without loss, for the steps of up to 8 rows
+  if (const char* e = getenv("DSGB10_PACK8"); e && atoi(e) != 0) {
+    size_t raw = 0, put = 0;
+    for (int L = opt.first_layer; L < opt.n_layers; ++L) {
+      pack8(L);
+      const LayerW& w = lw[L];
+      raw += (size_t)kQ * kQLora + (size_t)kDim * kOPart + (idx_src(L) ? (size_t)kIdxQ * kQLora : 0), put += w.zn_wqb + w.zn_ixqb + w.zn_wob;
+    }
+    std::fprintf(stderr, "model: rank %d: packed copies of the attention's large 8-bit weights: %.1f MB for %.1f (%.1f %%), every byte checked\n", rank, put / 1e6, raw / 1e6,
+                 100. * put / raw);
+  }
   bound = true;
+}
+
+void Model::Impl::pack8(int L) {
+  LayerW& w = lw[L];
+  auto one = [&](const uint8_t* W, int N, int K, dsk::Fp8z* z, size_t* bytes) {
+    const dsk::Fp8zPlan p = dsk::fp8z_plan(W, N, K, st);
+    uint8_t* d = dalloc<uint8_t>(p.bytes);
+    uint32_t* t = dalloc<uint32_t>(p.table.size());
+    *z = dsk::fp8z_write(p, W, d, t, st);
+    *bytes = p.bytes;
+    if (const size_t bad = dsk::fp8z_check(*z, W, N, K, st)) die("model: layer %d: %zu words of a packed matrix differ", L, bad);
+  };
+  one(w.wqb, kQ, kQLora, &w.z_wqb, &w.zn_wqb);
+  if (idx_src(L)) one(w.ix_wqb, kIdxQ, kQLora, &w.z_ixqb, &w.zn_ixqb);
+  one(w.wob, kDim, kOPart, &w.z_wob, &w.zn_wob);
 }
 
 // The head's coding: made beside the head, decoded and compared with it in full, then copied over it (the
@@ -1220,11 +1247,17 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
-  } else if ((R > dsk::kLowRows && unfused16()) || (R > 1 && rs_few() >= 3)) {  // night: wq_b's input normed once (oq/os are free until wo_a)
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
+  } else if ((R > dsk::kLowRows && unfused16()) || (R > 1 && rs_few() >= 3) || packed(w, R)) {  // night: wq_b's input normed once (oq/os are free until wo_a)
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));  // o: scratch for the bf16 copy; one row: the fused kernel's order
     dsk::GemvCfg cq = c8k;
-    cq.rs = rs_few() >= 2 ? 8 : 0;
-    dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
+    if (packed(w, R)) {
+      const dsk::Fp8zSeg z[2] = {{w.z_wqb, w.sqb, q, kQ}, {w.z_ixqb, w.ix_sqb, iqpre, kIdxQ}};
+      cq.rs = 8;
+      dsk::gemv_fp8z(oq, os, R, z, idx_src(L) ? 2 : 1, kQLora, cq, st);
+    } else {
+      cq.rs = rs_few() >= 2 ? 8 : 0;
+      dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
+    }
   } else {
     // DSK_HIDE2 bit 2: wq_b (+ the indexer's) on two MMA tiles a warp at 2..8 rows, the same bits
     dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora,
@@ -1274,8 +1307,14 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::GemvCfg cb = c8;
-    cb.rs = rs_few() >= 1 ? 8 : 0;
-    dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);
+    if (packed(w, R)) {
+      const dsk::Fp8zSeg z{w.z_wob, w.sob, part, kDim};
+      cb.rs = 8;
+      dsk::gemv_fp8z(oq, os, R, &z, 1, kOPart, cb, st);
+    } else {
+      cb.rs = rs_few() >= 1 ? 8 : 0;
+      dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);
+    }
   }
   ablit::rows_bf16(U(part), R, kDim, ab, L, in_d, st);  // this rank's partial: the all-reduce sums projected parts
   l2pf(4, L, R);
@@ -1308,12 +1347,13 @@ void Model::Impl::l2pf(int win, int L, int R) {
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
+  const bool z = packed(w, R);  // the step reads the packed copies
   const dsk::L2pfTarget t[dsk::kL2pfTargets] = {
       {{w.wqa, w.sqa, w.wkv, w.skv},
        {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
-      {{w.wqb, w.sqb, w.ix_wqb, w.ix_sqb}, {(size_t)kQ * kQLora, s8(kQ, kQLora), ix, ix ? s8(kIdxQ, kQLora) : 0}},
+      {{z ? w.z_wqb.data : w.wqb, w.sqb, z && ix ? w.z_ixqb.data : w.ix_wqb, w.ix_sqb}, {z ? w.zn_wqb : (size_t)kQ * kQLora, s8(kQ, kQLora), z && ix ? w.zn_ixqb : ix, ix ? s8(kIdxQ, kQLora) : 0}},
       {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}},
-      {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},
+      {{z ? w.z_wob.data : w.wob, w.sob}, {z ? w.zn_wob : (size_t)kDim * kOPart, s8(kDim, kOPart)}},
       {{w.gate}, {(size_t)kExperts * kDim * 2}},
       {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},
        {(size_t)kInterPart * kDim, s8(kInterPart, kDim), (size_t)kInterPart * kDim, s8(kInterPart, kDim)}},
@@ -1725,36 +1765,6 @@ constexpr int kCertCtas = kVocabPart / kCertRowsCta;
 constexpr int kCertRows = 8;                           // step rows of a certified body, at most (argmax_rows: an even count)
 static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows, "cert");
 
-// A sampled row (Cert::samp: a temperature up to 1, no top-k or top-p) takes the Gumbel-max winner of l / T - log(-log(u)), u
-// hashed from the session's seed, the row's position and the id (ops::sample, sample.cu). That score is monotone in l, so
-// the logit bounds give bounds of it, each side with another 1e-3 of slack for the roundings. A greedy row keeps the
-// logit bounds.
-struct CertRow {
-  bool samp;
-  float invT;
-  uint64_t base;
-};
-__device__ __forceinline__ uint64_t cert_mix64(uint64_t x) {
-  x ^= x >> 31;
-  x *= 0xBF58476D1CE4E5B9ull;
-  x ^= x >> 29;
-  x *= 0x94D049BB133111EBull;
-  x ^= x >> 32;
-  return x;
-}
-__device__ __forceinline__ CertRow cert_row(const ops::StepIn* in, int b) {
-  const ops::StepSamp sp = in->samp[min(max(in->sess[b], 0), ops::kMaxSess - 1)];
-  CertRow r;
-  r.samp = sp.temperature > 0.f;
-  r.invT = r.samp ? 1.f / sp.temperature : 1.f;
-  r.base = cert_mix64(sp.seed) ^ ((uint64_t)(uint32_t)in->pos[b] * 0x9E3779B97F4A7C15ull);
-  return r;
-}
-__device__ __forceinline__ float cert_noise(uint64_t base, int id) {  // log(-log(u)), as the sampler takes it
-  const uint64_t h = cert_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull);
-  return logf(-logf(ops::unit(h)));  // the sampler's uniform (samp_rule.h), strictly inside (0, 1)
-}
-
 // Row b = blockIdx.x: xn[b] = an upper bound of ||x_b||_2 (x the normed final hidden); cand[b] = this rank's largest
 // lower bound of a logit, coarse - xn B (B[v]: the row's residual norm plus the rounding slack of both kernels), or of
 // a sampled row's score. Block 0 clears the CTA mask and counts the step.
@@ -1898,9 +1908,25 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 }  // namespace
 
 void Model::Impl::cert_head(int R) {
-  if (R > kCertRows) die("model: a certified body of %d rows", R);
+  if (R > (cert.four.rows ? kCert4Rows : kCertRows)) die("model: a certified body of %d rows", R);
   // the exact head's own normed rows, bit for bit (its thread count): the bound is about one x
-  dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
+  if (R > kDecodeRows) dsk::prenorm_rows(yraw, norm_w, kNormEps, R, kDim, hfin, chead, st);
+  else dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
+  if (const Cert4& f = cert.four; f.rows) {
+    cert4_scan(f, hfin, R, kVocabPart * rank, in_d, cert.samp, st);
+    comm::argmax_rows(ch, f.best, f.gbest, cert4_best_rows(R), st);  // COLLECTIVE: each row's threshold over the ranks
+    cert4_rest(f, hfin, R, kVocabPart * rank, in_d, logits, st);
+    dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, f.mask, st, R > kDecodeRows ? hfin : nullptr);
+#ifdef DSGB10_DEV
+    if (cert.check) {
+      dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, R, head, true, kVocabPart, kDim, cert.logits2, chead, st, nullptr);
+      attn::launch(k_cert_check, dim3(kCert4Rows), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2, (const float*)f.y1,
+                   f.b1, (const float*)f.xn, R, (const uint8_t*)f.mask, cert.stats, (const comm::ArgMax*)f.gbest, (const ops::StepIn*)in_d,
+                   kVocabPart * rank);
+    }
+#endif
+    return;
+  }
   dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale,
@@ -1927,6 +1953,8 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   const char* e = getenv("DSGB10_CERT");
   if (!e || atoi(e) == 0) return;
   if (getenv("DSGB10_RELAX") || getenv("DSGB10_RELAX_P")) die("model: DSGB10_CERT with a relaxed accept");
+  cert.samp = !getenv("DSGB10_CERT_SAMPLED") || atoi(getenv("DSGB10_CERT_SAMPLED")) != 0;
+  if (const char* f = getenv("DSGB10_CERT4"); !f || atoi(f) != 0) return cert4_setup(head_raw);
   double* acc = dalloc<double>((size_t)3 * kVocabPart);
   CUDA_CHECK(cudaMemsetAsync(acc, 0, (size_t)3 * kVocabPart * 8, st));
   dspark::head_fp8_bound(head_raw, q, s, acc, st);
@@ -1958,12 +1986,52 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   cert.force = getenv("DSGB10_CERT_FORCE") ? atoi(getenv("DSGB10_CERT_FORCE")) : 0;
 #endif
   cert.bscale = getenv("DSGB10_CERT_BSCALE") ? (float)atof(getenv("DSGB10_CERT_BSCALE")) : 1.f;
-  cert.samp = !getenv("DSGB10_CERT_SAMPLED") || atoi(getenv("DSGB10_CERT_SAMPLED")) != 0;
   if (!(cert.bscale >= 1.f)) die("model: DSGB10_CERT_BSCALE below 1");
   cert.on = true;
   std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; bound mean %.4f max %.4f; sampled rows %d; check %d "
                        "force %d bscale %g)\n",
                rank, sum / kVocabPart, mx, (int)cert.samp, (int)cert.check, cert.force, cert.bscale);
+}
+
+// The two planes and their bounds from the raw bf16 head (bind_spec, before the head is coded): 186 MB a rank, where the FP8 copy takes 170
+void Model::Impl::cert4_setup(const uint8_t* head_raw) {
+  Cert4& f = cert.four;
+  uint8_t *coarse = dalloc<uint8_t>(head4::plane_bytes(kVocabPart)), *fine = dalloc<uint8_t>(head4::plane_bytes(kVocabPart));
+  float *b1 = dalloc<float>(kVocabPart), *b2 = dalloc<float>(kVocabPart);
+  cert4_build(head_raw, kVocabPart, coarse, fine, b1, b2, st);
+  sync();
+  std::vector<float> h(2 * (size_t)kVocabPart);
+  CUDA_CHECK(cudaMemcpy(h.data(), b1, (size_t)kVocabPart * 4, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(h.data() + kVocabPart, b2, (size_t)kVocabPart * 4, cudaMemcpyDeviceToHost));
+  const float wide = getenv("DSGB10_CERT_BSCALE") ? (float)atof(getenv("DSGB10_CERT_BSCALE")) : 1.f;
+  if (!(wide >= 1.f)) die("model: DSGB10_CERT_BSCALE below 1");
+  if (wide > 1.f) {
+    for (float& b : h) b *= wide;
+    CUDA_CHECK(cudaMemcpy(b1, h.data(), (size_t)kVocabPart * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(b2, h.data() + kVocabPart, (size_t)kVocabPart * 4, cudaMemcpyHostToDevice));
+  }
+  double s1 = 0, s2 = 0;
+  for (int v = 0; v < kVocabPart; ++v) s1 += h[v], s2 += h[kVocabPart + v];
+  f.coarse = coarse, f.fine = fine, f.b1 = b1, f.b2 = b2;
+  f.y1 = dalloc<float>((size_t)kCert4Rows * kVocabPart);
+  f.cand = dalloc<uint64_t>((size_t)kCert4Rows * kCert4Sms * kCert4Warps);
+  f.xn = dalloc<float>(kCert4Rows);
+  f.best = dalloc<comm::ArgMax>(kCert4Rows), f.gbest = dalloc<comm::ArgMax>(kCert4Rows);
+  f.state = dalloc<int>(4);
+  f.ids = dalloc<int>(kVocabPart), f.masks = dalloc<uint64_t>(kVocabPart);
+  f.mask = dalloc<uint8_t>(kVocabPart / 16);
+  cert.stats = dalloc<uint32_t>(8);
+  CUDA_CHECK(cudaMemset(cert.stats, 0, 32));
+#ifdef DSGB10_DEV  // the check: development builds only
+  if (getenv("DSGB10_CERT_FORCE")) die("model: DSGB10_CERT_FORCE is the 8-bit form's (DSGB10_CERT4=0)");
+  cert.check = getenv("DSGB10_CERT_CHECK") && atoi(getenv("DSGB10_CERT_CHECK")) != 0;
+  if (cert.check) cert.logits2 = dalloc<float>((size_t)kCert4Rows * kVocabPart);
+#endif
+  const char* e = getenv("DSGB10_CERT4");
+  cert.shared = !e || atoi(e) != 2;
+  f.rows = kVocabPart, cert.on = true;
+  std::fprintf(stderr, "cert: rank %d: certified head on (two 4-bit planes; bounds mean %.4f, %.4f; sampled rows %d; shared steps %d; check %d)\n", rank,
+               s1 / kVocabPart, s2 / kVocabPart, (int)cert.samp, (int)cert.shared, (int)cert.check);
 }
 
 void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {

@@ -14,15 +14,16 @@ struct PipeHead {
   int pad2[31];
 };
 inline size_t pipe_room_bytes(size_t P, int E) { return sizeof(PipeHead) + (E + P / kPipeRows + 1) * kPipePans * sizeof(int4); }
-struct alignas(16) PipeSmem {
+struct alignas(128) PipeSmem {
   struct Stage {
     uint8_t a[kPipeRows * 64];              // activations, 64 k a row, 32-byte units swapped by row
     uint8_t w[2 * kPipeGrps * 512];         // w1's then w3's n16 groups, each lane's 16 bytes at lane * 16
-    uint8_t ws[2 * kPipeGrps * 32];         // the scale words of the groups that came raw: the 8 words of g
-    uint32_t raw, pad[3];                   // bit k: group k's scale words came raw
+    uint8_t ws[2 * kPipeGrps * 32];         // the groups' scale words, the 8 words of g: raw from memory, or written out of the code by the loader
   } st[kPipeStages];
+  static_assert(sizeof(Stage) % 128 == 0);  // so that a place in a stage keeps its bits below 128 in every stage
   uint4 xsc[kPipeRunRing][kPipeRows];       // a run's scales: 16 bytes a row, the scout's one request for 512 k (a request a stage is eight times as many)
   uint32_t code[kPipeRunRing][2 * kPipeGrps][kPipeRunSteps];  // CS: the groups' code words
+  uint4 place[32 * kPipeCalc];  // a calculating lane's addresses, at_a, at_w, at_s, at_g: one load where their making is thirty instructions and four registers
   uint64_t full[kPipeStages], empty[kPipeStages], job_full[2], job_empty[2], run_full[kPipeRunRing], run_empty[kPipeRunRing];
   int tok[2][kPipeRows];
   float rw[2][kPipeRows];
@@ -92,9 +93,15 @@ __global__ void __launch_bounds__(1024) k_moe_pipe_tiles(const int* cnt, const i
   }
 }
 
+// x again, as a value the compiler does not know: what is made of it is made here, not kept in a register from an earlier place
+__device__ __forceinline__ uint32_t anew(uint32_t x) {
+  asm volatile("" : "+r"(x));
+  return x;
+}
+
 template <bool CS>
 __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, PipeHead* head, const int4* tiles) {
-  extern __shared__ __align__(16) uint8_t raw_smem[];
+  extern __shared__ __align__(128) uint8_t raw_smem[];
   PipeSmem& sm = *reinterpret_cast<PipeSmem*>(raw_smem);
   const int tid = threadIdx.x;
   pdl_launch_dependents();
@@ -213,13 +220,10 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
       PipeSmem::Stage& S = sm.st[st];
       const int4 j = sm.job[s];
       const uint64_t pol_w = sm.keep[s] & 1 ? keep : drop, pol_x = sm.keep[s] & 2 ? keep : drop;
-      if (lane == 0) mbar_expect_tx(full0 + 8 * st, 2 * kPipeGrps * 512);
-      __syncwarp();
       bool israw = false;
       if (lane < 2 * kPipeGrps) {  // a group's 64 k are 512 bytes in a row
         const bool m3 = lane >= kPipeGrps;
         const int grp = m3 ? lane - kPipeGrps : lane;
-        cp_bulk_pol(smem_addr(S.w) + lane * 512, (m3 ? a.w.w3 : a.w.w1) + (size_t)j.x * kW13P + ((size_t)(j.y + grp) * kP1P + ks) * 512, 512, full0 + 8 * st, pol_w);
         const uint32_t to = smem_addr(S.ws) + lane * 32;
         bool raw = true;
         if constexpr (CS) raw = sm.raw[s][grp * 8 + (m3 ? 3 : 0) + (ks >> 5)] >> (ks & 31) & 1u;
@@ -230,20 +234,34 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
         }
       }
       const uint32_t raws = __ballot_sync(0xffffffffu, israw);
-      if (lane == 0) S.raw = raws;
-#pragma unroll 4
-      for (int i = 0; i < kPipeRows * 4 / 32; ++i) {
-        const int u = lane + 32 * i, r = u >> 2, c = u & 3;
-        cp_async16<true>(smem_addr(S.a) + r * 64 + 32 * ((c >> 1) ^ ((r >> 1) & 1)) + 16 * (c & 1), a.xq + (size_t)sm.tok[s][r] * kDimP + ks * 64 + 16 * c, r < j.w, pol_x);
-      }
-      cp_async_commit();
       if (gi / kPipeRunSteps != run) {  // every loader has a stage or more in every run
         if (run != ~0u) {
           __syncwarp();
           if (lane == 0) mbar_arrive(rempty0 + 8 * (run % kPipeRunRing));
         }
         run = gi / kPipeRunSteps;
+        if constexpr (CS) mbar_wait(smem_addr(sm.run_full) + 8 * (run % kPipeRunRing), (run / kPipeRunRing) & 1u);  // its code words
       }
+      if constexpr (CS) {  // braces: without them nvcc 13.0 drops the NEXT loop from the kernel without codes
+#pragma unroll 1
+        for (int x = lane; x < 2 * kPipeGrps * 8; x += 32) {  // the coded groups' scale words, whole: the calculating lanes only read them
+          const int grp = x >> 3, g = x & 7;
+          if (raws >> grp & 1u) continue;
+          *reinterpret_cast<uint32_t*>(S.ws + grp * 32 + g * 4) =
+              ((sm.code[run % kPipeRunRing][grp][gi % kPipeRunSteps] >> g) & 0x01010101u) + (grp >= kPipeGrps ? a.w.c3.base4 : a.w.c1.base4);
+        }
+      }
+      // the weights, 16 bytes a thread: the copy engine takes its orders one after another, about 125 clocks each
+#pragma unroll 6
+      for (int i = 0; i < 2 * kPipeGrps; ++i)
+        cp_async16<true>(smem_addr(S.w) + i * 512 + lane * 16,
+                         (i >= kPipeGrps ? a.w.w3 : a.w.w1) + (size_t)j.x * kW13P + ((size_t)(j.y + i % kPipeGrps) * kP1P + ks) * 512 + 16 * lane, true, pol_w);
+#pragma unroll 4
+      for (int i = 0; i < kPipeRows * 4 / 32; ++i) {
+        const int u = lane + 32 * i, r = u >> 2, c = u & 3;
+        cp_async16<true>(smem_addr(S.a) + r * 64 + 32 * ((c >> 1) ^ ((r >> 1) & 1)) + 16 * (c & 1), a.xq + (size_t)sm.tok[s][r] * kDimP + ks * 64 + 16 * c, r < j.w, pol_x);
+      }
+      cp_async_commit();
       gi += kPipeLoad, ks += kPipeLoad;
       if (ks >= kP1P) {
         ks -= kP1P, ++n, fresh = true;
@@ -264,7 +282,10 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
   const uint32_t at_a = (wm + g) * 64 + 32 * ((g >> 1) & 1) + 8 * t;             // its two rows (the other 512 bytes on), 8 bytes of the first 32-k unit
   const uint32_t at_w = offsetof(St, w) + 2 * wn * 512 + lane * 16;              // w1 of the warp's first group
   const uint32_t at_s = offsetof(PipeSmem, xsc) + (wm + g + 8 * (lane & 1)) * 16;
-  uint32_t step = 0;
+  const uint32_t at_g = offsetof(St, ws) + 2 * wn * 32 + g * 4;                   // its scale word of the warp's first group, w1
+  sm.place[tid] = make_uint4(smb + at_a, smb + at_w, smb + at_s, smb + at_g);
+  uint32_t me = smb + 16 * tid;
+  asm volatile("" : "+r"(me) : : "memory");  // the store above must be done before the hand-written loads read it
 #pragma unroll 1
   for (uint32_t n = 0;; ++n) {
     const int js = n & 1u;
@@ -278,76 +299,72 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
       for (int i = 0; i < 2; ++i)
 #pragma unroll
         for (int k = 0; k < 4; ++k) acc[mi][i][k][0] = acc[mi][i][k][1] = acc[mi][i][k][2] = acc[mi][i][k][3] = 0.f;
-#pragma unroll 1
-    for (int ks = 0; ks < kP1P; ++ks, ++step) {
-      const uint32_t st = step % kPipeStages, bar = smb + offsetof(PipeSmem, full) + 8 * st, S = smb + st * (uint32_t)sizeof(St);
-      const uint32_t run = step / kPipeRunSteps, q = run % kPipeRunRing, rs = step % kPipeRunSteps;
-      if (rs == 0) mbar_wait(smb + offsetof(PipeSmem, run_full) + 8 * q, (run / kPipeRunRing) & 1u);
-      mbar_wait(bar, (step / kPipeStages) & 1u);
-      if (sub > 0) {
-        const uint32_t half = 16 * (step & 1);  // steps and stages share their parity: a piece has an even number of steps
-        uint32_t sfa[3];
-        const uint32_t px = smb + at_s + q * (kPipeRows * 16) + (rs >> 1) * 4;
-        sfa[0] = lds1<0>(px) >> half, sfa[1] = lds1<256>(px) >> half, sfa[2] = lds1<512>(px) >> half;
-        uint32_t sw[2][2];
-        const uint32_t ps = S + offsetof(St, ws) + 2 * wn * 32;
-        const uint32_t raws = lds1<offsetof(St, raw)>(S);
-        const uint32_t pc = smb + offsetof(PipeSmem, code) + q * (2 * kPipeGrps * kPipeRunSteps * 4) + 2 * wn * (kPipeRunSteps * 4) + rs * 4;
-        if (CS && raws == 0) {
-          sw[0][0] = ((lds1<0>(pc) >> g) & 0x01010101u) + a.w.c1.base4;
-          sw[0][1] = ((lds1<kPipeGrps * 32>(pc) >> g) & 0x01010101u) + a.w.c3.base4;
-          sw[1][0] = ((lds1<32>(pc) >> g) & 0x01010101u) + a.w.c1.base4;
-          sw[1][1] = ((lds1<kPipeGrps * 32 + 32>(pc) >> g) & 0x01010101u) + a.w.c3.base4;
-        } else {
+    // A step's multiplications over the first SUB m16 tiles. The stage lies AT bytes behind the addresses: pa the lane's two rows, by 32-k unit, pw its weights.
+    // sfa: the tiles' scale words, whose byte SA + blk is the unit's; pg the lane's scale word of the warp's first group.
+    auto run64 = [&](auto subs, auto att, auto sat, uint32_t pa0, uint32_t pw, const uint32_t (&sfa)[3], uint32_t pg) {
+      constexpr int SUB = decltype(subs)::value, AT = decltype(att)::value, SA = decltype(sat)::value;
 #pragma unroll
-          for (int i = 0; i < 2; ++i)
+      for (int blk = 0; blk < 2; ++blk) {
+        const uint32_t pa = pa0 ^ (32 * blk);  // the block of shared memory starts on 128 bytes
+        uint32_t af[SUB][4];
+        auto rows16 = [&](auto mt) {
+          constexpr int mi = decltype(mt)::value;
+          if constexpr (mi < SUB)
+            af[mi][0] = lds1v<AT + mi * 1024>(pa), af[mi][1] = lds1v<AT + mi * 1024 + 512>(pa), af[mi][2] = lds1v<AT + mi * 1024 + 4>(pa), af[mi][3] = lds1v<AT + mi * 1024 + 516>(pa);
+        };
+        rows16(std::integral_constant<int, 0>{}), rows16(std::integral_constant<int, 1>{}), rows16(std::integral_constant<int, 2>{});
+        auto group = [&](auto it, auto mt) {
+          constexpr int i = decltype(it)::value, mat = decltype(mt)::value;
+          const uint4 v = lds4<AT + i * 512 + mat * kPipeGrps * 512>(pw);  // read for each half: kept, the other half's words cost eight registers, and those spills
+          const uint32_t w[2] = {blk ? v.y : v.x, blk ? v.w : v.z}, sb = lds1<AT + i * 32 + mat * kPipeGrps * 32>(pg);
 #pragma unroll
-            for (int mat = 0; mat < 2; ++mat) {
-              const bool raw = raws >> (mat * kPipeGrps + 2 * wn + i) & 1u;
-              const uint32_t s1 = lds1<0>((raw ? ps + 4 * g : pc) + i * 32 + mat * kPipeGrps * 32);
-              sw[i][mat] = raw ? s1 : ((s1 >> g) & 0x01010101u) + (mat ? a.w.c3.base4 : a.w.c1.base4);
-            }
-        }
-        auto run64 = [&](auto subs) {
-          constexpr int SUB = decltype(subs)::value;
+          for (int h = 0; h < 2; ++h) {
+            uint32_t b0, b1;
+            e2m1x8_split(w[h], b0, b1);
 #pragma unroll
-          for (int blk = 0; blk < 2; ++blk) {
-            const uint32_t pa = S + (at_a ^ (32 * blk)), pw = S + at_w;
-            uint32_t af[SUB][4];
-            auto rows16 = [&](auto mt) {
-              constexpr int mi = decltype(mt)::value;
-              if constexpr (mi < SUB) {
-                af[mi][0] = lds1v<mi * 1024>(pa), af[mi][1] = lds1v<mi * 1024 + 512>(pa), af[mi][2] = lds1v<mi * 1024 + 4>(pa), af[mi][3] = lds1v<mi * 1024 + 516>(pa);
-              }
-            };
-            rows16(std::integral_constant<int, 0>{}), rows16(std::integral_constant<int, 1>{}), rows16(std::integral_constant<int, 2>{});
-            auto group = [&](auto it, auto mt) {
-              constexpr int i = decltype(it)::value, mat = decltype(mt)::value;
-              const uint32_t p = pw + 4 * blk;  // of the lane's 16 bytes the two words of this half only
-              const uint32_t w[2] = {lds1<i * 512 + mat * kPipeGrps * 512>(p), lds1<i * 512 + mat * kPipeGrps * 512 + 8>(p)};
-#pragma unroll
-              for (int h = 0; h < 2; ++h) {
-                uint32_t b0, b1;
-                e2m1x8_split(w[h], b0, b1);
-#pragma unroll
-                for (int mi = 0; mi < SUB; ++mi)
-                  mma_e4m3_e2m1_sel(acc[mi][i][2 * mat + h], af[mi][0], af[mi][1], af[mi][2], af[mi][3], b0, b1, sfa[mi], (uint16_t)blk, sw[i][mat],
-                                    (uint16_t)(2 * h + blk));
-              }
-            };
-            constexpr std::integral_constant<int, 0> c0{};
-            constexpr std::integral_constant<int, 1> c1{};
-            group(c0, c0), group(c0, c1), group(c1, c0), group(c1, c1);
+            for (int mi = 0; mi < SUB; ++mi)
+              mma_e4m3_e2m1_sel(acc[mi][i][2 * mat + h], af[mi][0], af[mi][1], af[mi][2], af[mi][3], b0, b1, sfa[mi], (uint16_t)(SA + blk), sb,
+                                (uint16_t)(2 * h + blk));
           }
         };
-        if (sub == 3) run64(std::integral_constant<int, 3>{});
-        else if (sub == 2) run64(std::integral_constant<int, 2>{});
-        else run64(std::integral_constant<int, 1>{});
+        constexpr std::integral_constant<int, 0> c0{};
+        constexpr std::integral_constant<int, 1> c1{};
+        group(c0, c0), group(c0, c1), group(c1, c0), group(c1, c1);
       }
-      __syncwarp();
-      if (lane == 0) mbar_arrive(bar + (offsetof(PipeSmem, empty) - offsetof(PipeSmem, full)));
-      if (lane == 0 && rs == kPipeRunSteps - 1) mbar_arrive(smb + offsetof(PipeSmem, run_empty) + 8 * q);
-    }
+    };
+    // The piece for a warp with SUB m16 tiles, two steps at a time: they share their small loads. SUB 0: no row here, the warp only keeps the ring going.
+    auto piece = [&](auto subs) {
+      constexpr int SUB = decltype(subs)::value;
+      constexpr uint32_t kPairs = kP1P / 2;  // in a piece; four make a run, two a round of the ring
+      static_assert(kPipeStages == 4 && kPipeRunSteps == 8 && kPipeRunRing == 4 && kP1P % kPipeRunSteps == 0);
+#pragma unroll 1
+      for (uint32_t p = n * kPairs; p != n * kPairs + kPairs; ++p) {
+        const uint4 at = lds4<offsetof(PipeSmem, place)>(me);
+        if ((p & 3u) == 0) mbar_wait(smb + offsetof(PipeSmem, run_full) + 8 * (p >> 2 & 3u), p >> 4 & 1u);
+        const uint32_t two = (p & 1u) * 2, S = two * (uint32_t)sizeof(St);  // the pair's first stage
+        mbar_wait(smb + offsetof(PipeSmem, full) + 8 * two, p >> 1 & 1u);
+        const uint32_t px = at.z + (p >> 2 & 3u) * (kPipeRows * 16) + 4 * (p & 3u);
+        const uint32_t sfa[3] = {SUB > 0 ? lds1<0>(px) : 0u, SUB > 1 ? lds1<256>(px) : 0u, SUB > 2 ? lds1<512>(px) : 0u};  // four units' scales: the pair's
+        const uint32_t pa = at.x + S, pw = at.y + S, pg = at.w + S;
+        auto stage = [&](auto kt) {
+          constexpr int k = decltype(kt)::value;
+          if constexpr (k == 1) {  // its scales are here since the run came in: only the stage is waited for
+            const uint32_t x = anew(p);
+            mbar_wait(smb + offsetof(PipeSmem, full) + 16 * (x & 1u) + 8, x >> 1 & 1u);
+          }
+          if constexpr (SUB > 0) run64(subs, std::integral_constant<int, k * (int)sizeof(St)>{}, std::integral_constant<int, 2 * k>{}, pa, pw, sfa, pg);
+          __syncwarp();
+          if (lane == 0) mbar_arrive(smb + offsetof(PipeSmem, empty) + 16 * (anew(p) & 1u) + 8 * k);
+        };
+        stage(std::integral_constant<int, 0>{}), stage(std::integral_constant<int, 1>{});
+        const uint32_t x = anew(p);
+        if (lane == 0 && (x & 3u) == 3u) mbar_arrive(smb + offsetof(PipeSmem, run_empty) + 8 * (x >> 2 & 3u));
+      }
+    };
+    if (sub == 3) piece(std::integral_constant<int, 3>{});
+    else if (sub == 2) piece(std::integral_constant<int, 2>{});
+    else if (sub == 1) piece(std::integral_constant<int, 1>{});
+    else piece(std::integral_constant<int, 0>{});
     // SwiGLU, the routing weight, act_quant per row and 32 columns, from the registers: the four lanes of a g hold a row's 32 columns between them
     const int base = sm.job[js].z, col0 = sm.job[js].y * 16 + wn * 32;
     const uint64_t drop = l2_policy(1);

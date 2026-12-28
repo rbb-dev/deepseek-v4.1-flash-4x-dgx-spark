@@ -201,9 +201,11 @@ __device__ __forceinline__ void widen8(uint2 u, uint32_t s, uint32_t (&o)[4]) {
   const uint32_t v[2] = {u.x, u.y};
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
-    uint32_t lo = __byte_perm(v[j], 0, 0x4140), hi = __byte_perm(v[j], 0, 0x4342);
-    lo = ((lo << 8) & 0x80008000u) | ((lo << 4) & 0x07F007F0u);
-    hi = ((hi << 8) & 0x80008000u) | ((hi << 4) & 0x07F007F0u);
+    // a halfword: the byte, above it its sign eight times (prmt's selectors from 8 up); four bits up, the sign, exponent and mantissa stand where bf16 has them
+    uint32_t lo, hi;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(lo) : "r"(v[j]));
+    asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(hi) : "r"(v[j]));
+    lo = (lo << 4) & 0x87F087F0u, hi = (hi << 4) & 0x87F087F0u;
     __nv_bfloat162 a = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&lo), f);
     __nv_bfloat162 b = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&hi), f);
     o[2 * j] = *reinterpret_cast<uint32_t*>(&a);

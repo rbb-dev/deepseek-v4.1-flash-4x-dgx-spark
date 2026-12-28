@@ -1102,6 +1102,17 @@ void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* seg,
   }
 }
 
+// The module's tile scratch: one launch pair at a time on a stream, the next tile waits for the kernel
+void fp8_tile_scratch(uint8_t** at, uint8_t** sc) {
+  static const std::pair<uint8_t*, uint8_t*> s = [] {
+    std::pair<uint8_t*, uint8_t*> r;
+    CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&r.first), g_atile));
+    CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&r.second), g_stile));
+    return r;
+  }();
+  *at = s.first, *sc = s.second;
+}
+
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st) {
   if (M <= kMaxRows && !cfg.rs) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st);
@@ -1112,17 +1123,10 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
   segs.row0[0] = 0;
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
   if (cfg.rs && rs_usable(segs, K, cfg)) {  // DSGB10_WIDE_EXACT_RS: the tile, then the slice-serial kernel (the same bits)
-    struct Scratch {
-      uint8_t *at = nullptr, *sc = nullptr;
-    };
-    static const Scratch sr = [] {  // the module's tile scratch: one launch pair at a time on a stream, the next tile waits for the kernel
-      Scratch r;
-      CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&r.at), g_atile));
-      CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&r.sc), g_stile));
-      return r;
-    }();
-    atile_fp8(xq, xs, M, K, sr.at, sr.sc, cfg.pdl, st);
-    return gemv_fp8_rs(sr.at, sr.sc, M, seg, nseg, K, cfg, st, 0);
+    uint8_t *at, *sc;
+    fp8_tile_scratch(&at, &sc);
+    atile_fp8(xq, xs, M, K, at, sc, cfg.pdl, st);
+    return gemv_fp8_rs(at, sc, M, seg, nseg, K, cfg, st, 0);
   }
   if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st);
 #if DSK_WIDE_ROWS > 96

@@ -321,6 +321,10 @@ __device__ __forceinline__ float2 e4m3x2_to_f2(uint32_t v16) {
   return __half22float2(*reinterpret_cast<__half2*>(&h));
 }
 
+// Floats from a row of an up kernel's partial sums to the next: 64 and a gap of 8. With 64 the eight lanes that write one column of eight rows would all hit one bank of the
+// shared memory, one after the other; a pair a store and rows 8 banks apart fill the 32 banks twice, the least 64 words can take.
+constexpr int kRedRow = 72;
+
 // Activation fragments of step p (blocks 2p, 2p+1) for this lane's row; zero rows past M.
 // CA: plain cached loads, for activations that are written while the kernel runs (ld.global.nc may take what the cache held before).
 template <bool CA, class T>
@@ -504,7 +508,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   constexpr int kMaxRows = kLowRows, kSlotSh = kLowRows * kTopK;  // up to 8 rows (k_moe_up_r16 below)
   constexpr int WN = 4 / NT, KH = KU / 2 > 0 ? KU / 2 : 1;
   __shared__ Union<kLowRows> U;
-  __shared__ float red[WK][kMaxRows][64];
+  __shared__ __align__(8) float red[WK][kMaxRows][kRedRow];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wi_n = warp % WN, wi_k = warp / WN;
   const int p0 = kP1 * wi_k / WK, p1 = kP1 * (wi_k + 1) / WK;
@@ -799,8 +803,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-          red[wi_k][g][r] = c[i][h][0];
-          red[wi_k][g][r + 1] = c[i][h][1];
+          *reinterpret_cast<float2*>(&red[wi_k][g][r]) = make_float2(c[i][h][0], c[i][h][1]);
         }
     }
     __syncthreads();
@@ -846,7 +849,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up_v2(Params a) {
   constexpr int WN = 4 / NT, KH = KU / 2 > 0 ? KU / 2 : 1;
   constexpr int kSteps = kP1 / WK;
   __shared__ Union<kLowRows> U;
-  __shared__ float red[WK][kMaxRows][64];
+  __shared__ __align__(8) float red[WK][kMaxRows][kRedRow];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wi_n = warp % WN, wi_k = warp / WN;
   const int p0 = kSteps * wi_k, p1 = p0 + kSteps;
@@ -1034,8 +1037,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up_v2(Params a) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-          red[wi_k][g][r] = c[i][h][0];
-          red[wi_k][g][r + 1] = c[i][h][1];
+          *reinterpret_cast<float2*>(&red[wi_k][g][r]) = make_float2(c[i][h][0], c[i][h][1]);
         }
     }
     __syncthreads();
@@ -1079,7 +1081,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   static_assert(!OPT || (CS && !SEL), "the third form is the scale-code build without the selector step");
   constexpr int RB = kMaxRows, WN = 4 / NT, KH = KU / 2 > 0 ? KU / 2 : 1;
   __shared__ Union<RB> U;
-  __shared__ float red[WK][RB][64];
+  __shared__ __align__(8) float red[WK][RB][kRedRow];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wi_n = warp % WN, wi_k = warp / WN;
   const int p0 = kP1 * wi_k / WK, p1 = kP1 * (wi_k + 1) / WK;
@@ -1381,8 +1383,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-        if (live) red[wi_k][g][r] = c[i][h][0], red[wi_k][g][r + 1] = c[i][h][1];
-        if (live2) red[wi_k][g + 8][r] = c[i][h][2], red[wi_k][g + 8][r + 1] = c[i][h][3];
+        if (live) *reinterpret_cast<float2*>(&red[wi_k][g][r]) = make_float2(c[i][h][0], c[i][h][1]);
+        if (live2) *reinterpret_cast<float2*>(&red[wi_k][g + 8][r]) = make_float2(c[i][h][2], c[i][h][3]);
       }
     __syncthreads();
     for (int m = warp; m < M; m += WN * WK) {
@@ -2495,7 +2497,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   constexpr int NT = 2, WN = 2, WK = 4, KU = 2, RB = kMaxRows;
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   __shared__ UnionW U;
-  __shared__ float red[WK][RB][64];
+  __shared__ __align__(8) float red[WK][RB][kRedRow];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wi_n = warp % WN, wi_k = warp / WN;
   const int p0 = kP1 * wi_k / WK, p1 = kP1 * (wi_k + 1) / WK;
@@ -2733,8 +2735,8 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-            if (ra[q] >= 0) red[wi_k][g][r] = c[q][i][h][0], red[wi_k][g][r + 1] = c[q][i][h][1];
-            if (rb[q] >= 0) red[wi_k][g + 8][r] = c[q][i][h][2], red[wi_k][g + 8][r + 1] = c[q][i][h][3];
+            if (ra[q] >= 0) *reinterpret_cast<float2*>(&red[wi_k][g][r]) = make_float2(c[q][i][h][0], c[q][i][h][1]);
+            if (rb[q] >= 0) *reinterpret_cast<float2*>(&red[wi_k][g + 8][r]) = make_float2(c[q][i][h][2], c[q][i][h][3]);
           }
         __syncthreads();
         for (int m = warp; m < RB; m += WN * WK) {
@@ -3833,7 +3835,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_fused_r16(Params a) {
   constexpr int kOut = (RB * 16 * R + 32 * W - 1) / (32 * W);  // 2
 
   __shared__ union {
-    float red[WK][RB][64];
+    alignas(8) float red[WK][RB][kRedRow];
     __nv_bfloat16 outs[2][W][RB][16];
   } sm;
   __shared__ Union<RB> U;
@@ -4036,8 +4038,8 @@ __global__ void __launch_bounds__(256, 1) k_moe_fused_r16(Params a) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-          if (live) sm.red[wi_k][g][r] = c[i][h][0], sm.red[wi_k][g][r + 1] = c[i][h][1];
-          if (live2) sm.red[wi_k][g + 8][r] = c[i][h][2], sm.red[wi_k][g + 8][r + 1] = c[i][h][3];
+          if (live) *reinterpret_cast<float2*>(&sm.red[wi_k][g][r]) = make_float2(c[i][h][0], c[i][h][1]);
+          if (live2) *reinterpret_cast<float2*>(&sm.red[wi_k][g + 8][r]) = make_float2(c[i][h][2], c[i][h][3]);
         }
       __syncthreads();
       for (int m = warp; m < M; m += W) {
@@ -4387,10 +4389,16 @@ static size_t g_down2_launches = 0;  // form 2's launches (dsk::down128_form2_la
 static void down2_launched() {
   if (!g_down2_launches++) fprintf(stderr, "moe: the down kernel of 97 to 128 rows in 7 warps a block (DSK_DOWN128=7), first launch\n");
 }
+// Form 2 from how many rows on: more than DSK_DOWN7_FROM (96: only where form 1 is one block an SM as well). Below, form 1's 80 blocks put two on 32 SMs and one on 16;
+// form 2's 46 give every SM the same work.
+static int down7_from() {
+  static const int v = [] { const char* e = getenv("DSK_DOWN7_FROM"); return e && *e ? std::max(16, atoi(e)) : kMidWideRows; }();
+  return v;
+}
 template <bool CS, int NCH, int CTL, int FX = 0>
 static void launch_down_ra(dim3 grid, dim3 block, cudaStream_t st, bool pdl, const Params& p) {
   if constexpr (NCH == 3)
-    if (p.M > kMidWideRows && down128_warps() == kDown2Warps) {  // form 2 (DSK_DOWN128=7): 7 warps a block
+    if (p.M > down7_from() && down128_warps() == kDown2Warps) {  // form 2 (DSK_DOWN128=7): 7 warps a block
       down2_launched();
       constexpr size_t kDyn = sizeof(DownRaSmem<CS, NCH, CTL, kWRows, kDown2Warps>);
       static const bool attr = [] {

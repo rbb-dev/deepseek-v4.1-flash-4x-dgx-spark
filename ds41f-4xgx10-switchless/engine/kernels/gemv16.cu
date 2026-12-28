@@ -391,6 +391,16 @@ __global__ void __launch_bounds__(512) k_gemv16_masked(const uint8_t* __restrict
   if (!mask[blockIdx.x]) return;
   gemv16_body<FMT, MT, false, NORM, kLowRows>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
 }
+// The same of k_gemv16_r16, for 9..16 rows
+template <int FMT, int MT, bool NORM>
+__global__ void __launch_bounds__(512, 1) k_gemv16_r16_masked(const uint8_t* __restrict__ mask, const __nv_bfloat16* __restrict__ x, int M,
+                                                              const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, int N, int K,
+                                                              int group_rows, float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
+                                                              uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk, NormIn nin) {
+  pdl_wait();
+  if (!mask[blockIdx.x]) return;
+  gemv16_body<FMT, MT, false, NORM, kMaxRows>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
+}
 
 template <int FMT, int MT, bool CC, bool NORM, int RB, bool PRE = false>
 constexpr auto gemv16_kernel() {
@@ -424,8 +434,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_prenorm(NormIn nin, int M, in
 // rows' 1/rms from rmsnorm_scale<16> over its own group, the fixed-order split-K sum), so the outputs are those of
 // G calls of at most 16 rows, bit for bit, for 1/G of the weight bytes.
 template <int FMT, int MT, int G, bool PRENORM>
-__global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const uint8_t* __restrict__ W, int N, int K,
-                                                       float* __restrict__ yf, int wn, int wk) {
+__device__ __forceinline__ void gemv16_rg_body(NormIn nin, int M, const uint8_t* __restrict__ W, int N, int K, float* __restrict__ yf, int wn, int wk) {
   static_assert(FMT == kBF16 || FMT == kBF16X, "bf16 heads");
   constexpr int RB = kMaxRows, KU = 4, VPS = 32;
   extern __shared__ float red[];  // [wk][RB][rows_cta], at least 256 + RB
@@ -562,6 +571,19 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const u
     }
     __syncthreads();
   }
+}
+template <int FMT, int MT, int G, bool PRENORM>
+__global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const uint8_t* __restrict__ W, int N, int K,
+                                                       float* __restrict__ yf, int wn, int wk) {
+  gemv16_rg_body<FMT, MT, G, PRENORM>(nin, M, W, N, K, yf, wn, wk);
+}
+// The certified head of a wide step: the CTAs whose mask byte is set (k_gemv16_masked)
+template <int FMT, int MT, int G, bool PRENORM>
+__global__ void __launch_bounds__(512, 1) k_gemv16_rg_masked(const uint8_t* __restrict__ mask, NormIn nin, int M, const uint8_t* __restrict__ W, int N, int K,
+                                                              float* __restrict__ yf, int wn, int wk) {
+  pdl_wait();
+  if (!mask[blockIdx.x]) return;
+  gemv16_rg_body<FMT, MT, G, PRENORM>(nin, M, W, N, K, yf, wn, wk);
 }
 
 template <int FMT, int MT, int G, bool PRENORM>
@@ -1140,13 +1162,35 @@ void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float 
   }
 }
 
+void prenorm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, int K, __nv_bfloat16* out, GemvCfg cfg, cudaStream_t st) {
+  launch_pdl(k_gemv16_prenorm, dim3((M + kMaxRows - 1) / kMaxRows), dim3(32 * cfg.wn * cfg.wk), 0, st, cfg.pdl, NormIn{x, norm_w, eps, nullptr, nullptr, nullptr}, M, K, out);
+}
+
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
-                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st) {
-  if (M < 1 || M > kLowRows || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
+                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, const __nv_bfloat16* pre) {
+  if (M < 1 || M > (pre ? 64 : kMaxRows) || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
     die("gemv_bf16x_norm_masked: unsupported call M=%d K=%d mt=%d", M, K, cfg.mt);
   const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
   const int rows_cta = cfg.wn * 8 * 2;
   if (N % rows_cta) die("gemv_bf16x_norm_masked: N=%d not a multiple of %d", N, rows_cta);
+  if (M > kMaxRows) {  // the row-group kernels (gemv_bf16_norm_rows) on rows normalised before
+    const size_t red = (size_t)std::max(cfg.wk * kMaxRows * rows_cta, 256 + kMaxRows) * sizeof(float);
+    if (red > 48 * 1024) die("gemv_bf16x_norm_masked: %zu bytes of sums", red);
+    const NormIn nin2{pre, norm_w, eps, nullptr, nullptr, nullptr};
+    auto run = [&](auto* k) { launch_pdl(k, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), red, st, cfg.pdl, mask, nin2, M, X, N, K, yf, cfg.wn, cfg.wk); };
+    if (M <= 32) run(k_gemv16_rg_masked<kBF16X, 2, 2, true>);
+    else if (M <= 48) run(k_gemv16_rg_masked<kBF16X, 2, 3, true>);
+    else run(k_gemv16_rg_masked<kBF16X, 2, 4, true>);
+    return;
+  }
+  if (M > kLowRows) {  // the 16-row kernel: its shared memory holds the sums, the rows are normed as they are read
+    const size_t red = (size_t)std::max(cfg.wk * kMaxRows * rows_cta, 256 + kMaxRows) * sizeof(float);
+    if (red > 48 * 1024) die("gemv_bf16x_norm_masked: %zu bytes of sums", red);
+    launch_pdl(k_gemv16_r16_masked<kBF16X, 2, true>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), red, st, cfg.pdl, mask,
+               (const __nv_bfloat16*)nullptr, M, X, (const uint8_t*)nullptr, N, K, N, yf, (__nv_bfloat16*)nullptr, (uint8_t*)nullptr,
+               (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+    return;
+  }
   const size_t smem = (size_t)std::max(cfg.wk * kLowRows * rows_cta, 256 + kLowRows) * sizeof(float) + (size_t)M * (K + 32) * 2;
   static size_t attr = 48 * 1024;
   if (smem > attr) {

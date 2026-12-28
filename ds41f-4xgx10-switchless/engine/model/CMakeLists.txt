@@ -1,4 +1,4 @@
-add_library(dsmodel STATIC model.cu ablit.cu ops.cu fused.cu sample.cu prefill.cu prefill_two.cu state.cu spec.cu window.cu tenant.cu wave_probe.cu spill.cpp disk_file.cpp vmm.cpp vmm.cu chunks.cpp copy.cu mirror_state.cpp store_trace.cpp store_core.cpp quarter.cu vit_area.cu vit_cmd.cu rows_lend.cu)
+add_library(dsmodel STATIC model.cu cert4.cu ablit.cu ops.cu fused.cu sample.cu prefill.cu prefill_two.cu state.cu spec.cu window.cu tenant.cu wave_probe.cu spill.cpp disk_file.cpp vmm.cpp vmm.cu chunks.cpp copy.cu mirror_state.cpp store_trace.cpp store_core.cpp quarter.cu vit_area.cu vit_cmd.cu rows_lend.cu)
 # an old-rules build (CMAKE_CXX_FLAGS holds -DPICO_OLD_RULES) gives the kernels' sources the same definition, which nvcc does not take from it
 if(CMAKE_CXX_FLAGS MATCHES "-DPICO_OLD_RULES")
   target_compile_definitions(dsmodel PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:PICO_OLD_RULES>)
@@ -48,6 +48,13 @@ target_include_directories(row_attn_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(row_attn_test EXCLUDE_FROM_ALL tests/row_attn_test.cu)
 target_include_directories(row_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/attn/tests)
 target_link_libraries(row_attn_test dsmodel)
+
+# The certified head on two 4-bit planes against the full head on one GB10 (stop the engine first): every winner bit for bit, the bounds, two controls; --time
+# times both (tests/cert4_test.cu). head4_test: the planes' codec, host only
+add_executable(cert4_test EXCLUDE_FROM_ALL tests/cert4_test.cu)
+target_link_libraries(cert4_test dsmodel)
+add_executable(head4_test ../kernels/tests/head4_test.cpp)
+target_include_directories(head4_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # Copy drafting's matcher (copy.h) against a plain reference; host only, no GPU
 add_executable(copy_match_test tests/copy_match_test.cpp)

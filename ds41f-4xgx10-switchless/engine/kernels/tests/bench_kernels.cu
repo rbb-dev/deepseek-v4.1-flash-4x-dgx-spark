@@ -2,6 +2,8 @@
 // a different copy of the weights (copies total > 256 MB, L2 is 24 MB plus a 16 MB SLC). Launches
 // are captured in a CUDA graph; the figure is the median over repeats of (graph time / launches).
 // usage: bench_kernels [filter]  (head4: the head coded against the bf16 head, on the real head slice)
+#include <cuda.h>
+#include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -887,7 +889,7 @@ static void bench_prefill() {
 // floor is the touched experts' bytes (this rank's slices, scales included) at 235 GB/s: up w1 + w3,
 // down w2; the MoE's adds the shared expert's 8.9 MB. GB/s: those bytes over the time; "sum": the MoE's
 // time summed over the case's layers. PF_TURNS="<dir>/a<pos>.m<M> ..." adds a case for each pass the
-// engine dumped (DSGB10_ROUTE_DUMP in profiling builds: <prefix>.L<LL>.i32, the layers found); PF_ROUTES
+// engine dumped (DSGB10_PF_ROUTE_DUMP in profiling builds: <prefix>.L<LL>.i32, the layers found); PF_ROUTES
 // may then be unset. The scales are random (120..127) unless PF_SCALES=<layer> takes that layer's real
 // ones (all 384 experts, from MS_FILE or rank 0's file) for every layer. Variants: PF_DGRP="0 5 10" the
 // down kernel by these column blocks per CTA (PrefillTuning::dgrp, 0: k_moe_down_p; PF_DRING its weight
@@ -1513,6 +1515,47 @@ __global__ void k_sign(uint8_t* p, size_t n, uint32_t seed, uint8_t mask) {
   }
 }
 
+// PF_XMEM: where the activations lie: dev (or unset) cudaMalloc; numa the ring's kind (cuMemCreate on the host NUMA node); reg locked ordinary pages, registered
+// (cudaHostRegister), hugereg the same on huge pages; alloc cudaHostAlloc.
+static uint8_t* other_memory(const uint8_t* from, size_t bytes) {
+  const char* k = getenv("PF_XMEM");
+  if (!k || !strcmp(k, "dev")) return const_cast<uint8_t*>(from);
+  void* p = nullptr;
+  auto cu = [](CUresult r) { if (r != CUDA_SUCCESS) die("PF_XMEM: cu error %d", (int)r); };
+  if (!strcmp(k, "alloc")) {
+    CUDA_CHECK(cudaHostAlloc(&p, bytes, cudaHostAllocMapped));
+  } else if (!strcmp(k, "reg") || !strcmp(k, "hugereg")) {
+    const size_t two = (size_t)2 << 20, n = (bytes + two - 1) / two * two;
+    char* q = static_cast<char*>(mmap(nullptr, n + two, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (q == MAP_FAILED) die("PF_XMEM: mmap");
+    q = reinterpret_cast<char*>(((uintptr_t)q + two - 1) / two * two);
+    if (!strcmp(k, "hugereg")) madvise(q, n, MADV_HUGEPAGE);
+    memset(q, 0, n);
+    if (mlock(q, n)) printf("PF_XMEM: mlock failed, going on\n");
+    CUDA_CHECK(cudaHostRegister(q, n, cudaHostRegisterMapped));
+    CUDA_CHECK(cudaHostGetDevicePointer(&p, q, 0));
+  } else if (!strcmp(k, "numa")) {
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED, prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, prop.location.id = 0;
+    size_t gran = 0;
+    cu(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    const size_t n = (bytes + gran - 1) / gran * gran;
+    CUmemGenericAllocationHandle h;
+    CUdeviceptr va = 0;
+    cu(cuMemCreate(&h, n, &prop, 0)), cu(cuMemAddressReserve(&va, n, gran, 0, 0)), cu(cuMemMap(va, n, 0, h, 0));
+    CUmemAccessDesc acc[2]{};
+    CUDA_CHECK(cudaGetDevice(&acc[0].location.id));
+    acc[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE, acc[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    acc[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, acc[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    cu(cuMemSetAccess(va, n, acc, 2));
+    p = reinterpret_cast<void*>(va);
+  } else {
+    die("PF_XMEM: dev, numa, reg, hugereg or alloc, not %s", k);
+  }
+  CUDA_CHECK(cudaMemcpy(p, from, bytes, cudaMemcpyDefault));
+  return static_cast<uint8_t*>(p);
+}
+
 static int bench_ws(bool down) {
   std::vector<int> Ms = env_ints("PF_M"), vs = env_ints(down ? "PF_DWK" : "PF_UPK");
   if (Ms.empty()) Ms = {64, 200, 2000, 8192};
@@ -1579,6 +1622,7 @@ static int bench_ws(bool down) {
   uint8_t* xq = dev_fill((size_t)Mmax * kD, 13);
   k_sign<<<512, 256>>>(xq, (size_t)Mmax * kD, 37, 0x80);
   uint8_t* xs = dev_fill((size_t)Mmax * kD / 32, 14, 119, 4);
+  xq = other_memory(xq, (size_t)Mmax * kD);
   int *idx_u, *idx_s;
   float *wts, *yf;
   CUDA_CHECK(cudaMalloc(&idx_u, (size_t)Mmax * 24));

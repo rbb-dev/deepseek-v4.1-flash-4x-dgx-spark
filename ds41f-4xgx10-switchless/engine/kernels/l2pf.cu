@@ -19,7 +19,8 @@ constexpr int kRanges = kL2pfRanges;
 // a draft-pass site's prefetch time (us): the pass runs 18 collectives with no weight kernel running for 0.57-0.59 ms of
 // a step (rank 0, one capture), about 32 us each
 constexpr float kDraftUs = 32;
-constexpr float kGbps = 200;  // the pace (micro/l2_retention's lat test: no fill cost at ~175 in small bursts)
+// the pace. Measured with 2 to 8 sessions: at 225 steps of 3 to 7 rows are 1.6 % shorter than at 200, of 8 to 12 0.4 %, larger ones level; 250 gains no more
+constexpr float kGbps = 225;
 
 struct Queue {  // a layer's planned weights in the order the step reads them
   const uint8_t* p[kRanges];
@@ -111,9 +112,9 @@ __global__ void __launch_bounds__(32) k_l2pf_d(const __grid_constant__ Queue q, 
   }
 }
 
-// What the windows fetch, and for how long, in steps of 2 to 8 rows ([0]), of 9 to 16 ([1]) and of more ([2]): targets, a bit each (kL2pfWqb ..), and the four budgets in us
+// What the windows fetch, and for how long, in steps of 2 to 8 rows ([0]), of 9 to 16 ([1]), of 17 to 32 ([2]) and of more ([3]): targets, a bit each (kL2pfWqb ..), and the four budgets in us
 // (0: the formula of l2pf_plan). A collective's window ends with its arrival anyway; the attention's goes on under the output projections, whose own weights are
-// in the L2 by then; with 256 in the targets it starts with wq_b in place of the attention. DSGB10_L2PF_T=TARGETS,W1,W2,W3,W4 sets [1], DSGB10_L2PF_S [0] and DSGB10_L2PF_W [2], for measuring.
+// in the L2 by then; with 256 in the targets it starts with wq_b in place of the attention. DSGB10_L2PF_T=TARGETS,W1,W2,W3,W4 sets [1], DSGB10_L2PF_S [0] and DSGB10_L2PF_W [2] and [3], for measuring.
 struct PfTune {
   unsigned targets;
   int w[5];
@@ -121,17 +122,17 @@ struct PfTune {
 constexpr unsigned kPfEarly = 256;  // window 3 starts with wq_b
 constexpr unsigned kOut = 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate | 1u << kL2pfKeys;
 const PfTune& pf_tune(int R) {
-  static const std::array<PfTune, 3> t = [] {
-    std::array<PfTune, 3> v{PfTune{kOut, {0, 0, 0, 0, 0}}, PfTune{kOut | 1u << kL2pfWqb | 1u << kL2pfSh13 | kPfEarly, {0, 120, 60, 120, 60}},
-                            PfTune{kOut | 1u << kL2pfWqb, {0, 90, 35, 35, 40}}};
-    for (int i = 0; i < 3; ++i) {
+  static const std::array<PfTune, 4> t = [] {
+    std::array<PfTune, 4> v{PfTune{kOut, {0, 0, 0, 0, 0}}, PfTune{kOut | 1u << kL2pfWqb | 1u << kL2pfSh13 | kPfEarly, {0, 120, 60, 120, 60}},
+                            PfTune{kOut | 1u << kL2pfWqb, {0, 120, 60, 60, 60}}, PfTune{kOut | 1u << kL2pfWqb | 1u << kL2pfSh13, {0, 90, 35, 35, 40}}};
+    for (int i = 0; i < 4; ++i) {
       const char* n = i == 0 ? "DSGB10_L2PF_S" : i == 1 ? "DSGB10_L2PF_T" : "DSGB10_L2PF_W";
       const char* e = getenv(n);
       if (e && *e && sscanf(e, "%u,%d,%d,%d,%d", &v[i].targets, &v[i].w[1], &v[i].w[2], &v[i].w[3], &v[i].w[4]) != 5) die("%s=%s: five numbers", n, e);
     }
     return v;
   }();
-  return t[(R > kLowRows) + (R > kMaxRows)];
+  return t[(R > kLowRows) + (R > kMaxRows) + (R > 2 * kMaxRows)];
 }
 
 }  // namespace

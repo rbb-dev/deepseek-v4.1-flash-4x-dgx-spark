@@ -5,7 +5,7 @@
 
 add_library(dsk_kernels STATIC
   act_quant.cu
-  gemv_fp8.cu
+  gemv_fp8.cu fp8z.cu
   moe.cu
   gemv16.cu
   gemv_fp4.cu
@@ -23,6 +23,9 @@ target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 # collective's grid: every program that links the kernels links comm too (the kernel tests and benches as well as the engine)
 target_link_libraries(dsk_kernels PUBLIC dsgb10_comm)
 
+# The packed 8-bit weights on one GB10 (stop the engine first): every byte back, the products bit for bit, a control; --time (tests/fp8z_test.cu)
+add_executable(fp8z_test EXCLUDE_FROM_ALL tests/fp8z_test.cu)
+target_link_libraries(fp8z_test dsk_kernels)
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)
 
@@ -45,8 +48,9 @@ add_executable(test_kernels_red128 EXCLUDE_FROM_ALL tests/test_kernels.cu)
 target_compile_definitions(test_kernels_red128 PRIVATE TK_RG_MAX=128)
 target_link_libraries(test_kernels_red128 dsk_kernels)
 
+find_package(CUDAToolkit REQUIRED)
 add_executable(bench_kernels tests/bench_kernels.cu)
-target_link_libraries(bench_kernels dsk_kernels)
+target_link_libraries(bench_kernels dsk_kernels CUDA::cuda_driver)
 # whether the e4m3 x e2m1 MMA ignores the e2m1 container's padding bits, and the unpack forms' SASS (not run by the build)
 add_executable(mma_pad_probe tests/mma_pad_probe.cu)
 target_link_libraries(mma_pad_probe dsk_kernels)

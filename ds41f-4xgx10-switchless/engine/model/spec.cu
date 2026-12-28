@@ -1041,12 +1041,14 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       dw.head4 = q4, dw.head4_s = s4;
       // stack4: DSGB10_HEAD4_C1=1 keeps the FP8 copy beside the MXFP4 head: the certified head needs it, and batch passes
       // read it where DSGB10_DRAFT_HEAD4_BATCH does not give them the MXFP4 head (dspark.cu draft_batch_head)
-      static const bool keep8 = getenv("DSGB10_HEAD4_C1") && atoi(getenv("DSGB10_HEAD4_C1")) != 0;
+      // and the 4-bit planes hold what the certified head read of it (DSGB10_CERT4): it goes when every batch pass reads the MXFP4 head
+      static const bool asked8 = getenv("DSGB10_HEAD4_C1") && atoi(getenv("DSGB10_HEAD4_C1")) != 0;
+      const bool keep8 = asked8 && !(cert.four.rows && dspark::rule::head4_batch(getenv("DSGB10_DRAFT_HEAD4_BATCH")) >= dspark::rule::kMaxPassRows);
       if (keep8) {
         sp.whole.push_back(q), sp.whole.push_back(s);
         if (rank == 0) std::printf("draft head: MXFP4 for one-session drafts, the FP8 copy kept for batch passes\n");
       } else {
-        if (cert.on) die("model: DSGB10_CERT needs the FP8 head copy kept (DSGB10_HEAD4_C1=1 with --draft-head4)");
+        if (cert.on && !cert.four.rows) die("model: DSGB10_CERT needs the FP8 head copy kept (DSGB10_HEAD4_C1=1 with --draft-head4)");
         dw.head8 = dw.head8_s = nullptr;
         sync();
         CUDA_CHECK(cudaFree(q));
@@ -1126,7 +1128,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     if (rank == 0) std::printf("DSPARK_SIM=%s: %d tensors rounded in place\n", sim, n);
   }
   // DSGB10_DRAFT_FP4=BITS: the drafter's wq_b (8), wo_a (4), wo_b (2) and shared experts (1) again as MXFP4, made from the FP8 weights, for the batch passes of 2
-  // or 3 sessions (dspark.cu draft_batch). The FP8 weights stay: one-session passes, the wide pass and the certified head read them.
+  // or 3 sessions (dspark.cu draft_batch). The FP8 weights stay: one-session passes and the wide pass read them.
   // The copies are taken here, with the other copies of the draft module, before the store is sized.
   if (const int fp4 = dspark::rule::draft_fp4(getenv("DSGB10_DRAFT_FP4")); fp4 > 0) {
     size_t bytes = 0;
@@ -1578,7 +1580,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   for (int b = 0; b < bodies; ++b) {  // body b: b + 1 rows, or a wide bucket's rows (pad rows past the step's)
     const int R = b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows);
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
+    cert_cap = cert.shared && head_coded && R <= kCert4Rows;  // a step with a row it does not serve reads the whole head in it (cert4.h)
     forward_rows(R, ctx, 0, nullptr, 0);
+    cert_cap = false;
     // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64; 17 to 64: the 64-row
     // instance, whatever the build; 80 and 96: the 96-row one; 112 and 128: the 128-row one)
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::row_budget(R));

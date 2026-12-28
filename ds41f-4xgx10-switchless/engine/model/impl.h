@@ -27,6 +27,8 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "kernels/fp8z.h"
+#include "model/cert4.h"
 #include "model/ablit.h"
 #include "model/chunks.h"
 #include "model/img_results.h"
@@ -94,6 +96,8 @@ struct LayerW {
   // indexer (index sources; replicated)
   const uint8_t *ix_wqb = nullptr, *ix_sqb = nullptr;
   const bf16* ix_wproj = nullptr;
+  dsk::Fp8z z_wqb, z_ixqb, z_wob;                   // wq_b, the indexer's and wo_b packed (DSGB10_PACK8; no data: the steps read them as they are)
+  size_t zn_wqb = 0, zn_ixqb = 0, zn_wob = 0;       // their bytes
   // FFN
   uint8_t* gate = nullptr;  // bf16 [384][5120], tile_fp8 layout: every rank's 96 rows, all-gathered at bind
   const float* gate_bias = nullptr;
@@ -654,10 +658,16 @@ struct Model::Impl {
     comm::ArgMax *cand = nullptr, *gcand = nullptr;
     uint8_t* mask = nullptr;
     uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced
+    // DSGB10_CERT4 (default 1): two 4-bit planes in the FP8 copy's place (cert4.h), for the steps of one session and for shared steps of up to 64 rows
+    // (2: one session's only; 0: the FP8 form). four.rows: 0 off
+    Cert4 four;
+    bool shared = false;  // shared steps too
   } cert;
   bool cert_cap = false;  // capturing a certified body
   void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
   void cert_head(int R);
+  void pack8(int L);  // DSGB10_PACK8: the layer's packed copies
+  void cert4_setup(const uint8_t* head_raw);
 
   Impl(int r, const Options& op);
   ~Impl();

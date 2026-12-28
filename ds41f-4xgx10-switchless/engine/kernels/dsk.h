@@ -227,10 +227,12 @@ void gemv_bf16x(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, f
                 cudaStream_t st);
 void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N, int K,
                      float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st);
-// stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 8, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
+// stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 16, with pre <= 64, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
 // byte of mask is non-zero: those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
+// The rows of a wide step normalised as gemv_bf16_norm_rows does with pre (cfg: that call's), and the masked head on them: M 17 to 64, pre = out
+void prenorm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, int K, __nv_bfloat16* out, GemvCfg cfg, cudaStream_t st);
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
-                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st);
+                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, const __nv_bfloat16* pre = nullptr);
 // wide64, the coded-head GEMM: gemv_bf16x_norm (coded) / gemv_bf16_norm over M <= kWideRows rows, fp32 out, the weights read
 // once for every group of 16 rows (twice past 96 rows); the bits of calls of 16 rows in row order (M <= 16: that call).
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
@@ -263,6 +265,7 @@ void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Se
 // ctl (tests only, tiled weights, wk <= 16): 1 moves each interior slice end one step, 2 sums the slices in reverse.
 inline size_t atile_bytes(int K, int G) { return (size_t)(K / 64) * G * 1024; }
 inline size_t atile_scale_bytes(int K) { return (size_t)(K / 64) * 128 * (kWideRows > 64 ? 2 : 1); }
+void fp8_tile_scratch(uint8_t** at, uint8_t** sc);  // where gemv_fp8_rows puts the tile
 void atile_fp8(const uint8_t* xq, const uint8_t* xs, int M, int K, uint8_t* at, uint8_t* sc, bool pdl, cudaStream_t st);
 void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg, cudaStream_t st,
                  int ctl = 0);
