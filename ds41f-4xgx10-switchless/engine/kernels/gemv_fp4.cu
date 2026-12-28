@@ -4,6 +4,8 @@
 // runs gemv16.cu's kWOA MMAs on them (m16n8k16 bf16, fp32 accumulation; split-K across the warps of a CTA,
 // fixed-order reduction), the same steps in the same order: on weights that the FP8 head also holds, with the
 // same wk, gemv_fp4w_f32 gives gemv_fp8w_f32's bits at half the weight bytes.
+#include <type_traits>
+
 #include "common/check.h"
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
@@ -37,16 +39,16 @@ __device__ __forceinline__ void widen16_fp4(uint32_t lo, uint32_t hi, uint32_t s
 // 0-7, i = 0..15: kWOA's step 2j) and k = 128j + 64 + 16t + i (bytes 8-15: step 2j + 1); S [N/8][K/128][8 rows]
 // [4]: row g's scales of the groups 4j .. 4j + 3. Warp wi_k takes kWOA's steps p0 .. p1 - 1 (even bounds: the
 // host checks), in batches of KU tiles, double-buffered, the scales beside their tiles.
+// blk: the CTA's place in its matrix (blockIdx.x, or less the CTAs of the matrices before it in a launch of several).
 template <int MT>
-__global__ void __launch_bounds__(512) k_gemv_fp4w(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
-                                                    const uint8_t* __restrict__ S, int N, int K, float* __restrict__ yf,
-                                                    int wn, int wk) {
+__device__ __forceinline__ void gemv_fp4w_body(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
+                                               const uint8_t* __restrict__ S, int N, int K, float* __restrict__ yf, int wn, int wk,
+                                               int blk, float* red) {
   constexpr int RB = kLowRows, KU = 2;
-  extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wi_n = warp % wn, wi_k = warp / wn;
-  const int n_cta = blockIdx.x * rows_cta, n0 = n_cta + wi_n * 8 * MT;
+  const int n_cta = blk * rows_cta, n0 = n_cta + wi_n * 8 * MT;
   const int J = K / 128, P = K / 64;
   const int j0 = (P * wi_k) / wk / 2, j1 = (P * (wi_k + 1)) / wk / 2;
   const bool live = g < M;
@@ -129,6 +131,14 @@ __global__ void __launch_bounds__(512) k_gemv_fp4w(const __nv_bfloat16* __restri
 }
 
 template <int MT>
+__global__ void __launch_bounds__(512) k_gemv_fp4w(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
+                                                    const uint8_t* __restrict__ S, int N, int K, float* __restrict__ yf,
+                                                    int wn, int wk) {
+  extern __shared__ float red[];  // [wk][RB][rows_cta]
+  gemv_fp4w_body<MT>(x, M, W, S, N, K, yf, wn, wk, blockIdx.x, red);
+}
+
+template <int MT>
 void launch_fp4w(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf, GemvCfg cfg,
                  cudaStream_t st) {
   const int rows_cta = cfg.wn * 8 * MT;
@@ -153,105 +163,134 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 
 namespace {
 
-// The same MXFP4 head for many rows at once: a CTA of 8 warps takes 64 weight rows (8 per warp, in gemv_fp4w_f32's tile layout) and
-// up to MAXG groups of 16 activation rows, so the weights are read once for all of them. The activation rows go through shared
-// memory 64 at a time. For each row the MMAs, their operands and their order are gemv_fp4w_f32's with one warp over K (wk 1), so a
-// row's outputs do not depend on the other rows or on M, and equal that GEMV's (dspark/tests/lite_tests.cu compares them bit for
-// bit; the GEMV's wk 8 adds eight partial sums in warp order instead and differs in the last bits).
-// The work of bonellisystems (author michaeldeblok), adapted from shan-krish/pico-dgx-ds4, commit ae83a334 (MIT).
+// Weights of four bits for many rows at once: a CTA takes 64 weight rows, a warp one or two rows of tiles in the GEMVs' layouts,
+// and up to MAXG groups of 16 activation rows, so the weights are read once for all of them. The activation rows go through shared memory 64 values of K at a
+// time, and a warp uses what it reads of them for all its tiles: those reads are what bounds a launch of many rows. For each row the MMAs, their operands and
+// their order are the GEMV's with one warp over K (wk 1), so a row's outputs do not depend on the other rows or on M, and equal that GEMV's
+// (dspark/tests/lite_tests.cu compares them bit for bit; the GEMV's wk 8 adds eight partial sums in warp order instead and differs in the last bits).
+// The work of bonellisystems (author michaeldeblok), adapted from shan-krish/pico-dgx-ds4, commit ae83a334 (MIT); the two tiles a warp, the tiles on their
+// way and the staged rows' places are this engine's.
+constexpr int kStageRow = 72;  // a staged row's 64 values and 16 bytes more, so that the eight rows a warp reads at once lie in different banks of the shared memory
+// A warp's rows of tiles: two, but one from 8 groups on, whose sums alone would take most of the registers (160 rows: 1.2 ms against 2.0).
 template <int MAXG>
-__global__ void __launch_bounds__(256, 2)
-    k_gemm_fp4w_head(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
-                     int N, int K, float* __restrict__ yf) {
-  __shared__ __align__(16) __nv_bfloat16 sA[2][64][64];
+constexpr int kLowTiles = MAXG >= 8 ? 1 : 2;
+template <int MAXG>
+constexpr int kLowThreads = 256 / kLowTiles<MAXG>;
+template <int MAXG>
+__global__ void __launch_bounds__(kLowThreads<MAXG>, MAXG >= 8 ? 2 : 3) k_gemm_low(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                                                     int N, int K, float* __restrict__ yf) {
+  __shared__ __align__(16) __nv_bfloat16 sA[2][64][kStageRow];
+  constexpr int MT = kLowTiles<MAXG>, KT = 128, H = KT / 64;  // tiles a warp, a tile's values of K, its steps of 64
+  constexpr int SR = kLowThreads<MAXG> / 8;  // the rows a pass of the threads stages, 8 values each
+  constexpr int KU = 4;  // tiles in K at a time, the next KU on their way meanwhile: a launch of few CTAs keeps the memory busy no other way
+  constexpr int GS = MAXG < 4 ? MAXG : 4;  // groups staged at a time
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int n0 = blockIdx.x * 64 + warp * 8;
-  const int m0 = blockIdx.y * (MAXG * 16);
-  const int m_rem = min(MAXG * 16, M - m0);
-  if (m_rem <= 0) return;
-  const int J = K / 128;
-  const uint8_t* wrow = W + (size_t)(n0 / 8) * J * 512 + 16 * lane;
-  const uint8_t* srow = S + (size_t)(n0 / 8) * J * 32 + 4 * g;
+  const int n0 = blockIdx.x * 64 + warp * 8 * MT, m0 = blockIdx.y * (MAXG * 16), J = K / KT;
+  if (M <= m0) return;
   const int sh = 8 * (t >> 1);
-
-  float c[MAXG][4];
+  float c[MT][MAXG][4];
 #pragma unroll
-  for (int q = 0; q < MAXG; ++q) c[q][0] = c[q][1] = c[q][2] = c[q][3] = 0.f;
-
-  uint4 b_cur = ldg_stream128(wrow);
-  uint32_t s_cur = __ldg(reinterpret_cast<const uint32_t*>(srow));
-
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int q = 0; q < MAXG; ++q) c[i][q][0] = c[i][q][1] = c[i][q][2] = c[i][q][3] = 0.f;
+  uint4 ba[KU][MT], bb[KU][MT];
+  uint32_t sa[KU][MT], sb[KU][MT];
+  auto load = [&](uint4 (&b)[KU][MT], uint32_t (&s)[KU][MT], int j) {
+#pragma unroll
+    for (int u = 0; u < KU; ++u)
+      if (j + u < J)
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+          const size_t tile = (size_t)(n0 / 8 + i) * J + j + u;
+          b[u][i] = ldg_stream128(W + tile * 512 + 16 * lane);
+          s[u][i] = __ldg(reinterpret_cast<const uint32_t*>(S + tile * 32 + 4 * g));
+        }
+  };
+  load(ba, sa, 0);
   pdl_launch_dependents();
   pdl_wait();
+  const int m_rem = min(MAXG * 16, M - m0);
 
   int buf = 0;
-  const int sr0 = tid >> 3, sc = (tid & 7) * 8;
-
-  for (int j = 0; j < J; ++j) {
-    uint4 b_nxt = (j + 1 < J) ? ldg_stream128(wrow + (size_t)(j + 1) * 512) : make_uint4(0, 0, 0, 0);
-    uint32_t s_nxt = (j + 1 < J) ? __ldg(reinterpret_cast<const uint32_t*>(srow + (size_t)(j + 1) * 32)) : 0u;
+  auto comp = [&](const uint4 (&b)[KU][MT], const uint32_t (&s)[KU][MT], int j) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      uint32_t wv[8];
-      widen16_fp4(h ? b_cur.z : b_cur.x, h ? b_cur.w : b_cur.y, (s_cur >> (sh + 16 * h)) & 0xFFu, wv);
-      const int k0 = (2 * j + h) * 64;
+    for (int u = 0; u < KU; ++u) {
+      if (j + u >= J) break;
 #pragma unroll
-      for (int qb = 0; qb < MAXG; qb += 4) {
-        if (qb * 16 >= m_rem) break;
-        const int lr0 = qb * 16 + sr0;
-        const int lr1 = lr0 + 32;
-        *reinterpret_cast<uint4*>(&sA[buf][sr0][sc]) =
-            (lr0 < m_rem) ? __ldg(reinterpret_cast<const uint4*>(x + (size_t)(m0 + lr0) * K + k0 + sc)) : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(&sA[buf][sr0 + 32][sc]) =
-            (lr1 < m_rem) ? __ldg(reinterpret_cast<const uint4*>(x + (size_t)(m0 + lr1) * K + k0 + sc)) : make_uint4(0, 0, 0, 0);
-        __syncthreads();
+      for (int h = 0; h < H; ++h) {
+        uint32_t wv[MT][8];
 #pragma unroll
-        for (int dq = 0; dq < 4; ++dq) {
-          const int q = qb + dq;
-          if (q < MAXG && q * 16 < m_rem) {
-            const uint4 a0 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g][16 * t]);
-            const uint4 a1 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g][16 * t + 8]);
-            const uint4 a2 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g + 8][16 * t]);
-            const uint4 a3 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g + 8][16 * t + 8]);
-            mma_bf16(c[q], a0.x, a2.x, a0.y, a2.y, wv[0], wv[1]);
-            mma_bf16(c[q], a0.z, a2.z, a0.w, a2.w, wv[2], wv[3]);
-            mma_bf16(c[q], a1.x, a3.x, a1.y, a3.y, wv[4], wv[5]);
-            mma_bf16(c[q], a1.z, a3.z, a1.w, a3.w, wv[6], wv[7]);
-          }
+        for (int i = 0; i < MT; ++i) {
+          const uint4 v = b[u][i];
+          widen16_fp4(h ? v.z : v.x, h ? v.w : v.y, (s[u][i] >> (sh + 16 * h)) & 0xFFu, wv[i]);
         }
-        buf ^= 1;
+        const int k0 = (H * (j + u) + h) * 64;
+#pragma unroll
+        for (int qb = 0; qb < MAXG; qb += 4) {
+          if (qb * 16 >= m_rem) break;
+#pragma unroll
+          for (int z = 0; z * SR < GS * 16; ++z) {
+            const int r = z * SR + (tid >> 3), lr = qb * 16 + r;
+            *reinterpret_cast<uint4*>(&sA[buf][r][(tid & 7) * 8]) =
+                lr < m_rem ? __ldg(reinterpret_cast<const uint4*>(x + (size_t)(m0 + lr) * K + k0 + (tid & 7) * 8)) : make_uint4(0, 0, 0, 0);
+          }
+          __syncthreads();
+#pragma unroll
+          for (int dq = 0; dq < GS; ++dq) {
+            const int q = qb + dq;
+            if (q < MAXG && q * 16 < m_rem) {
+              const uint4 a0 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g][16 * t]);
+              const uint4 a1 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g][16 * t + 8]);
+              const uint4 a2 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g + 8][16 * t]);
+              const uint4 a3 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g + 8][16 * t + 8]);
+#pragma unroll
+              for (int i = 0; i < MT; ++i) {
+                mma_bf16(c[i][q], a0.x, a2.x, a0.y, a2.y, wv[i][0], wv[i][1]);
+                mma_bf16(c[i][q], a0.z, a2.z, a0.w, a2.w, wv[i][2], wv[i][3]);
+                mma_bf16(c[i][q], a1.x, a3.x, a1.y, a3.y, wv[i][4], wv[i][5]);
+                mma_bf16(c[i][q], a1.z, a3.z, a1.w, a3.w, wv[i][6], wv[i][7]);
+              }
+            }
+          }
+          buf ^= 1;
+        }
       }
     }
-    b_cur = b_nxt;
-    s_cur = s_nxt;
+  };
+  for (int j = 0; j < J; j += 2 * KU) {
+    if (j + KU < J) load(bb, sb, j + KU);
+    comp(ba, sa, j);
+    if (j + KU >= J) break;
+    if (j + 2 * KU < J) load(ba, sa, j + 2 * KU);
+    comp(bb, sb, j + KU);
   }
-
 #pragma unroll
-  for (int q = 0; q < MAXG; ++q) {
-    const int r0 = m0 + q * 16 + g;
-    if (r0 < M) {
-      yf[(size_t)r0 * N + n0 + 2 * t] = c[q][0];
-      yf[(size_t)r0 * N + n0 + 2 * t + 1] = c[q][1];
-    }
-    const int r1 = r0 + 8;
-    if (r1 < M) {
-      yf[(size_t)r1 * N + n0 + 2 * t] = c[q][2];
-      yf[(size_t)r1 * N + n0 + 2 * t + 1] = c[q][3];
+  for (int i = 0; i < MT; ++i) {
+    const int n = n0 + 8 * i + 2 * t;
+#pragma unroll
+    for (int q = 0; q < MAXG; ++q) {
+      const int r0 = m0 + q * 16 + g, r1 = r0 + 8;
+      if (r0 < M) yf[(size_t)r0 * N + n] = c[i][q][0], yf[(size_t)r0 * N + n + 1] = c[i][q][1];
+      if (r1 < M) yf[(size_t)r1 * N + n] = c[i][q][2], yf[(size_t)r1 * N + n + 1] = c[i][q][3];
     }
   }
+}
+// the smallest number of groups that holds M rows: 1, 2, 4, 8, or 12 a CTA and as many CTAs over the rows as it takes
+template <class Go>
+void with_groups(int M, Go go) {
+  if (M <= 16) go(std::integral_constant<int, 1>{}, 1);
+  else if (M <= 32) go(std::integral_constant<int, 2>{}, 1);
+  else if (M <= 64) go(std::integral_constant<int, 4>{}, 1);
+  else if (M <= 128) go(std::integral_constant<int, 8>{}, 1);
+  else go(std::integral_constant<int, 12>{}, (M + 191) / 192);
 }
 
 }  // namespace
 
 void gemm_fp4w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf, cudaStream_t st) {
   if (M < 1 || (N & 63) || (K & 127)) die("gemm_fp4w_f32_p: unsupported M=%d N=%d K=%d", M, N, K);
-  const dim3 blk(256);
-  if (M <= 16) launch_pdl(k_gemm_fp4w_head<1>, dim3(N / 64, 1), blk, 0, st, true, x, M, W, S, N, K, yf);
-  else if (M <= 64) launch_pdl(k_gemm_fp4w_head<4>, dim3(N / 64, 1), blk, 0, st, true, x, M, W, S, N, K, yf);
-  else if (M <= 128) launch_pdl(k_gemm_fp4w_head<8>, dim3(N / 64, 1), blk, 0, st, true, x, M, W, S, N, K, yf);
-  else launch_pdl(k_gemm_fp4w_head<12>, dim3(N / 64, (M + 191) / 192), blk, 0, st, true, x, M, W, S, N, K, yf);
+  with_groups(M, [&](auto g, int over) { launch_pdl(k_gemm_low<g.value>, dim3(N / 64, over), dim3(kLowThreads<g.value>), 0, st, true, x, M, W, S, N, K, yf); });
 }
-
 
 namespace {
 
@@ -524,6 +563,5 @@ void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W
   launch_pdl(hi ? k_gemv_mxf4<1, true, true> : k_gemv_mxf4<1, true, false>, dim3(N / 32), dim3(32 * cfg.wn * cfg.wk),
              smem, st, cfg.pdl, xq, xs, M, W4, S4, N, K, group_rows, nullptr, oq, os, cfg.wn, cfg.wk);
 }
-
 
 }  // namespace dsk

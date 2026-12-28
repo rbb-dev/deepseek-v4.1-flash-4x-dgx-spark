@@ -523,6 +523,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   static const int kD = dspark::draft_rows();  // the drafts of a pass: 5 unless DSGB10_DRAFT_MAX
   // rows a step can reach past the previous step's last: the chain's drafts, or copy drafting's (copy.h) when copy rows are on
   static const int kR = model::copy::verify_reach(kD, (model::copy::mode() & model::copy::kRows) != 0, model::copy::copy_rows());
+  // how far past a step's accepted rows the drafter's block writes: what `written` takes. The rows of a step queued ahead count when that step is read
+  static const int kBlock = model::copy::verify_reach(kD, (model::copy::mode() & model::copy::kRows) != 0);
   DecodeEnd e;
   e.written = c.pos0;
   // verify rows stay below pos_end: the tokens they emit stay within max_new and the context. As in
@@ -640,7 +642,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 #endif
     if (g_log_detail) g_t_late.push_back(now_s());
     if (model::copy::mode() & model::copy::kAdapt) e.copy_obs(o.copy_obs[0], o.copy_chance);
-    e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + kR));
+    e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + kBlock));
     if (i > 0) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       e.copy_long.add(o.step_rows, o.rows);
@@ -682,7 +684,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       wd.started = now_s();
       const model::SampleOut& q = m.wait(first + i + 1);
       wd.started = 0;
-      e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kR));
+      e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kBlock));
       next_ran = true;
     }
     const int kv_end = H <= F || next_ran ? H + 1 : F + 1;  // positions [pos0, kv_end) hold the history's KV
@@ -710,7 +712,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
-    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps, paused))
+    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps, paused) &&
+        turns::solo_ahead_keeps_window(o.next_pos0, o.next_rows, kR, next_snap))
       verify_next(o.next_pos0 + o.next_rows + kR, launched), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
     if (step) step();

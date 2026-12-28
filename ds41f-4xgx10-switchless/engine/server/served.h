@@ -56,7 +56,7 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_CF_ALPHA", "1.0"},    {"DSGB10_BATCH_CF", "1"},         {"DSGB10_BATCH_TRIM", "1"},
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                            {"DSGB10_CERT", "1"},
     {"DSGB10_RING_DIRECT", "2"},   {"DSGB10_WIDE_SH", "1"},          {"DSGB10_WIDE_AR", "2"},
-    {"DSGB10_HEADG", "2"},         {"DSGB10_COPY_ROWS", "64"},       {"DSGB10_REUSE_EXACT", "1"},
+    {"DSGB10_HEADG", "2"},         {"DSGB10_COPY_ROWS", "128"},      {"DSGB10_REUSE_EXACT", "1"},
     {"DSGB10_PF_DP", "1"},         // a prompt's attention by rows (model/row_attn_rule.h): the same bits, faster
     // exact shared steps: a request's bits are the same alone and beside others (docs/batching.md)
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},      {"DSGB10_WIDE_EXACT_MT", "2"},
@@ -77,6 +77,8 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_DRAFT_HEAD4_BATCH", "160"},
     // a shared step's sessions hand their new rows to the drafter in one call (dspark.h AcceptAll): the same bytes, faster with every session more
     {"DSGB10_ACCEPT_ALL", "1"},
+    // sampled requests without a seed: the drafter guesses with the noise the sampler will draw with, so more guesses hold (docs/batching.md)
+    {"DSGB10_GSAMPLE", "1"},       {"DSGB10_GCOUPLE", "0.8"},
     // prompt passes of 1,024 rows or more: the FFN's all-gather overlaps the shared expert (the same bits)
     {"DSGB10_PF_OVL_FFN", "1"},
     // long prompts: the indexer's top 512 without writing the scores (the same picks)

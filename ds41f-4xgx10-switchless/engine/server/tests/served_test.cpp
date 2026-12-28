@@ -35,7 +35,7 @@ static const std::map<std::string, std::string> kEnvValues = {
     {"DSGB10_CF_ALPHA", "1.0"},    {"DSGB10_BATCH_CF", "1"},    {"DSGB10_BATCH_TRIM", "1"},
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                       {"DSGB10_CERT", "1"},
     {"DSGB10_RING_DIRECT", "2"},   {"DSGB10_WIDE_SH", "1"},     {"DSGB10_WIDE_AR", "2"},
-    {"DSGB10_HEADG", "2"},         {"DSGB10_COPY_ROWS", "64"},    {"DSGB10_REUSE_EXACT", "1"},
+    {"DSGB10_HEADG", "2"},         {"DSGB10_COPY_ROWS", "128"},   {"DSGB10_REUSE_EXACT", "1"},
     {"DSGB10_PF_DP", "1"},
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},   {"DSGB10_WIDE_EXACT_MT", "2"},
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "2"}, {"DSK_MOE_DOWN", "1"},

@@ -2063,8 +2063,8 @@ int main(int argc, char** argv) {
     }
     if (a.spec && a.bgraph_check)  // the passes' drafts against each entry's one-session draft
       std::printf("batch: draft check: %u words of the entries' drafts and confidence differ from their one-session "
-                  "drafts (0: the pass over the entries is bit for bit each entry's own)\n",
-                  m.spec_batch_mismatches());
+                  "drafts (0: the pass over the entries is bit for bit each entry's own); %u of them drafts, in %u passes of an entry\n", n[0], n[1], n[2]);
+    }
     return 0;
   }
 
@@ -2085,6 +2085,10 @@ int main(int argc, char** argv) {
       c.spec_force = force;
       if (probe) std::copy(probe, probe + model::ops::kDrafts, c.spec_probe);
       if (probe) c.sp.n_top = model::ops::kTopLogprobs;  // the target's own top logprobs too (the draft gate study)
+      if (a.temp > 0) {  // a text sampled with this seed: the drafts take its noise (DSGB10_GCOUPLE), as when it was written
+        c.sp.temperature = a.temp, c.sp.top_p = a.top_p, c.sp.seed = a.seed;
+        c.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true);
+      }
       bcast(ring, c);
       wd.started = now_s();
       const model::SampleOut& o = m.wait(run_rows(m, c));

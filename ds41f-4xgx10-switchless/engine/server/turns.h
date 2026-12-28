@@ -150,6 +150,16 @@ inline bool refill_pays(int empty, double left_ms, double cost_tokens = 21.0) {
   return seats_lost_tps(empty) * left_ms / 1000.0 >= cost_tokens;
 }
 
+// Which set of prompt buffers a reader begins on (Cmd::rows_set). second: the second set is held and wanted. rest: the rows it has to read; standing: the most the
+// standing set takes at once; pair: from how many rows on a piece in the second set runs as two passes. long_there: a prompt of more rows than the standing set
+// takes is read on the second set (its passes may pause and keep their rows there); brief: this one is read beside decoders and shall not wait for such a pass.
+inline int begins_on_set(bool second, int rest, int standing, int pair, bool slices, bool long_there, bool brief) {
+  if (!second || rest < std::min(standing + 1, pair)) return 0;
+  return slices && long_there && brief ? 0 : 1;
+}
+// Another reader's pass is paused in the second set, where this one is to go on: it goes on in the standing set instead of waiting, when its rest fits there
+inline bool leaves_second_set(bool other_paused, int mid_rows, int rest, int standing) { return other_paused && mid_rows == 0 && rest <= standing; }
+
 // A pause (the control word's pause bit) seen at a step: the entries go on through the step already queued, whose rows run
 // in any case and whose tokens are the entry's own (the tokens of a step are kept), and stop after it. A step is queued
 // behind the one just read when `queued_on`; with none queued the entry stops now.
@@ -177,6 +187,10 @@ inline bool solo_may_launch(int launched, int count, bool paused) {
   return count <= 0 || launched < count;
 #endif
 }
+// Whether spec_loop may queue a step behind one that is not read yet: that one has the rows [pos, pos + rows), the queued one starts behind its last accepted
+// row and its own last row lies at most `reach` further. A window bookmark at b copies the keys b - 128 .. b - 1 out of a ring of 256 when the step that passed
+// b is read, behind everything queued: a queued row at b + 128 or later would have taken their places. next: the first bookmark not made yet.
+inline bool solo_ahead_keeps_window(int pos, int rows, int reach, int next) { return next > pos + rows || pos + rows + reach < next + 128; }
 inline bool solo_feeds_last(bool by_count) {
 #ifdef PICO_EDGE_V1
   (void)by_count;

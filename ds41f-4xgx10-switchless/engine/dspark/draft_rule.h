@@ -15,6 +15,15 @@ namespace dspark::rule {
 // The most rows a draft pass has: kDraftModel rows per session, kWideEnts sessions (dspark.h; dspark.cu asserts they agree).
 constexpr int kMaxPassRows = 160;
 
+#ifdef __CUDACC__
+#define DRULE_HD __host__ __device__
+#else
+#define DRULE_HD
+#endif
+// The last position place j of a block of nd looks at, the block's anchor at p (its places at p + 1 .. p + nd). see (DSGB10_DRAFT_SEE): the first `see` places
+// look at each other alone, as in a block of `see`; the places behind them look at the whole block. A block of at most `see` places is not changed by it.
+DRULE_HD constexpr int sees_to(int p, int j, int nd, int see) { return p + (j < see && see < nd ? see : nd); }
+
 // Parses a whole decimal number up to `max`, with no sign and no trailing text. Returns false if the text is not such a number.
 inline bool parse_rows(const char* e, int max, int* v) {
   if (!e || !*e) return false;

@@ -95,7 +95,7 @@ struct Result {
 Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& edits, int rows, int enter, const Rules& rl,
              bool present_rule, int ring = 0, int shared = 0) {  // shared: 1 every step a shared one, 2 every other one
   const int P0 = (int)text.size();
-  Sim s(ring > 0 ? ring : P0 + L + 128);
+  Sim s(ring > 0 ? ring : P0 + L + 256);
   for (int i = 0; i < P0; ++i) s.tok[i % s.u.cap] = text[i];
   s.u.len = P0;
   index_range(s.u, 0, P0 - 1);
@@ -109,19 +109,19 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
   Run run{}, ref{};  // ref: the right rule fed the same steps, for the shadow of `fails`
   Result R;
   // the given step: the first 8 tokens of the reply, the bonus after them
-  int32_t rowtok[64];
+  int32_t rowtok[kMaxLong + 1];
   int pos0 = P0, count = 8;
   for (int r = 0; r < 8; ++r) rowtok[r] = truth(P0 + r);
   int32_t bonus = truth(P0 + 8);
   int step_rows = 8;
   bool verify = false;
-  int32_t drafts[64];
+  int32_t drafts[kMaxLong + 1];
   while (true) {
     append_step(s.u, pos0, count, rowtok, bonus);
     const int P = pos0 + count;
     ++R.steps;
     R.out_tokens += count;
-    if (P - P0 >= L - 70) break;
+    if (P - P0 >= L - (rows > 64 ? 134 : 70)) break;
     const int room = P0 + L + 100 - 1 - P;
     int n = 0;
     if (present_rule) {  // the rule before this change: the proposal after the bare tail, at most 7 drafts
@@ -136,7 +136,7 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
       n = sh ? share_step(run, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, drafts)
              : run_step(run, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, xb, drafts);
       if (sh && n > kShareDrafts) ++R.bad_rows;
-      int32_t refout[64];
+      int32_t refout[kMaxLong + 1];
       if (sh) share_step(ref, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, refout);
       else run_step(ref, s.u, verify, pos0, step_rows, count, rowtok, bonus, P, room, cap, enter, xb, refout);
       if (rl.no_fails) run.fails = 0;
@@ -148,7 +148,7 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
     if (n > R.max_drafts) R.max_drafts = n;
     const bool is_long = n > kMaxDrafts;
     const int rws = 1 + n;
-    if (!(rws <= 8 || (shared && rws <= 16) || (rws >= 29 && rws <= 32 && rows >= 32) || (rws >= 57 && rws <= 64 && rows >= 64))) ++R.bad_rows;
+    if (!(rws <= 8 || (shared && rws <= 16) || (rws >= 29 && rws <= 32 && rows >= 32) || (rws >= 57 && rws <= 64 && rows >= 64) || (rws >= 113 && rws <= 128 && rows >= 128))) ++R.bad_rows;
     if (is_long) ++R.long_steps;
     rowtok[0] = bonus;
     for (int j = 0; j < n; ++j) rowtok[1 + j] = drafts[j];
@@ -191,6 +191,8 @@ void h1_stream() {
     const Result r32 = drive(text, 4000, {}, 32, 32, ok, false);
     say(r32.max_drafts == 31 && r32.bad_rows == 0, "H1: ROWS=32 stops at 31 drafts and 29..32 rows");
     const Result r8 = drive(text, 4000, {}, 8, 32, ok, false);
+    const Result r128 = drive(text, 4000, {}, 128, 32, ok, false);
+    say(r128.bad_rows == 0 && r128.bad_tokens == 0 && r128.max_drafts == 127 && r128.partial_long == 0 && r128.steps < r64.steps * 2 / 3, "S1: ROWS=128: 127 drafts a step, every row count has a body, a third fewer steps");
     say(r8.max_drafts == 0 || r8.max_drafts <= 0, "H1: ROWS=8 never runs a long step");
     say(r64.steps < r32.steps && r32.steps < r8.steps, "H1: more rows, fewer steps for the same text");
   }
@@ -203,6 +205,8 @@ void h1_stream() {
   {  // a repeat with edits: partial long steps, and no long step begins before enter << fails tokens matched
     std::vector<int> edits;
     for (int j = 300; j < 3900; j += 331) edits.push_back(j);
+    const Result e128 = drive(text, 4000, edits, 128, 32, ok, false);
+    say(e128.bad_rows == 0 && e128.bad_tokens == 0, "S3: ROWS=128: a repeat with edits: every row count has a body, every draft is the source's");
     const Result r = drive(text, 4000, edits, 64, 32, ok, false);
     say(r.long_steps > 0 && r.partial_long > 0, "H1: edits: long steps run and some are rejected in part");
     say(r.early_entry == 0, "H1: edits: a long step begins only after enter << fails matching tokens");
@@ -415,10 +419,10 @@ void h2_fit() {
 }
 
 void h4_settings() {
-  say(rows_from(nullptr) == 8 && rows_from("") == 8 && rows_from("8") == 8 && rows_from("32") == 32 && rows_from("64") == 64,
+  say(rows_from(nullptr) == 8 && rows_from("") == 8 && rows_from("8") == 8 && rows_from("32") == 32 && rows_from("64") == 64 && rows_from("128") == 128,
       "H4: DSGB10_COPY_ROWS: unset, 8, 32, 64");
-  for (const char* bad : {"16", "0", "9", "033", "64 ", " 32", "x", "-8", "128", "4"})
-    say(rows_from(bad) == -1, "H4: DSGB10_COPY_ROWS: a value outside 8 / 32 / 64 is refused");
+  for (const char* bad : {"16", "0", "9", "033", "64 ", " 32", "x", "-8", "4"})
+    say(rows_from(bad) == -1, "H4: DSGB10_COPY_ROWS: a value outside 8 / 32 / 64 / 128 is refused");
   say(enter_from(nullptr) == 32 && enter_from("") == 32 && enter_from("8") == 8 && enter_from("72") == 72 && enter_from("16") == 16,
       "H4: DSGB10_COPY_ENTER: default 32, range 8..72");
   for (const char* bad : {"7", "73", "-1", "x", "3 2", "99999999999"})
@@ -427,7 +431,10 @@ void h4_settings() {
   say(run_env_error(nullptr, nullptr, msg, sizeof msg) == 0, "H4: unset settings are good");
   say(run_env_error("16", nullptr, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_COPY_ROWS=16"), "H4: the refusal names the setting and its text");
   say(run_env_error("64", "5", msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_COPY_ENTER=5"), "H4: the second setting is checked too");
-  say(cap_idx(8) == 0 && cap_idx(32) == 1 && cap_idx(64) == 2, "H4: the ladder's top by ROWS");
+  say(cap_idx(8) == 0 && cap_idx(32) == 1 && cap_idx(64) == 2 && cap_idx(128) == 3, "H4: the ladder's top by ROWS");
+  say(exact_mask(128) == ((1 << 3) | (1 << 7) | (1 << 11)) && long_drafts(3) == 127 && kMaxLong == 127, "H4: ROWS=128: bodies of 32, 64 and 128 rows, 127 drafts");
+  say(copy_fit(127, exact_mask(128)) == 127 && copy_fit(126, exact_mask(128)) == 126 && copy_fit(111, exact_mask(128)) == 63 && copy_fit(64, exact_mask(128)) == 63 && copy_fit(50, exact_mask(128)) == 31,
+      "H2: ROWS=128: a count without a body falls to the next one below");
   say(exact_mask(8) == 0 && exact_mask(32) == (1 << 3) && exact_mask(64) == ((1 << 3) | (1 << 7)), "H4: the exact buckets by ROWS");
   say(bucket_rows(kBucket32) == 32 && bucket_rows(kBucket64) == 64, "H4: the bucket indices name 32 and 64 rows");
   // the table of twelve (the wide bodies of a 96 and a 128 build): the eight before, then 80, 96, 112 and 128 rows; a copy step never
@@ -468,7 +475,7 @@ void h5_learner() {
   q.tok[0] = 7;
   say(outcome(q, true, -1, 100, 3, 7).bucket == 1, "H5: a short step's record still gives its outcome");
   say(kMaxDrafts == 7, "H5: the learner's proposals stay at 7 rows");
-  say(verify_reach(5, true) == 7 && verify_reach(5, true, 8) == 7 && verify_reach(5, true, 32) == 63 && verify_reach(5, false, 64) == 5,
+  say(verify_reach(5, true) == 7 && verify_reach(5, true, 8) == 7 && verify_reach(5, true, 32) == 63 && verify_reach(5, true, 64) == 63 && verify_reach(5, true, 128) == 127 && verify_reach(5, false, 64) == 5,
       "H4: the host's reach widens to 63 rows with long steps, and only with copy rows on");
 }
 

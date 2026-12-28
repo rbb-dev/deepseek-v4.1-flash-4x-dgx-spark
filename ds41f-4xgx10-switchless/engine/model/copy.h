@@ -51,7 +51,7 @@ inline int min_match() {
   }();
   return n;
 }
-// Long copy steps (copy_run.h): DSGB10_COPY_ROWS = 8 (unset: the steps of before) | 32 | 64, DSGB10_COPY_ENTER = the match length
+// Long copy steps (copy_run.h): DSGB10_COPY_ROWS = 8 (unset: the steps of before) | 32 | 64 | 128, DSGB10_COPY_ENTER = the match length
 // (kOrder..kOrder + kBack, default 32) a cursor needs before its first long step. A text outside the range is -1.
 constexpr int kRowsDefault = 8, kEnterDefault = 32, kEnterMax = kOrder + kBack;
 inline int rows_from(const char* e) {
@@ -59,6 +59,7 @@ inline int rows_from(const char* e) {
   if (e[0] == '8' && !e[1]) return 8;
   if (e[0] == '3' && e[1] == '2' && !e[2]) return 32;
   if (e[0] == '6' && e[1] == '4' && !e[2]) return 64;
+  if (e[0] == '1' && e[1] == '2' && e[2] == '8' && !e[3]) return 128;
   return -1;
 }
 inline int enter_from(const char* e) {
@@ -79,7 +80,7 @@ inline bool copy_share() {
 }
 // The first of the two settings outside its range, as "NAME=text: what it takes" in msg; 0 when both are fine.
 inline int run_env_error(const char* rows, const char* enter, char* msg, size_t n) {
-  if (rows_from(rows) < 0) return std::snprintf(msg, n, "DSGB10_COPY_ROWS=%s: 8, 32 or 64", rows), 1;
+  if (rows_from(rows) < 0) return std::snprintf(msg, n, "DSGB10_COPY_ROWS=%s: 8, 32, 64 or 128", rows), 1;
   if (enter_from(enter) < 0) return std::snprintf(msg, n, "DSGB10_COPY_ENTER=%s: a match length %d..%d", enter, kOrder, kEnterMax), 1;
   return 0;
 }
@@ -96,10 +97,10 @@ inline int copy_enter() {
   static const int v = enter_from(getenv("DSGB10_COPY_ENTER")) > 0 ? enter_from(getenv("DSGB10_COPY_ENTER")) : kEnterDefault;
   return v;
 }
-// Long steps' bits in StepIn::copy, beside the mode bits: the ladder's top (0 / 1 / 2) in bits 8-9, shared steps in bit 10, the entry length in bits 16-23.
+// Long steps' bits in StepIn::copy, beside the mode bits: the ladder's top (0 .. 3) in bits 8-9, shared steps in bit 10, the entry length in bits 16-23.
 // 0 (DSGB10_COPY_ROWS unset or 8): no long step, the step as without them.
 inline int32_t long_bits() {
-  const int top = copy_rows() >= 64 ? 2 : copy_rows() >= 32 ? 1 : 0;
+  const int top = copy_rows() >= 128 ? 3 : copy_rows() >= 64 ? 2 : copy_rows() >= 32 ? 1 : 0;
   return top ? (int32_t)(top << 8 | copy_enter() << 16 | (copy_share() ? 1 << 10 : 0)) : 0;
 }
 CPY_HD inline bool long_share(int32_t copy_word) { return (copy_word >> 10) & 1; }
@@ -108,9 +109,9 @@ CPY_HD inline int long_enter(int32_t copy_word) { return (copy_word >> 16) & 255
 
 // The drafts a step's rows can reach past the previous step's last row, for the host's mapped-memory bounds (cmd.cpp:
 // verify(pos + 1 + reach)): the chain's kDrafts, or kMaxDrafts when copy rows are on.
-// With long copy steps (DSGB10_COPY_ROWS above 8, copy_run.h) a step of one session reaches 63 rows past the previous step's last.
+// With long copy steps (DSGB10_COPY_ROWS above 8, copy_run.h) a step of one session reaches 63 rows past the previous step's last, 127 with 128.
 CPY_HD inline int verify_reach(int chain_drafts, bool rows_on, int long_rows = 8) {
-  return rows_on ? (long_rows > 8 ? 63 : kMaxDrafts) : chain_drafts;
+  return rows_on ? (long_rows > 64 ? 127 : long_rows > 8 ? 63 : kMaxDrafts) : chain_drafts;
 }
 
 CPY_HD inline bool valid_token(int32_t t) { return t >= 0 && t < kVocabIds; }

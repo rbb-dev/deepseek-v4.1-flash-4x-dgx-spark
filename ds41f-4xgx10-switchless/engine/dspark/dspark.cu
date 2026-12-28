@@ -38,7 +38,8 @@ constexpr int kTopKPad = dsk::kTopK;  // dsk::moe's picks per row
 // The block rows of draft() in device memory (DSGB10_DRAFT_MAX), set once by the first Draft and read by the kernels
 // below; the passes over several entries always run kDraftModel rows.
 __device__ int g_nd1 = kDraftModel;
-__global__ void nd_set_kernel(int a) { g_nd1 = a; }
+__device__ int g_see1 = kDraft;  // draft_see()
+__global__ void nd_set_kernel(int a, int see) { g_nd1 = a, g_see1 = see; }
 __global__ void nd_get_kernel(int* o) { o[0] = g_nd1; }
 __global__ void nd_set1_kernel(int a) { g_nd1 = a; }  // DSGB10_DRAFT_DYN: first in each body of the step's draft switch
 int nd_env(const char* name) {
@@ -184,7 +185,7 @@ __global__ void __launch_bounds__(kDim / 8) draft_prep_kernel(const int* token, 
     const int p = *start;
     pos[j] = p + 1 + j;
     lo[j] = max(0, p - (attn::kWindow - 1));
-    hi[j] = p + g_nd1;
+    hi[j] = rule::sees_to(p, j, g_nd1, g_see1);
     if (j == 0) ids[0] = id;
   }
 }
@@ -211,7 +212,7 @@ __global__ void __launch_bounds__(kDim / 8) draft_prep_batch_kernel(const int* e
     const int p = start[e];
     pos[r] = p + 1 + j;
     lo[r] = max(0, p - (attn::kWindow - 1));
-    hi[r] = p + nd;
+    hi[r] = rule::sees_to(p, j, nd, g_see1);
     if (j == 0) ids[8 * e] = id;
   }
 }
@@ -804,6 +805,15 @@ int draft_rows() {
   static const int v = nd_env("DSGB10_DRAFT_MAX");
   return v;
 }
+int draft_see() {
+  static const int v = [] {
+    const char* e = getenv("DSGB10_DRAFT_SEE");
+    const int x = e && *e ? atoi(e) : kDraft;
+    if (x < kDraftModel || x > kDraft) die("DSGB10_DRAFT_SEE=%s: %d..%d", e, kDraftModel, kDraft);
+    return x;
+  }();
+  return v;
+}
 
 void main_hidden(const uint16_t* x, int rows, int slot, uint16_t* mh, bool pdl, cudaStream_t s) {
   if (rows < 1 || rows > kMaxHidden || slot < 0 || slot > 2) die("dspark::main_hidden: rows %d slot %d", rows, slot);
@@ -1107,7 +1117,7 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
     int* o;
     int got = -1;
     CUDA_CHECK(cudaMalloc(&o, 4));
-    nd_set_kernel<<<1, 1>>>(draft_rows());
+    nd_set_kernel<<<1, 1>>>(draft_rows(), draft_see());
     nd_get_kernel<<<1, 1>>>(o);
     CUDA_CHECK(cudaMemcpy(&got, o, 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaFree(o));

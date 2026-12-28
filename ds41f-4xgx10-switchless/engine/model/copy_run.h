@@ -14,23 +14,23 @@ namespace model::copy {
 
 constexpr int kMaxFails = 3;
 constexpr int kStepRows = 8;                            // rows of one session's step before long steps (config.h kMaxSessRows)
-constexpr int kMaxLong = 63;                            // the most drafts of a long step: 64 rows less the bonus
-// The ladder: drafts a step may hold at rung 0 / 1 / 2. (Functions, not arrays: the device reads them too.)
-CPY_HD constexpr int long_drafts(int idx) { return idx >= 2 ? 63 : idx == 1 ? 31 : kMaxDrafts; }
+constexpr int kMaxLong = 127;                           // the most drafts of a long step: 128 rows less the bonus
+// The ladder: drafts a step may hold at rung 0 / 1 / 2 / 3. (Functions, not arrays: the device reads them too.)
+CPY_HD constexpr int long_drafts(int idx) { return idx >= 3 ? 127 : idx == 2 ? 63 : idx == 1 ? 31 : kMaxDrafts; }
 // The rows of wide bucket i: ops::wide_bucket_rows (spec.cu checks the two agree at the start).
 CPY_HD constexpr int bucket_rows(int i) {
   return i == 0 ? 20 : i == 1 ? 24 : i == 2 ? 28 : i == 3 ? 32 : i == 4 ? 40 : i == 5 ? 48 : i == 6 ? 56 : i == 7 ? 64 : i == 8 ? 80
          : i == 9 ? 96 : i == 10 ? 112 : 128;
 }
 constexpr int kNumBuckets = 12;                         // the list's length (ops::kNumWideBuckets)
-constexpr int kBucket32 = 3, kBucket64 = 7;             // the buckets that have an exact body: a long copy step stays within 64 rows
+constexpr int kBucket32 = 3, kBucket64 = 7, kBucket128 = 11;  // the buckets that have an exact body. 128 rows and the 128 before them are what a window's ring holds
 
-// The ladder's top for a DSGB10_COPY_ROWS value: 0 (8: no long steps), 1 (32), 2 (64).
-CPY_HD inline int cap_idx(int rows) { return rows >= 64 ? 2 : rows >= 32 ? 1 : 0; }
-// The buckets with an exact body, as a mask over kBucketRows: 32 -> {32 rows}, 64 -> {32 rows, 64 rows}.
-CPY_HD inline int exact_mask(int rows) { return rows >= 64 ? (1 << kBucket32) | (1 << kBucket64) : rows >= 32 ? 1 << kBucket32 : 0; }
+// The ladder's top for a DSGB10_COPY_ROWS value: 0 (8: no long steps), 1 (32), 2 (64), 3 (128).
+CPY_HD inline int cap_idx(int rows) { return rows >= 128 ? 3 : rows >= 64 ? 2 : rows >= 32 ? 1 : 0; }
+// The buckets with an exact body, as a mask over kBucketRows: 32 -> {32 rows}, 64 -> {32, 64}, 128 -> {32, 64, 128}.
+CPY_HD inline int exact_mask(int rows) { return (rows >= 32 ? 1 << kBucket32 : 0) | (rows >= 64 ? 1 << kBucket64 : 0) | (rows >= 128 ? 1 << kBucket128 : 0); }
 
-// The smallest bucket that holds R rows (R in 17..128; a copy step's rows stay within 64, buckets 8 to 11 have no exact body).
+// The smallest bucket that holds R rows (R in 17..128).
 CPY_HD inline int bucket_of_rows(int R) {
   int i = 0;
   while (i < kNumBuckets - 1 && bucket_rows(i) < R) ++i;

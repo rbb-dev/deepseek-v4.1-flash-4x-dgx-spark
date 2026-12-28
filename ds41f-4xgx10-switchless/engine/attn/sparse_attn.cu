@@ -908,6 +908,9 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
     CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
     CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
     CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_fold_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(FoldSmem)));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_fold_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(FoldSmem)));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_fold_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(FoldSmem)));
     return true;
   }();
   (void)once;
@@ -943,6 +946,19 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
     attr[1].id = cudaLaunchAttributeClusterDimension, attr[1].val.clusterDim.x = c, attr[1].val.clusterDim.y = attr[1].val.clusterDim.z = 1;
     cfg.attrs = attr, cfg.numAttrs = c > 1 ? 2 : 1;
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, c == 4 ? attn_row_kernel<4> : c == 2 ? attn_row_kernel<2> : attn_row_kernel<1>, a));
+    return;
+  }
+  // DSGB10_ATTN_FOLD (default 1): the drafter's rows over more key blocks than attn_row_kernel takes
+  static const bool fold = !getenv("DSGB10_ATTN_FOLD") || atoi(getenv("DSGB10_ATTN_FOLD")) != 0;
+  if (fold && wb.lo && a.nblocks > kRowBlocks && a.nblocks <= kFoldBlocks) {
+    const int c = row_attn_parts(rows);
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(rows * c), cfg.blockDim = dim3(kRowThreads), cfg.dynamicSmemBytes = sizeof(FoldSmem), cfg.stream = s;
+    cudaLaunchAttribute attr[2];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization, attr[0].val.programmaticStreamSerializationAllowed = pdl;
+    attr[1].id = cudaLaunchAttributeClusterDimension, attr[1].val.clusterDim.x = c, attr[1].val.clusterDim.y = attr[1].val.clusterDim.z = 1;
+    cfg.attrs = attr, cfg.numAttrs = c > 1 ? 2 : 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, c == 4 ? attn_fold_kernel<4> : c == 2 ? attn_fold_kernel<2> : attn_fold_kernel<1>, a));
     return;
   }
   launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);

@@ -537,6 +537,26 @@ int main() {
   });
   both("control: refusing 95 is caught by 95", [](int (*f)(const char*), bool) { check(f("95") == 95, "95 accepted"); });
 
+  {  // DSGB10_DRAFT_SEE: which places of a block a place looks at, against the rule written out place by place
+    auto right = [](auto f) {
+      bool ok = true;
+      for (int nd = 5; nd <= 7; ++nd)
+        for (int see = 5; see <= 7; ++see)
+          for (int j = 0; j < nd; ++j)
+            for (int k = 0; k < nd; ++k)  // place k stands at position 100 + 1 + k
+              ok = ok && (101 + k <= f(100, j, nd, see)) == !(j < see && k >= see);
+      return ok;
+    };
+    using dspark::rule::sees_to;
+    check(right([](int p, int j, int nd, int see) { return sees_to(p, j, nd, see); }), "see: the first places look at each other alone, the others at every place");
+    bool same = true;
+    for (int j = 0; j < 5; ++j) same = same && sees_to(40, j, 7, 5) == sees_to(40, j, 5, 5) && sees_to(40, j, 6, 5) == sees_to(40, j, 5, 7);
+    check(same, "see: the first five of a longer block see what a block of five sees");
+    check(!right([](int p, int, int nd, int see) { return p + (see < nd ? see : nd); }), "control: the bound put on every place is caught");
+    check(!right([](int p, int j, int nd, int see) { return sees_to(p, j + 1, nd, see); }), "control: one place too few is caught");
+    check(!right([](int p, int, int nd, int) { return p + nd; }), "control: no bound is caught");
+  }
+
   std::printf("exact_rule_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;
 }

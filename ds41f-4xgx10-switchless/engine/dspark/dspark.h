@@ -33,6 +33,9 @@ inline constexpr int kDraft = 7;    // block rows a one-session pass can run AT 
 inline constexpr int kDraftModel = 5;
 inline constexpr int kDraftShort = 3;  // a batch pass's short block
 int draft_rows();  // kDraftModel..kDraft
+// The places at the front of a longer block that look at each other alone (DSGB10_DRAFT_SEE, kDraftModel..kDraft; kDraft: every place at every other). The drafter was
+// trained on blocks of kDraftModel: with 5 the first five guesses are those of such a block, whatever stands behind them.
+int draft_see();
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
 inline constexpr int kMaxHidden = dsk::kWideRows;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide64: 64, 96 or 128 by the build)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass

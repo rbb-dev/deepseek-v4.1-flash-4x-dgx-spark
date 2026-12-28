@@ -192,7 +192,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
     unsigned body = (unsigned)(d->rows - 1 + cv);
     if (xmask && d->rows > copy::kStepRows) {
       int b = copy::bucket_of_rows(d->rows);
-      while (b < copy::kBucket64 && !((xmask >> b) & 1)) ++b;  // the last bucket with an exact body (a copy step stays within 64 rows)
+      while (b < copy::kBucket128 && !((xmask >> b) & 1)) ++b;  // the bucket's body, or the next one up that has one
       int j = 0;
       for (int i = 0; i < b; ++i) j += (xmask >> i) & 1;
       body = (unsigned)(xbase + j);
@@ -342,7 +342,7 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
       const int ltop = (in->copy & copy::kRows) ? copy::long_top(in->copy) : 0;
       if (ltop > 0)  // the cursor walks this step's tokens, the ladder takes its verdict, and a long step may follow
         n_long = copy::run_step(cp.dev->run[uidx], u, in->spec == ops::kSpecVerify, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus, P,
-                                in->pos_end - 1 - P, ltop, copy::long_enter(in->copy), copy::exact_mask(ltop == 2 ? 64 : 32), ltok);
+                                in->pos_end - 1 - P, ltop, copy::long_enter(in->copy), copy::exact_mask(ltop == 3 ? 128 : ltop == 2 ? 64 : 32), ltok);
       const int maxm = min(copy::kMaxDrafts - k, in->pos_end - 1 - (P + k));
       if (in->max_drafts > 0 && maxm > 0 && n_long == 0) {
         int32_t d[ops::kDrafts];
@@ -605,7 +605,8 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
     // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
     const bool narrow = opt.trim16 && in->rbudget <= kDecodeRows;
-    const int floor_rows = narrow ? 0 : kDecodeRows;
+    // With trim16 2 the search goes on below 16 rows too (the two lines of prices meet there): the best size of a step that could have been wide is often a narrow one.
+    const int floor_rows = narrow || opt.trim16 > 1 ? 0 : kDecodeRows;
     if ((in->rbudget > kDecodeRows && rows > kDecodeRows) || narrow) {
       int nses = 0;  // the entries on: a body past 96 rows is priced by them (DSGB10_WIDE_PRICE)
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q) nses += sn[q] >= 0;
@@ -698,7 +699,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
 }
 
 // DIAGNOSTICS (Options::bgraph_check): one entry's drafts from the one-session draft() (a: ids [6], conf [5]
-// and survival [5]) against the pass's (b), word by word; mism counts the words that differ.
+// and survival [5]) against the pass's (b), word by word; mism counts the words that differ, the drafts among them, and the passes compared.
 __global__ void k_spec_draft_check(const int* a_ids, const float* a_conf, const int* b_ids, const float* b_conf,
                                    unsigned* mism) {
   const int t = threadIdx.x;
@@ -707,6 +708,8 @@ __global__ void k_spec_draft_check(const int* a_ids, const float* a_conf, const 
   else if (t < 11) bad = __float_as_int(a_conf[t - 6]) != __float_as_int(b_conf[t - 6]);
   else if (t < 16) bad = __float_as_int(a_conf[8 + t - 11]) != __float_as_int(b_conf[8 + t - 11]);
   if (bad) atomicAdd(mism, 1u);
+  if (bad && t < 6) atomicAdd(mism + 1, 1u);
+  if (t == 0) atomicAdd(mism + 2, 1u);
 }
 
 // The batch step's publication, after every entry's draft pass.
@@ -1243,7 +1246,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
                 "a batch pass's rows per entry are the drafter's own, its short block's or its longest's");
   sp.bent = dalloc<int>(ops::kMaxSess);
   sp.pstab = dalloc<int>((size_t)ops::kMaxSess * ops::kBatchDrafts);
-  sp.mism = dalloc<unsigned>(1);
+  sp.mism = dalloc<unsigned>(3);
   if (sp.bents >= 2) sp.draft->enable_batch();
   // DSGB10_BATCH_CF=1 (the batch gate reads the MLP's survival): batch passes run the confidence MLP over their rows too.
   // Needs DSGB10_CF_MLP; the same on every rank (a collective).
@@ -1260,6 +1263,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     for (int s = 0; s < nslots; ++s) ctx[unit_of[s]] = slot_ctx_[s];
     sp.copy = std::make_unique<copy::Index>(ctx, nunits, (size_t)opt.copy_mib << 20, st);
     if (copy::copy_rows() > copy::kStepRows && (copy::mode() & copy::kRows)) {  // long copy steps (copy_run.h)
+      if (copy::copy_rows() > kMaxRows) die("model: DSGB10_COPY_ROWS=%d in a build of at most %d rows a step", copy::copy_rows(), kMaxRows);
       sp.xlong = true;
       sp.xmask = copy::exact_mask(copy::copy_rows());
       for (int i = 0; i < ops::kNumWideBuckets; ++i)
@@ -1272,8 +1276,8 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       CUDA_CHECK(cudaMemsetAsync(sp.csave, 0, (size_t)3 * 2 * kMaxRows * kHead * sizeof(float), st));
       if (rank == 0)
         std::printf("copy: long steps on (DSGB10_COPY_ROWS=%d, DSGB10_COPY_ENTER=%d): exact bodies of %s rows in the one-session step graph, "
-                    "up to %d drafts a step\n", copy::copy_rows(), copy::copy_enter(), copy::copy_rows() >= 64 ? "32 and 64" : "32",
-                    copy::copy_rows() >= 64 ? 63 : 31);
+                    "up to %d drafts a step\n", copy::copy_rows(), copy::copy_enter(), copy::copy_rows() >= 128 ? "32, 64 and 128" : copy::copy_rows() >= 64 ? "32 and 64" : "32",
+                    copy::long_drafts(copy::cap_idx(copy::copy_rows())));
     }
     if (rank == 0)
       std::printf("copy: drafting on, %.1f MiB of the %d MiB arena per rank (an estimate of one session's lookup: a few us per step, "
