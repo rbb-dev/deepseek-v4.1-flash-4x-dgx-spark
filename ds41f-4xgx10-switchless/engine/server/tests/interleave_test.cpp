@@ -260,10 +260,10 @@ int main() {
     check(long_piece == brief_piece, "red: a long prompt's piece is sized as a brief reader's");
   }
   st.prefill_rows = 8192;
-  // decode windows: share of the time (default 40: unit x 40/60), capped
-  near(il::window_ms(st, 547.0), 547.0 * 40 / 60, "share 40, a 5120 piece (547 ms)");
-  st.share = 10;
-  near(il::window_ms(st, 547.0), 547.0 * 10 / 90, "share 10");
+  // decode windows: share of the time, capped
+  near(il::window_ms(st, 547.0), 547.0 * 10 / 90, "share 10, the default, a 5120 piece (547 ms)");
+  st.share = 40;
+  near(il::window_ms(st, 547.0), 547.0 * 40 / 60, "share 40");
   st.share = 90;
   near(il::window_ms(st, 547.0), 1000.0, "share 90: 4923 ms capped at 1000");
   st.share = 50;
@@ -537,6 +537,7 @@ int main() {
     // with nobody decoding the rows rule (whole_rows) as before. The measured case: a 40,000-token prompt whose
     // fork point leaves 26,688 rows to read, beside four decoders: read in one run, their longest wait was 2.43 s (MEASURED).
     il::Settings st;
+    st.share = 40;  // this case's share
     st.prefill_rows = 16384;
     const il::Cost c0;
     const double step4 = turns::decoders_step_ms(4, 0, 0);  // 63 ms: four decoders, the scheduler's median
@@ -564,6 +565,7 @@ int main() {
     near(il::reader_window_ms(st, 452.8, true, 157.5, 63.0), 157.5, "a brief reader's window: the run's edge");
     near(il::reader_window_ms(st, 452.8, false, 157.5, 63.0), il::window_ms(st, 452.8), "a long prompt's: the share, as before");
     near(il::reader_window_ms(st, 452.8, true, 5000.0, 63.0), il::window_ms(st, 452.8), "never longer than the share's window");
+    near(il::reader_window_ms(il::Settings{}, 452.8, true, 157.5, 63.0), 63.0, "at the default share: one step, the share's 50 ms being shorter");
     // sixteen decoders (143 ms a step, the edge 357.5): the brief piece is 1,024 rows (170 ms), the share's window 113 ms, one step floors it
     const double step16 = turns::decoders_step_ms(16, 0, 0), edge16 = il::Edge{}.value(step16);
     const int p16 = il::piece_rows(st, c0, il::sizing_step_ms(true, step16, edge16), true);
@@ -1090,13 +1092,18 @@ int main() {
                 turns::solo_ahead_keeps_window(1000, 128, 127, INT32_MAX),
             "steps of 64 rows never wait for a bookmark, steps of 128 only near one");
     // the second set of prompt buffers: who begins on it, and who leaves it when another reader's pass is paused there
-    check(turns::begins_on_set(true, 8193, 8192, 3584, true, false, false) == 1 && turns::begins_on_set(true, 3584, 8192, 3584, true, false, true) == 1 &&
-              turns::begins_on_set(true, 3583, 8192, 3584, true, false, true) == 0 && turns::begins_on_set(false, 30000, 8192, 3584, true, false, false) == 0,
+    check(turns::begins_on_set(true, 8193, 8192, 3584, true, 0, false, false) == 1 && turns::begins_on_set(true, 3584, 8192, 3584, true, 0, true, false) == 1 &&
+              turns::begins_on_set(true, 3583, 8192, 3584, true, 0, true, false) == 0 && turns::begins_on_set(false, 30000, 8192, 3584, true, 0, false, false) == 0,
           "begins_on_set: from the pair's rows on, while the set is there");
-    check(turns::begins_on_set(true, 5000, 8192, 3584, true, true, true) == 0 && turns::begins_on_set(true, 20000, 8192, 3584, true, true, true) == 0 &&
-              turns::begins_on_set(true, 20000, 8192, 3584, true, true, false) == 1 && turns::begins_on_set(true, 20000, 8192, 3584, false, true, true) == 1,
+    check(turns::begins_on_set(true, 5000, 8192, 3584, true, 100000, true, false) == 0 && turns::begins_on_set(true, 20000, 8192, 3584, true, 100000, true, false) == 0 &&
+              turns::begins_on_set(true, 20000, 8192, 3584, true, 100000, false, false) == 1 && turns::begins_on_set(true, 20000, 8192, 3584, false, 100000, true, false) == 1,
           "begins_on_set: a brief reader stays off a set that a long prompt may pause in");
-    check(turns::begins_on_set(true, 20000, 8192, 3584, true, false, true) == 1, "begins_on_set: a short prompt on the set keeps nobody off it");
+    check(turns::begins_on_set(true, 20000, 8192, 3584, true, 0, true, false) == 1, "begins_on_set: a short prompt on the set keeps nobody off it");
+    check(turns::begins_on_set(true, 15617, 8192, 3584, true, 5500, true, false) == 1, "red: begins_on_set: goes after a prompt with fewer rows left");
+    check(turns::begins_on_set(true, 30000, 8192, 3584, true, 9000, true, true) == 0, "red: begins_on_set: read whole or third: not on the paused pass's set");
+    check(turns::begins_on_set(true, 30000, 8192, 3584, true, 0, true, true) == 1, "begins_on_set: read whole with nobody on the set: the set");
+    check(turns::whole_on_standing(1, true) && !turns::whole_on_standing(1, false) && !turns::whole_on_standing(0, true), "red: a whole read leaves the set another's pass is paused in");
+    check(turns::begins_on_set(true, 15617, 8192, 3584, true, 15618, true, false) == 0, "begins_on_set: it goes before the one on the set: the standing set, at once");
     check(turns::leaves_second_set(true, 0, 5000, 8192) && !turns::leaves_second_set(true, 0, 8193, 8192) && !turns::leaves_second_set(true, 4096, 5000, 8192) &&
               !turns::leaves_second_set(false, 0, 5000, 8192),
           "leaves_second_set: behind another's paused pass, when the rest fits the standing set and no pass of its own is paused");
@@ -1162,11 +1169,115 @@ int main() {
       check(n == 4 && order[0] == 0 && order[1] == 1 && order[2] == 2 && order[3] == 3, "long prompts of one length end in the order they came");
       check(il::second_first(4, 5) && !il::second_first(5, 5) && !il::second_first(6, 5), "the one with fewer rows left first, the front one when level");
     }
+    // a chunk read in two parts, 20 layers each
+    const il::Part big{16384, 0, 40}, small{890, 20, 40}, one{15461};
+    eq(il::next_cut(c, one, 0, true, 380.0, false), il::slice_cut(c, 15461, 0, true, 380.0), "a chunk of one part: as slice_cut");
+    eq(il::next_cut(c, big, 18, true, 5000.0, false), 20, "red: the first part ends at its own end, whatever the gap leaves");
+    eq(il::next_cut(c, small, 20, true, 400.0, false), 0, "the second part is priced by its own rows");
+    eq(il::next_cut(c, big, 10, true, 400.0, true), 12, "beside runs with slices: about 110 ms");
+    eq(il::next_cut(c, big, 19, true, 400.0, true), 20, "red: and no further than the part's end");
+    eq(il::next_cut(c, small, 20, true, 400.0, true), 39, "the second part: 19 of its cheap layers at once");
+    eq(il::next_cut(c, small, 39, true, 400.0, true), 0, "its last layer: to the chunk's end");
+    eq(il::weave_end(big, true), 20, "red: a run's slices end at the first part's end");
+    eq(il::weave_end(small, true), 39, "the prompt's last layer is left for between runs");
+    eq(il::weave_end(small, false), 40, "of a chunk that is not the last none is");
+    eq(il::weave_end(one, true), 19, "one part, the prompt's last chunk");
+    {  // a layer's cost learned from the silence before a step (fails with -DPICO_WOVEN_V1)
+      const auto run_of = [](il::SliceCost& c, int rows, int span, int steps, double layer, double own, double first, double plan, double dear = 0) {  // dear: the layers before a run's third step
+        il::Woven o{il::weave_rate(c, rows, 10, plan, 600.0), span, plan};
+        double worst = 0;
+        for (int k = 0; k < steps; ++k) {
+          const int l = k ? std::min(il::weave_layers(o.rate, k), span) - std::min(il::weave_layers(o.rate, k - 1), span) : 0;
+          const double silence = l * (dear > 0 && k == 2 ? dear : layer) + (k ? own : first);
+          worst = std::max(worst, silence), o.step(silence);
+        }
+        il::observe_woven(c, rows, o);
+        return worst;
+      };
+      for (const auto& [rows, layer] : {std::pair{32768, 105.0}, {15461, 48.0}}) {
+        il::SliceCost w;
+        double worst = 0;
+        for (int i = 0; i < 60; ++i) {
+          const double ms = run_of(w, rows, i % 3 == 1 ? 4 : 19, i % 3 == 2 ? 2 : 4, layer, 45.0, 60.0, 70.0);
+          if (i >= 12) worst = std::max(worst, ms);
+        }
+        char what[160];
+        std::snprintf(what, sizeof what, "red: %d rows in slices: silence %.0f ms, within the gap (layer %.1f, learned %.1f)", rows, worst, layer * 16384 / rows, w.woven_ms > 0 ? w.woven_ms : w.layer_ms);
+        check(worst <= 600.0, what);
+        check(w.woven_ms >= 0.9 * layer * 16384 / rows && w.woven_ms <= 1.1 * layer * 16384 / rows, "red: and the layer's cost is the one there is");
+      }
+      {  // one step of each run is dearer
+        il::SliceCost d;
+        double worst = 0;
+        for (int i = 0; i < 40; ++i) {
+          const double ms = run_of(d, 32768, 19, 4, 88.0, 45.0, 60.0, 70.0, 130.0);
+          if (i >= 12) worst = std::max(worst, ms);
+        }
+        char what[160];
+        std::snprintf(what, sizeof what, "red: the dearest step of a run counts: silence %.0f ms (learned %.1f)", worst, d.woven_ms);
+        check(worst <= 600.0 && d.woven_ms >= 0.9 * 65.0 - 6.5, what);
+        il::Woven o{1024 * 5, 20, 45.0, true}, open{1024 * 5, 20, 45.0};
+        for (const double s : {60.0, 545.0, 545.0, 1045.0, 45.0}) o.step(s), open.step(s);
+        check(std::fabs(o.ms - 100.0) < 0.1 && open.ms > 150.0, "red: the wait for a part's end is not a layer's time");
+        il::SliceCost told;
+        told.woven_ms = told.layer_ms;
+        const auto silence = [&](double step, int groups) { return il::weave_layers(il::weave_rate(told, 32768, 10, step, 600.0, groups), 1) * told.layers_ms(32768, 1) + step; };
+        const auto layers = [&](const il::SliceCost& c, bool shut) { return il::weave_layers(il::weave_rate(c, 16384, 10, 75.0, 600.0, 1, shut), 1); };
+        check(layers(told, true) * told.layer_ms + told.start_ms + 75.0 <= 600.0 && layers(told, false) > layers(told, true), "red: a part that ends inside the run: the next one's start counts");
+        check(layers(il::SliceCost{}, false) * 1.25 * told.layer_ms + 75.0 <= 600.0 && layers(il::SliceCost{}, false) < layers(told, false), "red: before a run has told, a layer inside one is reckoned dearer");
+        {  // the first runs after a start
+          il::SliceCost n;
+          n.layer_ms = 45.0;
+          double worst = 0;
+          for (int i = 0; i < 6; ++i) worst = std::max(worst, run_of(n, 16384, 19, 3, 56.0, 75.0, 90.0, 75.0));
+          char what[160];
+          std::snprintf(what, sizeof what, "red: the first runs after a start: silence %.0f ms, within the gap", worst);
+          check(worst <= 600.0, what);
+        }
+        check(silence(200.0, 1) <= 600.0, "a long step counts itself");
+        {  // steps longer than planned keep the gap
+          int over = 0, planned = 0;
+          for (double step = 20.0; step <= 200.0; step += 1.0)
+            for (double layer = 40.0; layer <= 72.0; layer += 0.5) {
+              il::SliceCost m;
+              m.woven_ms = layer;
+              const int l = il::weave_layers(il::weave_rate(m, 32768, 10, step, 600.0), 1);
+              if (l > 1) ++planned, over += l * 2 * layer + step + 42.0 > 600.0;
+            }
+          char what[160];
+          std::snprintf(what, sizeof what, "red: the margin covers a step longer than planned (%d of %d plans do not)", over, planned);
+          check(planned > 5000 && over == 0, what);
+        }
+        check(silence(75.0, 1) > 480.0 && silence(75.0, 1) <= 600.0, "red: sixteen replies: the gap is used");
+        check(2 * silence(75.0, 2) <= 600.0, "two groups of replies wait for each other's step and slice");
+      }
+      il::SliceCost w;
+      for (int i = 0; i < 40; ++i) run_of(w, 32768, 19, 4, 150.0, 45.0, 60.0, 45.0);
+      check(std::fabs(w.woven_ms - 75.0) < 0.5 && w.layer_ms == il::SliceCost{}.layer_ms, "a layer's cost in a run is kept beside the one of the slices between runs");
+      const double before = w.woven_ms;
+      run_of(w, 890, 19, 4, 500.0, 45.0, 60.0, 45.0), il::observe_woven(w, 16384, il::Woven{1024, 19, 45.0});
+      check(w.woven_ms == before, "a part of 890 rows teaches nothing, nor does a run without a layer");
+      il::Woven stall{1024, 19, 45.0};
+      stall.step(60.0), stall.step(60000.0), il::observe_woven(w, 16384, stall);
+      check(w.woven_ms <= 1.6 * before, "one stall does not turn it");
+      for (int i = 0; i < 40; ++i) run_of(w, 32768, 19, 4, 100.0, 45.0, 60.0, 45.0);
+      check(std::fabs(w.woven_ms - 50.0) < 1.0, "and it comes down again");
+    }
+    eq(il::next_cut(il::SliceCost{}, {15461}, 4, true, 60.0, true), 5, "a short slice too ends where the room does");
+    // a paused chunk counts by its layers
+    eq(il::rows_left(17274, 0, 0, 0, 0, 0), 17274, "nothing begun: all of it");
+    eq(il::rows_left(17274, 0, 17274, 16384, 0, 10), 17274 - 8192, "red: ten of twenty layers: half of the part is read");
+    eq(il::rows_left(17274, 0, 17274, 890, 20, 30), 445, "red: the second part, half read: its other half is left");
+    eq(il::rows_left(100000, 32768, 32768, 32768, 0, 5), 100000 - 32768 - 8192, "red: a later chunk: the chunks before it and its own layers");
+    check(!il::second_first(15617, il::rows_left(17274, 0, 17274, 16384, 0, 10)), "red: a half read prompt of 17,274 is not overtaken by a new one of 15,617");
+    check(il::second_first(4000, il::rows_left(131072, 0, 32768, 32768, 0, 10)), "a short one still goes before a long one");
     eq(il::slice_cut(c, 32768, 17, true, 380.0), 19, "the prompt's end counts: the replay and the head do not fit behind three layers");
     eq(il::slice_cut(c, 32768, 5, false, 10.0), 6, "one layer at least");
     eq(il::slice_layers(c, 32768, il::kSliceMs), 1, "a slice between two runs that carry slices: one layer of 32,768 rows");
     eq(il::slice_layers(c, 8192, il::kSliceMs), 4, "four of 8,192");
-    const int r = il::weave_rate(c, 32768, 40, 60.0);  // the steps have 40 % of the time: 90 ms of layers a step of 60 ms
+    il::SliceCost cw = c;
+    cw.woven_ms = cw.layer_ms;
+    const int r = il::weave_rate(cw, 32768, 40, 60.0, 600.0);
     check(std::fabs(r / 1024.0 * c.layers_ms(32768, 1) / 60.0 - 1.5) < 0.01, "layers and steps stand 60 to 40");
     eq(il::weave_layers(r, 0), 0, "nothing before the first step");
     bool rising = true, reach = true;
@@ -1177,7 +1288,18 @@ int main() {
       reach = reach && il::weave_layers(r, k) >= layers && il::weave_layers(r, k - 1) < layers;
     }
     check(reach, "weave_steps is the first step before which that many layers are queued");
-    check(il::weave_rate(c, 32768, 60, 60.0) < r, "a larger share for the decoders: fewer layers a step");
+    check(il::weave_rate(cw, 32768, 60, 60.0, 600.0) < r, "a larger share for the decoders: fewer layers a step");
+    for (const int rows : {8192, 15461, 32768})  // a small share keeps the gap
+      for (const int users : {1, 4, 8, 16, 32}) {
+        const double step = turns::decoders_step_ms(users, 0, 0);
+        const int w = il::weave_rate(cw, rows, 10, step, 600.0);
+        int most = 0;
+        for (int k = 1; k < 200; ++k) most = std::max(most, il::weave_layers(w, k) - il::weave_layers(w, k - 1));
+        char what[160];
+        std::snprintf(what, sizeof what, "red: share 10, %d replies, %d rows: %d layers, %.0f ms and the step of %.0f fit the gap", users, rows, most, c.layers_ms(rows, most), step);
+        check(most <= 1 || c.layers_ms(rows, most) + step <= 600.0, what);
+      }
+    check(il::weave_rate(cw, 8192, 10, 20.0, 600.0) > 1024 * 6, "where the gap has room the share decides");
     il::SliceCost l = c;
     for (int i = 0; i < 40; ++i) il::observe_slice(l, 32768, 5, 2, false, false, 180.0);
     check(std::fabs(l.layer_ms - 45.0) < 0.1, "the layer's cost is learned from the slices");

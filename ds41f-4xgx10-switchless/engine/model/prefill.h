@@ -182,6 +182,7 @@ struct Prefill {
     int layer = 0;      // paused before this layer (0: not paused)
     int base = 0;       // the layers of the chunk's parts before the one in progress (a chunk that had to be read as two passes, one after the other, has 40)
     int layers = kEncoderLayers;  // the chunk's
+    int rows = 0;       // rows of the part in progress
     bool inside = false;          // the call in progress is the chunk's (else: another chunk's, while it is paused)
     bool was = false;             // it paused
     uint64_t n = ~0ull; // what the call returned

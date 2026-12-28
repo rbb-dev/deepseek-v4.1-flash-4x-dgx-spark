@@ -175,6 +175,18 @@ StepSim step_sim(int turn, int pause_at, bool keep_queued) {
 }  // namespace
 
 int main() {
+  {  // a run of four of which three end
+    turns::RunSteps r(4);
+    r.step(63.0, 4), r.step(62.0, 3), r.step(47.0, 1), r.step(25.0, 1);
+    check(r.ms == 25.0 && r.n == 1, "red: the last step had one entry");
+    check(std::fabs(turns::decoders_step_ms(1, r.ms, r.n) - 25.0) < 0.01, "red: one decoder's next step is 25 ms (counted as four's it read 10)");
+    check(r.mean_n() == 3, "red: 4 + 4 + 3 + 1 entries in four steps: three on the average");
+    r.step(12.0, 0), r.step(9.0, 0);
+    check(r.ms == 12.0 && r.n == 1, "red: a step with nobody in it does not count");
+    turns::RunSteps all(4);
+    all.step(63.0, 4), all.step(64.0, 4);
+    check(all.n == 4 && all.mean_n() == 4 && std::fabs(turns::decoders_step_ms(4, all.ms, all.n) - 64.0) < 0.01, "nobody ends: as before");
+  }
   // two 4M requests (factor 64) and one at factor 16; a paused factor-64 request goes back to the front of the line
   const std::deque<R> mixed = {{1, 64}, {2, 16}, {0, 64}};
   {

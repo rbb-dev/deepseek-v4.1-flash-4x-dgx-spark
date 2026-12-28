@@ -335,7 +335,7 @@ def main():
 
     # ---- the live settings (interleaved prefill): read from STATS, changed with a CONFIG frame, refused out of range
     il = s.get("interleave")
-    check(il == {"on": True, "whole_rows": 32768, "push_rows": 131072, "gap_ms": 600, "share": 40, "burst_max_ms": 1000,
+    check(il == {"on": True, "whole_rows": 32768, "push_rows": 131072, "gap_ms": 600, "share": 10, "burst_max_ms": 1000,
                  "reading": 0, "queued": 0, "ssd_gib": 256, "ssd_choices": [128, 256, 384, 512, 640, 768, 896, 1024], "keep_days": 30,
                  "extend": True, "engram_mib": 2032, "lossy": False, "lossy_pending": False}, f"status.interleave: the engine's settings {il}")
     st, sv = get_json("/dashboard/api/v1/settings")
@@ -375,7 +375,7 @@ def main():
                 [1], {"ssd_gib": 0}, {"keep_days": 0}):
         check(http_("POST", "/dashboard/api/v1/settings", bad)[0] == 400, f"POST settings {json.dumps(bad)} is refused (400)")
     check(get_json("/dashboard/api/v1/settings")[1]["share"] == 60, "a refused change sends nothing")
-    check(http_("POST", "/dashboard/api/v1/settings", {"share": 40, "gap_ms": 600})[0] == 200, "the defaults back")
+    check(http_("POST", "/dashboard/api/v1/settings", {"share": 10, "gap_ms": 600})[0] == 200, "the defaults back")
 
     # node health, polled while watched
     def nodes_up():

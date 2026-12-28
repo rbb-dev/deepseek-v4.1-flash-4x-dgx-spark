@@ -19,7 +19,7 @@ struct Settings {
   int whole_rows = 32768;    // --interleave-whole-rows: a prompt with at most this many rows to compute is read whole
   int push_rows = 131072;    // --interleave-push-rows: a second reader may start when its rows to compute are at most this
   int gap_ms = 600;          // --interleave-gap-ms: the longest a decoding session waits between steps
-  int share = 40;            // --interleave-share: % of the time decoders get while a prompt is prefilled (10-90)
+  int share = 10;            // --interleave-share: % of the time decoders get beside a prompt (10-90)
   int burst_max_ms = 1000;   // --interleave-burst-max-ms: one decode window at most
   int rows = 0;              // --interleave-rows: a fixed piece size while others decode (0: from the gap)
   int prefill_rows = 8192;   // --prefill-rows: the buffers, and the piece size when nobody decodes
@@ -260,8 +260,8 @@ inline double read_edge_ms(bool pixels, double step_ms, double edge_ms) {
 // because sessions decode beside it. Its pieces are sized as its whole read was judged, with the run's edge in place of one step
 // (sizing_step_ms), so whatever is not read whole is at least two pieces and each piece's silence fits the gap; a long prompt's pieces
 // are sized the same way. After each piece its decoders get the run's edge, the least window that gives every one of them tokens
-// (a run of one step can give a session none: Edge), or the share's window when that is shorter (from about eight decoders up the
-// edge is the longer), never under one step: nobody waits longer than the gap, and the prompt's first token comes as soon as that
+// (a run of one step can give a session none: Edge), or the share's window when that is shorter (at the default share it nearly always
+// is), never under one step: nobody waits longer than the gap, and the prompt's first token comes as soon as that
 // allows. A long prompt, and any image request, keeps the share. PICO_OLD_RULES: no brief readers (such a prompt was read whole).
 inline bool brief_reader(const Settings& st, int rows, bool image, bool encoder_beside = false) {
 #ifdef PICO_OLD_RULES
@@ -752,6 +752,7 @@ struct SliceCost {
   double layer_ms = 53.0;  // one encoder layer of 16,384 rows
   double start_ms = 130.0; // a pass's first slice beyond its layers: the embedding and the first Engram rows
   double end_ms = 100.0;   // a prompt's last slice beyond its layers: the replay, the head
+  double woven_ms = 0;     // as layer_ms, inside the decoders' run
   double layers_ms(int rows, int layers) const { return layer_ms * layers * rows / 16384.0; }
 };
 // The layer the slice that starts at layer `from` pauses before; 0: it runs to the pass's end.
@@ -763,10 +764,20 @@ inline int slice_cut(const SliceCost& c, int rows, int from, bool last, double r
   return std::min(from + k, layers - 1) > from ? std::min(from + k, layers - 1) : 0;
 }
 // Slices inside the decoders' own run (Cmd::weave_*): layers a step, in 1/1024, so that the steps have `share` % of the time. A slice is then as long as
-// (100 - share) / share steps, or one layer, whichever is longer.
-inline int weave_rate(const SliceCost& c, int rows, int share, double step_ms) {
+// (100 - share) / share steps, or one layer if that is longer, and fits the gap together with the step behind it.
+// groups: the groups of replies that take the steps in turn. shut: il::Woven::shut.
+constexpr double kWeaveFill = 0.93;  // of the gap; the rest is margin
+constexpr double kWovenFirst = 1.25;  // a layer inside a run against one outside, until measured
+inline int weave_rate(const SliceCost& c, int rows, int share, double step_ms, double gap_ms, int groups = 1, bool shut = false) {
   const int sh = std::clamp(share, 1, 99);
-  const double layers = std::max(1.0, step_ms) * (100.0 - sh) / sh / std::max(1.0, c.layers_ms(rows, 1));
+  const double one = std::max(1.0, (c.woven_ms > 0 ? c.woven_ms : kWovenFirst * c.layer_ms) * rows / 16384.0);
+  double layers = std::max(1.0, step_ms) * (100.0 - sh) / sh / one;
+#ifdef PICO_WEAVE_EDGE  // test only
+  const double room = gap_ms - 2.5 * step_ms * std::max(1, groups);
+#else
+  const double room = kWeaveFill * gap_ms / std::max(1, groups) - step_ms - (shut ? c.start_ms : 0.0);
+#endif
+  if (layers > 1.0) layers = std::min(layers, std::max(1.0, std::floor(room / one)));
   return std::clamp((int)std::lround(1024.0 * layers), 32, 1024 * kSliceLayers);
 }
 inline int weave_layers(int rate, int steps) { return (int)((int64_t)rate * steps / 1024); }
@@ -774,6 +785,26 @@ inline int weave_layers(int rate, int steps) { return (int)((int64_t)rate * step
 inline int weave_steps(int rate, int layers) { return (int)((1024 * (int64_t)layers + rate - 1) / rate); }
 // The layers of a slice between two runs: about `ms`, at least one.
 inline int slice_layers(const SliceCost& c, int rows, double ms) { return std::clamp((int)std::lround(ms / std::max(1.0, c.layers_ms(rows, 1))), 1, kSliceLayers - 1); }
+// The part in progress of a chunk that pauses.
+struct Part {
+  int rows = 0;            // its rows
+  int base = 0;            // the layers of the part before it
+  int all = kSliceLayers;  // the layers of the whole chunk
+  int end() const { return base + kSliceLayers; }
+};
+// The layer the next slice pauses before; 0: the chunk's end. short_one: a slice of about kSliceMs.
+inline int next_cut(const SliceCost& c, const Part& p, int from, bool last, double room_ms, bool short_one) {
+  const int end = p.end() < p.all ? p.end() : 0;
+  int cut = slice_cut(c, p.rows, from, last && !end, room_ms, p.end());
+  if (!cut) cut = end;
+  if (short_one && (cut > 0 || from > 0)) {
+    const int k = slice_layers(c, p.rows, kSliceMs), s = from + k >= p.end() ? end : from + k;
+    if (cut <= 0 || (s > 0 && s < cut)) cut = s;  // within the gap
+  }
+  return cut;
+}
+// The layer a run's slices end at.
+inline int weave_end(const Part& p, bool last) { return std::min(p.end(), p.all - (last ? 1 : 0)); }
 // Learns from a slice of `layers` layers that took ms.
 inline void observe_slice(SliceCost& c, int rows, int from, int layers, bool end, bool last, double ms) {
   if (rows <= 0 || layers <= 0) return;
@@ -781,6 +812,44 @@ inline void observe_slice(SliceCost& c, int rows, int from, int layers, bool end
   if (from == 0) return blend(c.start_ms, ms - c.layers_ms(rows, layers), 0.0, 1000.0);
   if (end && last) return blend(c.end_ms, ms - c.layers_ms(rows, layers), 0.0, 1000.0);
   blend(c.layer_ms, ms / layers * 16384.0 / rows, 5.0, 400.0);
+}
+
+// The silence before each step of a run that carries slices: it tells what a layer costs.
+struct Woven {
+  int rate = 0, span = 0;  // Cmd::weave_rate; the layers of the run
+  double step_ms = 0;      // a step's planned time
+  bool shut = false;       // the next part begins inside the same silence
+  int k = 0;               // steps seen
+  double ms = 0;           // the dearest layer; 0: none
+#ifdef PICO_WOVEN_V1  // test only
+  double all = 0;
+  int layers = 0;
+#endif
+  void step(double silence_ms) {
+    const int l = k ? std::min(weave_layers(rate, k), span) - std::min(weave_layers(rate, k - 1), span) : 0;
+    ++k;
+#ifdef PICO_WOVEN_V1
+    all += silence_ms, layers += l;
+    if (layers) ms = (all - k * step_ms - 0.5 * step_ms) / layers;
+#else
+    if (l > 0 && !(shut && weave_layers(rate, k - 1) < span && weave_layers(rate, k) >= span)) ms = std::max(ms, (silence_ms - step_ms) / l);
+#endif
+  }
+};
+// Learns a layer's cost: up by half at most, down by a fifth.
+inline void observe_woven(SliceCost& c, int rows, const Woven& w) {
+  if (rows < kSliceMinRows || w.ms <= 0) return;
+#ifdef PICO_WOVEN_V1
+  const double was = c.layer_ms;
+#else
+  const double was = c.woven_ms > 0 ? c.woven_ms : kWovenFirst * c.layer_ms;  // the planned cost
+#endif
+  const double x = std::clamp(w.ms * 16384.0 / rows, 5.0, 2.0 * was + 10.0);
+#ifdef PICO_WOVEN_V1
+  c.layer_ms = 0.8 * was + 0.2 * x;
+#else
+  c.woven_ms = was + (x > was ? 0.5 : 0.2) * (x - was);
+#endif
 }
 
 // Whether a test control's value is one it takes; any other value runs the default and the start says so.
@@ -1031,6 +1100,11 @@ inline Next next(const State& s) {
   if (reads && !owed) return Next::Piece;
   if (s.decoders) return Next::Decode;
   return Next::Idle;
+}
+// The rows a reader has still to compute; a paused chunk counts by its layers.
+inline int rows_left(int n, int pos, int chunk, int part, int base, int layer) {
+  if (chunk <= 0) return n - pos;
+  return n - pos - (base > 0 ? chunk - part : 0) - (int)((int64_t)part * (layer - base) / kSliceLayers);
 }
 // Of two long prompts being read the one with fewer rows left goes first (both first tokens come sooner than in turns); the front one when they are level.
 inline bool second_first(int second_left, int front_left) { return second_left < front_left; }

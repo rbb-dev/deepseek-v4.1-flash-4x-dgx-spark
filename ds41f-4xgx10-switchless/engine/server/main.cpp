@@ -134,7 +134,7 @@
 //                Interleaved prefill (docs/interleave.md): a prompt with more than --interleave-whole-rows
 //                rows to compute (default 32768; the rows after its restart point, not the whole prompt)
 //                is read in pieces while others decode: after each piece the decoders get a window, so
-//                that they get --interleave-share % of the time (default 40) and wait at most
+//                that they get --interleave-share % of the time (default 10) and wait at most
 //                --interleave-gap-ms between steps (default 600: the piece size follows from it;
 //                --interleave-rows N fixes it), a window at most --interleave-burst-max-ms (1000).
 //                With nobody decoding a long prompt reads in --prefill-rows pieces, or in --prefill-rows-max pieces

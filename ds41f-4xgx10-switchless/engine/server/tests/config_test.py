@@ -103,7 +103,7 @@ def main():
     res = {}
     s0 = stats(e)
     print('at start: %s' % s0)
-    res['the start flags are reported (share 40, gap 600, on)'] = s0.get('share') == 40 and s0.get('gap_ms') == 600 and s0.get('on') == 1
+    res['the start flags are reported (share 10, gap 600, on)'] = s0.get('share') == 10 and s0.get('gap_ms') == 600 and s0.get('on') == 1
     config(e, share=70, gap_ms=450, push_rows=65536)
     s1 = stats(e)
     print('after share 70, gap 450, push 65536: %s' % s1)
@@ -163,7 +163,7 @@ def main():
         res['the SSD size asked back while another waits: the tier stays at the size asked last'] = sz == cap
     else:
         print('no disk tier: the SSD size check is not run')
-    config(e, share=40, gap_ms=600, push_rows=131072)
+    config(e, share=s0['share'], gap_ms=s0['gap_ms'], push_rows=s0['push_rows'])
     for name, ok in res.items():
         print('%s: %s' % ('ok  ' if ok else 'FAIL', name))
     print('config_test: %d of %d checks pass' % (sum(res.values()), len(res)))

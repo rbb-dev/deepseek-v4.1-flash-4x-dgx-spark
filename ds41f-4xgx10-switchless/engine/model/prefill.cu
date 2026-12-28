@@ -1079,9 +1079,9 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       const int first = M - p.big.cap < kReplay ? p.big.cap - 1024 : p.big.cap;
       std::vector<int> s0, s1;
       for (const int s : snap_pos) (s <= a + first ? s0 : s1).push_back(s);
-      p.slice.layers = p.slice.base + 2 * kEncoderLayers;
+      p.slice.layers = p.slice.base + 2 * kEncoderLayers, p.slice.rows = first;
       prefill(a, first, nullptr, handle, s0, ced, ablit, rows_set);
-      p.slice.base += kEncoderLayers;
+      p.slice.base += kEncoderLayers, p.slice.rows = M - first;
       return prefill(a + first, M - first, sp, handle, s1, ced, ablit, rows_set);
     }
   }
@@ -1277,7 +1277,7 @@ uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std:
 uint64_t Model::prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut) {
   d_->prefill_alloc();
   Prefill::Slice& s = d_->pf->slice;
-  if (!s.co.paused()) s.base = 0, s.layers = kEncoderLayers;
+  if (!s.co.paused()) s.base = 0, s.layers = kEncoderLayers, s.rows = M;
   if (cut <= 0 || !ced) return prefill(a, M, sp, handle, snaps, ced, ablit, rows_set);
   if (s.co.paused()) die("model: two chunks paused at once");
   s.cut = cut, s.n = ~0ull, s.was = false;
@@ -1304,5 +1304,7 @@ uint64_t Model::prefill_resume(int cut) {
 
 int Model::prefill_paused() const { return d_->pf && d_->pf->slice.co.paused() ? d_->pf->slice.layer : 0; }
 int Model::prefill_layers() const { return d_->pf ? d_->pf->slice.layers : detail::kEncoderLayers; }
+int Model::prefill_part_rows() const { return d_->pf ? d_->pf->slice.rows : 0; }
+int Model::prefill_part_base() const { return d_->pf ? d_->pf->slice.base : 0; }
 
 }  // namespace model

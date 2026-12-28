@@ -425,6 +425,27 @@ int main() {
     check(has(tier, "for (const auto& L : pfq_)\n      for (const Reader::Loan& l : L->r.loans) {"),
           "W12 serve.cpp: a lend's room on the tier counts the borrowers of every read that lent, not of this one alone");
   }
+  {  // W15: a paused chunk counts by its layers
+    const std::string serve = read("server/serve.cpp");
+    check(has(serve, "il::second_first(rows_left(push_->r), rows_left(L.r))"), "W15 serve.cpp: the second reader and the front one");
+    check(has(serve, "v.push_back({rows_left(x->r), x->arrival") && has(serve, "y->begun ? rows_left(y->r) : y->rows"), "W15 serve.cpp: the readers of a burst");
+    check(has(serve, "there = std::max(there, rows_left(q->r))"), "W15 serve.cpp: the set a reader begins on");
+    check(has(serve, "p && &p->r != &r) {\n      if (turns::whole_on_standing(r.rows_set, true)) r.rows_set = 0, r.cap = m_.prefill_rows_cap(0);"), "W15 serve.cpp: a whole read leaves the set of a paused pass");
+    check(has(serve, "bool brief = true, first = true;") && has(serve, "first = push_ && q != pfq_.front();"), "W15 serve.cpp: who goes before the paused pass");
+    check(has(serve, "il::next_cut(slice_cost_, from > 0 ? paused_part() : il::Part{R}, from,"), "W15 serve.cpp: a slice by the part in progress");
+    check(has(serve, "spent_ms() + slice_cost_.start_ms + il::kSliceMs + sz <= st.gap_ms) {"), "W15 serve.cpp: a pass begun behind the end of another fits the gap too");
+    check(has(serve, "weave_to_ = il::weave_end(part, r.pos + r.mid_rows >= r.n)") && has(serve, "weave_step_ms_ = step_ms();") && has(serve, "il::weave_rate(slice_cost_, part.rows, st.share, weave_step_ms_,") && has(serve, "m_.spec_batch_rows()) : 1, weave_shut_);"), "W15 serve.cpp: a run's slices by the part in progress");
+    check(has(serve, "if (weaving_) il::observe_woven(slice_cost_, part.rows, woven_);") && has(serve, "weaving_ = true, woven_ = {weave_rate_, weave_to_ - weave_from_, weave_step_ms_, weave_shut_};"), "W15 serve.cpp: a layer's cost from the runs' silences");
+    check(has(serve, "if (weaving_) woven_.step(1e3 * (tn - t_hook));\n      t_hook = tn;") && has(serve, "if (weaving_) woven_.step(L);\n      ran.step(L,"), "W15 serve.cpp: every step of one reply's run and of a shared one tells its silence");
+    check(has(serve, "if (weaving_ && woven_.k <= e.vsteps) woven_.step(1e3 * (f.t_tok - t_hook));") && has(serve, "weave_shut_ = weave_to_ == part.end() && part.end() < part.all;"), "W15 serve.cpp: the last step of a run counts");
+  }
+  {  // W16: the step time kept for the next plan
+    const std::string serve = read("server/serve.cpp");
+    check(has(serve, "if (steps > 1) last_step_ms_ = ms / steps, last_step_n_ = 1;") && has(serve, "r <= model::copy::kStepRows; ++r) ms += e.gpu_ms[r]"), "W16 serve.cpp: a run of one, long copies left out");
+    check(has(serve, "ran.step(L, (size_t)(n - std::count_if(ended.begin(), ended.end()"), "W16 serve.cpp: who is left after a step");
+    check(has(serve, "last_step_n_ = ran.mean_n();") && has(serve, "if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = ran.n;"), "W16 serve.cpp: a shared run");
+    check(has(serve, "double plan_step_ms(size_t n) const { return turns::decoders_step_ms("), "W16 serve.cpp: a plan carries it to its own entries");
+  }
   {  // W14: a scored prompt that is read again
     const std::string serve = read("server/serve.cpp");
     check(has(serve, "r.score = every && !resume;\n    if (r.score && q) die("), "W14 serve.cpp: only the first read of a prompt scores it");

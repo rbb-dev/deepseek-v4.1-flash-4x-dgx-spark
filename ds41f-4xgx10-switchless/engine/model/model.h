@@ -626,6 +626,9 @@ class Model {
   int prefill_paused() const;
   // The layers of the chunk in slices: 20, or 40 when its rows had to go as two passes one after the other (known once it has begun)
   int prefill_layers() const;
+  // The part of a paused chunk in progress: its rows, and the layers of the part before it.
+  int prefill_part_rows() const;
+  int prefill_part_base() const;
   // `f` is called about every 0.5 ms while wait() waits for a step, until it returns true; {}: nothing is called.
   void set_wait_hook(std::function<bool()> f);
   // The last prefill chunk's GPU time in ms by part (waits for the chunk): the encoder (layers 0-19; every

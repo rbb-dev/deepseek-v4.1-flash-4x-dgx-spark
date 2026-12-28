@@ -128,6 +128,21 @@ inline double decoders_step_ms(size_t n, double last_ms, size_t last_n) {
 #endif
 }
 
+// The steps of a run: the last one's time and sessions.
+struct RunSteps {
+  size_t on;       // entries in the step in progress
+  double ms = 0;   // the last step's time
+  size_t n = 0;    // and its entries
+  size_t sum = 0;  // the entries of every step
+  int steps = 0;
+  explicit RunSteps(size_t entries) : on(entries) {}
+  void step(double step_ms, size_t on_after) {
+    if (on > 0) ms = step_ms, n = on, sum += on, ++steps;  // nobody is in the step behind the last one
+    on = on_after;
+  }
+  size_t mean_n() const { return steps ? std::max<size_t>(1, (sum + steps / 2) / steps) : 0; }
+};
+
 // A turn in steps: the turn's ms over the step's ms, at least one step. ms infinite (no turn): 0 (no limit).
 inline int turn_steps(double ms, double step_ms) {
   if (!std::isfinite(ms)) return 0;
@@ -151,12 +166,14 @@ inline bool refill_pays(int empty, double left_ms, double cost_tokens = 21.0) {
 }
 
 // Which set of prompt buffers a reader begins on (Cmd::rows_set). second: the second set is held and wanted. rest: the rows it has to read; standing: the most the
-// standing set takes at once; pair: from how many rows on a piece in the second set runs as two passes. long_there: a prompt of more rows than the standing set
-// takes is read on the second set (its passes may pause and keep their rows there); brief: this one is read beside decoders and shall not wait for such a pass.
-inline int begins_on_set(bool second, int rest, int standing, int pair, bool slices, bool long_there, bool brief) {
+// standing set takes at once; pair: from how many rows on a piece in the second set runs as two passes. there_left: the rows left of a longer prompt that is read
+// on the second set (0: none). brief: read beside decoders, it does not wait for that prompt when it is shorter or goes first.
+inline int begins_on_set(bool second, int rest, int standing, int pair, bool slices, int there_left, bool brief, bool first) {
   if (!second || rest < std::min(standing + 1, pair)) return 0;
-  return slices && long_there && brief ? 0 : 1;
+  return slices && brief && there_left > (first ? 0 : rest) ? 0 : 1;
 }
+// A prompt read whole uses the standing set while a pass is paused in the second.
+inline bool whole_on_standing(int rows_set, bool other_paused) { return rows_set == 1 && other_paused; }
 // Another reader's pass is paused in the second set, where this one is to go on: it goes on in the standing set instead of waiting, when its rest fits there
 inline bool leaves_second_set(bool other_paused, int mid_rows, int rest, int standing) { return other_paused && mid_rows == 0 && rest <= standing; }
 

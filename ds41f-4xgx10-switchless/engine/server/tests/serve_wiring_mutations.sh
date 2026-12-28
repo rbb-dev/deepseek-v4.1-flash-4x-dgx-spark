@@ -42,6 +42,21 @@ for j in JUDGES:
 
 # (name, file, old, new): `old` must occur exactly once; new '' deletes it
 MUTS = [
+    # W15: a paused chunk beside other readers
+    ("a whole read takes the set a pass is paused in", 'server/serve.cpp', 'turns::whole_on_standing(r.rows_set, true)', 'turns::whole_on_standing(r.rows_set, false)'),
+    ("a paused chunk counts as unread", 'server/serve.cpp', 'il::second_first(rows_left(push_->r), rows_left(L.r))', 'il::second_first(push_->r.n - push_->r.pos, L.r.n - L.r.pos)'),
+    ("the third reader waits for the paused pass", 'server/serve.cpp', 'first = push_ && q != pfq_.front();', 'first = false;'),
+    ("a pass is begun behind the end of another whatever was waited", 'server/serve.cpp', ' && spent_ms() + slice_cost_.start_ms + il::kSliceMs + sz <= st.gap_ms) {', ') {'),
+    ("a slice priced by the whole chunk", 'server/serve.cpp', 'from > 0 ? paused_part() : il::Part{R}, from,', 'il::Part{R}, from,'),
+    ("a run's slices go past the part's end", 'server/serve.cpp', 'weave_to_ = il::weave_end(part, r.pos + r.mid_rows >= r.n)', 'weave_to_ = m_.prefill_layers()'),
+    ("a shared run does not tell its silences", 'server/serve.cpp', '      if (weaving_) woven_.step(L);\n', ''),
+    ("a run of one tells the whole run's time at each step", 'server/serve.cpp', '      t_hook = tn;\n      if (step_hook(word, ctl))', '      if (step_hook(word, ctl))'),
+    ("the last step of a run of one tells nothing", 'server/serve.cpp', '      if (weaving_ && woven_.k <= e.vsteps) woven_.step(', '      if (false) woven_.step('),
+    ("a run does not know that a part of the pass ends in it", 'server/serve.cpp', 'm_.spec_batch_rows()) : 1, weave_shut_);', 'm_.spec_batch_rows()) : 1);'),
+    ("a run's step time is asked for when its replies have left the turns: 0 ms", 'server/serve.cpp', 'weave_to_ - weave_from_, weave_step_ms_, weave_shut_};', 'weave_to_ - weave_from_, step_ms(), weave_shut_};'),
+    # W16: the step's time for the next plan
+    ("a run's last step counted with all its entries", 'server/serve.cpp', 'if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = ran.n;', 'if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = (size_t)n;'),
+    ("a plan takes the last step as it is", 'server/serve.cpp', 'double plan_step_ms(size_t n) const { return turns::decoders_step_ms(', 'double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : turns::decoders_step_ms('),
     # W14: a scored prompt read again
     ("a parked scored prompt is scored again, and ends the engine", 'server/serve.cpp', 'r.score = every && !resume;', 'r.score = every;'),
     # W13: short prompts read together
