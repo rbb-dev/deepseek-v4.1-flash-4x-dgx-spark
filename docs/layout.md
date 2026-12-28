@@ -21,13 +21,10 @@ the all-reduce (an fp32 sum in rank order) returns the row bit for bit, since x 
 each Markov step's row; prefill sends the rows in the all-to-all it already makes, to the rank whose chunk rows they are. An id
 outside [0, 129,280) stops the kernel and fails the host's check.
 
-A version 3 file holds 1,609 tensors and is about 71.4 GiB (version 2's 72.38 GiB minus 0.97 GiB; computed, not read off a
-file; `python3 engine/weights/toc.py FILE` prints a file's exact size). An engine refuses a file of another
+A version 3 file holds 1,609 tensors and is about 71.4 GiB (`python3 engine/weights/toc.py FILE` prints a file's exact size). An engine refuses a file of another
 version, so after an upgrade that changes the version the files are cut again with `dsw_convert` ([setup.md, 5.1](setup.md#5-the-files-each-spark-needs)).
 
-Measured on the four Sparks at start, against the same build with the copies kept: the embedding cut gives the store 0.98 GiB per
-rank, outputs are bit-equal and the store's digests are equal on the four ranks (README, [Weights and kernels](../README.md#weights-and-kernels);
-tests `embed_shard_test`, `dsw_dest_test`).
+Tests: `embed_shard_test`, `dsw_dest_test`.
 
 ## The vision files
 
@@ -45,6 +42,4 @@ Every Spark keeps its own files under `~/dsgb10/`: `weights/rank<r>.dsw`, `visio
 ## The checkpoint
 
 This repository serves `deepseek-ai/DeepSeek-V4.1-Flash-1214` at revision `1589ebaad349c28fa53ee02584ff0b48c1728522`
-([setup.md, section 3](setup.md#3-the-checkpoint)); the confidence network that decides how many drafts a step checks was fitted
-on the checkpoint served before it, 1017. 1214 has 1017's architecture tensor for tensor (the same names, dtypes, shapes and byte lengths) with new
-values, so the plan and the files' sizes are the same and every file is cut again. The checkpoints that pico-dgx-ds4's files and reference hashes were made from are named in its layout.md.
+([setup.md, section 3](setup.md#3-the-checkpoint)).

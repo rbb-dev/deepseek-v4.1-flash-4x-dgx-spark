@@ -1,22 +1,19 @@
 # Images and video
 
-A chat request can carry images (`image_url` and `image` parts) and video clips (`video_url` parts). In this build the model's
-own vision encoder runs **inside the engine**: its weights are cut four ways and held in the device memory of all four Sparks,
-like the rest of the model, and the four GPUs encode every image together over the ring. A small **media worker**, with no model
-and no GPU, opens the files and hands the front-end their pixels. This page explains what pico-dgx-ds4 does with an image, what
-this build changed and why, where each part runs, the path of one image and of one clip from the client to the first token, the
-options, what was measured and how it is tested.
+A chat request can carry images (`image_url` and `image` parts) and video clips (`video_url` parts). The model's own vision encoder
+runs inside the engine: its weights are cut four ways and held in the device memory of all four Sparks, and the four GPUs encode every
+image together over the ring. A media worker, with no model and no GPU, opens the files and hands the front-end their pixels. The way image
+rows enter the prompt, and video as timestamped frames (pull requests by MiaAI-Lab), come from pico-dgx-ds4 by Pico.
 
-[media.md](media.md) describes the media worker in depth, the README's [Images and video](../README.md#images-and-video) is the
-user's view, and [setup.md](setup.md) (section 5.2, and [section 8](setup.md#8-the-media-worker)) sets it up. pico-dgx-ds4's own account
-of its side encoder is [ds41f-4xgx10-switchless/docs/vision.md](../ds41f-4xgx10-switchless/docs/vision.md). Paths below are relative to
+[media.md](media.md) describes the media worker in depth, [Images and video](how-it-works.md#images-and-video) is the
+user's view, and [setup.md](setup.md) (section 5.2, and [section 8](setup.md#8-the-media-worker)) sets it up. The full rules for stored image results and URL re-checks are in
+[ds41f-4xgx10-switchless/docs/vision.md](../ds41f-4xgx10-switchless/docs/vision.md). Paths below are relative to
 `ds41f-4xgx10-switchless/` unless they start with `deploy/` or `docs/`.
 
-Contents: [The model's vision part](#the-models-vision-part), [pico-dgx-ds4's encoder](#pico-dgx-ds4-an-encoder-beside-the-engine),
-[What this build changed, and why](#what-this-build-changed-and-why), [Where each part runs](#where-each-part-runs),
+Contents: [The model's vision part](#the-models-vision-part), [Where each part runs](#where-each-part-runs),
 [The path of one image](#the-path-of-one-image), [The path of a clip](#the-path-of-a-clip),
-[The engine's encoder](#the-engines-encoder), [Memory: what left rank 0](#memory-what-left-rank-0), [Options](#options),
-[Limits and refusals](#limits-and-refusals), [The pixels frame](#the-pixels-frame), [Measured](#measured), [Tests](#tests).
+[The engine's encoder](#the-engines-encoder), [Options](#options), [Limits and refusals](#limits-and-refusals),
+[The pixels frame](#the-pixels-frame), [Tests](#tests).
 
 ```
 client --image_url / base64 / video_url--> dsfront (rank 0's Spark)
@@ -45,76 +42,6 @@ The encoder is 266 tensors and about 485 million parameters, 0.97 GB in bf16 (co
 row, the end row. A 768 x 768 image is 55 x 55 patches and 382 rows; an image is at most 1,024 rows and 9,216 patches. Every
 position of a span carries the same token id (the image placeholder); the prefill puts the span's rows in place of that token's
 embedding.
-
-## pico-dgx-ds4: an encoder beside the engine
-
-In pico-dgx-ds4 (by Pico), images reach the model through a side encoder. It is not part of this repository; this build keeps the way the
-engine puts the rows into the prompt:
-
-- **The encoder** is a separate PyTorch process in a container on rank 0's Spark. It imports
-  the checkpoint's own `inference/vision.py` and `inference/image_processor.py`, so the preprocessing (at least 544 x 544 pixels,
-  grey padding, patch 14, at most 1,024 rows per image) and the span layout are the publisher's. It runs the whole tower on rank
-  0's GPU and answers every row of each image's span, bf16 x 5,120: 10 KiB per row.
-- **The front-end** sends each request's images to it, writes the placeholder once per row of each span, and sends the rows with
-  the request (flag 8).
-- **The engine**: rank 0 broadcasts the spans and the rows to ranks 1 to 3; the prefill replaces the span positions' embeddings
-  with the rows, runs the MoE router again with `bias_vl` on span rows only, and zeroes Engram's contribution on them. Decoding
-  has no image branch: the same code, kernels and graphs as text.
-
-pico-dgx-ds4 accepts up to 100 images per request and video input through timestamped frames (from pull requests by MiaAI-Lab)
-and caps a request's image rows (`--max-image-rows`). By pico-dgx-ds4's own measurement the encoder holds 0.95 GiB of GPU memory
-and about 0.4 GiB of host memory on rank 0's Spark.
-
-## What this build changed, and why
-
-**Why.** On this cluster the side encoder cost four things:
-
-1. **Rank 0 carried it alone, and every Spark paid.** The tower's weights, PyTorch and its working memory lived on rank 0's Spark.
-   The store is the same size on every Spark and is set by the Spark with the least memory to offer, which is rank 0 (it also holds
-   the front-end), so what rank 0 alone held came off the store of all four. The engine set 1,260 MiB aside for the container on
-   rank 0, and PyTorch's cache grew with image traffic and kept what it took: measured here, after a series of
-   image tests the container held 974 MiB, and rank 0 had 1.2 GiB less free memory at the next start until the container was
-   restarted, so that start's store was smaller on every Spark.
-2. **Rows are heavy.** A row is 10 KiB, and it travelled from the encoder to the front-end, to rank 0 and over the fabric to ranks 1
-   to 3. 32 frames of 768 x 768 are 12,224 rows: the container's answer for them was 119 MiB (measured), where their pixels are
-   54 MiB (computed).
-3. **One GPU encoded while three waited, and the other users stopped.** The tower ran on rank 0's GPU alone, and an image
-   request's rows were read in one run: measured here with eight users decoding, a request of 32 video frames held up their
-   output for 1.9 to 2.2 s, where their longest pause without it was 0.31 s.
-4. **PyTorch in the serving path.** The encoder's container image as run here (NVIDIA's PyTorch base with PyAV) is 24.4 GB on
-   disk, and the process that parsed untrusted image files had the GPU.
-
-**What changed.**
-
-1. **The tower's weights cut four ways.** `dsw_convert --vision` writes each rank's quarter: every large matrix is cut by its
-   output rows. Rank r holds heads 4r to 4r+3 of q, k and v, and a quarter of the outputs of `wo`, of the MLP's gate and up halves,
-   of its down matrix and of both aligner matrices; the patch embedding, the final norm and the three learned rows are whole on
-   every rank. `--vision-weights` loads a rank's file into its device memory at the start (232.80 MiB on the device), before the
-   store is sized (`engine/weights/plan.cpp`, `engine/vision/vit_file.h`).
-2. **The encoder runs in the engine, on all four GPUs.** The engine has its own kernels for it (`engine/vision`): a bf16
-   tensor-core matrix product with fp32 accumulation and one rounding, dense attention with an fp32 online softmax, 2-D rotary,
-   RMSNorm, SwiGLU and GELU. Because every matrix is cut by its outputs, every output value is computed whole on one rank: the
-   ranks exchange finished bf16 blocks (four all-gathers per block; a lone image of 1,024 patches or more runs in two row chunks,
-   with twice the gathers) and never partial sums, so the four-rank
-   run gives the same bytes as the same kernels run unsplit on one GPU (`engine/vision/vit_rank.h`, `engine/model/vit_cmd.cu`).
-3. **Pixels, not rows.** The front-end gives the engine each image's padded pixels: 588 bytes per patch, 5,292 bytes for each
-   10,240-byte row they replace. The request's frame carries only the spans and grids, and the engine pulls each image's pixels when
-   its read nears it ([protocol.md](protocol.md#a-request-whose-images-are-pulled)). It turns them into the tower's input on the GPU
-   (`engine/server/pixels.h`).
-4. **The media worker.** A small Python process (Pillow, numpy and PyAV; no PyTorch, no model, no GPU; a 331 MB container image)
-   reads the images and decodes the clips, so image parsers and the video demuxer stay out of the engine's process
-   (`tools/vision/media_worker.py`, [media.md](media.md)).
-5. **Image rows in the store.** A request's rows live in the store's chunks on every rank, each rank's quarters of 819 rows per chunk
-   number: reserved when the
-   read begins, taken as each image is encoded, read by the prompt's pieces and given back behind the read, at the latest when
-   the read ends or the request does. Rank 0 keeps no copy, and since each rank writes the rows itself, no row crosses the fabric after the encode
-   (`engine/model/img_rows.h`, `engine/server/img_hold.h`).
-6. **Encoding beside the decoding users.** While users decode, a request's images are queued whole to an encoder that runs beside
-   decode, and its rows are processed in pieces, so the users keep getting tokens (`engine/server/serve.cpp`,
-   `engine/server/interleave.h`, [interleave.md](interleave.md)).
-7. **The container out of the serving path.** No encoder container runs, and rank 0's line for an image process outside the store is the media worker's instead of the container's 1,260 MiB:
-   its idle line (`--media-idle-mib`, 128 MiB), its share of each image request lent with the request's lease
-   ([media.md](media.md#the-memory-lend)); images need `--leases` and the memory-limit helper (`--memlimit-socket`), both defaults of `--mode serve`.
 
 ## Where each part runs
 
@@ -160,8 +87,7 @@ A client sends a chat request with one 768 x 768 image (an `image_url` part with
    writes into its own chunks: its 1,280 columns of every span row (the four ranks hold one copy of the span between them; a
    prompt piece that reaches the span hands each rank the four quarters of its own rows, an all-to-all). The four ranks compare
    a sum of the merger's output, the last tensor gathered whole on every rank; a difference ends the request with an error and
-   frees its rows. The aligner's quarters have no second copy to compare: the byte tests cover them. In the engine a 768 x 768 image took 77.8 ms
-   (measured).
+   frees its rows.
 8. **The prompt is processed.** At the span's positions the rows replace the placeholder's embedding, the MoE router adds
    `bias_vl` on those rows, and Engram adds nothing on them. With users decoding, the image is encoded beside their steps and the
    prompt's pieces take turns with them ([The engine's encoder](#the-engines-encoder)).
@@ -169,8 +95,7 @@ A client sends a chat request with one 768 x 768 image (an `image_url` part with
    the read passes them, at the latest when the read ends.
 
 **The next turn.** A chat client sends the whole conversation again, the image included. The front-end continues the kept
-session, the engine starts after the image's span, and the image is not encoded again: measured, a later turn whose starting point
-lay past its image encoded nothing. Such a turn takes no room for the image's rows. If the session was evicted and the prompt is
+session, the engine starts after the image's span, and the image is not encoded again. Such a turn takes no room for the image's rows. If the session was evicted and the prompt is
 processed again from the start, the image's rows are read back from the stored results, or the image is pulled and encoded again if
 they are gone.
 
@@ -186,8 +111,8 @@ origin's `Cache-Control` and `Vary` let a shared cache keep, and content hash, w
 image's rows under the same key; a 304 that names another ETag than the one asked about is no answer, and the worker asks again. A 200
 with other bytes is read as a new image. An origin that cannot give the file (no name, no connection, no answer in time, a cut
 connection, a 500, 502, 503 or 504) gives the remembered plan, which is kept, unless the origin said `no-cache`, `must-revalidate`,
-`proxy-revalidate` or `s-maxage`: then the image is the error it was. A 404, 410, 401, 403 or any other client error is the error it
-always was (`cannot read the image: HTTP Error 404: Not Found`, answered 400) and drops the remembered plan. `no-store`, `private` and
+`proxy-revalidate` or `s-maxage`: then the image is an error. A 404, 410, 401, 403 or any other client error is answered as an error
+(`cannot read the image: HTTP Error 404: Not Found`, answered 400) and drops the remembered plan. `no-store`, `private` and
 `Vary: *` keep nothing of the image. The front-end does not read freshness (`max-age`, `Expires`): it asks every turn. A host found
 out of reach is not asked about its stored images again for 30 s, and an outage costs one attempt an image a turn, whatever the number of
 workers; an origin that does not begin its answer costs about the worker's re-check bound (`--revalidate-timeout-s`, 5 s: connecting
@@ -218,7 +143,9 @@ the engine directory's `docs/vision.md`; the calls are in [media.md](media.md#th
 ## The engine's encoder
 
 - **Weights.** `--vision-weights FILE` names each rank's quarter of the tower (`{rank}` in the path is the rank), cut by
-  `dsw_convert --vision` and checked against the checkpoint byte for byte by `dsw_verify --vision`. At the start each rank checks
+  `dsw_convert --vision` and checked against the checkpoint byte for byte by `dsw_verify --vision`. Rank r holds heads 4r to 4r+3 of q, k
+  and v and a quarter of the outputs of `wo`, of the MLP's gate, up and down matrices and of both aligner matrices; the patch embedding,
+  the final norm and the three learned rows are whole on every rank. At the start each rank checks
   that its file holds the 266 tensors of its quarter, and the four ranks compare a digest of their files before any byte is read:
   a file of another rank, another cut or another checkpoint ends the start on every rank. The weights load before the store is
   sized, so the memory left to the host accounts for them; each rank prints the tensors, the bytes on the device (232.80 MiB) and
@@ -234,7 +161,8 @@ the engine directory's `docs/vision.md`; the calls are in [media.md](media.md#th
   one in-place all-gather after it (the ring's `allgather_multi`, [ring.md](ring.md)): 1 for the pixels, 4 per block and 2 for the
   aligner, 131 for a whole image in one row chunk (a lone image of 1,024 patches or more runs in two, with twice the gathers per
   block). At the last block each rank writes the span into its store chunks in runs that do not cross a
-  chunk's edge.
+  chunk's edge. Every output value is computed whole on one rank, so the four-rank run gives the same bytes as the kernels run unsplit on
+  one GPU.
 - **Two images at once.** Each image area is one image's from its first block to its last: two images encode at once, and no
   third starts until one ends. A request that ends between two ranges of blocks (done, cancelled, its client gone, an error) clears the mark, and the
   next image starts at block 0. While an image of another request is between its blocks a pixel request waits in the queue for
@@ -263,28 +191,6 @@ write an encoded image's span rows to `DIR/rank<R>-key<K>-span<S>.bin`; `DSGB10_
 every range that carries nothing over; `DSGB10_VIT_BUDGET_MS=x` sets an encode unit's budget (0.001: a block at a time);
 `DSGB10_VIT_MIDTEST=1` starts a second image while the first is between its blocks, which must stop the engine.
 
-## Memory: what left rank 0
-
-What the encoder holds on each Spark, against pico-dgx-ds4's side encoder:
-
-| | the encoder in the engine | pico-dgx-ds4's side encoder |
-|---|---|---|
-| every rank, a line outside the store | the media worker: its idle line, `--media-idle-mib` 128 MiB (its share of each image request lent with the lease) | the encoder container, 1,260 MiB |
-| every rank, outside the store | its quarter of the tower, 232.80 MiB of device memory; 6 MiB of pinned memory (used on rank 0) | nothing |
-| every rank, inside the store | the encoder's work area (472 MiB) from the first read that reaches an image until the last image of every request is encoded; a running request's image rows (each rank's quarters of 819 rows per chunk number; a flight's rows may change numbers while it runs, the ledger follows) | a running request's image rows (each rank's quarters of 819 rows per chunk number, as the engine's) |
-| what a request carries | its pixels, 588 bytes per patch, pulled image by image from the front-end into rank 0's frames | its rows, 10 KiB each, from the encoder to the front-end to rank 0, then broadcast to ranks 1 to 3 |
-
-So rank 0 no longer holds the whole tower, PyTorch or the rows' copies, and nothing on this path can grow past its line while the
-engine runs: every byte is a fixed line counted before the store is sized (the media worker held to its line by its container's
-cap), or a part of the store. Each Spark carries its quarter of the tower and the work area.
-
-Measured on an earlier build, whose work area was one image's (two groups, 356 MiB) taken at the start: with the vision weights loaded the store was 104 chunks smaller (8,523 against 8,615 and 8,639 on two starts without
-them), and the load lowered free device memory by 285 to 294 MiB per Spark for 232.80 MiB of weights (52 to 62 MiB per Spark not
-accounted for); the work area is exactly 128 chunks (the store's count after the start's hand-over is the start line's minus the
-work area's 128 and the Engram cache's chunks). Estimated from these lines, not measured as one comparison: on rank 0, which sets
-every Spark's store, 748 MiB less is held outside the store; minus the weights' 104 chunks (289 MiB), the 6 MiB buffer and the
-work area's 356 MiB, that leaves the conversations about 100 MiB more on every Spark.
-
 ## Options
 
 | Where | Option | Default | |
@@ -303,7 +209,7 @@ work area's 356 MiB, that leaves the conversations about 100 MiB more on every S
 
 As served (`deploy/pico.env.example`): the engine gets `--vision-weights /home/<user>/dsgb10/vision/vision.rank{rank}.dsw`, and
 `--leases` and `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock` by default; the front-end gets `--media-addr` with the four workers
-(rank 0's `127.0.0.1:18951` first, each other Spark's rail A address) and encodes in the engine by default; `deploy/pico-media.service`
+(rank 0's `127.0.0.1:18951` first, each other Spark's rail A address); `deploy/pico-media.service`
 runs a worker on every Spark with `--max-images 600`, host networking, no GPU, a read-only root and its idle line (128 MiB) with no
 swap, raised per image request by that Spark's `pico-memlimit` (`deploy/pico-memlimit.service`, on every Spark). The vision files need no GPU to make ([setup.md](setup.md), section 5.2).
 
@@ -316,12 +222,11 @@ turns included; a clip's frames count as images. DeepSeek's other limits apply a
 `detail: low` downscales an image to fit 512 x 512 first. Image rows and text must fit the context window together. Memory follows rows (image tokens), not the number of images: about 382 rows for a
 768 x 768 image and 1,024 at most. Text requests are never counted, delayed or refused by these limits.
 
-An image request that cannot run is answered in plain words and never reaches the engine: 400 for a bad image, too many images,
+An image request that cannot run is answered with an error and never reaches the engine: 400 for a bad image, too many images,
 rows over the cap, an image over DeepSeek's limits (32 MiB, the sides; inline images are checked before a stream opens), an image that
 ended two media workers (refused for 10 minutes: [media.md](media.md#the-front-end)), an image in an
 assistant message, or a `file_id` (the Files API is not served); 408 for a body that sends nothing for `--body-idle-s` (30), or that
-sends under `--body-min-kib-s` (16 KiB/s) over one, the front-end's own waits for a lease's grant not counted (its lease, if any, closes:
-a slow body keeps neither memory it was lent nor the front-end's);
+sends under `--body-min-kib-s` (16 KiB/s) over one, not counting the wait for a lease's grant (the lease, if any, closes);
 413 for a body over its limit (48 MiB; a declared length over it before a byte is read; the answer is read by a client that goes on
 sending, since the connection is then closed by lingering: [media.md](media.md#the-front-end)), a whole request's pixels past
 the engine's 400 MiB frame, or a request whose images need more memory than the largest lease; 503 when no media worker answers, or when the engine cannot lend a request's image memory now (text requests are
@@ -340,89 +245,13 @@ both. A request whose images are pulled (flags 32 + 128) carries up to 600 spans
 ([protocol.md](protocol.md#a-request-whose-images-are-pulled)); the layout here is a request sent whole. After the prompt ids: `u32 n` (1 to 100); `n` spans (`u32 start`, `u32 rows`, `u64 hash`); `n` grids `u16 n_h, u16 n_w`
 (patches; the array padded to 8 bytes); then each image's `588 x n_h x n_w` bytes of u8 (the media worker's padded image), each
 padded to 8 bytes. The frame holds exactly these bytes. A span's rows are `ceil(n_h / 3) x (ceil(n_w / 3) + 1) + 2`, at most
-1,024, and a grid is at most 9,216 patches. The flag is accepted on a connection of either protocol version, with or without the
+1,024, and a grid is at most 9,216 patches. The flag is accepted on a connection of any protocol version, with or without the
 prefix flag, and changes no response frame ([protocol.md](protocol.md)).
 
 A frame whose bytes cannot be accounted for (both flags, `n` out of range, a byte count that is not exactly the layout's) is
 malformed and closes the connection. A well-formed frame the engine will not run (a grid of 0 patches or more than 9,216, rows
 that do not match the grid, rows over 1,024, an engine without the encoder or its work area) is answered DONE with an error and
 the connection lives. The layout and its checks are `engine/server/pixels.h`; `engine/server/tests/pixel_client.py` sends one.
-
-## Measured
-
-On the four Dell Pro Max GB10 of this cluster. These are the measurements of the changes themselves, on the builds that brought
-them in; the served build's speeds are in the README.
-
-**One image's encode** (the whole tower and the aligner):
-
-| Image | In the engine, four Sparks over the ring | pico-dgx-ds4's container on rank 0's GPU |
-|---|---|---|
-| 1,521 patches | 39.6 ms | |
-| 768 x 768 (3,025 patches, 382 rows) | 77.8 ms | 133.7 ms |
-| the largest (9,189 patches, 1,024 rows) | 270.2 ms | 564.1 ms |
-| 32 frames of 768 x 768 (12,224 rows) | about 2.5 s (32 x 77.8 ms) | 4.28 s |
-
-In the engine: the four Sparks with the engine stopped (`vit_ring_test`), where the gathers were 51 to 66 % of each image's time;
-the 768 x 768 figure is the engine's own time for each of 32 frames with eight users decoding. The container: its own timer,
-medians of five, the engine serving. A rank's compute alone (`bench_vit`, one Spark, the engine stopped) is 12.8, 27.3 and 141.8 ms
-at 1,521, 3,025 and 9,189 patches, against 43.9, 103.4 and 496.5 ms for the same kernels unsplit on one GPU.
-
-**Beside eight users decoding**, through the front-end's API: eight users stream their outputs and one image request arrives
-among them; medians of five runs, ranges in brackets. "32 frames" is 32 frames of a video, 768 x 768 each, sent as 32 images
-(12,224 rows), so no video is decoded in these runs:
-
-| | The container, the rows processed in one run | The container, the rows processed in pieces | The engine encodes, the rows processed in pieces |
-|---|---|---|---|
-| one image: time to first token | 0.737 s (0.703 to 0.750) | 0.720 s (0.706 to 0.761) | 0.443 s (0.359 to 0.557) |
-| one image: the users' longest pause | 0.326 s (0.323 to 0.331) | 0.322 s (0.313 to 0.462) | 0.510 s (0.507 to 0.524) |
-| 32 frames: time to first token | 12.56 s (12.46 to 12.62) | 14.98 s (14.65 to 15.40) | 10.20 s (9.28 to 10.24) |
-| 32 frames: the users' longest pause | 2.01 s (1.94 to 2.17) | 0.59 s (0.56 to 0.65) | 0.58 s (0.56 to 0.64) |
-| 32 frames: the eight users' output while it is processed | 89.6 t/s | 105.5 t/s | 108.0 t/s |
-
-With no image request the eight users' output was about 190 t/s together on all three builds, and their longest pause 0.31 s
-(the first build's run without an image). Against the container with the rows read in one run, the engine's encoder gave the
-image its first token 40 % sooner and the 32 frames 19 % sooner, and cut the users' longest pause during the frames by 71 %.
-Reading the rows in pieces is what removed the two-second pause; with the container still encoding it added 19 % to the frames'
-time to first token, and encoding in the engine took that back and more. One image costs the users a longer single pause than
-with the container (0.51 against 0.33 s, inside the 600 ms gap): the container encoded in its own process while the engine kept
-decoding, where that build's encode in the engine took a turn between their steps.
-
-The three columns are three builds: the first two with the container encoder, the third a later build with the encoder in the
-engine and the media worker (that build also carried a version of the split cache that is not in the served build). On the build
-that brought the encoder in, timed by the engine itself from the request's arrival at rank 0's socket (no front-end, no media
-worker; five runs): one image 0.285 s, the 32 frames 11.2 s, and the longest pause across an encode unit 557 to 567 ms against the
-600 ms gap in every run; the users saw about 0.1 s more, the end of a decode run, which every prompt processed in pieces adds.
-
-**Correctness.**
-
-- Every image the engine encoded on four ranks was equal in bytes on every rank and to the unsplit run: whole images, ranges of
-  blocks with decode steps and another request's pieces between them, two requests at once, cancels at 0.05 to 2 s, and a resume
-  that encodes its image after its session was evicted.
-- Each operation of six of the 32 blocks, from the first to the last, and of the patch embedding was checked on the GPU against
-  the checkpoint's own PyTorch code on test images, each fed the reference's own input, and each of nine deliberately wrong builds
-  was detected.
-- The media worker's pixels, through the engine's table, are the reference's patches bit for bit (11 images, 4 formats).
-- Text outputs are equal with and without the vision weights loaded.
-
-**Memory.**
-
-- The tower's quarter: 232.80 MiB of device memory per rank; the store 104 chunks smaller with it
-  ([Memory: what left rank 0](#memory-what-left-rank-0)).
-- The media worker (one Spark, its container's peak memory under the unit's settings): 12 to 36 MiB idle; 388 MiB for a
-  40-megapixel image, 421 MiB for 38 four-megapixel pages and a 40-megapixel image in one request, 186 MiB for a 47 MiB clip sent
-  inline, 202 MiB for a 128 MiB clip by URL, all under the 512 MiB cap it ran with then. The clips were 720p; the frame decoder alone takes 37 MiB at
-  720p, 160 to 290 at 4K (3840 x 2160) and up to 566 at the largest frame read (4096 x 2304, AV1 with 10 bits), so a clip is lent 824 MiB:
-  its file, 664 MiB for the decoder and 32 MiB more. The decoder's process may allocate 800 MiB, which holds it there; a stream that needs more
-  (H.264 4:4:4 with 10 bits and 16 reference frames, 736 held) is refused. Sampling 32 frames took about 1.5 s for the 47 MiB clip and
-  1.8 s for the 128 MiB one (720p test clips, timed by the test client).
-- Image rows in the store: a request of 39,600 rows held 195 chunks on every Spark and gave all of them back when it ended, the
-  other Sparks' available memory unchanged; moving the rows from pinned host buffers into the store changed an image request's
-  time to first token by +0.5 % (584.1 against 581.3 ms; measured with the container encoder).
-
-**Image conversations.** The second turn of an image conversation took 2,042 of its 2,051 prompt tokens from the cache and
-answered its first token in 0.25 s (the first turn, cold: 1.40 s); a third turn with another image in the same place took nothing
-from the cache (0.50 s). Measured through the front-end on an earlier build that encoded with the container;
-which conversation continues is the front-end's choice on either path.
 
 ## Tests
 
@@ -465,8 +294,8 @@ python3 tools/vision/smoke_video.py http://127.0.0.1:PORT/v1/chat/completions cl
 ```
 
 `smoke_100.py` makes numbered cards locally (Pillow and a TrueType font; `--font PATH` picks another), checks the first and last
-image of a full batch, checks that 101 images and broken image bytes are answered 400, and checks text afterwards. It is written for
-the 100-image limit of an engine of protocol version 7: on this build, which takes 600 images, its 101-image step fails. `smoke_video.py`
+image of a full batch, checks that 101 images and broken image bytes are answered 400, and checks text afterwards. Its 101-image step expects
+the 100-image limit of protocol version 7 and fails on an engine that takes 600 images. `smoke_video.py`
 tests streaming and non-streaming requests, bad inputs and the shared frame budget; with a clip that shows known codes in turn,
 `--expected 1111 2222 3333` checks their order. `imgtest.py` (known-answer images and the time to first token an image adds),
 `conc_img.py` (eight users decoding and one image or text request) and `engine/server/tests/image_overlap.py` (two image prompts

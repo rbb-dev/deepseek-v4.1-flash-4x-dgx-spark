@@ -2,7 +2,7 @@
 
 This document describes the network of the four Sparks that this repository's numbers come from. Use it to prepare your
 own RoCE switch the same way, or to configure the same MikroTik switch with this repository's configuration. The values
-below are those of the devices the numbers of this repository were measured on, and everything described was measured on this hardware unless it names another source.
+below are from the switch and Sparks this repository's numbers were measured on.
 
 **Result:** under a 3:1 incast at line rate (three Sparks sending to one) there were 0 drops and 0 RoCE retransmissions,
 against 1.45 million drops in the switch's factory state. While the engine serves, all its RoCE traffic is in the lossless
@@ -128,8 +128,7 @@ sets them again at every boot (`dcb app replace` is safe to run repeatedly). Ins
 it needs passwordless sudo on each, and ssh keys to the others only),
 or by hand: `sudo install -m 644 roce-pfc.service /etc/systemd/system/ && sudo systemctl daemon-reload &&
 sudo systemctl enable --now roce-pfc.service`. After a driver reload, run `sudo systemctl restart
-roce-pfc.service`. After rebooting each Spark, the unit ran at boot, the settings were present and the
-overload test gave 0 drops and 0 resends at 195.7 and 195.9 Gb/s.
+roce-pfc.service`.
 
 ## 5. The engine
 
@@ -137,12 +136,10 @@ overload test gave 0 drops and 0 resends at 195.7 and 195.9 Gb/s.
   carries DSCP 0. With DSCP 0 in the PFC class on the switch and on the cards, its traffic is lossless with no engine setting.
   `DSGB10_RDMA_TC=106` marks every ring packet DSCP 26 with ECT(0) instead, the RoCE convention (docs/options.md). The engine's
   exchanges all go over the ring, so it marks all of them; the fabric copy tool and other RoCE programs stay DSCP 0 whatever it is, so
-  the switch's map of DSCP 0 into the PFC class (section 2) stays needed with it on. Measured here, multistream decode at 16 and 32
-  streams, one run per arm, marked against unmarked: the speed was the same within the noise and the cards counted no drops, ECN marks
-  or pauses either way. Cold prefill was not part of that test.
+  the switch's map of DSCP 0 into the PFC class (section 2) stays needed with it on.
 - Its RDMA MTU is 4096 bytes, which the fabric's MTU 9000 carries whole.
-- With all four Sparks on one switch, `DSGB10_RING_DIRECT=2` in the engine's arguments sends every collective to its
-  peer in one hop (README-pico.md); the ring's own test (`engine/comm/run4.sh` with `ring_test`) checks it.
+- The served settings include `DSGB10_RING_DIRECT=2`: on one switch every collective goes to its peer in one hop (on a cabled ring set
+  `0`). The ring's own test (`engine/comm/run4.sh` with `ring_test`) checks it with the same variable set.
 - The engine does not use NCCL. If you run NCCL yourself (for the check in section 6), name both rails:
   `NCCL_IB_HCA=mlx5_0,mlx5_2`, with `NCCL_SOCKET_IFNAME=enp1s0f0np0`, `NCCL_CROSS_NIC=1` and
   `NCCL_IB_SUBNET_AWARE_ROUTING=1`.
@@ -179,8 +176,7 @@ and `ethtool -S enp1s0f0np0` (`rx_prio3_pause`, `tx_prio3_pause`, `rx_discards_p
   drops worse (2.28 million against 1.45 million). MikroTik's forum (thread 273446) reports the same on a CRS310.
   Changing the setting also renegotiates each link (8-20 s down).
 - **ECN marking on the default queue alone** cut overload drops by about half and RoCE retransmissions by more than 95 %,
-  because the ConnectX-7 marks RoCE as ECN-capable and runs DCQCN by default, so marking slows the senders. With ECN marking
-  alone on the default queue, a 15-minute run still dropped 1,340 packets (measured on an engine without PFC, not this repository's).
+  because the ConnectX-7 marks RoCE as ECN-capable and runs DCQCN by default, so marking slows the senders.
 
 ## 8. Rolling it back
 

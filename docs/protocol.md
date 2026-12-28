@@ -57,8 +57,7 @@ it holds under a key from the SSD cache in place of pulling that image's pixels.
 
 ## The dashboard's frames
 
-Protocol version 4. These are for the dashboard (`/dashboard`, [dashboard.md](dashboard.md)) and cost the
-engine next to nothing while nobody watches.
+Protocol version 4. These are for the dashboard (`/dashboard`, [dashboard.md](dashboard.md)).
 
 - `PROGRESS` goes out after each prefill chunk of a request, the last chunk included. `total` is the
   number of prompt tokens this request has to compute (the prompt without the positions reused from a
@@ -94,7 +93,7 @@ engine next to nothing while nobody watches.
   in flight), `held_idle` (on idle lines), `held_with_image` (of stored conversations, with an image on the SSD), `held_without_image`,
   `held_unwritten` (mapped ahead of a line's saved end, no request in flight on it), `held_bookmarks`, `held_image_rows` and `held_shared`
   (named more than once, by conversations, bookmarks or image rows), then the standstill's parks: `park_total` (requests parked on the
-  SSD since the start) and `park_return_total` (parked requests that went on), `ids_held_bytes` (the buffers of the server's token ids in memory: their capacity, the figure `--ids-host-mib` caps; `ids_host_bytes` stays the positions held x 4), then the image encoder's: `encode_us_total` (rank 0's encode commands' own time since the start, microseconds: each block range's run, never a wait for pixels) and `encode_images_total` (images finished), `encode_gap_max_us` (the most encoder time between two decode steps), `encode_beside_us_total` (the encoder's own time beside decode) and `encode_equiv_us_total` (that work's in-place time by the encoder's cost model), then the memory lend's: `leases_open`, `lease_bytes` (the open leases' F + E + W granted), `lease_asks_waiting` and `lease_groups` (the store's groups lent for images) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. Then the SSD copies made in pauses that already existed, since the start: `rest_copies_total` (pauses at a request's end or between two decoding runs that wrote something), `rest_copy_units_total` (the units they wrote: a cache piece's quarter or a window bookmark's slice is one, an end bookmark's three, or two without the draft module's windows), `rest_copy_us_total` and `rest_copy_max_us` (the time those pauses gained in all, and the longest one, microseconds), and the same four for a consumer that was short and found only cache with no copy on the SSD: `take_copies_total`, `take_copy_units_total`, `take_copy_us_total`, `take_copy_max_us`. Then the conversations by their SSD copies, wherever they are (on a line, in memory, on the SSD): `conv_written` (every piece has its copy) and `conv_partly_written` (some pieces have one; a piece being written counts as without). Nothing is written during a decoding run. Then what the disk tier's lack cost since the start (rank 0's; every rank counts the same events): `tier_cut_pieces_total` (cache entries cut off a conversation for want of file space: it keeps what lies below the cut), `tier_cut_bookmarks_total` (window and end bookmarks dropped for the same lack), `tier_freed_total` (conversations freed whole from a full tier to make room, the oldest first), `tier_copies_given_total` (conversations that gave their SSD copies up for room and stayed in memory) and `tier_none_freed_total` (conversations freed with no disk tier to go to). Last, `image_results_loaded_total` (images read back from the SSD cache instead of encoded, since the start). A front-end
+  SSD since the start) and `park_return_total` (parked requests that went on), `ids_held_bytes` (the buffers of the server's token ids in memory: their capacity, the figure `--ids-host-mib` caps; `ids_host_bytes` stays the positions held x 4), then the image encoder's: `encode_us_total` (rank 0's encode commands' own time since the start, microseconds: each block range's run, never a wait for pixels) and `encode_images_total` (images finished), `encode_gap_max_us` (the most encoder time between two decode steps), `encode_beside_us_total` (the encoder's own time beside decode) and `encode_equiv_us_total` (that work's in-place time by the encoder's cost model), then the memory lend's: `leases_open`, `lease_bytes` (the open leases' F + E + W granted), `lease_asks_waiting` and `lease_groups` (the store's groups lent for images) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. Then the SSD copies written in pauses, since the start: `rest_copies_total` (pauses at a request's end or between two decoding runs that wrote something), `rest_copy_units_total` (the units they wrote: a cache piece's quarter or a window bookmark's slice is one, an end bookmark's three, or two without the draft module's windows), `rest_copy_us_total` and `rest_copy_max_us` (the time those pauses gained in all, and the longest one, microseconds), and the same four for a consumer that was short and found only cache with no copy on the SSD: `take_copies_total`, `take_copy_units_total`, `take_copy_us_total`, `take_copy_max_us`. Then the conversations by their SSD copies, wherever they are (on a line, in memory, on the SSD): `conv_written` (every piece has its copy) and `conv_partly_written` (some pieces have one; a piece being written counts as without). Nothing is written during a decoding run. Then what the disk tier's lack cost since the start (rank 0's; every rank counts the same events): `tier_cut_pieces_total` (cache entries cut off a conversation for want of file space: it keeps what lies below the cut), `tier_cut_bookmarks_total` (window and end bookmarks dropped for the same lack), `tier_freed_total` (conversations freed whole from a full tier to make room, the oldest first), `tier_copies_given_total` (conversations that gave their SSD copies up for room and stayed in memory) and `tier_none_freed_total` (conversations freed with no disk tier to go to). Last, `image_results_loaded_total` (images read back from the SSD cache instead of encoded, since the start). A front-end
   reads as many fields as it knows and takes missing ones as 0; within a version fields are only ever appended, and a
   front-end reads only its own version. An `il_share` of 0 means an engine without interleaved prefill.
 - `HELLO`'s `keep_positions` (version 4) is what the engine can keep of conversations: its pool and its disk tier, 5
@@ -193,8 +192,8 @@ reused part's too: the engine may restart from a state inside an image's span an
 This belongs to protocol version 6 (`kVersionWait`); a connection of version 4 or 5 is never sent the frame. A request that waits for
 memory gets a `WAIT` when its wait begins, again when the reason changes (a reason whose only change is its counts is the same reason) and
 every 30 s while it lasts; `kind` is 1 window (the memory of a longer window cannot be made yet), 2 pool (the pool has no chunks for its
-start, its reservation's growth or its return), 3 slot (no line to be had) or 4 parked (it went to the SSD in a standstill, so that
-others can finish); `seconds` is how long it has waited and the text says why. When it goes on, a `WAIT` of kind 0 and no text ends the
+start, its reservation's growth or its return), 3 slot (no line to be had), 4 parked (it went to the SSD in a standstill, so that
+others can finish) or 5 lease (an image lease waits for the store, [below](#a-request-under-a-memory-lease)); `seconds` is how long it has waited and the text says why. When it goes on, a `WAIT` of kind 0 and no text ends the
 wait. The engine ends no request for waiting. The front-end says version 10 first, then 9, 8, 7, 6, 5 and 4 when an engine closes the
 connection at the version it says.
 
@@ -218,8 +217,8 @@ same type, message and code.
 
 ## A request whose images are pulled
 
-This belongs to protocol version 8 (`kVersionPull`); a connection of version 8 gets everything one of version 7 gets. Its purpose is
-DeepSeek's limits (api-docs.deepseek.com/guides/vision): up to 600 images per request, which no single frame should carry. Right after the
+This belongs to protocol version 8 (`kVersionPull`); a connection of version 8 gets everything one of version 7 gets. It is for DeepSeek's limit
+of 600 images per request (api-docs.deepseek.com/guides/vision), too many for one frame. Right after the
 engine's second `HELLO` comes `CAPS`: `max_images` (600) and `max_image_rows`, the image rows one request may take (the engine's
 `--max-image-rows`, 614,400 by default: 600 images of 1,024 rows; nothing is sized or kept for it: a request the store cannot give its
 memory, with nothing in flight to free it, is refused). A version-7
@@ -282,7 +281,7 @@ from any connection, version 9 included: no lease accounts for them. Rows sent a
   413 without staging.
 - The lease holds F, E and W to the request's `DONE`, which ends it (`STAGED` closed, state 3): the engine may read a request's images
   again until then. A lease whose `SUBMIT` does not come within 120 s of its first `STAGE`, or of the last `RECONCILE` that named it, ends.
-  `STAGED` state 2 (the read's end) is sent by older engines only and means nothing now; a `PIXELS` frame with `flags` 1 (no bytes) fails
+  `STAGED` state 2 (the read's end) comes from older engines only and is ignored; a `PIXELS` frame with `flags` 1 (no bytes) fails
   its request.
 - `RECONCILE`, every 5 s on a connection of version 9, an empty list too, names the leases the front-end holds open; the engine ends a lease
   of the connection that two consecutive lists left out, then answers `RECONCILED` with the leases it holds open (one missed once included).

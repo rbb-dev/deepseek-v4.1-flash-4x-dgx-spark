@@ -1,7 +1,6 @@
 # Options
 
-Every option of the engine (`dsgb10_rank`), the front-end (`dsfront`), the deployment files and the build. The README's
-[Configuration](../README.md#configuration) covers the served settings; this page is the full reference.
+Every option of the engine (`dsgb10_rank`), the front-end (`dsfront`), the deployment files and the build. [Configuration](configuration.md) covers the served settings; this page is the full reference.
 Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/` or `docs/`.
 
 ## How defaults work
@@ -57,7 +56,6 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 | `--max-ctx N` | 4194304 | 65536 | The largest window. 1M, 2M and 4M open on demand. |
 | `--extend on\|off` | on | on | Allow growth past 1,048,576 positions. When off, longer prompts are refused and an output that reaches 1M ends with reason `context`. Live from the dashboard. |
 | `--slots N` | 32 | 1 | Lines (session slots). 1 to 64. |
-| `--big-slots B` | 0 | 0 | Lines `[0, B)` hold `--max-ctx`, the others `--max-ctx / 8`. 0 means every line holds the whole context. |
 | `--slot S` | | 0 | The slot a golden mode runs in. |
 | `--window-idle-s S` | 0 | 0 | Free a 2M or 4M window after S seconds with no request of its factor. 0 means only when the store needs the room. |
 | `--snap-every N` | 1024 | 1024 | Positions between window bookmarks. |
@@ -134,7 +132,7 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 | `--interleave-burst-max-ms N` | 1000 | 1000 | One decode window at most (at least 50). |
 | `--interleave-push-rows N` | 131072 | 131072 | A queued prompt of at most N rows starts beside the one being processed. 0 means none. |
 | `--wait-bound-ms N` | 2000 | 2000 | The longest a request goes without a token while others decode (0 means no turns; otherwise at least 100). |
-| `--slice N` | unset | unset | A test control: the older turn rule, turns of N tokens. |
+| `--slice N` | unset | unset | A test control: turns of a fixed N tokens. |
 | `--exact` | off | off | Every prompt processed whole and in place, for bit-level checks. Not with images. |
 | `--ced` | on unless `--exact` (serve does not read the flag) | off | CED prefill for turns of at least 128 new positions. |
 
@@ -145,7 +143,7 @@ The switch, the share, the gap and the two row limits change live from the dashb
 | Option | Served | Bare | What it does |
 |---|---|---|---|
 | `--spec`, `--no-spec` | on | off | DSpark drafts. They change the speed, never the tokens. |
-| `--draft-fp8`, `--draft-bf16` | FP8 | bf16 | The drafter's head GEMV on an FP8 copy of the vocabulary head (0.75 ms less per step). |
+| `--draft-fp8`, `--draft-bf16` | FP8 | bf16 | The drafter's head GEMV on an FP8 copy of the vocabulary head. |
 | `--draft-head4`, `--no-draft-head4` | on | off | That head as MXFP4. Not with `--draft-bf16`. |
 | `--draft-markov8`, `--no-draft-markov8` | on | off | The drafter's Markov head as FP8. |
 | `--spec-drafts N` | the draft pass's rows (`DSGB10_DRAFT_MAX`) | the same | The most drafts a step verifies. |
@@ -179,11 +177,12 @@ The switch, the share, the gap and the two row limits change live from the dashb
 | `--ring-cap BYTES` | 16777216 | 16777216 | The ring's collective buffer per rank. Under 16 MiB long prompts are read a pass at a time, not two together. |
 | `--profile-from-req N` | 0 | 0 | Request N's first command opens nsys's capture range on every rank. |
 
-nsys's graph-node trace (`--cuda-graph-trace=node`) on an engine with 8 or more users generating has ended it with a GPU memory fault
-(Xid 31). It has only been seen with the profiler attached. Do not trace an engine that is serving users.
+Do not trace an engine that is serving users: nsys's graph-node trace (`--cuda-graph-trace=node`) can end an engine with 8 or more
+users generating with a GPU memory fault (Xid 31).
 
 Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`) stop the start with a line naming
 `--pool-free-gib` and `--pool-tokens`.
+`--big-slots 0` is accepted and does nothing; another value stops the start.
 
 ## Engine: test modes
 
@@ -214,16 +213,19 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_BUDGET` | 1 | off | A session may draft into the rows other sessions leave free. Every rank. |
 | `DSGB10_DRAFT1` | 4 | off | A batch step of this many sessions or more makes all their drafts in one pass. Every rank. |
 | `DSGB10_DRAFT_MAX` | 7 | 5 | Block rows of a one-session draft pass (5 to 7). Every rank. |
+| `DSGB10_DRAFT_SEE` | 5 | 7 | With `DRAFT_MAX` above 5: the block's first places that look at each other alone. At 5 the first five drafts are those of the block the drafter was trained on. Every rank. |
 | `DSGB10_DRAFT_DYN` | 4 | off | With `DRAFT_MAX` above 5: the long block runs only after a step that accepted at least this many drafts. Every rank. |
-| `DSGB10_HEAD4_C1` | 1 | off | Keeps the FP8 copy of the draft head beside the 4-bit one; the certified head needs it. Every rank. |
+| `DSGB10_HEAD4_C1` | 1 | off | Keeps the FP8 copy of the draft head beside the 4-bit one. Every rank. |
 | `DSGB10_CF_MLP` | none (`pico.env` names the file) | none | The confidence network (`tools/stack4/cfmlp_cml.bin`). Without it the batch confidence setting does nothing. A start whose file is missing or of the wrong size stops. Compared by content across ranks. |
 | `DSGB10_CF_ALPHA` | 1.0 | 1.0 | Scales the one-session gate's threshold. Every rank. |
 | `DSGB10_BATCH_CF` | 1 | off | The confidence network's survival in batch steps. Every rank. |
 | `DSGB10_BATCH_TRIM`, `DSGB10_BATCH_TRIM_COST` | 1; 19,2.9 | off; 24,2.2 | Trim batch drafts within 16 rows by expected tokens per ms, at a step cost of a + b x rows ms. |
-| `DSGB10_COPY_ROWS` | 64 | 8 | A request decoding alone that repeats text may verify up to 31 (`32`) or 63 (`64`) copy drafts in one exact step. 8, 32 or 64. Every rank. |
+| `DSGB10_COPY_ROWS` | 128 | 8 | A request decoding alone that repeats text may verify up to 31 (`32`), 63 (`64`) or 127 (`128`) copy drafts in one exact step. 8, 32, 64 or 128. Every rank. |
 | `DSGB10_WIDE` | 128 | off (16 rows) | Steps of 17 to N rows run through the prefill GEMMs. At most the build's row limit. Every rank. |
 | `DSGB10_WIDE_S` | 3 | 6 | The fewest sessions a step needs to take the wide rows. Every rank. |
-| `DSGB10_WIDE_COST` | 15.5,3.33,57,1.1 | 26,2.1,56,1.6 | The wide step's cost model in ms: a + b per row up to 16 rows, c + d per row above. |
+| `DSGB10_WIDE_COST` | 15.5,3.33,57,1.1 | 26,2.1,56,1.6 | The set step costs in ms: a + b per row up to 16 rows, c + d per row above. Shared steps of more than 16 rows start from them until the engine has learned its own (`DSGB10_STEP_LEARN`). |
+| `DSGB10_STEP_LEARN` | on | on | Dynamic Drafting: the engine learns what a shared step costs by its size and number of sessions, by trying neighbouring sizes ([batching.md](batching.md#dynamic-drafting)). `0`: the set costs stay. Read by rank 0. No reply changes. |
+| `DSGB10_TRUST` | 3 | off | Dynamic Drafting: how far the drafter's confidence can be trusted, learned from the drafts that were checked: 1 in shared steps, 2 in the steps of a request alone, 3 both, 0 off ([batching.md](batching.md#dynamic-drafting)). No reply changes. Every rank. |
 | `DSGB10_WIDE_SH` | 1 | off | Wide steps run the shared expert on the side stream. Same bits. |
 | `DSGB10_WIDE_AR` | 2 | 0 | Wide steps all-reduce as reduce-scatter + all-gather; 2 gathers the FFN's sums in bf16. Same bits. Every rank. |
 | `DSGB10_HEADG` | 2 | 1 | 1: a wide step's head in one read of its weights; 2: on rows normalised once; 0: 16-row groups. Same bits. |
@@ -231,23 +233,28 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_WIDE_EXACT` | 95 | 0 | Bit set of the families of a wide step computed with the 1-8-row arithmetic: 1 wq_a, wkv and wq_b; 2 wo_a and wo_b; 4 the gate; 8 the MoE; 16 the Engram GEMV; 64 through the row-group kernels. Every rank. |
 | `DSGB10_WIDE_EXACT_MT` | 2 | 1 | wo_b's row-group kernel: tiles of 8 weight rows per warp. Same bits. |
 | `DSGB10_WIDE_EXACT_SH` | 1 | follows `DSGB10_WIDE_SH` | With bits 8 and 64: the shared expert on the side stream. Same bits. |
-| `DSGB10_WIDE_EXACT_RS` | 1 | 0 | With bit 64: the exact FP8 GEMVs on an activation tile with the slice-serial kernel. `2` chooses per site and step size. Same bits. |
+| `DSGB10_WIDE_EXACT_RS` | 2 | 0 | With bit 64: the exact FP8 GEMVs on an activation tile with the slice-serial kernel. `2` chooses per site and step size. Same bits. |
 | `DSK_MOE_DOWN` | 1 | 0 | With bits 8 and 64: the exact MoE down projection with one tile per warp and bulk copies. Same bits. |
 | `DSGB10_DOWN_NCH` | 4 | 3 | The exact down kernel's form: 1 one bulk copy per unit, 3 three, 4 three with the up kernel's operand forms. Same bits. |
-| `DSK_DOWN_F2`, `DSK_DOWN_F3` | 1 | 0 | On that form 4: the shared expert's half-units are computed first, beside the first copies, and added at the end; a unit's raw scale groups past its first four are loaded with them. Steps 0.1 to 0.5 ms shorter from 17 rows on. Same bits. |
+| `DSK_DOWN_F2`, `DSK_DOWN_F3` | 1 | 0 | On that form 4: the shared expert's half-units are computed first, beside the first copies, and added at the end; a unit's raw scale groups past its first four are loaded with them. Same bits. |
 | `DSK_DOWN16` | 1 | 0 | Steps of 9 to 16 rows: the experts' down kernel with one warp per tile (`3`: another form). Same bits. |
 | `DSK_DOWN128` | 7 | 4 | Steps of 97 to 128 rows: warps per block of the exact down kernel. Same bits. |
 | `DSGB10_REUSE_EXACT` | 1 | off | A reused prompt's remainder of at most `--small-rows` positions takes the prefill path, so a regenerate equals the first reply bit for bit. |
 | `DSGB10_CERT` | 1 | off | The certified LM head. Every rank. |
+| `DSGB10_PACK8` | 1 | off | A second copy of the large 8-bit weights of the attention (`wq_b`, the indexer's, `wo_b`), packed without loss to about 84 %, for the steps of up to 8 rows, which are bound by the memory: the kernel unpacks what it multiplies with. The start checks every byte. Same tokens. Holds 741 MB more per Spark, taken from the store. |
+| `DSGB10_GSAMPLE` | 1 | 0 | Sampled requests draw through the Gumbel-max sampler ([batching.md](batching.md#sampled-requests-the-gumbel-path-and-coupled-drafts)), but for seeded ones with a top-p or top-k, which keep their text. 2: those too. Every rank. |
+| `DSGB10_GCOUPLE` | 0.8 | off | With `DSGB10_GSAMPLE`: the drafter picks its guesses with the request's own noise, so more of them hold; its scores are sharpened by this factor (`Td,Td2,..`: a number a depth). Replies are the same. Every rank. |
+| `DSGB10_CERT4` | 1 | on with `DSGB10_CERT` | The certified head's coarse reads from two 4-bit planes (93 MB each a Spark) in place of the drafter's 8-bit copy of the head (170 MB, not kept with the served `DSGB10_DRAFT_HEAD4_BATCH=160`; kept beside the planes when that is smaller or the drafter has no 4-bit head): the first plane bounds every logit, its 8 best rows are refined with the second for the threshold, the rows left are refined, and the exact head runs where a winner can lie. For the steps of one session and for shared steps of up to 64 rows; a step with a request that asks a top-p, a top-k, top logprobs or a temperature above 1 reads the whole head. `2`: one session's steps only; `0`: the 8-bit form. Same tokens. Alike on every Spark. |
 | `DSGB10_PF_DP` | 1 | off | PP passes of `DSGB10_PF_DP_ROWS` tokens or more (1,024) split attention by tokens over the ranks. Same bits. Holds 1,081 MiB more weights per rank, taken from the store. |
 | `DSGB10_PF_TUNE` | hc,small,down,sf | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows per rank, small-row passes, the column-group down kernel from 4,096 rows, and `sf`: the dense 8-bit multiplications' default tile with its scales copied ahead of each stage at the sizes where that is faster (`sf=2`: at every size), and the Engram's multiplication in slabs of rows that stay in the L2 (the same bits). Also `rs=N` (8) and `comb=N` (8), the blocks of the exchange kernels, and `hcr=R` (32), the rows a block of the whole hyper-connection kernel. `@FILE` reads the text from a file again whenever it changes. Same bits. `two=0`: pieces of 6,144 rows or more run as one pass at a time, not as two together; read once, at the start, and the same on every rank. |
 | `DSGB10_PF_SLICE` | 1 | 1 | Beside decoding sessions a text prompt with 8,192 rows or more to process keeps its full passes, which pause between layers ([interleave.md](interleave.md)). 0: pieces of few rows, as other prompts. Read by rank 0. Same bits. |
 | `DSGB10_RING_DIRECT` | 2 | 0 | 1: on one switch every rank writes to every other directly; 2: also merged. Set 0 on a cabled ring; the served settings put 2 in force when it is missing. |
 | `DSGB10_RING_RSBAL` | 1 | 0 | The prefill reduce-scatter spreads each neighbour's share over the card's two PCIe functions. Every rank. |
 | `DSGB10_MOVE_CHECK` | 1 | off | Each pair of chunks the store moves is summed on the device; a mismatch stops the rank. Costs time only inside a move. |
-| `DSGB10_SPIN_NAP` | 1 | off | The three threads that read a word in a loop while the engine works (the ring proxy, the Engram reader, the wait for a step) stop their core's clock instead until the word changes, at most 50 µs at a time. Less heat for the same work. Needs a CPU with WFET, as the Spark's; relays, ring statistics and a ring under repair keep the loop. Each rank reads its own: set it on every rank (`--setenv`). |
-| `DSGB10_PF_OVL_FFN` | 1 | off | In a prefill pass of 1,024 rows or more the FFN's all-gather travels on the comm stream under the gate, the router and the shared expert of the rank's own rows, then the routes' under the shared expert of the other rows, in place of the main stream standing at one gather. The same bits: each row's shared expert is the same kernel's, and the MoE then runs without its shared-expert phase. Every rank (a difference is refused at the start). |
-| `DSGB10_PF_DEEPSELECT` | 1 | off | The indexer's top 512 of a long prompt (a scan of 98,304 compressed positions or more, about 196K tokens) without writing the scores: 1 scores the blocks of positions in waves and keeps only those that can still reach the top 512 (a row's survivors outgrow their room only for ties and blocks of equal maxima: that row is selected exactly by a kernel of its own); 2 does it from 4,096 positions (for tests). The same positions and keys for every row, bit for bit. The candidates take the score buffer, as many rows at a time as it holds. Not for layer 20 (its pool) and not with scans of more than 16,777,216 positions. The ranks need not agree (nothing they exchange changes). A value outside 0 to 2 stops the start. |
+| `DSGB10_SPIN_NAP` | 1 | off | The three threads that read a word in a loop while the engine works (the ring proxy, the Engram reader, the wait for a step) stop their core's clock instead until the word changes, at most 50 µs at a time. Needs a CPU with WFET, as the Spark's; relays, ring statistics and a ring under repair keep the loop. Each rank reads its own: set it on every rank (`--setenv`). |
+| `DSGB10_PF_OVL_FFN` | 1 | off | In a prefill pass of 1,024 rows or more the FFN's and the routes' all-gathers run on the comm stream while the gate, the router and the shared expert compute. Same bits. Every rank (a difference is refused at the start). |
+| `DSGB10_PF_PLACED` | 1 | off | The inputs of a PP pass's experts, and the window keys of two passes that run together, live in a landing zone the network card of every Spark writes straight into: no copy into a send buffer and none out of a receive buffer. The zone is ordinary memory on huge pages, which the GPU's cache serves. Same bits. Takes 250 MB a Spark at `--prefill-rows 8192` and `--prefill-rows-max 16384`. Every Spark. |
+| `DSGB10_PF_DEEPSELECT` | 1 | off | The indexer's top 512 of a long prompt (a scan of 4,096 compressed positions or more, about 8K tokens) without writing the scores: waves of position blocks, keeping only those that can still reach the top 512. Same positions and keys for every row, bit for bit. Not for layer 20 (its pool) and not for scans of more than 16,777,216 positions. The ranks need not agree. A value other than 0 and 1 stops the start. |
 | `DSGB10_PF_DOWN_CS` | 1 | off | The prefill down kernel reads the coded scales (same bits). |
 | `DSGB10_DRAFT_HEAD4_BATCH` | 160 | off | With `--draft-head4`: a batch draft pass of several sessions and at most N rows (N up to 160: 5 rows per session, 32 sessions) reads the 4-bit head once, as one GEMM, in place of the FP8 copy that batches read otherwise. The FP8 copy stays loaded (`DSGB10_HEAD4_C1`, the certified head). Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 160 stops the start. |
 | `DSGB10_ACCEPT_ALL` | 1 | 0 | A shared step's sessions hand their new rows to the drafter in one call at the start of its draft pass, not one after the other. Same bytes. |
@@ -259,7 +266,10 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_OEA=K0,KP,MINROWS` | off | The speed profile (`4,12,9`; not recommended): in a step of MINROWS rows or more holding two or more requests, each row keeps its top K0 experts and takes the rest from those the step already reads among its top KP. Replies then depend on who shares a step. The dashboard's SPEED PROFILE switch turns it on and off between two steps. Every rank. |
 | `DSGB10_WIDE_OEA=K0,KP` | `DSGB10_OEA`'s | The re-route's pair for wide steps. Every rank. |
 | `DSGB10_RELAX=G`, `DSGB10_RELAX_P=P`, `DSGB10_RELAX_THRESH=T` | off | Lossy relaxed accepts for greedy one-session steps (a logit gap, a probability floor, a fixed survival threshold). Either of the first two turns the copy learner off and needs `DSGB10_CERT=0`: with the served certified head the start stops. Every rank. |
-| `DSGB10_GSAMPLE=0\|1\|2`, `DSGB10_GCOUPLE=Td,...`, `DSGB10_GCOUPLE_CF=A,B` | off | Sampled requests without a seed draw through the Gumbel-max sampler, and the drafter picks drafts with the request's own noise ([batching.md](batching.md#sampled-requests-the-gumbel-path-and-coupled-drafts)). Every rank. |
+| `DSGB10_GCOUPLE_CF=A,B` | off | With shared dice (`DSGB10_GCOUPLE`): the old drafter's confidence `x` becomes `A x + B` (its logit). Every rank. |
+| `DSGB10_ATTN_FOLD=0\|1` | 1 | A drafter's attention over more than 10 blocks of keys in one sweep a row; 0: the kernel that takes a block each and adds them up. Every rank. |
+| `DSK_ATTN_P32=0`, `DSK_DOWN7_FROM=N`, `DSK_FP8Z_FORM=1\|2`, `DSK_FP8Z_AHEAD=2\|3\|4` | 1; 96; 2; 3 | For measuring and the tests: the prompt attention 64 keys at a time, the rows from which the down kernel takes 7 warps a block, the packed weights' kernel and how many blocks it keeps on their way. The same bits. |
+| `DSGB10_PF_ROUTE_DUMP=DIR` | off | Rank 0 writes the experts every row of a prompt pass is sent to, a file a layer. It waits for the GPU each time: never for timing. |
 | `DSGB10_COPY_ADAPT=0\|1` | on with copy drafting | The copy learner. 0 means the table alone decides. With a relaxed accept it is off; naming 1 beside one stops the start. |
 | `DSGB10_COPY_TABLE=FILE` | the built-in table | A copy survival table: 4 lines of 7 numbers in (0, 1]. The same path on every rank. |
 | `DSGB10_COPY_MIN=N` | 8 | The shortest match copy drafting uses. |
@@ -273,14 +283,14 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_NARROW_MOE=N` | 0 | Steps of N to 16 rows through the router and the wide experts' kernels (same bits). It bypasses `DSK_DOWN16`'s kernel; the two do not stack. |
 | `DSGB10_GATE_SEP=1[,LO,HI]` | off | In steps of LO to HI rows (2 to 4), an empty kernel between the router gate and the MoE. Same bits. |
 | `DSGB10_PF_DP_ROWS=N` | 1024 | The fewest tokens a PP pass needs for `DSGB10_PF_DP`. |
-| `DSGB10_PF_WOB_DIST=N` | 128 | In a prefill pass of at most N rows (1 to 128; 0 means off) wo_b runs in its distributed form: each rank multiplies every row of its wo_a output by its own 10.5 MB slice of wo_b and the bf16 partials travel in one all-to-all, where the other form brings every rank's wo_a outputs for the rank's rows and reads all four slices (42 MB). The partials are added in rank order, so the bytes are the other form's: one output row of `gemm_fp8_p` depends only on its row, its slice and K, whatever the row count (`test_kernels wobdist`). Applies to the attention by heads only. Every rank must have the same effective value (the start compares them: unset, empty and `128` are one value, `0` and `64` are others); a value outside 0 to 128 stops the start. Measured on four Sparks: a conversation's turns of 1 to 128 new rows prefill 4.1 ms faster (median of 77 turns, 76 faster; 131.9 to 126.1 ms), replies equal; `0` turns it off. |
+| `DSGB10_PF_WOB_DIST=N` | 128 | In a prefill pass of at most N rows (1 to 128; 0 means off) each rank multiplies every row of its wo_a output by its own 10.5 MB slice of wo_b, and the bf16 partials travel in one all-to-all, in place of reading all four ranks' wo_a outputs (42 MB). Same bytes. Applies to the attention by heads only. Every rank must have the same effective value (unset, empty and `128` are one value); a value outside 0 to 128 stops the start. |
 | `DSGB10_PF_DWS=N` | 4096 | The prefill down kernel with a mover warp from N rows (0 means never). Not used when `DSGB10_PF_TUNE` has `down`. |
 | `DSGB10_DRAFT1_GEMM=0` | on | In the one-pass batch draft, wq_b, wo_a and wo_b as GEMV calls too. |
-| `DSGB10_DRAFT_FP4=BITS` | 0 | The draft model's own dense weights also as 4-bit, made at the start from its FP8 ones: a sum of 1 (shared experts), 2 (wo_b), 4 (wo_a) and 8 (wq_b), 0 to 15. A batch pass of 2 or 3 sessions reads the 4-bit copies. A pass of one session (4 bits gain nothing there), a pass of 4 sessions or more (its GEMMs exist in FP8 only) and the certified head read the FP8 weights, which stay: the start prints what the copies cost (about 55 MiB per Spark with all four). The shared experts' copy is read by the 9..16-row MoE kernels (not with `DSK_SEL16=1`). Drafts from 4-bit weights are accepted a little less often: measure before keeping it. Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 15 stops the start. |
+| `DSGB10_DRAFT_FP4=BITS` | 0 | The draft model's own dense weights also as 4-bit, made at the start from its FP8 ones: a sum of 1 (shared experts), 2 (wo_b), 4 (wo_a) and 8 (wq_b), 0 to 15. A batch pass of 2 or 3 sessions reads the 4-bit copies. A pass of one session, a pass of 4 sessions or more and the certified head read the FP8 weights, which stay: the start prints what the copies cost (about 55 MiB per Spark with all four). The shared experts' copy is read by the 9..16-row MoE kernels (not with `DSK_SEL16=1`). Drafts from 4-bit weights are accepted a little less often. Only drafts change, never a reply. Set on every rank for a clean measurement; a value outside 0 to 15 stops the start. |
 | `DSGB10_RING_ACK_TIMEOUT=N` | 14 | The queue pairs' acknowledgement timeout exponent (1 to 31): a try waits 4.096 µs x 2^N (14: 67 ms, about 0.47 s for all seven tries). A link down longer than that with traffic in flight stops the engine. |
 | `DSGB10_RDMA_TC=N` | 0 | The traffic class of every queue pair's RoCE packets (0 to 255; a ring repair's rebuilt ones too): the switch can then give the ring its lossless class by its DSCP. 106 is DSCP 26 with ECT(0). 0 keeps the packets unmarked. Each rank reads its own: set it on every rank (`--setenv`). A value outside 0 to 255 stops the start. |
 | `DSGB10_RING_REPAIR=1`, `DSGB10_RING_REPAIR_S=S`, `DSGB10_RING_REPAIR_QUIET_MS=N` | off; 90; 1000 | When a queue pair fails, the four ranks rebuild every queue pair and resend instead of stopping. Needs the direct ring and the ring statistics off. Every rank. |
-| `DSGB10_LOG_DETAIL=1` | off in serve | A serving engine also prints per-request detail, the per-step timeline and the spill and split lines. Every other mode prints them. The line with a request's verify steps and drafts is printed for every request that verified drafts, with or without it. |
+| `DSGB10_LOG_DETAIL=1` | off in serve | A serving engine also prints per-request detail (how far a prompt is read after each piece, with the time), the per-step timeline and the spill and split lines. Every other mode prints them. The line with a request's verify steps and drafts is printed for every request that verified drafts, with or without it. |
 | `DSGB10_STORE_CHECK=1` | off | Print the store's digest after each window, state and reservation command; the four ranks' lines must agree. |
 | `DSGB10_LCP_CHECK=1` | off | A test switch. A request that waits for room keeps its common prefix with its conversation instead of comparing the two again; with this, rank 0 also compares them every time and stops the engine if the kept value differs. The start prints a line when it is on. Rank 0's environment is enough. |
 | `DSGB10_NO_GATHER_ALIAS=1`, `DSGB10_ALIAS_CHECK=1` | off | Keep separate copies of gathered weights, or check every slot's checksum in place. |
@@ -293,12 +303,12 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSK_HIDE2=<mask>` | 10 | Weight loads behind the collectives: 2 wq_b on two MMA tiles per warp at 2 to 8 rows (only with `DSGB10_RS_FEW` below 3), 8 an L2 prefetch behind the draft pass's collectives. |
 | `DSK_AMOE=0` | on | At one row, the MoE down kernel and the FFN's closing all-reduce keep their 8-row launches. |
 | `DSK_MOE_UPF=0..3` | 3 | How the exact MoE's up kernel gives its MMAs their operands (3: the whole-word e2m1 expansion). Same bits. |
-| `DSGB10_MOE_UP_V2=1` | off | The decode experts' up kernel of steps of 1 to 8 rows in its second form (`k_moe_up_v2`): each step's scale-code word comes to the lanes by a shuffle from one load a warp, not one load a step a lane, and the raw groups the flags name by one load and a shuffle. Only where the weights carry the scale code (otherwise the served kernel runs). The served kernel's bits, byte for byte: the same MMAs on the same operands, summed in the same order, with no float atomics. The ranks need not agree. A value other than 0 or 1 stops the start. |
-| `DSGB10_MOE_DN_V2=1` | off | The decode experts' down kernel of a step of 1 row in its second form (`k_moe_down_v2`): a unit's nine steps in three groups of three through two buffers, so the kernel keeps to fewer registers and more blocks fit an SM. Only at one row and where the weights carry the scale code (otherwise the served kernel runs). The served kernel's bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
-| `DSGB10_MOE_RSV_SM=N` | off | The MoE up kernels' persistent grid launches N SMs' worth of blocks fewer than fit (N is 1 to 8; 0 means off), leaving room for the work beside it: the exchanges' copy kernels and the weight prefetch. Applies where `MoeCfg::up_grid` is 0 (a given grid is never changed), to the up kernels of steps of 1 to 16 rows, except `DSGB10_MOE_UP_R16B`'s third form at 9 to 11 rows, which keeps its full grid. Only where blocks run changes, never what a block computes: the same bits. The ranks need not agree. Measured on four Sparks: no change in the step's time. A value outside 0 to 8 stops the start. |
-| `DSGB10_MOE_DN54=1` | off | The decode experts' down kernel of steps of 2 to 4 rows in its third form (`k_moe_down_v2_54`): a unit's nine steps loaded as five and four, the next unit's five requested before the last four are used, 8 warps a block. Only at 2 to 4 rows with the engine's down kernel (`DSK_DOWN16` does not touch it) and where the weights carry the scale code (otherwise the served kernel runs). The served kernel's bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
-| `DSGB10_MOE_UP_R16B=1` | off | The decode experts' up kernel of steps of 9 to 11 rows in its third form (`k_moe_up_r16`, OPT build): each step's scale-code word comes to the lanes by a shuffle from one load a warp, and the raw groups the flags name by one load and a shuffle. Only at 9 to 11 rows, with the engine's up kernel (not `DSK_SEL16=1`'s), and where the weights carry the scale code. The served kernel's bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
-| `DSGB10_MOE_FUSED16=1` | off | The decode experts' up and down kernels of steps of 12 to 16 rows as one persistent launch (`k_moe_fused_r16`): the router's union is built once, up tasks go to whichever block is free, and a down tile waits only for the experts it reads. Only where the weights carry the scale code (all three codes) and the engine's kernels would run (up 4 or 5, down 2, 5 or 8). The grid is the SMs less one, and its blocks wait on each other, so all of them must be resident: a kernel running beside it (the image encoder, a prefill pass) delays the step until enough of its blocks have finished. Measured 0.1 to 0.8 ms slower than the served kernels; a test control. The served kernels' bits (the up stage's activations in the workspace too). The ranks need not agree. A value other than 0 or 1 stops the start. |
+| `DSGB10_MOE_UP_V2=1` | off | A second form of the decode experts' up kernel for steps of 1 to 8 rows (`k_moe_up_v2`). Only where the weights carry the scale code. Same bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
+| `DSGB10_MOE_DN_V2=1` | off | A second form of the decode experts' down kernel for a step of 1 row (`k_moe_down_v2`). Only where the weights carry the scale code. Same bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
+| `DSGB10_MOE_RSV_SM=N` | off | The MoE up kernels' persistent grid launches N SMs' worth of blocks fewer than fit (1 to 8; 0 means off), leaving room for the exchanges' copy kernels and the weight prefetch. Up kernels of steps of 1 to 16 rows, except `DSGB10_MOE_UP_R16B`'s form at 9 to 11 rows and where `MoeCfg::up_grid` is set. Same bits. The ranks need not agree. A value outside 0 to 8 stops the start. |
+| `DSGB10_MOE_DN54=1` | off | A third form of the decode experts' down kernel for steps of 2 to 4 rows (`k_moe_down_v2_54`). Only with the engine's down kernel and where the weights carry the scale code. Same bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
+| `DSGB10_MOE_UP_R16B=1` | off | A third form of the decode experts' up kernel for steps of 9 to 11 rows (`k_moe_up_r16`). Only with the engine's up kernel (not `DSK_SEL16=1`'s) and where the weights carry the scale code. Same bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
+| `DSGB10_MOE_FUSED16=1` | off | A test control: the decode experts' up and down kernels of steps of 12 to 16 rows as one persistent launch (`k_moe_fused_r16`). Only where the weights carry all three scale codes and the engine's own kernels would run. Its blocks wait on each other, so a kernel running beside it (the image encoder, a prefill pass) delays the step. Same bits. The ranks need not agree. A value other than 0 or 1 stops the start. |
 | `DSK_SEL16=1` | off | Another form of an expert kernel, with the served form's bits. |
 | `DSK_RS_PASS=3\|4` | 3 | Groups a pass of the slice-serial FP8 kernel walks at 7 and 8 groups. |
 | `DSK_PERSIST=N` | 1 | Calls of at most N rows take the persistent GEMV kernel. |
@@ -314,11 +324,11 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_SESS_MAX=N` | At most N entries in a run (the comparison with 16-entry steps). |
 | `DSGB10_STEP_GROUPS=1\|2` | Force the groups a run of more than 16 entries steps in. |
 | `DSGB10_NO_AHEAD=1` | No step queued behind the running one. |
-| `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step (the older rule). |
+| `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step. |
 | `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget per gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
 | `DSGB10_RUN_EDGE=0\|1\|2\|3` | `3` (both bits) is the default, `0` neither. Bit 1: a unit of prompt work is charged the decoders' measured first step, plus the largest overrun of the last eight units, instead of a full step. Bit 2: the decoders' window between a reader's units is a count of steps the run ends itself, instead of milliseconds ended by the pause word. |
 | `DSGB10_REST_UNITS=N` | The budget of the copy at a request's end. |
-| `DSGB10_IMAGE_SCRATCH=1` | Make a piece's image through device scratch (the older path). |
+| `DSGB10_IMAGE_SCRATCH=1` | Make a piece's image through device scratch. |
 | `DSGB10_MOE_HAND=0` | The experts' second kernel waits for the end of the first one and makes its own list of the experts, and each block of the first one works out every row's picks. By default the second starts on an expert when the first is done with it, reads the first one's list, and the first one's blocks share the routing. Same bits. |
 | `DSGB10_ATTN_ROW=N` | Steps of N rows and more compute a row's attention in one block of the kernel, without partial sums in memory (default 9; `0`: never). Same bits. |
 | `DSGB10_RS_FEW=0\|1\|2\|3` | Steps of up to 16 rows: the attention's output projection (`1`), and the query projection too, from 9 rows on (`2`) or from 2 (`3`, the default), on the slice-serial kernel. Same bits. |
@@ -332,6 +342,7 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_R16_EXACT=N` | The 9 to 16-row families as two groups of 8 rows. Every rank. |
 | `DSGB10_WIDE_EXACT_GQ=0\|2\|4 (+16)` | The exact row-group MoE's groups of 16 row slots per pass; +16 reads the raw scales. |
 | `DSGB10_TF_SOLO=1`, `DSGB10_TF_SESSROWS` | Teacher-forced batch-mode controls. Never set in serve. |
+| `DSGB10_STEP_TRIAL=N`, `DSGB10_STEP_PRICES=S:R=ms,..`, `DSGB10_STEP_LOG=1`, `DSGB10_BATCH_TURN=N` | Tests of the learned step costs: two trials in every N steps; fixed costs by sessions and rows; every step of the batch mode printed; the batch mode in runs of N steps, as the server's turns. A speed test of the batch mode runs trials unless `DSGB10_STEP_LEARN=0`. |
 | `DSGB10_PF_STALL=1` | The prefill's join clock ([ring.md](ring.md)). |
 | `DSGB10_VIT_GATHER=today` | The image encoder's gathers as one chunk with the ring's own piece. Every rank (a difference is refused at the start). |
 | `DSGB10_VIT_COMPUTE=green` | The image encoder's compute beside decode runs in its green context. The default, `primary`, runs it on every SM. |
@@ -346,7 +357,7 @@ compute-sanitizer or nsys).
 ### Development builds only (`-DDSGB10_DEV=ON`)
 
 `DSGB10_STEP_LOG=FILE` (the step log), `DSGB10_MH_DUMP` with `DSGB10_MH_RANK` (the hidden-state dump), `DSGB10_CERT_CHECK` and
-`DSGB10_CERT_FORCE` (the certified head checked against the full head), `DSGB10_CERT_LOG`, `DSGB10_FORCE_NTOP`. A serving build
+`DSGB10_CERT_FORCE` (the certified head checked against the full head; `FORCE` with `DSGB10_CERT4=0` only), `DSGB10_CERT_LOG`, `DSGB10_FORCE_NTOP`. A serving build
 carries none of their code.
 
 ### Fault-injection builds only (`-DDSGB10_TEST_FAULTS=ON`)
@@ -364,7 +375,7 @@ control arm of `pull_store_test.py lend`.
 | CMake option | Default | What it does |
 |---|---|---|
 | `DSK_WIDE_ROWS` | 128 | The widest step's rows: 64, 96 or 128. Images run only on the 128-row build. The four ranks refuse to start if their builds differ. |
-| `DSGB10_SPARSE_LB1` | OFF | A CMake option (`-DDSGB10_SPARSE_LB1=ON`, its own build directory): the decode sparse attention's `attn_kernel` is compiled with `__launch_bounds__(128, 1)` instead of `(128)`. Registers and schedule only, never a sum. Measured on four Sparks: no change in the step's time. Two builds are compared by `cuobjdump -res-usage` and the kernel's time. There is no runtime switch. |
+| `DSGB10_SPARSE_LB1` | OFF | Compiles the decode sparse attention's `attn_kernel` with `__launch_bounds__(128, 1)` instead of `(128)`, in a build directory of its own. Same bits. |
 | `DSGB10_DEV` | OFF | Development instruments (above). |
 | `DSGB10_TEST_FAULTS` | OFF | Fault injection (above). |
 | `DSGB10_NVTX` | OFF | NVTX ranges per turn, chunk, layer and part, for nsys. |
@@ -381,7 +392,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--api-key-file PATH` | none | `/v1` and the dashboard require this key (the file's content, trimmed). Without it requests are not authenticated, with a warning. |
 | `--engine-socket PATH` | `/tmp/dsgb10-engine.sock` | Rank 0's socket. |
 | `--tokenizer PATH` | `~/dsgb10/model/tokenizer.json` | The checkpoint's `tokenizer.json`. A file that cannot be read stops the start. |
-| `--model-name NAME` | `deepseek-v4.1-flash-1214` | The served name. On the default name the 1017 engine's `deepseek-v4.1-flash-1017` and `-1017-ablit` still answer as they did. |
+| `--model-name NAME` | `deepseek-v4.1-flash-1214` | The served name. With the default name, `deepseek-v4.1-flash-1017` and `-1017-ablit` are accepted too. |
 | `--ablit-alias SUFFIX` | `ablit` | Serve `NAME-SUFFIX` on the next abliteration slot (repeatable, up to 4, in the engine's `--ablit` order). A name whose slot the engine did not load is refused, never run as `NAME`. |
 | `--no-ablit-alias` | | Serve `NAME` only. |
 | `--thinking`, `--no-thinking` | thinking on | Thinking for a request that does not say. The later of the two wins. |
@@ -413,7 +424,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 The front-end serves at most its open-file limit less 512 client connections at once (at least 64); further clients wait to be
 accepted.
 
-`--effort` and `--encoding` are retired: given, they are ignored with a warning line, so an older settings file still starts.
+`--effort` and `--encoding` are ignored with a warning.
 
 Other `dsfront` commands: `admin --socket PATH WORDS` (one command to a running front-end), `mock-engine` (a stand-in engine for
 tests: `--socket`, `--delay-ms` 5, `--prefill-tps` 20000, `--max-context` 1048576, `--mock-version` the newest protocol version
@@ -430,7 +441,7 @@ described in the engine README's [fleet file step](../ds41f-4xgx10-switchless/RE
 
 | Key | Example | What it does |
 |---|---|---|
-| `ENGINE_ARGS` | the four file paths | The engine's arguments on every rank, after the units' `--mode serve --socket ... --disk-tag service`. |
+| `ENGINE_ARGS` | the file paths | The engine's arguments on every rank, after the units' `--mode serve --socket ... --disk-tag service`. |
 | `MIN_AVAIL_GIB` | 100 | Free memory each Spark needs after the cache drop, or the start stops. |
 | `GPU_CLOCK` | 2200 | GPU clock limit set at every start: 2400, 2200, 2000 or 1800. |
 | `PORT`, `LAN_ADDR` | 8000 | The front-end listens on loopback and `LAN_ADDR`, both on `PORT`. |

@@ -1,5 +1,0 @@
-prefill ~32k: prompt_tokens=29300 cached=0 total=2.11s -> 13854 tok/s
-prefill ~128k: prompt_tokens=119163 cached=0 total=7.76s -> 15355 tok/s
-prefill ~256k: prompt_tokens=251486 cached=0 total=16.23s -> 15491 tok/s
-prefill ~512k: prompt_tokens=470442 cached=0 total=31.19s -> 15081 tok/s
-prefill ~900k: prompt_tokens=831060 cached=0 total=56.87s -> 14614 tok/s

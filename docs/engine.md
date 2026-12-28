@@ -11,7 +11,7 @@ forks, admission and memory given back, the disk tier, the split cache), [Long p
 
 The whole memory account (what lives in the store, how its size is chosen, its tenants, what stays free) is
 [store.md](store.md); the SSD side of the cache is [split.md](split.md). The served settings are
-built into the engine ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h)) and listed in the README's [served defaults](../README.md#the-served-defaults); [`deploy/pico.env.example`](../deploy/pico.env.example) holds only what differs per installation.
+built into the engine ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h)) and listed in [served defaults](configuration.md#the-served-defaults); [`deploy/pico.env.example`](../deploy/pico.env.example) holds only what differs per installation.
 
 ## Start-up
 
@@ -19,8 +19,7 @@ Serve mode makes the disk tier first: each rank offers its spill directory's fre
 (default 32; 512 as served; a rank's own cache file counts as free). When every rank's cache file is fit to reuse and the four are of one
 identity (one file set and version numbers; the sizes may differ), they are reused, whatever the smallest offer is: below the files' size (other tags' files fill the disk, or `--disk-gib` was lowered) the
 tier is cut to the offer right after the start has taken the kept conversations back, with the resize the dashboard uses: the conversations with a
-piece past the cut are dropped, on all four ranks alike (each rank plans the drops first and the four plans are compared: if they differ, nothing is recorded, no kept conversation is handed to the server and the engine serves without them, the tiers being cut only to the
-shortest file or the smallest offer, and the log says so; the four also vote after the cut that it did what was planned),
+piece past the cut are dropped, on all four ranks alike (if the four ranks' plans differ, the engine serves without the kept conversations and the log says so),
 and every other one stays whole. The cut goes to the block the tier ends at, so nothing of the block that was cut stays in the file. The blocks of a dropped conversation that lie below the cut do
 stay, with their heads, and a later start may find the conversation again at an older marker whose blocks all lie below the cut: whole, as written, and shorter than before. Each rank logs `kept sessions: the cache file (A GiB) is
 reused and the tier is cut from C to B GiB, ...: D of K kept conversations had a piece past the cut and are dropped, S stay`. Files of different sizes (a cut that reached only some ranks
@@ -92,7 +91,6 @@ with `DSGB10_VMM_POISON=1`).
   at 1M) are its conversation's lists, padded with the guard; kernels find a row through the step's slot table, so captured
   graphs keep their addresses. Index scans and cache writes look entries up one by one; the selection writes each key pick as
   a pool entry, so attention reads the picks as given and one lookup serves the 4 to 6 layers that share a top-k list.
-  Measured: a decode step 0.03 % longer, prefill within 0.6 %.
 - **Taking and giving.** Chunks come lowest free first, the same on every rank: rank 0 decides and sends each command with
   its state operations, every rank applies them in the same order, and the decisions read only the allocator and the store's
   records, never timing or free memory (the allocator keeps an order-free digest of the taken set). A line's conversation
@@ -106,10 +104,10 @@ with `DSGB10_VMM_POISON=1`).
   the pool. The pool makes room first, by its ordinary eviction (least recently used stored conversations), then moves every chunk still
   held at or above the cut to a free chunk below it: the bytes are copied on the device, every name of the chunk changes in the store's
   records (cache lists, bookmarks, the count, the image link, the flights' image rows) and the lines' rows are rewritten. A conversation on
-  a line, a pinned or a running one, and a running request's image rows no longer hold a change back: nothing in the pool is tied to its
+  a line, a pinned or a running one, and a running request's image rows do not hold a change back: nothing in the pool is tied to its
   number, which is turned into an address only when it is used. The move waits for the whole device first and takes about one decode
   step to a few; the log line says what moved and how long each part took. `DSGB10_MOVE_CHECK=1` (a served default; `0` turns it off) sums every
-  moved pair on the device and stops the rank when a pair differs. Only a quarter slot's number keeps the old rule (the split makes none when the disk tier is on).
+  moved pair on the device and stops the rank when a pair differs. A number that holds quarter slots cannot move; there are none when the disk tier is on.
 - **A chunk given back.** Every device access to a chunk is queued on the model's stream or a stream joined to it at each
   step, so a chunk given back can be taken again at once. With poison on, a chunk given back holds 0xFD and a taken one 0xFF
   until written.
@@ -134,8 +132,7 @@ with `DSGB10_VMM_POISON=1`).
   `max_new`), not every token it may generate (a request that names no `max_tokens` would otherwise reserve a whole 1M window,
   324 chunks). An output that reaches its horizon ends its run and its reservation goes a horizon further at its next run when
   the pool can hold it; else it waits in the turns' queue like a paused request, and its line's memory counts as idle for the
-  others. An output alone is split at most once every 131,072 tokens. Six 1M outputs on a small pool decode in one batch
-  (`growth_test.py`).
+  others. An output alone is split at most once every 131,072 tokens.
 
 ### Admission and memory given back on demand
 
@@ -173,7 +170,7 @@ is freed on a timer; memory goes back when a consumer asks.
   (`StoreCore::park`, one command on every rank: its turn saved, its pieces imaged, its end bookmark taken, its line let go, its
   conversation on the SSD); it comes back, oldest first, when no request on a line waited to grow in the last pass and the pool holds
   its whole need. A single waiting request is parked only when a prompt's read waits for room for its images, and with no SSD tier
-  nothing is (README, [Requests that wait for memory](../README.md#requests-that-wait-for-memory)).
+  nothing is ([Requests that wait for memory](how-it-works.md#requests-that-wait-for-memory)).
 - A client that left: the front-end cancels the request, every queue is swept (waiting for a line, held for its session, let go
   to run) and admission looks first, so a cancelled request makes no window and takes no line.
 - `DSGB10_STORE_CHECK=1` prints the store's digest after each window, state and reservation command; the four ranks' lines
@@ -225,8 +222,7 @@ stops) is pico-dgx-ds4's; what changed is what it stores and when:
 piece, made in the background on a second stream and never waited for: a decode step, a prefill chunk or an admission shares
 no stream with it. A piece is plain (no image), clean (its quarter image is on the SSD and its chunk still holds the same
 bytes) or, for `tiered` and `max`, a ghost: the conversation says "on the SSD", the chunk is free and its bytes are intact. A
-return takes a ghost back with no read when nobody used it; a ghost something took is read from the four SSDs and exchanged
-(about 0.46 ms per piece, measured on a test build of the split cache). An eviction takes clean pieces first; admission counts the cache at rest whether its images exist or not, and a
+return takes a ghost back with no read when nobody used it; a ghost something took is read from the four SSDs and exchanged. An eviction takes clean pieces first; admission counts the cache at rest whether its images exist or not, and a
 consumer that is still short has what it lacks imaged in its own pause, then takes it. A conversation is imaged when its request
 ends, in the pause that end makes (at most 32 units; the rest at the following ends and between decoding runs), and by an idle command when
 nothing is in flight. Nothing is done for the store during a decoding run. The modes, options, log lines and STATS fields are in [split.md](split.md).
@@ -238,7 +234,7 @@ the store lends: taken at the start and kept. Its take leaves one conversation o
 goes back only when a request would otherwise wait for memory after the cache and the idle lines gave what they had, or when an
 image request's lease or work areas find the store's groups held, and is asked for again after a cool-off (60 s, doubling to 15
 min) once the store has its numbers and room beside them and no request is in flight. Without it a pass processes 8,192
-rows (`--prefill-rows`). The rules and the measurements: README, [Long prompts](../README.md#long-prompts).
+rows (`--prefill-rows`). More: [Long prompts](how-it-works.md#long-prompts).
 A prompt with more rows to compute than `--interleave-whole-rows` is processed in pieces between the decoding sessions' steps
 ([interleave.md](interleave.md)).
 
@@ -268,19 +264,15 @@ internal keys.
   the next factor (in pieces when other requests are decoding), and decoding goes on from the sampled token. An output past
   4,194,304 ends with reason `context`. Rank 0 logs `req N crosses from factor A to B at P positions`.
 - *Exactness.* Both paths process the tokens again at the new factor, so the result is the cold Prompt Processing of the same prompt bit for bit
-  (tokens and log-probabilities: `factor_test.py`). Nothing is approximated.
+  (tokens and log-probabilities: `factor_test.py`).
 
-**What it costs.** A crossing costs one read of the whole conversation at the new factor, once per boundary: 115 s for
-1,056,768 tokens at factor 32 and 255.8 s for 2,105,344 at factor 64 (four Sparks, one conversation, the exact path of
-`needles_boundary.py`, measured on an earlier build that processed prompts 8,192 rows per pass). For cold prompts on the current
-build, see the long-context table in [Measured results](../README.md#measured-results).
+**What it costs.** A crossing costs one read of the whole conversation at the new factor, once per boundary. Prompt speeds: [Benchmarks](benchmarks.md).
 
 **Batching and graphs.** A step holds rows of any factors: each slot carries its factor (the state operation `kStFactor`), the host
 writes each row's factor into the step's input (`StepIn::fac`) and every row rotates by its own. The captured graphs are keyed by
 (rows, context, window level), the level being the largest factor of the step's rows: it chooses the index scans' score buffers,
 their split over the ranks (`--pscan ext`) and whether the step writes the rotary table's tail. `DSGB10_YARN_MIX=0` (a test
-control) restores runs of one factor: `run()` then takes the requests of the first one's factor and leaves the others at the
-front of the rotation.
+control) keeps each run to one factor.
 
 **Rotary values and selection.** Factor 16 reads the rotary table built at start; in a prompt pass factors 32 and 64 compute each
 cos and sin in the kernels from (position, factor), by the code that builds the table (`rope_calc.cuh`), so no table of 0.5 or
@@ -296,8 +288,7 @@ overflow it (`sel_tests`: selection against a host top-k at 256K, 1M, 2M and 4M)
 **A window opens when a request needs it.** The engine starts with what factor 16's window needs: its step and batch step
 graphs and the index scans' score buffers sized for 1,048,576 keys, so the pool of a `--max-ctx 4194304` start has the size of
 a 1M start's at the same `--pool-free-gib`. The graphs of factors 32 and 64 and their score buffers (at 4M: decode's 144 MiB and
-the prefill's 1.13 GiB; at 2M 72 MiB and 0.56 GiB; each factor's graphs about 1.1 to 1.3 GiB, measured: 3.56 GiB for the three
-factors against 1.29 GiB for factor 16) are made when a request first needs the factor. Rank 0 sends a window command
+the prefill's 1.13 GiB; at 2M 72 MiB and 0.56 GiB; each factor's graphs about 1.5 GiB) are made when a request first needs the factor. Rank 0 sends a window command
 (`kCmdWindow`) before the request's first step, and every rank does the same (`Model::window_open`, `window.cu`):
 
 1. Each rank sizes the window (its buffers, and 1.25 times the graphs factor 16 took at start), and the largest figure decides
@@ -326,10 +317,7 @@ rank's slot of a gathered buffer, one `allgather_multi` brings the four ranks' l
 rank-major, into the picks the whole scan would write: the same positions, keys and pool, bit for bit. `--pscan all` (as
 served) splits factor 16's graphs too; `off` (the default) makes no part buffers and launches no merge kernels. A step of more
 than 16 rows scans whole. The decision reads only the option, the step's factor and its row count, so the four ranks make the
-same collectives in the same order. Cost: 0.94 MiB of candidate buffers per rank. Measured on an idle GPU, one rank's part plus
-the merge against the whole scan: layer 20 at 1M 349 to 130 us and at 4M 1,440 to 410 us (one row); in the engine, rank 0's
-step time at 1M, 3 % shorter at 2 rows per step and equal at 6 rows; the picks equal in 72 of 72 cases, tokens and log-probabilities equal to the whole scan
-in 8 of 8 turns (README, [Weights and kernels](../README.md#weights-and-kernels)).
+same collectives in the same order. Cost: 0.94 MiB of candidate buffers per rank.
 
 ## The Engram row cache in the display reservation
 
@@ -351,11 +339,6 @@ uses the smallest rank's size. When any rank cannot, all keep the cache in ordin
 `require` stops instead. The start line of a placement: `engram row cache: N MiB of its M MiB slots in the display reservation
 ..., K MiB in ordinary memory`. `--engram-vram-card`, `--engram-vram-mib` and `--engram-vram-sysfs` are for tests. The mapping and
 the buffer are released at exit.
-
-Measured on the four Sparks through rank 0's socket, freshly started, one conversation of real text, 4 lines and `--pool-free-gib
-10`, with `on` and with `off`: the pool held 8,337 and 7,575 chunks (+762, +2.07 GiB, +2.5M positions per rank), the memory left to
-the host kept in both; prompts of 24K, 1M, 2M and 4M processed and decoded within 0.6 % of the `off` run; outputs bit-equal
-(`server/tests/engram_vram_test.py`).
 
 ## The cache file across restarts and crashes
 
@@ -408,6 +391,5 @@ freeing it; a build without copy on write, `-DDSGB10_POOL_NOCOW`, fails it), `gr
 (under pressure with poison on), `kept_test.py` (across a planned restart), `kept_factor_test.py`, `lines_test.py` (32 lines),
 `room_test.py`, `pool_soak.py`, `factor_test.py` (the factor, the exact crossing, the crossing mid-output), `lazy_window_test.py`
 (a 4M start's pool equals a 1M start's; the window opens, closes back exactly and reopens), `needles_boundary.py` (real text with
-a sentence to find before, under, at and after 1,048,576, and 2,097,152 with `--also-2m`: 4 of 4 at each boundary),
-`engram_vram_test.py`; `engine/attn/tests`: `rope_factor_test.cu`, `sel_tests.cu`; `bit_probe.py` against the recorded build
-with and without poison.
+a sentence to find before, under, at and after 1,048,576, and 2,097,152 with `--also-2m`),
+`engram_vram_test.py`; `engine/attn/tests`: `rope_factor_test.cu`, `sel_tests.cu`; `bit_probe.py`.

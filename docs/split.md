@@ -2,9 +2,8 @@
 
 An idle conversation's cache is written to the SSDs as each Spark's own quarter, in the background, and the memory it held is
 marked free without being copied or cleared. A conversation that comes back before anyone took its memory takes it back with
-no read; otherwise the four Sparks read their quarters from their own SSDs and exchange them. This page describes the pieces,
-the three modes, the options, what the engine logs and what it measures. The user's view is in the
-[README](../README.md#the-ssd-tier-and-crash-recovery); the tier's file, staging and writer are pico-dgx-ds4's
+no read; otherwise the four Sparks read their quarters from their own SSDs and exchange them. See also
+[How it works](how-it-works.md#the-ssd-tier-and-crash-recovery); the tier's file, staging and writer are pico-dgx-ds4's
 (pico-dgx-ds4's [engine.md](../ds41f-4xgx10-switchless/docs/engine.md#kept-sessions)); [engine.md](engine.md#the-disk-tier-piece-by-piece) says what this engine writes to it.
 
 ## Why quarters
@@ -113,7 +112,6 @@ the request's begin, back to back.
 | `--disk-gib G` | 32; 512 as served | the tier's maximum size; 0 turns the tier and the imager off |
 | `--ssd-flush-s S` | 30 | while nothing runs and the store's images changed, the conversations on idle lines are saved to the store at most this often, and so written to the SSD |
 
-
 ## What it logs and reports
 
 - At the start: `serve: kv split MODE: ...` with the units a request's end images, the idle command's size, and whether pieces
@@ -124,7 +122,7 @@ the request's begin, back to back.
   back with no read), `returns_read_total` (returns that read the SSDs), `conv_split`, `split_deferred_total`,
   `clean_numbers`, `image_pending`, `image_waits_total`, `split_reader_waits_total`, and the copies made in pauses:
   `rest_copies_total`, `rest_copy_units_total`, `rest_copy_us_total`, `rest_copy_max_us` (at requests' ends and between decoding runs) and the
-  same four `take_...` for consumers that were short (`split_rides_total` stays 0: nothing rides a run).
+  same four `take_...` for consumers that were short (`split_rides_total` is always 0).
 - The dashboard: CONVERSATIONS counts the conversations whose whole cache has a copy on the SSDs, in memory or not; CONTEXT CACHE's tooltip says how many GiB of
   free chunks still hold a ghost's bytes; the CACHE chart and CACHE HITS tile split prompt tokens into memory and SSD, and
   the CACHE chart's hover box says how many pieces were taken back from memory with no read.
@@ -144,19 +142,13 @@ marker or of the end marker holds a record there: the conversation's id, its pos
 is exact) and the images of its older window markers, and on rank 0 the server's part (owner, epoch, images, restart points). The record is the same bytes on
 every rank but that part.
 
-A start reads page 1 of every block (4 KiB each, 32 reads at once: 2.2 s for 699,050 blocks on a full drive). The four ranks take the largest save number and
+A start reads page 1 of every block (4 KiB each, 32 reads at once). The four ranks take the largest save number and
 the largest handle in any valid head of any rank's file, and the counters start one above them. A marker is whole when its zone's sum holds, its record reads,
 every further block of its image continues it, and every piece and older window marker the table names is there as named (and, on rank 0, every list-3 piece
 carries its ids and the record carries the server's part). Rank 0 offers each conversation's newest whole markers in calls of at most 64 KiB, every rank says
 which it holds whole, and each conversation takes its newest marker that all four hold. A conversation is built from its record: its pieces are on the SSD
 and are read back when a request uses it, each against its head's checksums. One line per rank says what was found: `state: the conversations the file's
 blocks give back (rank N): ...`.
-
-## Measured
-
-On four GB10 with `--kv-split tiered`, on a test build of the split cache: a conversation of 64 pieces came back from the SSDs
-in 28.7 to 29.4 ms, about 0.46 ms per piece (the SSD quarters read, exchanged and checked, in one command), resuming at its last
-position. A conversation evicted and read back is bit-equal at its restart point.
 
 ## Tests
 

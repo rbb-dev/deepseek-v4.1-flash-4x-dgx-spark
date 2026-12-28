@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Long contexts with a comparable TG (the README's long-context table): for each target size, the cold read of longctx_bench.py (the same tiled
-Python source, sized with the model's tokenizer; its time to first token and rate are the PP column), then the README's one-user
+"""Long contexts with a comparable TG (docs/benchmarks.md): for each target size, the cold read of longctx_bench.py (the same tiled
+Python source, sized with the model's tokenizer; its time to first token and rate are the PP column), then the one-user
 requests on top of that context: tools/bench/bench.py's CHAT prompts (with its BENCH_LONG suffix) and CODE prompts, each as a
 follow-up turn of the same conversation (the source and the cold read's reply reused from the cache), temperature 0, thinking off,
 replies up to 2,048 tokens. TG per request = (completion tokens - 1) / (last token - first token); the medians per kind are the TG
-column, the same work as the README's one-user row on an empty context.
+column, the same work as the one-user row on an empty context.
 
   longctx_tg.py --url http://HOST:8000/v1 --key-file F --model M --tokenizer tokenizer.json
                 [--tokens 1000000,2050000,4150000] [--runs 9] [--out J]

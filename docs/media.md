@@ -2,8 +2,8 @@
 
 A chat request can carry images (`image_url` and `image` parts) and clips (`video_url`). This build reads them in a small
 **media worker** that has no model and no GPU, sends their pixels to the engine in the request, and encodes them inside the
-engine with the model's vision tower split over the four Sparks. [vision.md](vision.md) describes the whole path, the limits and the
-measurements. The user's view is in the [README](../README.md#images-and-video).
+engine with the model's vision tower split over the four Sparks. [vision.md](vision.md) describes the whole path and the
+limits. For the user's view see [How it works](how-it-works.md#images-and-video).
 
 ```
 client --image_url / base64 / file_data / video_url--> dsfront --STAGE: the request's memory lease (protocol version 9)--> rank 0
@@ -35,18 +35,18 @@ pinned by version and hash, no runtime dependencies, running as an unprivileged 
 memory starts at its idle line (`--idle-mib` / `--media-idle-mib`, 128 MiB), the only line the engine keeps for it outside the store, and
 grows only while image requests are in flight: each request's lease lends the worker W bytes, and the engine raises the container's
 limit by what it lends before a call needs it, and lowers it after the request ends ([the memory lend](#the-memory-lend)).
-DeepSeek's limits are never lowered to fit a smaller memory. One worker runs on every Spark: the front-end lists them in `--media-addr` and spreads a request's calls over them.
+One worker runs on every Spark: the front-end lists them in `--media-addr` and spreads a request's calls over them.
 
 Build and run it as [setup.md](setup.md#8-the-media-worker) describes: `docker build -f Dockerfile.media-worker -t pico-media:<tag> .` in
 `tools/vision`, then the `pico-media` unit (`deploy/pico-media.service`), which runs it with host networking, no GPU, a read-only root,
 its memory and swap limit at `MEDIA_IDLE_MIB` (128) to start with (the memory-limit helper changes it while images are lent), its own
-cgroup namespace (it reads its own `memory.max`), an OOM score of 1000 (under a system-wide shortage it goes first), `MEDIA_MAX_SIDE` (8192, a knob only), `MEDIA_CPUS` (1-4: away from the engine's pinned and busy cores),
+cgroup namespace (it reads its own `memory.max`), an OOM score of 1000 (under a system-wide shortage it goes first), `MEDIA_MAX_SIDE` (8192), `MEDIA_CPUS` (1-4: away from the engine's pinned and busy cores),
 `MEDIA_DECODES` PLAN decodes, `MEDIA_PIXEL_DECODES` PIXELS decodes and `MEDIA_FETCHES` downloads at once (`MEDIA_FETCHES_PER_REQUEST` of
 them for one request), listening on `MEDIA_HOST`
 (127.0.0.1; a Spark's rail A address for a worker the front-end reaches over the fabric, with `MEDIA_ALLOW` naming rank 0's fabric
 addresses: any other peer's connection is closed unread), and the checkpoint's `inference/config.json` as its only mount. With every lane
 full the worker can hold several GiB (idle + `--intake-mib` (160) of call bodies + `MEDIA_FETCHES` x 32 MiB of downloads +
-(`MEDIA_DECODES` + `MEDIA_PIXEL_DECODES`) x one decode: 3,575 MiB measured with every lane full); that memory is lent per request,
+(`MEDIA_DECODES` + `MEDIA_PIXEL_DECODES`) x one decode); that memory is lent per request,
 each leased call charged to its lease. `service.sh` does not start the media worker.
 
 Protocol (TCP): a request is `u32 len`, then JSON `{"plan": record, "max_side": N, "timeout_ms": T}`, `{"pixels": record, "max_side":
@@ -74,11 +74,10 @@ long (a whole request's images, a video) hold all but one together. One request'
 slow URLs takes its own share of the downloads, and with two PIXELS decodes another request's pull never waits behind one request's
 decode.
 
-**A stated limit: fairness is per request, not per user.** The lanes are keyed by the request the front-end names; the front-end has no
-user identity (the gateway's traffic shares one engine key), so a user with k requests in parallel holds k shares of every lane: eight
-parallel requests of URL images take all 16 download slots (2 each), and two take two of the three decode slots between them. Another
-user's call then waits its fair turn behind them (fewest held first, so never behind a whole flood), but no per-user share is kept. When
-the gateway passes a user header, the front-end can key the lanes by it instead. Every call has a deadline, the `timeout_ms` the front-end gives it (at most `--max-call-s`, 90): past it, or with its
+**Fairness is per request, not per user.** The lanes are keyed by the request the front-end names, and the front-end has no user identity,
+so a user with k requests in parallel holds k shares of every lane: eight parallel requests of URL images take all 16 download slots
+(2 each), and two take two of the three decode slots between them. Another user's call then waits its fair turn behind them (fewest held
+first). Every call has a deadline, the `timeout_ms` the front-end gives it (at most `--max-call-s`, 90): past it, or with its
 client gone, the call is dropped before its decode, and no socket operation of its connection waits longer than `--max-call-s`. A URL's
 download takes at most DeepSeek's 60 s (`--fetch-timeout-s`), whole: a watch shuts its sockets at the 60 s (or the call's deadline, or
 once its client has gone) whatever it is doing, connecting, TLS, the status line, the headers, the body or a redirect, so a host that
@@ -107,7 +106,7 @@ inside that one bound. An origin that does not begin its answer in time is answe
 every 0.25 s), so it costs a turn about 5 s an image (the origin's share: a call also waits for a download slot), not the 20 s of one
 socket operation or the download's 60 s. An origin that begins its answer in time and then sends its body slowly has the download's time,
 60 s whole and 20 s for each read, as a plain read has. `"unreachable"` keeps its meaning (the front-end asks no other worker when it
-holds a plan), and every other failure, an HTTP error answer included, is what it was. A PIXELS call
+holds a plan), and every other failure, an HTTP error answer included, is a plain error. A PIXELS call
 for a URL image whose bytes the front-end does not hold names `"want": {"sha", "bytes"}`: the worker gives its PIXELS slot back, reads the
 file on a download slot (the call's deadline, the client's presence and the lease claim's size bound it), answers code `"changed"` before
 any decode when the file is not the planned one, answers `over_lease` when the file's real pixel charge is over the claim, and takes the
@@ -220,7 +219,7 @@ while its lease stays to its end; a request whose lease came while the areas wer
   the headers of so far (one look when it has one image): a large still WebP beside a small image asks for the two looks' sum, never
   twice its own. When that sum, with F and E, passes the engine's largest lease, W is what the lease has room for instead (the largest
   look at the least: one that does not fit alone is refused), and a first look that does not fit beside those in flight waits for them,
-  so two large WebPs are served one after the other where they were refused. A WebP is charged 16 bytes per pixel and its file twice
+  so two large WebPs are served one after the other. A WebP is charged 16 bytes per pixel and its file twice
   (Pillow's WebP plugin holds a second copy of it). F grows by 32 MiB for a URL image's download, then to what came. Asks made at once by one request's calls are computed
   and sent under one lock.
 - **The final size**, right before the `SUBMIT`: F its records, its URL images' bytes and two pixel answers on their way, E the engine's
@@ -286,41 +285,13 @@ match their grid). The layout and its checks are in `engine/server/pixels.h`.
   another, waits for one of them to end, never for another request's
   whole Prompt Processing pass; a text request is never held.
 - **Beside the decoders.** While sessions decode, images are encoded beside them (compute at the least priority, gathers in a green
-  context of 8 SMs, `--vit-beside-sms`) and the decoding users do not stop for the encoder. With nobody decoding every image is encoded
+  context of 8 SMs, `--vit-beside-sms`). With nobody decoding every image is encoded
   back to back. The image rows are processed in pieces beside decoders, as text is ([interleave.md](interleave.md)).
 - **Which images, and when.** An image is encoded before the first row piece that reaches its span, in position order. Images
   whose spans end before the first position being processed are not encoded, and a resume whose restart moved back encodes what it now
   needs. A request's rows go back to the store behind its read, and at the latest when the read ends.
 - **The vote.** At an image's last block each rank sums its span's bytes and the four sums are compared in one host all-gather; a
   difference ends the request with an error and frees its rows.
-
-## Measured
-
-On four Dell Pro Max GB10, through the front-end's API, eight users decoding and one image request among them, medians of five
-runs; "32 frames" is 32 frames of 768 x 768 sent in one request (12,224 rows). The builds and the ranges are in
-[vision.md](vision.md#measured).
-
-| | the encoder container, the rows processed in one run | the engine's encoder, the rows processed in pieces |
-|---|---|---|
-| one 768 x 768 image: time to first token | 0.737 s | 0.443 s |
-| one image: the users' longest pause | 0.33 s | 0.51 s (inside the 600 ms gap) |
-| 32 frames: time to first token | 12.56 s | 10.20 s |
-| 32 frames: the users' longest pause | 2.01 s | 0.58 s |
-
-With the container still encoding, processing the image rows in pieces (above) brought the users' longest pause during the 32 frames
-from 2.01 s to 0.59 s and made the frames' first token later, 14.98 s against 12.56 s; encoding in the engine took that back
-and more.
-
-Timed by the engine itself, from a request's arrival at rank 0's socket (no front-end, no media worker), on the build that brought
-the encoder in: no encode unit held the decoding users longer than the 600 ms gap (557 to 567 ms by the engine's clock, five
-runs); the decoding users' client saw them silent for at most 672 to 696 ms in the same runs (the end of a decode run adds about
-0.1 s). Every image the four
-ranks encoded was byte-equal to the unsplit run (ranges, two flights, cancels, a resume past the image). On one Spark with the
-engine stopped, a rank's share of the 32-block tower took 12.8 ms for a small image to 141.8 ms for a large one (1,521 to 9,189
-patches, `bench_vit`).
-
-On an earlier build that encoded with the container, the second turn of an image conversation took nearly all of its prompt from
-cache and started in 0.25 s (the first turn, cold: 1.40 s; through the front-end).
 
 ## Tests
 

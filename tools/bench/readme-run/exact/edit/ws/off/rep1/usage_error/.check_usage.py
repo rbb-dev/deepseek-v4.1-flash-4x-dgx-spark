@@ -1,15 +1,12 @@
-import sys, io, contextlib
+import re, sys
 src = open("golden/doc_tokens.py").read()
-print("guard before transformers import:", src.index("sys.exit(2)") < src.index("from transformers"))
-for args in ([], ["a"], ["a", "b"]):
-    sys.argv = ["golden/doc_tokens.py"] + args
-    buf = io.StringIO()
-    status = "no exit"
+exec(src.split("from transformers")[0], {"__name__": "__main__"})
+src = open("golden/doc_tokens.py").read()
+for n in (0, 1, 2):
+    sys.argv = ["golden/doc_tokens.py"] + ["x"] * n
     try:
-        with contextlib.redirect_stdout(buf):
-            exec(compile(src, "golden/doc_tokens.py", "exec"), {"__name__": "__main__"})
+        exec(compile(src, "golden/doc_tokens.py", "exec"), {"__name__": "__main__"})
     except SystemExit as e:
-        status = e.code
+        print(n, "exit", e.code, flush=True)
     except Exception as e:
-        status = "other %s: %s" % (type(e).__name__, e)
-    print(args, "->", status, "| out:", repr(buf.getvalue()))
+        print(n, type(e).__name__, e, flush=True)

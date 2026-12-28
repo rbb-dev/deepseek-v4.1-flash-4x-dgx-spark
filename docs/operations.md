@@ -1,8 +1,7 @@
 # Operating it
 
-Running the four-Spark engine day to day: start, stop, restart, status, upgrade, rollback, logs, what the engine's own log lines mean,
-the fans and the clock, and removal. [`setup.md`](setup.md) builds the installation this page runs. The units and settings are in
-[`deploy/`](../deploy/README.md). Commands run on rank 0 as the login that owns `~/dsgb10`.
+For an installation made with [setup.md](setup.md). The units and settings are in [`deploy/`](../deploy/README.md). Commands run on rank 0 as the
+login that owns `~/dsgb10`.
 
 ## Start, stop, restart, status
 
@@ -68,16 +67,12 @@ systemctl --user restart pico-engine
 
 What an upgrade changes for stored data:
 
-- **The SSD cache survives an upgrade.** A rebuilt engine binary keeps every conversation, and so do most other engine arguments. New files
-  are made when a version number in the file's header was raised (the cache format or the model's results; a raised image-encoder number
-  drops only the conversations that hold images), when the drafts are switched on or off (`--no-spec`), or on `--cache-wipe`. A start that offers less than the file (other tags' files fill the disk, or
-  `--disk-gib` was lowered) cuts the file to the offer and drops only the conversations with a piece past the cut, after the four ranks have compared which they would drop; a cut
-  forced by free space is recorded beside each file (`rank<r>.<tag>.want`) and a later start with room grows the tier back. `pico-ctl.sh cache` (and `prepare`, at every
-  start) says how much of each Spark's disk every tag's file takes, what the next serving start offers on each Spark (judged on the serving settings, `pico.env.serving` while a test holds the installed ones) and what it will do (hold the file, cut it, grow it back, or have no
-  tier and leave the files), and `pico-ctl.sh drop-tag TAG` removes a finished temporary tag's files (never the tag the installed settings name, nor one an engine runs).
-  The cache does not look at the weights: after another checkpoint, start once with `--cache-wipe` in `ENGINE_ARGS`
-  and remove it afterwards (a changed abliteration file needs none: [ablit.md](ablit.md#when-a-variant-changes)). The front-end's
-  session table is kept across the front-end's restart and re-sends whole prompts when the engine reports `PREFIX_GONE`.
+- **The SSD cache survives an upgrade.** New files are made only when a version number in the file's header was raised (the cache format or the
+  model's results; a raised image-encoder number drops only conversations with images), when the drafts are switched on or off (`--no-spec`), or
+  with `--cache-wipe`. When a start has less room than the files need, it cuts them and drops only the conversations past the cut; a later
+  start with room grows them back. `pico-ctl.sh cache` shows what every tag's files take on each Spark and what the next start will do, and
+  `pico-ctl.sh drop-tag TAG` removes a finished temporary tag's files. After another checkpoint, start once with `--cache-wipe` in `ENGINE_ARGS` and
+  remove it afterwards: the cache does not look at the weights. A changed abliteration file needs none ([ablit.md](ablit.md#when-a-variant-changes)).
 - **Rank files have a version.** An engine refuses a file of another version; cut the files again with `dsw_convert` ([setup.md, 5.1](setup.md#5-the-files-each-spark-needs)),
   and the vision files with `dsw_convert --vision`. Engram shards and the hash map change only when the checkpoint does.
 - **The workers' files.** `pico-ctl.sh install` puts only rank 0's files in place. A release that changes the media worker
@@ -156,9 +151,8 @@ A crashed rank's log is the one to read first: rank 0 reports `socket read: peer
 | `pico-ctl: MemFree under N GiB after the cache drop on <spark>` | another process holds memory on that Spark | stop it; `pgrep -x dsgb10_rank` for a stray rank |
 | HTTP 503 with `Retry-After` | the engine was down longer than `HOLD_S` | wait; check the engine's journal |
 | HTTP 401 | no key, or a different key | send `Authorization: Bearer <key>` |
-| a response ends with `length` far below the request's `max_tokens` | the context limit was reached | raise `--max-ctx` or lower the prompt |
+| a response ends with `length` far below the request's `max_tokens` | the context limit was reached | raise `--max-ctx` or shorten the prompt |
 | `serve: req N parked at T tokens, R of them its reply: ... (its end bookmark did not fit: it goes on from an earlier restart point)` | the parked conversation's end bookmark could not be kept | nothing; the request goes on from an earlier restart point and computes the positions after it again |
-
 
 ## Fans and the GPU clock
 

@@ -27,7 +27,7 @@ Contents: [The memory store](#the-memory-store) · [Context to 4M](#context-to-4
 holds conversation caches, restart points and image rows. Moving a conversation between a running line and the store copies
 nothing, and a fork shares its base's chunks.
 - Setting: `--pool-free-gib` (6.3 GiB left to the host on every Spark).
-- Measured: 24.68 GiB on every Spark (9,088 chunks), 29.8 million cached positions. TG is equal to fixed memory per line, and outputs are bit-equal.
+- Measured: 23.47 GiB on every Spark (8,640 chunks), 28.3 million cached positions. TG is equal to fixed memory per line, and outputs are bit-equal.
 
 **Memory lent to the rest of the engine.** The store lends 178 MiB groups to the 2M and 4M windows, the Engram cache, the image
 encoder and the large prompt buffers. A loan can change while requests run: chunks in the way are moved, never taken from a running
@@ -77,7 +77,7 @@ dashboard and the log show what holds the store's chunks, by kind.
 
 ## Context to 4M
 
-[`docs/engine.md`](docs/engine.md), [README](README.md#context-to-4m)
+[`docs/engine.md`](docs/engine.md), [How it works](docs/how-it-works.md#context-to-4m)
 
 **Contexts that grow to 4M on their own.** Each request runs in the smallest window that holds it: 1M, 2M or 4M, with the matching YaRN
 factor. A conversation that outgrows its window is read again once at the next size and gives the same output as a cold start.
@@ -213,22 +213,50 @@ reads are kept in flight instead of 128.
 
 **DeepSelect.** A long prompt's indexer keeps each row's top 512 without writing the scores: blocks of positions are scored in waves
 and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dgx-ds4.1.
-- Setting: `DSGB10_PF_DEEPSELECT` (`1`, from scans of 98,304 positions; `0` turns it off).
-- Measured: a 1.16M-token prompt 4.0 % faster. Bit-equal.
+- Setting: `DSGB10_PF_DEEPSELECT` (`1`, from scans of 4,096 positions, about 8K tokens; `0` turns it off).
+- Measured: a 1.16M-token prompt 4.0 % faster, one of 29K tokens 1.3 %. Bit-equal.
 
 **The down kernel reads the coded scales.** A prompt pass's expert down kernel reads w2's scales from their 1-bit code.
 - Setting: `DSGB10_PF_DOWN_CS` (`1`; `0` turns it off).
 - Measured: PP +0.3 % on a 131K-token prompt. Bit-equal.
 
-**Two passes of a prompt at a time.** A piece of 6,144 rows or more runs as two passes through the 20 encoder layers together: while one
+**Two passes of a prompt at a time.** A piece of 3,584 rows or more runs as two passes through the 20 encoder layers together: while one
 calculates, the other's data travels between the Sparks, and the experts' weights are read from memory once for both. The experts' sums are
 added in the L2 cache, a band of 512 columns at a time, straight into the network's buffer. The method is ds41-fast's (knapcio, MIT).
 - Setting: `two=0` in `DSGB10_PF_TUNE` turns it off.
-- Measured: 29K tokens at 13,950 t/s instead of 11,476, 119K at 15,291 instead of 12,118, 251K at 15,409 instead of 12,073 (with the change below). Bit-equal.
+- Measured: 29K tokens at 13,950 t/s instead of 11,476, 119K at 15,291 instead of 12,118, 251K at 15,409 instead of 12,073 (with the change below). With 5,100 new tokens in a conversation the first token
+  comes 8 % sooner than in one pass, with 7,700 14 %. Bit-equal.
 
 **Long prompts' attention with 64 heads in one block.** A row's 64 heads were spread over four blocks that each loaded the same keys. One block
 now keeps the keys for all of them.
 - Measured on one GPU: 4,096 rows 9.1 to 7.3 ms a layer. Bit-equal.
+
+**A pass receives only what its own rows need.** Every Spark calculates a quarter of a pass's rows, but received the Engram rows of all of them, and
+the embedding of every token as often as it occurs. Each now receives its own quarter, a token's embedding once, and both passes' Engram rows in one
+exchange that runs while the experts of the layer before calculate.
+- Measured (with the two changes below): 119K tokens at 16,790 t/s instead of 16,483, 29K at 15,710 instead of 15,298. The buffer is 104 MB smaller on every
+  Spark. Bit-equal.
+
+**Engram rows that repeat are read once.** A row follows from the last four tokens, and in source code 22 to 32 % of a pass's rows repeat (6 % in
+prose). Each is now looked up, sent and multiplied once. The three kernels that added the rows to the stream are one, which reads each number once.
+- Measured on one GPU: the kernels 4.1 to 2.4 ms a pass. Bit-equal.
+
+**The Engram cache is read by the small cores.** Its rows lie in the display's reserved memory, which one fast core reads at 440 ns a row, against 35 ns
+from ordinary memory. Four helper threads on the small cores copy a prompt's rows, and the index is loaded ahead of its use.
+- Measured on one Spark: 98,304 cached rows in 4.5 ms instead of 44.3.
+
+**Short prompts.** A pass that runs alone sends its experts' sums in uneven parts, the last one small, because nothing hides its trip. Its inputs are
+written straight into place at the other Sparks, and its output projections run in two launches instead of nine.
+- Measured: 1,400 to 3,100 new tokens in a conversation, first token 3.3 to 3.8 % sooner. Bit-equal.
+
+**Straight into place at the other Sparks.** The inputs of a prompt pass's experts, and the window keys of two passes together, went through a send
+and a receive buffer. Each Spark's network card now writes them into the arrays the next kernels read.
+- Setting: `DSGB10_PF_PLACED` (`1`; `0` turns it off).
+- Measured: cold prompts of 29K to 251K tokens 0.5 to 1.1 % faster, for 173 MB more a Spark. Bit-equal.
+
+**Prompt attention 32 keys at a time.** The kernel weighted its keys in blocks of 64. With 32 the tensor cores' work overlaps better; a row in which that
+could change a digit is done again the old way.
+- Measured on one GPU: 7.30 to 6.81 ms a layer. Bit-equal.
 
 **Long prompts pause between layers.** Beside decoding sessions a prompt was cut into small pieces, and nearly every expert's weights were read
 for each. A prompt with 8,192 rows or more to process now keeps its full passes; the pass stops between two layers, the sessions decode, and it
@@ -300,6 +328,16 @@ kernel or exchange is still running. The single-row part is based on an experime
 top-k, top-p or log-probabilities.
 - Measured: a one-user step 0.7 % shorter; 43,041 rows checked against the full head with no difference.
 
+**The output head from two 4-bit planes.** The certified head finds the few words that can win with a coarse read of the whole head, then reads those
+exactly. The coarse read takes 4 bits a weight instead of 8, and steps of up to 64 rows use it too. After ds41-fast.
+- Setting: `DSGB10_CERT4` (on with `DSGB10_CERT`).
+- Measured: 1 user 1.3 to 1.9 % faster, 2 to 8 users 0.2 to 1.2 %, more users 0.5 to 1.0 %. Bit-equal.
+
+**The attention's largest weights packed.** Its two largest 8-bit matrices are held a second time, packed without loss to 84 % of their bytes, and the
+kernels of steps of up to 8 rows unpack them as they read. After Aldrise's kernel.
+- Setting: `DSGB10_PACK8` (`1`; `0` turns it off, 0.74 GB less a Spark).
+- Measured: 1 user's steps 3.4 to 5.9 % shorter, steps of 2 to 8 rows by 0.1 to 0.8 ms. Bit-equal.
+
 **Switches for measuring.** `DSGB10_GATE_SEP=1` ends the router gate before the MoE starts in steps of 2 to 4 rows (based on pico-dgx-ds4's
 `1fcae63` by Pico). `DSGB10_MIX_SPLIT=0` restores the earlier mix exchange. `DSGB10_L2PF_SKIP=LO-HI` skips the L2 prefetch in steps of those
 sizes; the idea is bonellisystems' (commit `8fdcb2b`).
@@ -368,10 +406,11 @@ The model checks every drafted token before it counts, so the output is the mode
 checked is learned from which were accepted. The index covers the latest 2M tokens of a conversation of any length.
 - Settings: `DSGB10_COPY=1`; `DSGB10_COPY_ADAPT=0` turns the learning off.
 
-**Long copy steps.** A request that decodes alone checks 31 or 63 copied tokens in one step while its reply repeats earlier text. Based on
+**Long copy steps.** A request that decodes alone checks 31, 63 or 127 copied tokens in one step while its reply repeats earlier text. Based on
 pico-dgx-ds4's `0580fe6` by Pico.
-- Settings: `DSGB10_COPY_ROWS` (64; `8` turns long steps off), `DSGB10_COPY_ENTER`.
-- Measured: rewriting 1K, 4K and 8K-token passages takes 47, 41 and 37 % less time. Bit-equal.
+- Settings: `DSGB10_COPY_ROWS` (128; `8` turns long steps off), `DSGB10_COPY_ENTER`.
+- Measured: with up to 63, rewriting 1K, 4K and 8K-token passages takes 47, 41 and 37 % less time. With up to 127, one user whose code is written out
+  again goes from 491.7 to 601.9 t/s. Bit-equal.
 - A request that arrives during a long copy pauses it at the end of the steps already launched, and all their tokens are kept. Cut inside a step, the
   reply went on from an overwritten carry of the compressor and its log-probabilities differed from its run alone. Found through
   aidendle94/deep-pico, which drains a paused run too.
@@ -400,12 +439,22 @@ ds41-fast's idea.
 - Settings: `DSGB10_DRAFT_LONG`, `DSGB10_DRAFT_SHORT` (`0` turns either off).
 - Measured: 2 code users 204.6 to 211.6 t/s, 4 code users 250.8 to 259.8, 8 code users 331.4 to 345.1; chat is equal.
 
+**Dynamic Drafting: the engine sets the number of drafts by what it sees.** Which drafts a step of several users checks depended on a list of step times measured
+once on one machine. The engine now tries neighbouring step sizes while serving, learns what they cost, and learns from every checked draft how often drafts of a
+given confidence hold. [`docs/batching.md`](docs/batching.md#dynamic-drafting)
+- Settings: `DSGB10_STEP_LEARN` (on), `DSGB10_TRUST` (`3`: shared steps and a request alone); `0` turns either off. No reply changes.
+
+**A reply does not depend on the conversation before it.** Every prompt with thinking begins with the same 28 tokens. When another conversation with a prompt
+of fewer than 128 tokens had left them in the cache, a prompt of 128 to 155 tokens went on from that conversation's state and could get other words than alone. Such a prompt now
+reads its last 128 tokens as it does alone.
+
 **The shared draft pass waits less.** Its exchanges go in quarters, a row's attention runs in one block, its weights are fetched ahead, and the
 sessions hand their accepted rows over in one packed call (after ajclark's `accept_wide`).
 - Settings: `DSGB10_ACCEPT_ALL` (`1`), `DSGB10_DRAFT_PF`.
 
-**Drafts chosen with the sampler's noise.** For sampled requests without a seed. Off by default: no speed difference was measured.
-- Settings: `DSGB10_GSAMPLE=1`, `DSGB10_GCOUPLE=0.8`.
+**Drafts chosen with the sampler's noise.** For sampled requests without a seed: more of the drafts hold. The replies' distribution is the same.
+- Settings: `DSGB10_GSAMPLE` (`1`), `DSGB10_GCOUPLE` (`0.8`); `0` turns either off.
+- Measured, prose at temperature 1 with thinking: 1 user 90.5 to 98.0 t/s, 2 users 126.6 to 131.9, 4 users 179.1 to 187.6, 8 users 240.8 to 256.2, 16 users 307.7 to 317.8.
 
 **Batch draft passes read less.** A draft pass of several sessions reads the 4-bit head once for all of them. The kernels are bonellisystems' (shan-krish/pico-dgx-ds4, `ae83a334`, `7ab9b68`).
 - Settings: `DSGB10_DRAFT_HEAD4_BATCH` (160; `0` turns it off); `DSGB10_DRAFT_FP4`
@@ -503,7 +552,7 @@ weights: [setup.md, 5.8](docs/setup.md#5-the-files-each-spark-needs), [ablit.md]
 
 **Anthropic's Messages API and OpenAI's Responses API.** `/v1/messages`, `/v1/messages/count_tokens` and `/v1/responses` beside
 `/v1/chat/completions`. DeepSeek's deepseek-recipe (MIT) converts the requests and writes the replies' events.
-[README](README.md#the-front-end)
+[Configuration](docs/configuration.md#the-front-end)
 
 **Parallel tool calls.** A reply can hold several tool calls, and a request can return their results in consecutive messages, on all three
 routes. `parallel_tool_calls: false` and `disable_parallel_tool_use: true` limit a reply to one call.
@@ -514,14 +563,14 @@ off ends with `finish_reason: length`, so clients do not run it. The design is f
 
 **DeepSeek's sampling rules.** With thinking on, temperature is 1.0 and top_p at least 0.95; with thinking off, top_p is 1.0 and the temperature
 is the request's. Values out of range are refused with a 400.
-[DeepSeek's thinking mode guide](https://api-docs.deepseek.com/guides/thinking_mode), [README](README.md#the-front-end)
+[DeepSeek's thinking mode guide](https://api-docs.deepseek.com/guides/thinking_mode), [Configuration](docs/configuration.md#the-front-end)
 - Settings: `--temperature`, `--top-p` (1.0).
 
 **Log-probabilities.** `/v1/chat/completions` and `/v1/responses` return log-probabilities when a request asks for them. The values are
-the model's own, at temperature 1, whatever temperature the request names. [README](README.md#the-front-end)
+the model's own, at temperature 1, whatever temperature the request names. [Configuration](docs/configuration.md#the-front-end)
 
 **Loop Repair.** When the reasoning falls into a repetition loop, the engine ends the reasoning and writes the answer instead of ending the reply.
-The idea is xCreate's (Inferencer's "Thinking Detection"). [README](README.md#loop-repair)
+The idea is xCreate's (Inferencer's "Thinking Detection"). [API](docs/api.md#loop-repair)
 - Setting: front-end `--loop-repair on|off` (on), also on the dashboard.
 - Measured: 100 of 100 replies that had looped were answered at the first attempt; letting them go on, 35.
 

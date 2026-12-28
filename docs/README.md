@@ -1,54 +1,54 @@
-# This repository's documents
+# Documentation
 
-The documents of this repository, for the engine it serves. Where pico-dgx-ds4's own records cover a subject (the engine,
-batching, the rank files, the protocol, the ring), the page here holds what this repository changed or added and links the record
-in its first line; operations.md and vision.md are whole pages of their own. The front page is the [README](../README.md); the served settings are
-built into the engine ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h)) and listed in the README's [served defaults](../README.md#the-served-defaults); [`deploy/pico.env.example`](../deploy/pico.env.example) holds only what differs per installation.
+**Install and run**
 
-**Running it**
+| | |
+|:--|:--|
+| [setup.md](setup.md) | Installation step by step, first checks, troubleshooting |
+| [NETWORK.md](../NETWORK.md) | Switch and RoCE configuration, with tests |
+| [configuration.md](configuration.md) | The settings most people change, and the served defaults |
+| [options.md](options.md) | Every option of the engine and the front-end |
+| [operations.md](operations.md) | Start, stop, upgrade, rollback, logs, fans and GPU clock |
+| [dashboard.md](dashboard.md) | The dashboard and its routes |
 
-- [setup.md](setup.md): from four Sparks, a switch and the checkpoint to a first answer: the files each Spark needs, the
-  settings, the services, the media worker, fans and clock, the first checks.
-- [operations.md](operations.md): the running service: start, stop, upgrade, rollback, logs, what the engine's log lines mean,
-  fans and the GPU clock.
-- [dashboard.md](dashboard.md): the `/dashboard` page: sign-in, its routes, the tiles and charts, the node sampler, the fan and
-  clock box.
-- The network: [NETWORK.md](../NETWORK.md) at the repository root.
+**Use**
 
-**Memory and the conversation cache**
+| | |
+|:--|:--|
+| [api.md](api.md) | Endpoints, sampling, images, errors, limitations |
+| [ablit.md](ablit.md) | The `-ablit` and `-derisked` model names |
+| [benchmarks.md](benchmarks.md) | Results, and how to reproduce them |
 
-- [store.md](store.md): the memory store: what lives in it, how its size is chosen from `--pool-free-gib`, its tenants, what
-  is checked at start and while serving.
-- [split.md](split.md): the split cache: idle conversations written to the SSDs as each Spark's quarter, the modes and options
-  of `--kv-split`, eviction and read-back.
+**How it works**
 
-**Prompts, decoding and the model**
+| | |
+|:--|:--|
+| [how-it-works.md](how-it-works.md) | The whole engine on one page |
+| [store.md](store.md) | The memory store and its size |
+| [split.md](split.md) | Conversations on the SSDs |
+| [engine.md](engine.md) | Sessions, the disk tier, contexts past 1M, the Engram cache, file formats |
+| [interleave.md](interleave.md) | Long prompts alongside other users |
+| [batching.md](batching.md) | Shared steps, drafting, exact replies, the speed profile |
+| [vision.md](vision.md), [media.md](media.md) | Images and video: the path of an image, the media worker, the encoder |
+| [protocol.md](protocol.md) | The frames between the front-end and the engine |
+| [kernel-trims.md](kernel-trims.md), [ring.md](ring.md), [layout.md](layout.md) | Kernels, the RoCE ring, the weight files |
+| [tests.md](tests.md) | Every test and how to run it |
 
-- [engine.md](engine.md): what this repository changed in the engine: start-up, sessions and the chunk pool, memory given back
-  on demand, the disk tier piece by piece, the split cache, context past 1M, the split index scan, the Engram cache in the display
-  reservation, the cache file across restarts and crashes, the file formats.
-- [interleave.md](interleave.md): long prompts processed in pieces between the decoding users' steps, its settings and
-  measurements.
-- [batching.md](batching.md): a request that ends inside a batch, the draft count for several sessions, copy drafting, the
-  wide-step switches, steps of up to 128 rows (and of up to 96), every session in the step, the turn rule, long copy steps, the exact shared steps
-  (a request's bits are the same alone and beside others) and the measured settings.
-- [kernel-trims.md](kernel-trims.md): seven kernel changes, bit for bit the reference kernel's (the certified head keeps every
-  token, not every logit), with their measurements and the commands to check them.
-- [layout.md](layout.md): the rank files' version 3 (the embedding cut by vocabulary), the vision files, the served checkpoint.
-- [ring.md](ring.md): pico-dgx-ds4's ring settings that the served settings switch on, and the prefill's join clock.
-- [protocol.md](protocol.md): the frames and fields added between the front-end and rank 0: the dashboard's, the ablit flag,
-  the context past 1M, the suffix-only request, images.
-- [ablit.md](ablit.md): the runtime abliteration behind the `-ablit` model name.
-- [options.md](options.md): every option of the engine and the front-end, with its served and bare defaults, and the deployment settings.
-- [tests.md](tests.md): every test, what it proves and how to run it.
+Changes: [CHANGES.md](../CHANGES.md). The work this project builds on: [credits.md](credits.md).
 
-**Images and clips**
+## Repository layout
 
-- [vision.md](vision.md): where each part of vision runs, what moved into the engine, and the path of an image or a clip from
-  the client to the first token.
-- [media.md](media.md): the media worker, the front-end's image options, the request frame with pixels and the engine's
-  encoder.
+| Path | Contents |
+|---|---|
+| `ds41f-4xgx10-switchless/engine/` | The engine (C++/CUDA): `server/`, `model/`, `kernels/`, `comm/` (the RoCE ring), `vision/`, `engram/`, `weights/`. |
+| `ds41f-4xgx10-switchless/frontend/` | `dsfront` (Rust): the APIs, the dashboard, the session table. |
+| `ds41f-4xgx10-switchless/tools/` | The media worker (`vision/`), the abliteration file (`ablit/`), the confidence network (`stack4/`), `gpu-clock`, bench helpers. |
+| `deploy/` | `setup.sh`, the settings and fleet file examples, the systemd units, `pico-ctl.sh`, `pico-memlimit`, `fabric-xfer`. |
+| `docs/` | These documents. |
+| `network/`, `NETWORK.md` | The switch and Spark network configuration. |
+| `tools/bench/` | The benchmark client and the runs behind [Benchmarks](benchmarks.md). |
+| `assets/` | The README's header, charts and dashboard recording. |
+| `altar1-4xgx10-switchless/` | pico-dgx-ds4's separate engine for AikidoSec/altar-1. Not used here: nothing in this repository builds, installs or serves it. |
 
-pico-dgx-ds4's own records (the engine this one builds on, as it stood when each was written) are in
-[`ds41f-4xgx10-switchless/docs/`](../ds41f-4xgx10-switchless/docs/), and pico-dgx-ds4's engine README is
-[`ds41f-4xgx10-switchless/README.md`](../ds41f-4xgx10-switchless/README.md).
+The engine's folder keeps its upstream name; it runs with a switch or as a cabled ring. Engine and front-end paths in these documents are relative
+to it. Its own `docs/` folder and [`README-pico.md`](../README-pico.md) are pico-dgx-ds4's and describe that engine.

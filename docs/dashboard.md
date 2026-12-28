@@ -5,25 +5,22 @@ tiles, for all the engine's Sparks together: FIRST TOKEN, TOKENS IN, TOKENS OUT,
 MAX CONTEXT, SSD CACHE and ENGRAM CACHE ([below](#the-tiles-and-the-cache-chart)); LINES (the requests
 in flight) sits beside the DECODE and PREFILL charts of the last 15 minutes and the CACHE chart; NODE HEALTH is a table, one row a Spark;
 ENGINE SETTINGS (interleaved prefill's settings, [interleave.md](interleave.md), the SSD tier's size and
-expiry and the Engram cache's size, which it can change) sits beside COOLING AND CLOCK, there with `--fan-tool`: the fan profile and GPU clock limit of the Sparks, which it
+expiry and the Engram cache's size, which it can change) sits beside COOLING AND CLOCK (present with `--fan-tool`): the fan profile and GPU clock limit of the Sparks, which it
 can change ([below](#the-fans)). The header shows the decode and prefill rates, the SPEED PROFILE * switch (* the switch shows "Lossy output" while it is on: the batch-aware MoE re-route,
 not recommended: faster with several users, a reply then depends on who shares its steps; it applies after the step that is running, a reply in
 flight going on in the new mode, and "Applying" shows under it until then, [batching.md](batching.md#the-speed-profile)), beside it the
 ALLOW 4M CONTEXT switch (its label names the window the engine started with, so it may read ALLOW 2M CONTEXT; `status.engine.max_context`: whether a conversation may
 grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), then the LOOP REPAIR switch (a loop in the reasoning is answered
-instead of ending the reply, [README](../README.md#loop-repair)), the ENGINE tile (whether the engine is connected, and for how long)
+instead of ending the reply, [API](api.md#loop-repair)), the ENGINE tile (whether the engine is connected, and for how long)
 and the served models (SERVED AS): `{name}` on its first line, and on its second every abliteration variant by its engine slot and
 suffix, `1: ablit  2: derisked` (from the front end's `--ablit-alias` list, up to 4, checked against the count the engine loaded: a
-variant it did not load reads `(not loaded)` and its requests are refused; an engine that does not send its count, or whose CAPS were given up on, has at most one variant, so `/v1/models` lists only the first). A request names a variant as `{name}-{suffix}`; the line's
+variant it did not load reads `(not loaded)` and its requests are refused; with an engine that does not send its count, `/v1/models` lists only the first). A request names a variant as `{name}-{suffix}`; the line's
 tip names each one in full ([protocol.md](protocol.md#the-ablit-flag)).
 
-**Two looks.** LIGHT (the default) is paper and ink: serif headings and large figures, monospace for the rest, thin rules in place of boxes, and colour
-only where it means something (purple for a prompt being processed, amber and red for warnings and heat, the cache chart's series);
-temperatures are ink under 80 °C, amber from 80 and red from 90. DARK is the earlier dark board, with its temperature colour scale.
-The LIGHT / DARK buttons beside SIGN OUT switch at once; the browser keeps the choice (localStorage). LIGHT's fonts (Newsreader 500 and 600, by The Newsreader Project Authors, and
-IBM Plex Mono 400, 500 and 600, by IBM Corp.; Latin subsets, SIL Open Font License 1.1, in `frontend/src/fonts/` with their licences;
-DARK keeps the system's monospace font) are served by dsfront at
-`/dashboard/fonts/NAME.woff2`, with only the Host check, like the page: the page asks no other site for anything.
+**Two looks.** LIGHT (the default) and DARK. The LIGHT / DARK buttons beside SIGN OUT switch at once; the browser keeps the choice (localStorage).
+In LIGHT, temperatures are amber from 80 °C and red from 90 °C. LIGHT's fonts (Newsreader 500 and 600, by The Newsreader Project Authors, and
+IBM Plex Mono 400, 500 and 600, by IBM Corp.; Latin subsets, SIL Open Font License 1.1, in `frontend/src/fonts/` with their licenses) are
+served by dsfront at `/dashboard/fonts/NAME.woff2`, with only the Host check, like the page: the page asks no other site for anything.
 
 **Sign-in.** The routes below take the front-end's API key (`--api-key-file`), as `/v1` does: `Authorization: Bearer
 KEY`, compared in constant time; without it they answer 401. The page itself loads without the key and asks for it
@@ -41,7 +38,7 @@ every 10 s only (the CACHE chart's history) and polls no sampler.
 | route | answer |
 |---|---|
 | `GET status` | `{at_ms, model_name, ablit: {variants: [{slot, suffix, name, loaded}]}, engine: {connected, connected_s, name, uptime_s, max_context}, health, sessions, interleave, node_health, engram, memory, cache, loop_repair: {loop_repair, repaired, still_looped, cleaned}}` |
-| `GET requests` | `{in_flight: [{id, state, prompt_tokens, generated_tokens, key_label, age_s, kv_tokens, computed, to_compute, cached_tokens, endpoint, priority, ablit}], recent: [{ttft_s, prompt_tokens, cached_tokens, ablit}]}` |
+| `GET requests` | `{in_flight: [{id, state, prompt_tokens, generated_tokens, key_label, age_s, kv_tokens, computed, to_compute, cached_tokens, prefill_tokens_per_second, first_token_s, endpoint, priority, ablit, wait}], recent: [{ttft_s, prompt_tokens, cached_tokens, ablit}]}` |
 | `GET series?name=decode_tps\|prefill_tps&seconds=900&step=10` | `{points, peaks, step_s, last_ms}`; with `step=1` `secs` in place of `peaks` |
 | `GET series?name=cache&seconds=1800&step=10` | the CACHE chart's buckets: `{points, step_s, last_ms, before}`, a point per bucket holding the prompt tokens that arrived in it split into memory, SSD and computed, the SSD pieces read and the time requests waited, and `before` the buckets ahead of the first point, so the first running rate has its whole window |
 | `GET ledger` | `{ranks: [{rank, device_bytes}], entries: [{rank, feature_id: weights\|store\|work, device_bytes}]}` |
@@ -52,7 +49,7 @@ every 10 s only (the CACHE chart's history) and polls no sampler.
 
 - `status.health`: `{max_batch_size` (HELLO `max_sessions`: an advisory count, not the lines; the page draws one
   row per line, `status.sessions.lines`)`, live: {connections, waiting, decode_tokens_per_second,
-  prefill_tokens_per_second, generated_tokens, prompt_pass: {computed, total, seconds} | null}, spill: {state: on|off|unknown},
+  prefill_tokens_per_second, generated_tokens, prompt_pass: {computed, total, seconds} | null, pause: {window_s, replies, longest_s, median_s} | null}, spill: {state: on|off|unknown},
   prompt_cache: {spill: [{stored_bytes, cap_bytes, points, writes_committed, written_bytes, writes_pending}],
   restores_begun, disk_hits, restored_tokens, restore_waits, restore_wait_ns, restore_wait_max_ns}}`.
   `connections` is the requests in flight, `waiting` those that have not started decoding. `generated_tokens` is every token id
@@ -129,7 +126,7 @@ stepped and dashed in its own colour on the same scale: per cent of the store ta
 bars on the right scale are each bucket's prompt tokens split into memory, SSD and computed. The right ends of the memory and
 SSD lines are the CACHE HITS tile's two figures.
 
-DECODE and PREFILL draw one point a second, joined by straight lines, so nothing is drawn that was not measured. DECODE's point is the
+DECODE and PREFILL draw one point a second, joined by straight lines. DECODE's point is the
 rate over the 3 s before it, 0 when nothing was generated. PREFILL's is the pace prompts were read at over up to 3 s of reading; where no prompt was read the line has a
 gap. A shaded stretch is a time without an engine. The three charts share one time axis.
 
@@ -163,7 +160,7 @@ its address, its lanes now and at most (`current_link_width`, `max_link_width`) 
 --port P --rank R` serves a moving sample for tests (`DSFRONT_MOCK_NARROW_LINK=1`: rank 0's rail A at x1 of x4).
 
 **A degraded PCIe link on a network rail.** At a boot, a ConnectX-7 card's PCIe link sometimes comes up with fewer lanes or a lower speed
-than it supports (seen here: x1 and x2 instead of x4). The card then cannot keep up with the traffic it receives: it sends
+than it supports. The card then cannot keep up with the traffic it receives: it sends
 pause frames to hold the senders back, every decode step waits on it, and generation gets slower while prompt reading barely
 changes. No error counter moves. When a rail of any Spark reports fewer lanes or a lower speed than its maximum, the page shows
 a flashing red banner under the header, one line per degraded link (`⚠ Spark 1 rail A: PCIe link degraded (x1 of x4). Reboot
@@ -195,11 +192,9 @@ and the pin's reason) and FANS columns in NODE HEALTH's table (each fan's RPM; t
 - `PROGRESS`: rank 0 sends one after each prefill chunk of a request's first run: the prompt tokens it has computed
   and those it computes in all (after the session's reuse).
 - `STATS`: rank 0's main loop, the only thread that touches the model, publishes a frame at most every half second
-  (Model::tier_stats: the store's capacity and use, its sessions in memory and on disk, the disk tier's file, and the
-  sessions written to it and read back since the start, with the positions restored and the time requests waited for
-  them; the slots and their contexts). The socket's reader answers each `StatsReq` with the latest one at once.
+  (fields: [protocol.md](protocol.md#the-dashboards-frames)). The socket's reader answers each `StatsReq` with the latest one at once.
 - The node sampler (server/node_stats.h): every rank in serve mode listens on its first link address (the fleet's
-  `NEXT_IP0`), port `--node-stats-port` (9760; 0 means none), asleep in `accept` until asked, on the small cores. It reads
+  `RANK<r>_STATS_IP`, else its `NEXT_IP0`), port `--node-stats-port` (9760; 0 means none), asleep in `accept` until asked, on the small cores. It reads
   `/proc/meminfo`, `/proc/loadavg`, `/proc/stat`, the thermal zones, NVML (by `dlopen`), the NVMe's SMART page (the
   hwmon temperature when the ioctl is refused, as it is without root), `statvfs("/")` and the rails' InfiniBand
   counters (the fleet's `NEXT_DEV0` / `NEXT_DEV1`). `memory`: the device's total, the rank's weight file, the session
@@ -211,7 +206,7 @@ and the pin's reason) and FANS columns in NODE HEALTH's table (each fan's RPM; t
 `frontend/tools/dashboard_smoke.py` starts `dsfront mock-engine` (at the newest protocol version, `VERSION_NEWEST`, which it reads from
 the source tree the binary was built from), four `mock-node-stats` and `dsfront serve`, and checks that the front-end settled on that
 version (`serve.log`), that STATS are asked from the start (one status read 2.5 s after the connection, before the page), every route,
-the page, the two model names (and that no switch route exists), `status.ablit` (the variants list), a request's states (its prompt is
+the page, the two model names, `status.ablit` (the variants list), a request's states (its prompt is
 sized in the given tokenizer's tokens to span several of the mock's prefill chunks, whichever tokenizer it is, and the run says how many),
 STATS only every 10 s while nobody watches, the FANS routes through `frontend/tools/fake_fan_tool.py` (the key, every profile set and read back, the
 refusals, a pin, a Spark down, no tool, no engine), and the stream's timing with and without the page polling.

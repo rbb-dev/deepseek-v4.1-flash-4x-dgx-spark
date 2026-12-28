@@ -8,7 +8,7 @@ traffic class (`DSGB10_RDMA_TC`) and the ring proxy's nap while it waits (`DSGB1
 
 ## pico-dgx-ds4's ring settings in the served settings
 
-The served settings ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h), listed in the README's [served defaults](../README.md#the-served-defaults)) run two of pico-dgx-ds4's ring options:
+The served settings ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engine/server/served.h), listed in [served defaults](configuration.md#the-served-defaults)) run two of pico-dgx-ds4's ring options:
 
 - **`DSGB10_RING_DIRECT=2`**: on one switch every rank writes to every other rank itself, with no relays, and merged. On a cabled
   ring, set it to 0; when it is left out, the served settings use 2. `ring_test` reads it too (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged), so the ring check
@@ -19,10 +19,9 @@ The served settings ([`engine/server/served.h`](../ds41f-4xgx10-switchless/engin
   domains). With 0, the default, the whole quarter goes on domain 1, so domain 0 carries 0.5 and domain 1 2.5 quarters of a
   post; with 1 each neighbour's quarter goes in two halves, one per domain (1.5 quarters each); with 2 next's quarter goes on
   domain 0 and prev's on domain 1 (1.5 each, whole messages). Only the queue pair a byte travels on changes: the buffers, the
-  flags and every sum are the same. Measured with it alone added to the settings served before it: equal at 16 users, and a long
-  cold prompt 2.3 % shorter (engine clock, not a clean boot) (README, [Weights and kernels](../README.md#weights-and-kernels)).
+  flags and every sum are the same.
 
-pico-dgx-ds4's ring statistics are an option of the same table: `DSGB10_COMM_STATS=S` (the ring's `stats_s`, default 0) prints the
+pico-dgx-ds4's ring statistics: `DSGB10_COMM_STATS=S` (the ring's `stats_s`, default 0) prints the
 proxy-side statistics per collective class (all-exchange or reduce-scatter, by size) to stderr every S seconds while there is
 traffic. `ring_test` takes both as `--rs-bal` and `--comm-stats`.
 

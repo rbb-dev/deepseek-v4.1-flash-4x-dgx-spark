@@ -66,7 +66,7 @@ A conversation made under a variant holds the state that variant's edit produced
 restarts and new builds. So the engine hashes every `--ablit` file as it loads it and sends one fingerprint of the loaded set
 (the files and their order) in `CAPS`; its start prints it (`model: abliteration variants 2, fingerprint ...`). The front end's
 session table keeps the fingerprint its variant conversations were made under, in a small file beside the saved table
-(`<table>.variants`). At every engine connect, another fingerprint, or a table that has none (one saved by an earlier build),
+(`<table>.variants`). At every engine connect, another fingerprint, or a table that has none,
 makes the table forget its variant conversations; the stock model's stay. A replaced file, a variant added or removed, or the
 lines of `deploy/ablit.conf` in another order therefore start each variant's conversations afresh, and never continue one under
 an edit it was not made with.
@@ -130,15 +130,14 @@ Header (64 bytes, little-endian): magic `DSGB10AB`, six `u32` words `(version, l
   same code.
 - For the full FFN output (bit 2): decode edits each rank's fp32 expert partial before the all-reduce, prefill edits the bf16 sum after it. The
   edit is the same linear map, but the roundings differ, so an edited row's bits differ between the two paths (a stock row's do not: it is never
-  touched). The two call sites are separate (`model.cu` and `prefill.cu`), and `ablit_ffn_test.py` checks both. The other edits' call sites
-  were not compared.
+  touched). The two call sites are separate (`model.cu` and `prefill.cu`), and `ablit_ffn_test.py` checks both.
 - A row's variant slot is its session's `Sampling::ablit` (`0` = stock, `1..4` = loaded `--ablit` slot, encoded in `kFlagAblit` + bits 16..19 of `SubmitFlags`).
   One kernel launch per active layer reads the slot table and serves mixed batches of stock and all loaded variants in the same captured graph; a
   row at slot 0 keeps its bits. Prefill skips the edit's launches when the chunk's session is at slot 0.
 - Without `--ablit` nothing is launched.
 
-Cost (estimated, not timed on its own): with `--ablit` on, one launch per active site and layer and step regardless of
-how many slots are loaded (up to 4), each a few microseconds; an edited row reads its 5,120 values once more.
+Cost: with `--ablit` on, one launch per active site, layer and step, however many slots are loaded (up to 4); an edited row
+reads its 5,120 values once more.
 
 ## Tests
 

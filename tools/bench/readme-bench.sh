@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
-# tools/bench/readme-bench.sh: the README's measured-results table (all of it but the exact-replies row), taken
+# tools/bench/readme-bench.sh: the tables of docs/benchmarks.md, taken
 # the way it was taken, against a running pico.
 #
 #   tools/bench/readme-bench.sh OUT_DIR
 #
-# Run it on rank 0 after a clean boot of all four Sparks, with nothing else using the engine (the README's numbers: a boot of
+# Run it on rank 0 after a clean boot of all four Sparks, with nothing else using the engine (the published numbers: a boot of
 # all four, the GPU clock at 2,200 MHz, the served settings with --pool-free-gib 3). Each test runs once to warm (into OUT_DIR/warm: the Engram cache,
 # the copy learner and the step graphs fill), then is measured: three times for the tests with several users, once for the
-# others. Every test sends the same seeded prompts as the README's run (its seed comes from its name), so another engine
+# others. Every test sends the same seeded prompts as the published run (its seed comes from its name), so another engine
 # decodes the same texts on the same host; the long cold prompts are cut from the Python files installed on the host, so another
-# install gives other text of the same kind. At the end tools/bench/summary.py prints the README's table. About 3 hours (the tests
+# install gives other text of the same kind. At the end tools/bench/summary.py prints the table. About 3 hours (the tests
 # before longctx about 1 h 45 min, longctx two passes of about half an hour).
 # A test that writes records of its own (the edit sessions append to turns.jsonl and tasks.jsonl) names its folder with @PASS@,
 # which is OUT_DIR/warm in the warm pass and OUT_DIR in the measured one: the table counts the measured pass alone.
 # The speed profile's column: turn on SPEED PROFILE on the dashboard, then run the 16- and 32-user tests into
-# another folder with TESTS="chat16 distinct16 copies16 chat32 distinct32 copies32".
+# another folder with TESTS="chat4 distinct4 copies4 chat8 distinct8 copies8 chat16 distinct16 copies16 chat32 distinct32 copies32".
 # The longctx test sizes its prompts with the model's tokenizer: it needs the Python package `tokenizers` (pip install tokenizers; 0.x, tested
 # 0.23.3, or 1.x, tested 1.0.0) and the tokenizer file; before the first test the script checks that the package imports, the file
 # loads, encodes and cuts a text at a token, and each size fits the served window with its replies.
 # Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL, TESTS, and for longctx PICO_TOKENIZER
 # (~/dsgb10/model/tokenizer.json) and LONGCTX_TOKENS (1000000,2050000,4150000: each needs a served window that holds it).
-# tools/bench/readme-run/ holds the README's run: exact/ and speed-profile/, made this way.
+# tools/bench/readme-run/ holds the published run: exact/ and speed-profile/, made this way.
 set -euo pipefail
 
 OUT=${1:?usage: tools/bench/readme-bench.sh OUT_DIR}
@@ -30,7 +30,7 @@ BENCH=$REPO/ds41f-4xgx10-switchless/bench     # bench.py's cold-prompt and edit-
 URL=${PICO_URL:-http://127.0.0.1:8000/v1}
 KEY=${PICO_KEY_FILE:-$HOME/dsgb10/api-key}
 MODEL=${PICO_MODEL:-deepseek-v4.1-flash-1214}
-TESTS=${TESTS:-c1 chat16 distinct16 distinct12 distinct24 copies16 chat32 distinct32 copies32 interleave16 interleave prefill edit longctx}
+TESTS=${TESTS:-c1 chat4 distinct4 copies4 chat8 distinct8 copies8 chat16 distinct16 copies16 chat32 distinct32 copies32 interleave16 interleave prefill edit longctx}
 TOKENIZER=${PICO_TOKENIZER:-$HOME/dsgb10/model/tokenizer.json}   # longctx sizes its prompts with the model's own tokenizer
 LONGCTX_TOKENS=${LONGCTX_TOKENS:-1000000,2050000,4150000}       # each needs a served window that holds it
 export DSGB10_KEY_FILE=$KEY DSGB10_MODEL=$MODEL BENCH_LONG=1 BENCH_MAX_TOKENS=2048   # replies of 1-2K tokens

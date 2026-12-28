@@ -69,7 +69,7 @@ def engine_points(log):
 
 
 def bench_chain_points(logs):
-    """collect (rows, experts/layer, base step ms) points from bench_chain logs plus B4's"""
+    """collect (rows, experts/layer, base step ms) points from bench_chain logs plus B4's defaults"""
     pts = []
     for f in logs:
         for line in open(f, errors="replace"):
@@ -82,7 +82,7 @@ def bench_chain_points(logs):
 
 
 def main():
-    """fit the step-cost model, report bench_chain overhead, and write OUT.json costs"""
+    """fit the step-cost model and write b_row, c_exp and o16 to the output JSON file"""
     if len(sys.argv) < 3:
         sys.exit("tree_costs.py OUT.json ENGINE_BENCH_LOG [BENCH_CHAIN_LOG ...]")
     pts = engine_points(sys.argv[2])

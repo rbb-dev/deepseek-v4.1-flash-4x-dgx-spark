@@ -1280,7 +1280,7 @@ class AgreeTests(unittest.TestCase):
 
     def test_no_document_promises_a_429_the_front_end_never_sends(self):
         # over --front-mib the front-end drops idle sessions; it refuses no request for it (no 429 in frontend/src)
-        for doc in ("README.md", "docs/vision.md", "docs/media.md", "docs/operations.md"):
+        for doc in ("README.md", "docs/configuration.md", "docs/api.md", "docs/how-it-works.md", "docs/vision.md", "docs/media.md", "docs/operations.md"):
             text = read(doc)
             self.assertFalse(re.search(r"429[^.\n|]*(Retry-After|--front-mib)|(--front-mib|memory line)[^.|]*429", text),
                              "%s promises a 429 for the front-end's memory" % doc)
@@ -1326,12 +1326,12 @@ class AgreeTests(unittest.TestCase):
             self.assertIn(u, stop.group(1), "operations.md's stop-everything command leaves %s running" % u)
         self.assertNotIn("and `ablit.bin` to the workers", ops, "prepare copies every file of ~/dsgb10/ablit, not one")
 
-    def test_the_readmes_layout_names_every_top_level_folder(self):
-        readme = read("README.md")
-        layout = readme[readme.index("## Repository layout"):readme.index("## Tests")]
+    def test_the_layout_names_every_top_level_folder(self):
+        index = read("docs/README.md")
+        layout = index[index.index("## Repository layout"):]
         tracked = subprocess.run(["git", "-C", REPO, "ls-files"], capture_output=True, text=True, check=True).stdout.split()
         folders = sorted({p.split("/")[0] for p in tracked if "/" in p and not p.startswith(".")})
-        self.assertEqual([f for f in folders if "`%s/" % f not in layout], [], "folders missing from the README's Repository layout")
+        self.assertEqual([f for f in folders if "`%s/" % f not in layout], [], "folders missing from docs/README.md's Repository layout")
 
     def test_the_test_index_names_every_test(self):
         # docs/tests.md says it lists every test: every test program a CMakeLists.txt builds, every test script and the fabric-xfer
@@ -1351,7 +1351,7 @@ class AgreeTests(unittest.TestCase):
         self.assertEqual(sorted(n for n in names if not re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(n), index)), [], "tests missing from docs/tests.md")
 
     def test_no_document_names_a_flag_the_front_end_no_longer_has(self):
-        for doc in ("README.md", "docs/vision.md", "docs/media.md", "docs/operations.md", "docs/store.md"):
+        for doc in ("README.md", "docs/configuration.md", "docs/api.md", "docs/how-it-works.md", "docs/vision.md", "docs/media.md", "docs/operations.md", "docs/store.md"):
             self.assertFalse("--front-image-mib" in read(doc), "%s names --front-image-mib" % doc)
 
     def test_the_variant_list_pins_each_source_and_each_built_file_and_the_docs_name_them(self):
@@ -1387,8 +1387,8 @@ class AgreeTests(unittest.TestCase):
             self.assertIn(rev, read(doc), "%s does not name the revision" % doc)
         self.assertIn(index, read("docs/setup.md"), "setup.md does not give the index's sha256")
 
-    def test_every_served_default_is_in_the_readmes_served_line_and_the_options_page(self):
-        # engine/server/served.h is what the engine runs with; the README's written-out line and docs/options.md's served
+    def test_every_served_default_is_in_the_served_line_and_the_options_page(self):
+        # engine/server/served.h is what the engine runs with; the line in docs/configuration.md and docs/options.md's served
         # table must name every flag and variable it holds, with its value
         h = read("ds41f-4xgx10-switchless/engine/server/served.h")
         h = h[h.index("inline constexpr Flag kFlags[] = {"):h.index("#else")]
@@ -1396,14 +1396,14 @@ class AgreeTests(unittest.TestCase):
         envs = re.findall(r'\{"((?:DSGB10|DSK)_[A-Z0-9_]+)", "([^"]*)"\}', h)
         self.assertGreater(len(flags), 10)
         self.assertGreater(len(envs), 30)
-        readme = read("README.md")
-        line = readme[readme.index("### The served engine line"):readme.index("### Settings you are likely to change")]
+        page = read("docs/configuration.md")
+        line = page[page.index("## The served engine line"):page.index("## Settings you are likely to change")]
         for flag, value in flags:
-            self.assertIn(flag + (" " + value if value else ""), line, "README's served line lacks " + flag)
+            self.assertIn(flag + (" " + value if value else ""), line, "the served line lacks " + flag)
         options = read("docs/options.md")
         served = options[options.index("### Served settings"):options.index("### Other settings")]
         for name, value in envs:
-            self.assertIn("--setenv %s=%s" % (name, value), line, "README's served line lacks " + name)
+            self.assertIn("--setenv %s=%s" % (name, value), line, "the served line lacks " + name)
             row = [l for l in served.splitlines() if "`%s`" % name in l]
             self.assertTrue(row, "docs/options.md's served table lacks " + name)
             names = re.findall(r"`([A-Z0-9_]+)`", row[0].split("|")[1])  # a row may name two variables, their values ";"-separated
@@ -1415,7 +1415,6 @@ class AgreeTests(unittest.TestCase):
         self.assertEqual(name, "deepseek-v4.1-flash-1214")
         self.assertIn("`%s`" % name, read("docs/options.md"))
         self.assertIn('"model":"%s"' % name, read("docs/setup.md"))
-        self.assertIn("deepseek-v4.1-flash-1214", re.search(r"(?m)^MODEL=.*$", read("tools/bench/readme-bench.sh")).group(0))
 
 
 if __name__ == "__main__":

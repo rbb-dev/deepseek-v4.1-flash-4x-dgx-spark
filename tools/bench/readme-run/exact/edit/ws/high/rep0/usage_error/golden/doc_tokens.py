@@ -7,7 +7,7 @@ import json
 import sys
 
 if len(sys.argv) < 4:
-    print(f"usage: {sys.argv[0]} SRC OUT N", file=sys.stderr)
+    print(f"usage: {sys.argv[0]} <src> <out> <n>", file=sys.stderr)
     sys.exit(2)
 
 from transformers import AutoTokenizer

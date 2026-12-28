@@ -1,17 +1,37 @@
 # Setting up four Sparks
 
-From four GB10 machines, a switch and the model checkpoint to the engine as served: the four ranks, the front-end with its
-dashboard and sign-in, images and clips, the abliterated model name, kept sessions and the SSD tier, up to a first answer. Commands
-run as the same login on all four Sparks, from this repository's `ds41f-4xgx10-switchless` folder on rank 0 unless a step says
-otherwise (`../deploy` and `../tools/bench` are the repository root's). [operations.md](operations.md) says how to run it afterwards.
+[`deploy/setup.sh`](../deploy/setup.sh) does sections 4 to 8 and 10, and the Sparks' side of section 2. This page explains each step, for reading or
+for doing one by hand. Running the installed system is in [operations.md](operations.md).
 
-**`deploy/setup.sh` does the work of sections 2 (the Sparks' side), 4 to 8 and 10**, from the facts in `deploy/setup.conf`
-([README, Install](../README.md#install)). Before it you need the software and ssh keys of section 1, the switch set up (or the
-ring cabled), the sudo rights of sections 1 and 7, the checkpoint's download and, if wanted, the fan tool of section 9. This page explains
-what each step does and why, for reading or for doing one step by hand; `deploy/setup.sh STEP` runs one step again. **setup.sh runs only with the engine and the front-end stopped**
-(on an installed system it replaces the binaries and restarts the services, which ends the requests in flight, so it refuses and
-names the command: `systemctl --user stop pico-front pico-engine`); an upgrade with the engine serving is
-[operations.md, Upgrade](operations.md#upgrade).
+**Before you run it** you need the software and ssh keys of [section 1](#1-what-you-need), the switch set up or the ring cabled, sudo, and the
+checkpoint. The fan tool of section 9 is optional.
+
+The steps, in order:
+
+| Step | What it does |
+|---|---|
+| `check` | Checks all four Sparks. |
+| `network` | Sets up and checks the rails. Asks first. |
+| `build` | Builds the engine and the front-end, on all cores. |
+| `install` | Copies the programs and the service files. |
+| `weights` | Cuts each Spark's weight, vision and Engram files from the checkpoint, verifies them, and sends them over RDMA. |
+| `settings` | Builds the abliteration files and writes `~/dsgb10/pico.env`. The previous file is kept as `pico.env.before-setup`. |
+| `ring` | Runs the engine's ring check. |
+| `media` | Builds the media worker and sends it to every Spark. |
+| `units` | Enables the four services. |
+| `start` | Starts them and checks an answer, every abliteration name and an image. |
+
+A step that fails names the fix. A second run keeps the finished work, and `deploy/setup.sh STEP` runs one step. On an installed system, stop the
+engine and the front-end first (`systemctl --user stop pico-front pico-engine`), or upgrade while serving: [Upgrade](operations.md#upgrade).
+
+| Run | Time |
+|---|---|
+| First install | about 23 minutes, 17 of them for the weights |
+| Upgrade, weights kept | about 5 minutes |
+| Upgrade to another checkpoint ([what to do first](#5-the-files-each-spark-needs)) | as a first install |
+
+Commands run as the same login on all four Sparks, from `ds41f-4xgx10-switchless` on rank 0 unless a step says otherwise. `../deploy` and
+`../tools/bench` are at the repository root.
 
 Contents: [1 What you need](#1-what-you-need), [2 The network](#2-the-network), [3 The checkpoint](#3-the-checkpoint),
 [4 Build and install](#4-build-and-install), [5 The files each Spark needs](#5-the-files-each-spark-needs), [6 The settings](#6-the-settings),
@@ -81,7 +101,7 @@ then:
 - copies Sparks 1 and 3 their files over their cables to Spark 0, and Spark 2 its files over the LAN (128 GB, about 20 minutes at 1 Gb/s);
 - uses the LAN addresses for the media workers and the dashboard's samplers (`RANK<r>_STATS_IP`).
 
-This layout is not tested on a real ring yet.
+**The ring cabling has not been tested on hardware.**
 
 Copy [`deploy/fleet.conf.example`](../deploy/fleet.conf.example) to `~/dsgb10/fleet.conf` on rank 0 and fill in every `<...>`: each
 Spark's `hostname` (the engine finds its rank by it), its ssh address (ranks 1-3), and its rail A and rail B addresses. `GID_INDEX` is the
@@ -94,9 +114,7 @@ start and stops at a mismatch, naming the device and the file.
 The served checkpoint is [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at revision
 `1589ebaad349c28fa53ee02584ff0b48c1728522` (the release commit `8108c1f4` has the same weights; `main` differs from it by the model card). Its
 `model.safetensors.index.json` has sha256 `defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e`: `deploy/setup.sh` stops at any other checkpoint, because the edit of
-[section 5.4](#5-the-files-each-spark-needs) and every weight file cut from a checkpoint belong to that checkpoint alone. The confidence network that decides how many drafts a step checks
-(`tools/stack4/cfmlp_cml.bin`) was fitted on the checkpoint this repository served before, DeepSeek-V4.1-Flash-1017; on another checkpoint the
-output stays the model's own but the speed gain can differ. Download it on rank 0 only, as [README, Install](../README.md#install) step 1 does:
+[section 5.4](#5-the-files-each-spark-needs) and every weight file cut from a checkpoint belong to that checkpoint alone. Download it on rank 0 only, as [Quick start](../README.md#quick-start) step 1 does:
 
 ```bash
 ~/hf-cli/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 1589ebaad349c28fa53ee02584ff0b48c1728522
@@ -104,7 +122,7 @@ output stays the model's own but the speed gain can differ. Download it on rank 
 
 It prints the folder it saved to (in the Hugging Face cache); that folder is `CHECKPOINT` in `deploy/setup.conf`, and setup.sh makes
 `~/dsgb10/model` a link to it (by hand: `mkdir -p ~/dsgb10 && ln -sfn <checkpoint folder> ~/dsgb10/model`).
-A checkpoint downloaded into `~/dsgb10/model` itself (`--local-dir ~/dsgb10/model`) works too, with `CHECKPOINT` set to that folder. (This repository does not run `hf`; check `hf download --help` on your install.) The front-end reads `~/dsgb10/model/tokenizer.json`, the media worker
+A checkpoint downloaded into `~/dsgb10/model` itself (`--local-dir ~/dsgb10/model`) works too, with `CHECKPOINT` set to that folder. The front-end reads `~/dsgb10/model/tokenizer.json`, the media worker
 `~/dsgb10/model/inference/config.json`, and the converters the safetensors shards. The engine never reads the checkpoint; it reads the
 files of [section 5](#5-the-files-each-spark-needs).
 
@@ -164,7 +182,7 @@ done
 
 Put `rank<r>.dsw` in `~/dsgb10/weights/` of Spark `r`. On each Spark check what arrived (reads the file once, checks every tensor's CRC on the
 GPU and that the file belongs to that rank; copy `dsw_load` over with the file): `dsw_load ~/dsgb10/weights/rank<r>.dsw --verify-crc --rank <r>`.
-The layout is in [layout.md](layout.md). Nothing is re-quantised: the engine converts the checkpoint's FP8 and FP4 layouts only.
+The layout is in [layout.md](layout.md). Nothing is re-quantized.
 
 **5.2 The vision files** (a quarter of the image encoder on each rank, 233 MiB; needs no GPU):
 
@@ -240,18 +258,18 @@ engine once with `--cache-wipe` added to `ENGINE_ARGS` (and remove it afterwards
 
 Copy [`deploy/pico.env.example`](../deploy/pico.env.example) to `~/dsgb10/pico.env` on rank 0 and replace every `<...>`. The file is read by
 systemd's rules (`KEY=value`, no quotes, no `~` expansion except in the engine's own `--weights`) and by `pico-ctl.sh` the same way. The
-speed numbers in the README were measured with this engine line plus `--pool-free-gib 3`; the README's [The served defaults](../README.md#the-served-defaults) says what each part
+speed numbers in the README were measured with this engine line plus `--pool-free-gib 3`; [The served defaults](configuration.md#the-served-defaults) says what each part
 does. The ones you will most likely change:
 
 | Setting | Meaning | Leave out or change when |
 |---|---|---|
 | `--max-ctx 4194304` | the largest context (1M, 2M and 4M open on demand) | `1048576` for a 1M-only engine |
-| `--slots 32 --big-slots 0` | 32 lines, each able to grow to the whole context | fewer lines use less memory |
+| `--slots 32` | 32 lines, each able to grow to the whole context | fewer lines use less memory |
 | `--pool-free-gib 6.3` | the memory the engine leaves to the host on every Spark at start, with every other user at its cap ([store.md](store.md#what-stays-free)) | raise it to leave more |
 | `--engram-vram on`, `--engram-cache-mib 2032` | the Engram cache sits in the display reservation | `off` without the card |
 | `--ablit` (one per variant), `--vision-weights` | the abliterated names; images and clips | leave out to serve without them |
 | `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | `0` on a cabled ring (left out, the engine uses 2) |
-| `--prefill-rows-max 16384` | long prompts are processed 16,384 rows per pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows per pass only |
+| `--prefill-rows-max 16384` | long prompts are processed 16,384 rows per pass on a second set of row buffers lent by the store, taken at the start and given back last ([How it works](how-it-works.md#long-prompts)) | `0` reads 8,192 rows per pass only |
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down,sf` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | for the plain prefill and reduce-scatter, add `--setenv DSGB10_RING_RSBAL=0 --setenv DSGB10_PF_TUNE=` (empty value) to `ENGINE_ARGS` |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
 | `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
@@ -358,7 +376,7 @@ journalctl --user -u pico-engine -f          # the start; ready within a few min
 
 A good start shows, in order: `pico-ctl: ranks 1-3 started`; on every rank `the store's kernels ran once`; the start tables (the memory
 lines and `chunk pool:`, [store.md](store.md)); `rank N: vision work area: ... MiB, taken when a read reaches an image (--leases)` on every rank; the Engram cache line;
-`ready after N s` (19 s on the measured machines after a restart); and `serve: listening on ...`. Then:
+`ready after N s` (about 20 s); and `serve: listening on ...`. Then:
 
 ```bash
 K=$(cat ~/dsgb10/api-key)
@@ -371,24 +389,19 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
 - **Memory.** On every Spark `awk '/^MemAvailable:/ {print $2/1048576 " GiB"}' /proc/meminfo` shows more than the `--pool-free-gib` you set at an idle engine, because the
   outside users of memory are not at their caps then ([store.md](store.md#what-stays-free)).
 - **The `-ablit` and `-derisked` names** answer with `"model":"deepseek-v4.1-flash-1214-ablit"` and `"model":"deepseek-v4.1-flash-1214-derisked"`; a name whose file the engine did not load is refused (404), never answered by the plain model.
-  A client that still sends the names of the 1017 engine, `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit`, is answered as
-  it was: the plain one on the plain path and the `-ablit` one with the edit, each under the name it sent; `/v1/models` lists the 1214 names only.
 - **Images:** `KEYFILE=~/dsgb10/api-key MODEL=deepseek-v4.1-flash-1214 python3 tools/vision/imgtest.py http://127.0.0.1:8000/v1/chat/completions IMGDIR OUT.json`
   (the images and `cases.json` come from `python3 tools/vision/make_test_images.py IMGDIR`; it also fetches one public image by URL);
   clips: `tools/vision/smoke_video.py` ([media.md](media.md#tests)).
 - **The dashboard:** open `http://<rank0-lan-address>:8000/dashboard`; the page asks for the API key once and keeps it in the browser until
   SIGN OUT. The tiles move under load; NODE HEALTH has a row for each Spark. `frontend/tools/dashboard_smoke.py` checks the routes without an
   engine ([dashboard.md](dashboard.md)).
-- **Speed:** `DSGB10_KEY_FILE=~/dsgb10/api-key python3 ../tools/bench/bench.py http://127.0.0.1:8000/v1/chat/completions c1 9` (one user)
-  and `... distinct 16` / `... chat 16` / `... copies 16` (16 users: different code prompts, different chat prompts, 3 code prompts
-  repeated), with the dashboard open, as the README's numbers were measured (with `BENCH_LONG=1 BENCH_MAX_TOKENS=2048`: replies of
-  1-2K tokens; with several users the TG line counts only the tokens generated while every user generates). The README's
-  one-user figures are medians of 27 requests of each kind after a clean boot of all four Sparks; 9 is a quicker check. With
-  `BENCH_SEED=N` set every run sends the same prompts (`BENCH_DUMP=FILE` records each reply's hash, to show two builds decoding the
-  same texts); the README's figures run each test once to warm, then measure it. `../tools/bench/readme-bench.sh OUT_DIR` takes the
-  README's measured-results table that way, but for its exact-replies row (about 3 hours); its long-context test needs the Python package `tokenizers` (`pip install tokenizers`; 0.x, tested on 0.23.3, or 1.x, tested on 1.0.0, which needs Python 3.11) and the
-  model's tokenizer file, and the script checks before the first test that the package imports, the file loads, encodes and cuts a text at a token, and every
-  `LONGCTX_TOKENS` size fits the served window (the models route's `max_model_len`).
+- **Speed:** one user, about 5 minutes with the dashboard open. Compare it with [Benchmarks](benchmarks.md):
+
+  ```bash
+  DSGB10_KEY_FILE=~/dsgb10/api-key BENCH_LONG=1 BENCH_MAX_TOKENS=2048 python3 ../tools/bench/bench.py http://127.0.0.1:8000/v1/chat/completions c1 9
+  ```
+
+  `chat 16`, `distinct 16` (code) and `copies 16` in place of `c1 9` measure 16 users. [`readme-bench.sh`](../tools/bench/readme-bench.sh) runs every test.
 - **Correctness:** `python3 engine/server/tests/serve_test.py --ced --socket ~/dsgb10/run/engine.sock --tokens <tokens.npy>` against the running
   engine with the front-end stopped (`systemctl --user stop pico-front`, and start it again after): the engine takes one front-end
   connection, and a new one cancels the old one's requests. `<tokens.npy>` is made as [`golden/README.md`](../ds41f-4xgx10-switchless/golden/README.md) describes. The reference hashes (`golden/refhash.sh`, engine
@@ -407,7 +420,7 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
 | `comm: this host, X, is no RANK<r>_HOSTNAME` | `hostname` on that Spark differs from the fleet file's. |
 | `ibv_reg_mr` fails | the kernel lacks `kho=off` ([section 1](#1-what-you-need)). |
 | a rank stops at its start naming a file | that Spark lacks its rank file, vision file, shard, hash map, an abliteration file of `~/dsgb10/ablit/`, `cfmlp_cml.bin` or a copy table at the path in `pico.env` or the fleet file. |
-| `the start is refused: the store ... cannot hold one conversation of --max-ctx` | lower `--max-ctx`, `--slots` or `--engram-cache-mib`, or free memory ([README, memory store](../README.md#the-memory-store)). |
+| `the start is refused: the store ... cannot hold one conversation of --max-ctx` | lower `--max-ctx`, `--slots` or `--engram-cache-mib`, or free memory ([How it works](how-it-works.md#the-memory-store)). |
 | image requests answer "this engine has no image encoder" | the engine started without `--vision-weights`. |
 | image requests are refused by the front-end | no `--media-addr` in `FRONT_ARGS`, or `pico-media` is not running (`docker logs pico-media`). |
 | `the start is refused: images need --leases, the memory helper ...` | `--no-leases` or `--memlimit-socket off` with `--vision-weights`: images need both; or leave out `--vision-weights` to serve text only. |

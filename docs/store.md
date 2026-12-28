@@ -5,7 +5,7 @@ conversations' caches, the images' rows, the Engram row cache, the buffers of th
 the box's own page cache. This engine keeps an account of all of it. The part it sizes and hands out is the **store**: the
 chunk pool of [engine.md](engine.md#sessions-and-the-store), made once at start on every Spark, plus the groups of it that are lent
 out. This page says what lives in the store, how its size is chosen, what is checked at every start, and what the engine
-does when memory runs short. The user's view is in the [README](../README.md#the-memory-store).
+does when memory runs short. See also [How it works](how-it-works.md#the-memory-store).
 
 ## The unit
 
@@ -20,9 +20,7 @@ read only the allocator and the store's records, never timing or free memory, so
 `DSGB10_STORE_CHECK=1` prints the store's digest after each window, state and reservation command, and the four ranks' lines
 must agree. The store's bookkeeping lives in a host-only core (`engine/model/store_core.{h,cpp}`) reached through a thin
 device interface; an optional trace records every store operation, and traces recorded on the Sparks are replayed against the
-core on any machine (`engine/model/tests/store_core_test.cpp`). A trace also carries what a start sets outside the store's
-operations: the store's settings (split, imager, mark) on its header, and the lend zone and the tenants' groups on each digest line,
-so a recording of a served start replays record for record.
+core on any machine (`engine/model/tests/store_core_test.cpp`).
 
 ## What lives in it
 
@@ -44,7 +42,7 @@ A running request is in flight and not paused between turns. Everything else in 
 order: free chunks; stored conversations, least recently used first (the last piece first); conversations on idle or paused
 lines (the line is detached, the conversation stored; the chunks its line mapped ahead of what was written go back to the pool at
 once); and for a request's growth, a copy or a window, a window no request
-needs. A consumer that is short only of memory that running requests hold waits ([README](../README.md#requests-that-wait-for-memory)).
+needs. A consumer that is short only of memory that running requests hold waits ([How it works](how-it-works.md#requests-that-wait-for-memory)).
 By default nothing is freed on a timer; memory goes back when a consumer asks (`--window-idle-s` adds a timer for larger windows).
 
 **When the SSD tier has no room.** A piece that has no image and finds the file full first asks the least recently used other
@@ -87,8 +85,7 @@ floor (by default its floor is its size, so it gives nothing); it never goes bac
 up to 15 min), and then only when no request is in flight and the store has the set's chunks plus what a take must leave: the
 larger of the store's high mark (the larger of 256 MiB and 1/16 of the store) and the largest ask any consumer made in the last ten
 minutes. A failed allocation on
-any Spark is undone on every Spark and not retried for 300 s. The set's rules are in the README's
-[Long prompts](../README.md#long-prompts).
+any Spark is undone on every Spark and not retried for 300 s. See [Long prompts](how-it-works.md#long-prompts).
 
 Tenant ids 5 to 7 are unused; 8 to 15 are reserved for models.
 
@@ -100,9 +97,7 @@ rank proves that memory really moved. A grow: the pool's handle count fell by ex
 memory rose by at least what they released less the larger of a measured null and 256 MiB (one-sided: a rise beyond it is
 normal), and once the block is made that memory has not fallen below its reading before the take by more than the same, with
 the block's resident pages up by what was committed. A shrink: the block's resident pages fell by what was released and the
-pool's handle count rose by exactly the groups' chunks. The box's available memory is not part of a shrink's proof: the pool
-releases and re-creates 2 MiB driver handles, and a round trip lands it 115 to 366 MiB off the arithmetic of groups and block (two
-recorded runs), once; three more round trips in one of them stayed flat. `engram_lend_test.py resize` judges that drift by bands, not by the proof's floor, and, given `--log` (the trace recording does), reads the proof from rank 0's log.
+pool's handle count rose by exactly the groups' chunks. The box's available memory is not part of a shrink's proof, because the pool releases and re-creates 2 MiB driver handles.
 A shrink whose proof fails is counted (`proof_failed`) and logged, and the change stands. A failed size is not tried again for
 five minutes unless the setting changes. A run that has to pause for a tenant's change, a setting or owed groups says so in the
 log (`serve: the run was paused for ...`), because every pause costs each decoder a whole step.
@@ -126,7 +121,7 @@ dropped), a **governor** (the process sheds load when its reading passes the cap
 |---|---|---|---|
 | glibc heap | 1 GiB | | estimate: the engine caps glibc's arenas at 2 and trims after a planned stop's writes, which keeps the heap small but is not a byte limit |
 | Engram cache still to grow | its size minus what it holds | `--engram-cache-mib` | hard cap: the cache never holds more than its size; what it has still to grow is counted in the offer |
-| front-end process (rank 0) | 840 MiB (the default); 0 refuses a `--pool-free-gib` start | `--front-mib` (engine and `dsfront serve`) | governor: the front-end's own memory governor, read every 10 s; `dsfront serve --front-mib 0` is not watched |
+| front-end process (rank 0) | 840 MiB as served; 0 refuses a `--pool-free-gib` start | `--front-mib` (engine and `dsfront serve`) | governor: the front-end's own memory governor, read every 10 s; `dsfront serve --front-mib 0` is not watched |
 | image process outside the engine (the media worker, every rank; none without `--vision-weights`) | its idle line, 128 MiB | `--media-idle-mib` | hard cap: its container's memory limit. The worker's share of each image request is lent with that request's lease from tenant 2 and its limit raised to match, then given back ([media.md](media.md#the-memory-lend)) |
 | front-end output queue (rank 0) | 64 MiB per connection | | refusal: the connection is dropped past it |
 | request frames (rank 0) | with `--leases` and the vision weights, twice the largest text frame (4 B per position of `--max-ctx`, plus 64 KiB); else twice `--frame-stage-mib` (400) plus the pulled images' slots | `--frame-stage-mib` | refusal: a larger frame is answered `too-large` and skipped unread |

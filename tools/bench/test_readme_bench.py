@@ -427,7 +427,7 @@ EARLIER_TEXT = """template tokens around the content: 4
 SUMMARY_JSON = [
     {"target": 1000000, "cold": {"prompt_tokens": 1000256, "completion_tokens": 256, "ttft_s": 93.7, "tg": 90.0, "cached": 0},
      "prefill_tok_s": 10668.0, "tg_chat_median": 84.3, "tg_code_median": 155.0,
-     "requests": {"chat": [{"tg": 84.3}] * 9, "code": [{"tg": 155.0}] * 9}},
+     "requests": {"chat": [{"tg": 84.3}] * 8 + [{"tg": 93.3}], "code": [{"tg": 155.0}] * 8 + [{"tg": 146.0}]}},
     {"target": 2050000, "cold": {"prompt_tokens": 2050256, "completion_tokens": 256, "ttft_s": 217.0, "tg": 90.0, "cached": 12},
      "prefill_tok_s": 9447.0, "tg_chat_median": 84.7, "tg_code_median": 152.2,
      "requests": {"chat": [{"tg": 84.7}] * 9, "code": [{"tg": 152.2}] * 9}},
@@ -449,7 +449,7 @@ class SummaryLongctxTests(unittest.TestCase):
     def test_the_rows_come_from_longctx_json(self):
         table = self.table({"longctx.json": json.dumps(SUMMARY_JSON)})
         self.assertIn("1,000,000 tokens", table)
-        self.assertIn("cold read 93.7 s (10,668 tokens/s, 0 of 1,000,256 tokens cached); TG after it, chat 84.3 / code 155.0 tok/s (median of 9)", table)
+        self.assertIn("cold read 93.7 s (10,668 tokens/s, 0 of 1,000,256 tokens cached); TG after it, chat 85.3 / code 154.0 tok/s (average of 9)", table)
         self.assertIn("2,050,000 tokens", table)
         self.assertIn("(9,447 tokens/s, 12 of 2,050,256 tokens cached)", table)
 
