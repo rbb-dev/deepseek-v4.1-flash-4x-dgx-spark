@@ -90,6 +90,45 @@ fn old_prompts_make_room_and_running_ones_stay() {
     assert_eq!(gone.len(), RAW_SESSIONS - 2, "a prompt that fills the room: all go but the two that run");
 }
 
+/// The room holds when a prompt grows and when several end.
+#[test]
+fn grown_and_ended_prompts_keep_to_the_room() {
+    let held = |s: &RawSessions| s.entries.iter().map(|e| e.ids.len()).sum::<usize>();
+    let part = |k: u32, n: u32| arc(k << 28..(k << 28) + n);
+    let mut s = RawSessions::default();
+    let first = (0..3).map(|k| s.take(&part(k, 1000), &None, 0).0).collect::<Vec<_>>();
+    first.iter().for_each(|&id| assert!(s.give_back(id).is_empty()));
+    let gone: Vec<u64> = (0..3).flat_map(|k| {
+        let (id, _, gone) = s.take(&part(k, 3 << 20), &None, 0);
+        assert_eq!(id, first[k as usize], "it goes on in its session");
+        gone.into_iter().chain(s.give_back(id)).collect::<Vec<_>>()
+    }).collect();
+    assert!(held(&s) <= RAW_IDS && gone == first[..1], "the longest unused went: {gone:?}, {} ids held", held(&s));
+
+    let mut s = RawSessions::default();
+    let ids: Vec<u64> = (0..3).map(|k| s.take(&part(k, 3 << 20), &None, 0).0).collect();
+    assert!(held(&s) > RAW_IDS, "all run: none can go");
+    assert_eq!(s.give_back(ids[1]), [ids[1]], "the first that ends makes the room");
+    assert!(s.give_back(ids[0]).is_empty() && s.give_back(ids[2]).is_empty() && held(&s) <= RAW_IDS);
+}
+
+/// The base of a running prompt stays until it ends.
+#[test]
+fn the_base_of_a_running_prompt_stays() {
+    let part = |k: u32, n: u32| arc(k << 28..(k << 28) + n);
+    let mut s = RawSessions::default();
+    let base = s.take(&part(0, 3 << 20), &None, 0).0;
+    s.give_back(base);
+    let (fork, from, _) = s.take(&arc((0..1 << 20).chain(5 << 28..(5 << 28) + 1000)), &None, 0);
+    assert_eq!(from, base);
+    let others: Vec<u64> = (1..3).map(|k| s.take(&part(k, 3 << 20), &None, 0).0).collect();
+    assert_eq!(s.give_back(others[0]), [others[0]], "the room is made elsewhere");
+    assert!(s.entries.iter().any(|e| e.session == base));
+    s.give_back(fork);
+    s.give_back(others[1]);
+    assert_eq!(s.take(&part(3, 3 << 20), &None, 0).2, [base], "the fork has ended: the longest unused goes");
+}
+
 /// Ids arrive as they were sent.
 #[tokio::test]
 async fn ids_go_to_the_engine_as_they_are() {

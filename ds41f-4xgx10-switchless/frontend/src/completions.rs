@@ -14,6 +14,8 @@ struct RawEntry {
     salt: Option<String>,
     ablit: u8,
     busy: bool,
+    /// The session a running prompt starts from (0: none).
+    base: u64,
     used: u64,
 }
 
@@ -41,25 +43,34 @@ impl RawSessions {
             let e = &mut self.entries[i];
             // the same prompt, or one that goes on from it
             if !e.busy && n * 10 >= e.ids.len() * 9 {
-                (e.ids, e.busy, e.used) = (ids.clone(), true, used);
-                return (e.session, 0, Vec::new());
+                (e.ids, e.busy, e.base, e.used) = (ids.clone(), true, 0, used);
+                let session = e.session;
+                return (session, 0, self.trim());
             }
         }
         let base = best.map_or(0, |(_, i)| self.entries[i].session);
         let session = self.number();
-        self.entries.push(RawEntry { session, ids: ids.clone(), salt: salt.clone(), ablit, busy: true, used });
-        let mut gone = Vec::new();
-        while self.entries.len() > RAW_SESSIONS || self.entries.iter().map(|e| e.ids.len()).sum::<usize>() > RAW_IDS {
-            let Some(i) = (0..self.entries.len()).filter(|&i| !self.entries[i].busy && self.entries[i].session != base).min_by_key(|&i| self.entries[i].used) else { break };
-            gone.push(self.entries.swap_remove(i).session);
-        }
+        self.entries.push(RawEntry { session, ids: ids.clone(), salt: salt.clone(), ablit, busy: true, base, used });
+        let gone = self.trim();
         (session, base, gone)
     }
 
-    fn give_back(&mut self, session: u64) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.session == session) {
-            e.busy = false;
+    /// Takes out the longest unused above the room, no running prompt or its base.
+    fn trim(&mut self) -> Vec<u64> {
+        let mut gone = Vec::new();
+        while self.entries.len() > RAW_SESSIONS || self.entries.iter().map(|e| e.ids.len()).sum::<usize>() > RAW_IDS {
+            let Some(i) = (0..self.entries.len()).filter(|&i| !self.entries.iter().any(|e| e.busy && [e.session, e.base].contains(&self.entries[i].session))).min_by_key(|&i| self.entries[i].used) else { break };
+            gone.push(self.entries.swap_remove(i).session);
         }
+        gone
+    }
+
+    /// The prompt no longer runs; the sessions to release.
+    fn give_back(&mut self, session: u64) -> Vec<u64> {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.session == session) {
+            (e.busy, e.base) = (false, 0);
+        }
+        self.trim()
     }
 }
 
@@ -85,7 +96,10 @@ impl RawLease {
 
 impl Drop for RawLease {
     fn drop(&mut self) {
-        self.app.raw_sessions.lock().unwrap().give_back(self.session);
+        let gone = self.app.raw_sessions.lock().unwrap().give_back(self.session);
+        for s in gone {
+            self.app.engine.release(s);
+        }
     }
 }
 
