@@ -4,9 +4,10 @@ socket, one at a time, greedy; then one with the runtime abliteration (the engin
 of two turns, whose second is read on from the first's kept state. Every token's id, logprob and top two are recorded, in bit_probe.py's
 format. Run it on an engine started with --setenv DSGB10_PF_DP=0 (it is served on), then on the same binary with
   --setenv DSGB10_PF_DP=1 --setenv DSGB10_PF_DP_ROWS=1     (every pass by rows, the short ones too)
-and compare the two files. Run with no front-end connected.
+and compare the two files. Run with no front-end connected. --variant N adds prompts of --variant-lens tokens under the engine's N-th --ablit file: a
+variant's edit has its own code in each form, the one of passes up to DSGB10_PF_WOB_DIST rows too (0: never).
 
-  row_attn_bits.py --socket S --tokens T.npy --out A.json [--lens N,N,..] [--new 64] [--no-ablit]
+  row_attn_bits.py --socket S --tokens T.npy --out A.json [--lens N,N,..] [--new 64] [--no-ablit] [--variant N]
   bit_probe.py --compare A.json B.json         exit 0 when every token, logprob and top-two pair is the same
 
 The lengths cover a pass in which rank 3 owns no rows (20), under and over the 128-row replay, the default threshold (1,023 / 1,024), the MoE's
@@ -31,6 +32,8 @@ def main():
     ap.add_argument('--lens', default=LENS)
     ap.add_argument('--new', type=int, default=64)
     ap.add_argument('--no-ablit', action='store_true')
+    ap.add_argument('--variant', type=int, action='append', default=[], choices=range(1, 5))
+    ap.add_argument('--variant-lens', default='20,100,128,130,700,1500,4099,20000')
     args = ap.parse_args()
     from serve_test import Engine, load_npy_i32, show  # noqa: E402
     toks = load_npy_i32(args.tokens)
@@ -62,6 +65,10 @@ def main():
     i = len(lens)
     if not args.no_ablit:
         one('abliterated, 4099', base + i, text(i, 4099), keep=False, ablit=True)
+    for v in args.variant:
+        for n in map(int, args.variant_lens.split(',')):
+            i += 1
+            one('variant %d, %d tokens' % (v, n), base + i, text(i, n), keep=False, ablit=v)
     first = text(i + 1, 3000)
     o = one('turn 1, 3000', base + i + 1, first, keep=True)
     one('turn 2, + 1500', base + i + 1, first + list(o['ids']) + text(i + 2, 1500), warm=True, keep=True)

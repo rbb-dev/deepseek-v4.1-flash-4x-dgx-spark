@@ -1,7 +1,8 @@
 // The runtime abliteration's kernels (model/ablit.h) against a double-precision host reference: a file loads on every
 // rank with that rank's G rows; rows_bf16 and shexp project exactly the rows whose session asks for it (others keep their
 // bits); rows_bf16_lam and shexp_dots / shexp_apply_bf16 on the prefill path; v2 files (per-layer Q, row scale R, and bit 2, the full
-// FFN output) side by side in one batch, alone and combined; a bit-2 file with a G section refused; a bit-2 file's fingerprint.
+// FFN output) side by side in one batch, alone and combined; a bit-2 file with a G section refused; a bit-2 file's fingerprint; bit 3
+// (the edit through wo_b's input) in a mixed step, on whole sums and gathered, its refusals and its fingerprint.
 // One GB10, no ring, no weights.
 #include <algorithm>
 #include <cmath>
@@ -66,6 +67,159 @@ std::vector<double> basis(std::mt19937& g) {
   b = std::sqrt(b);
   for (int i = 0; i < kD; ++i) q[2 * i + 1] /= b;
   return q;
+}
+
+// load() in a child exits 1 with `says` in its message
+bool refused(const std::string& path, const char* says) {
+  const std::string err = path + ".err";
+  std::fflush(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    if (!std::freopen(err.c_str(), "w", stderr)) _exit(3);
+    ablit::Pack p;
+    ablit::load(p, path, 1);
+    _exit(0);
+  }
+  int st = 0;
+  pid_t got = 0;
+  for (int i = 0; i < 300 && (got = waitpid(pid, &st, WNOHANG)) == 0; ++i) usleep(100000);
+  if (got == 0) kill(pid, SIGKILL), waitpid(pid, &st, 0);
+  char text[1024] = {};
+  if (FILE* f = std::fopen(err.c_str(), "r")) {
+    const size_t n = std::fread(text, 1, sizeof text - 1, f);
+    text[n] = 0, std::fclose(f);
+  }
+  return got != 0 && WIFEXITED(st) && WEXITSTATUS(st) == 1 && std::strstr(text, says);
+}
+
+// Bit 3: y' = y - s Q (Z^T x), x wo_b's input
+void input_vectors(std::mt19937& g, const std::string& v1, ops::StepIn in, ops::StepIn* in_d, const int* sess, int R, int L) {
+  constexpr int kX = kRanks * kOPart;
+  std::uniform_real_distribution<float> u(-1.f, 1.f);
+  const std::vector<double> qb = basis(g);
+  std::vector<float> q((size_t)kL * kD, 0.f), sc(2 * kL, 0.f), z((size_t)kL * kX, 0.f);
+  sc[2 * L] = -1.5f;
+  for (int i = 0; i < kD; ++i) q[(size_t)L * kD + i] = (float)qb[2 * i];
+  for (int j = 0; j < kX; ++j) z[(size_t)L * kX + j] = 0.1f * u(g);
+  // a file complete for its flags
+  auto write = [&](const std::string& path, uint32_t flags, float shexp, int z_at = -1, bool cut = false) {
+    std::vector<float> s2 = sc, z2 = z;
+    s2[2 * L + 1] = shexp;
+    if (z_at >= 0) z2[z_at] += 1.f;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    const uint32_t h[6] = {2, (uint32_t)kL, (uint32_t)kD, (uint32_t)kI, 1, flags};
+    const uint8_t sha[32] = {};
+    std::fwrite("DSGB10AB", 1, 8, f), std::fwrite(h, 4, 6, f), std::fwrite(sha, 1, 32, f);
+    const std::vector<float> rows((size_t)kL * kD, 1.f);
+    std::fwrite(q.data() + (size_t)L * kD * !(flags & ablit::kFlagPerLayerQ), 4, flags & ablit::kFlagPerLayerQ ? q.size() : (size_t)kD, f);
+    std::fwrite(s2.data(), 4, s2.size(), f);
+    if (flags & ablit::kFlagRowScale) std::fwrite(rows.data(), 4, rows.size(), f);
+    std::fwrite(z2.data(), 4, z2.size() - (cut ? 1 : 0), f);
+    std::fclose(f);
+  };
+  const uint32_t flags = ablit::kFlagPerLayerQ | ablit::kFlagInput;
+  const std::string path = "/tmp/ablit_test_input.bin", other = "/tmp/ablit_test_input_b.bin";
+  write(path, flags, 0.f);
+  write(other, flags, 0.f, L * kX + 5000);
+
+  // slot 1: the v1 file, slot 2: the input vectors
+  ablit::Pack P[kRanks], one;
+  for (int r = 0; r < kRanks; ++r) ablit::load(P[r], v1, r), expect(ablit::load(P[r], path, r) == 2, "input vectors: slot 2", 2, 2);
+  ablit::load(one, v1, 1);
+  expect(P[1].slots[1].Z[L] && !P[1].slots[1].Z[L + 1] && !P[1].slots[1].G[L] && !P[1].slots[0].Z[L], "Z on the edited layer alone", 0, 0);
+
+  // wo_b's input: [quarter][R][2048], scales [quarter][R][64]
+  std::uniform_int_distribution<int> code(0, 255), ex(118, 128);
+  std::vector<uint8_t> xq((size_t)kRanks * R * kOPart), xs((size_t)kRanks * R * (kOPart / 32));
+  for (auto& v : xq) do v = (uint8_t)code(g); while ((v & 0x7f) == 0x7f);
+  for (auto& v : xs) v = (uint8_t)ex(g);
+  std::vector<double> dot((size_t)kRanks * R, 0.0);
+  for (int k = 0; k < kRanks; ++k)
+    for (int r = 0; r < R; ++r)
+      for (int j = 0; j < kOPart; ++j)
+        dot[k * R + r] += (double)z[(size_t)L * kX + k * kOPart + j] * e4m3(xq[((size_t)k * R + r) * kOPart + j]) *
+                          std::ldexp(1.0, xs[((size_t)k * R + r) * (kOPart / 32) + j / 32] - 127);
+  uint8_t *xq_d, *xs_d;
+  uint16_t* y_d;
+  CUDA_CHECK(cudaMalloc(&xq_d, xq.size()));
+  CUDA_CHECK(cudaMalloc(&xs_d, xs.size()));
+  CUDA_CHECK(cudaMemcpy(xq_d, xq.data(), xq.size(), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(xs_d, xs.data(), xs.size(), cudaMemcpyHostToDevice));
+  std::vector<uint16_t> y((size_t)R * kD), a(y.size()), b(y.size());
+  for (auto& v : y) v = bits(u(g) * 4.f);
+  CUDA_CHECK(cudaMalloc(&y_d, y.size() * 2));
+  auto put = [&] { CUDA_CHECK(cudaMemcpy(y_d, y.data(), y.size() * 2, cudaMemcpyHostToDevice)); };
+  auto get = [&](std::vector<uint16_t>& v) { CUDA_CHECK(cudaMemcpy(v.data(), y_d, v.size() * 2, cudaMemcpyDeviceToHost)); };
+  auto near = [&](const char* what, int r, double c) {
+    for (int i = 0; i < kD; ++i) {
+      const double want = from_bits(y[r * kD + i]) - sc[2 * L] * qb[2 * i] * c;
+      expect(std::fabs(from_bits(a[r * kD + i]) - want) <= 0.01 * std::fabs(want) + 1e-2, what, from_bits(a[r * kD + i]), want);
+    }
+  };
+
+  // a step with slot 1, stock and slot 2
+  in.samp[0].ablit = 1.f, in.samp[1].ablit = 0.f, in.samp[2].ablit = 2.f;
+  CUDA_CHECK(cudaMemcpy(in_d, &in, sizeof in, cudaMemcpyHostToDevice));
+  put();
+  ablit::rows_bf16(y_d, R, kD, one, L, in_d, 0);
+  get(b);
+  for (int k = 0; k < kRanks; ++k) {
+    put();
+    ablit::rows_bf16(y_d, R, kD, P[k], L, in_d, 0, xq_d + (size_t)k * R * kOPart, xs_d + (size_t)k * R * (kOPart / 32));
+    get(a);
+    for (int r = 0; r < R; ++r) {
+      const int sl = ablit::slot_of(in.samp[sess[r]].ablit);
+      if (sl == 2) near("a step's row through its quarter of the input", r, dot[k * R + r]);
+      else expect(!std::memcmp(&a[(size_t)r * kD], sl ? &b[(size_t)r * kD] : &y[(size_t)r * kD], kD * 2), "the other rows as without the input vectors", sl, sl);
+    }
+  }
+
+  // whole sums
+  ablit::Input4 x;
+  for (int k = 0; k < kRanks; ++k) x.xq[k] = xq_d + (size_t)k * R * kOPart, x.xs[k] = xs_d + (size_t)k * R * (kOPart / 32);
+  put();
+  ablit::input_rows_bf16_lam(y_d, R, kD, x, P[1], L, 2.f, 0);
+  get(a);
+  double moved = 0;
+  for (int r = 0; r < R; ++r) {
+    double c = 0;
+    for (int k = 0; k < kRanks; ++k) c += dot[k * R + r];
+    moved = std::max(moved, std::fabs(c));
+    near("whole sums through the four quarters", r, c);
+  }
+  expect(moved > 0.5, "the edit is large enough to be seen", moved, 0.5);
+  // gathered: the same bits
+  std::vector<float> all((size_t)kRanks * ((R + 1) & ~1) * ablit::kK);
+  for (int k = 0; k < kRanks; ++k) {
+    ablit::reserve(P[k], R);
+    ablit::input_dots(P[k], L, R, xq_d + (size_t)k * R * kOPart, xs_d + (size_t)k * R * (kOPart / 32), 2.f, 0);
+    CUDA_CHECK(cudaMemcpy(&all[(size_t)k * ((R + 1) & ~1) * ablit::kK], P[k].c_part, (size_t)((R + 1) & ~1) * ablit::kK * 4, cudaMemcpyDeviceToHost));
+  }
+  CUDA_CHECK(cudaMemcpy(P[1].c_all, all.data(), all.size() * 4, cudaMemcpyHostToDevice));
+  put();
+  ablit::input_apply_bf16(y_d + (size_t)2 * kD, R - 3, kD, 2, R, P[1], L, 2.f, 0);
+  get(b);
+  expect(!std::memcmp(&b[(size_t)2 * kD], &a[(size_t)2 * kD], (size_t)(R - 3) * kD * 2), "gathered dot products: the bits of the four quarters", 0, 0);
+  expect(!std::memcmp(b.data(), y.data(), (size_t)2 * kD * 2) && !std::memcmp(&b[(size_t)(R - 1) * kD], &y[(size_t)(R - 1) * kD], kD * 2), "the rows outside keep their bits", 0, 0);
+  // each path edits its own slots
+  put();
+  ablit::rows_bf16_lam(y_d, R, kD, P[1], L, 2.f, 0);
+  ablit::input_rows_bf16_lam(y_d, R, kD, x, P[1], L, 1.f, 0);
+  ablit::input_rows_bf16_lam(y_d, R, kD, x, P[1], L, 0.f, 0);
+  ablit::input_rows_bf16_lam(y_d, R, kD, x, P[1], L + 1, 2.f, 0);
+  get(b);
+  expect(b == y, "each path edits its own slots", 0, 0);
+
+  ablit::Pack c;
+  ablit::load(c, other, 1);
+  expect(c.slots[0].print != P[1].slots[1].print, "one input value changed: another print", 0, 0);
+  const std::string bad = "/tmp/ablit_test_input_bad.bin";
+  const char* alone = "bit 0 alone";
+  expect((write(bad, flags | ablit::kFlagRowScale, 0.f), refused(bad, alone)), "bit 3 with a row scale is refused", 0, 1);
+  expect((write(bad, flags | ablit::kFlagFfnAll, 0.f), refused(bad, alone)), "bit 3 with bit 2 is refused", 0, 1);
+  expect((write(bad, ablit::kFlagInput, 0.f), refused(bad, alone)), "bit 3 without bit 0 is refused", 0, 1);
+  expect((write(bad, flags, 0.5f), refused(bad, "edits wo_b alone")), "bit 3 with a shared-expert scale is refused", 0, 1);
+  expect((write(bad, flags, 0.f, -1, true), refused(bad, "short file")), "a short file is refused", 0, 1);
 }
 
 }  // namespace
@@ -470,6 +624,8 @@ int main() {
     expect(a1.slots[0].print != b1.slots[0].print, "one scale changed: another print", 0, 0);
     expect(a1.print() != b1.print(), "and another set print", 0, 0);
   }
+
+  input_vectors(g, path, in, in_d, sess, R, L);
 
   CUDA_CHECK(cudaDeviceSynchronize());
   std::printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);

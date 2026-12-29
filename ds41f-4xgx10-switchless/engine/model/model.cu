@@ -1307,7 +1307,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);
     }
   }
-  ablit::rows_bf16(U(part), R, kDim, ab, L, in_d, st);  // this rank's partial: the all-reduce sums projected parts
+  ablit::rows_bf16(U(part), R, kDim, ab, L, in_d, st, oq, os);  // this rank's partial: the all-reduce sums projected parts
   l2pf(4, L, R);
   join(sa);
   if (two_rounds(ch, false, R)) {  // two rounds (same bits)

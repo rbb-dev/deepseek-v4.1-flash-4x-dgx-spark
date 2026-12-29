@@ -57,7 +57,7 @@ def read_like_ablit_cu(path, layers=40, dim=5120, inter=2304, kmax=4):
     if version == 1:
         assert flags == 0
     else:
-        assert flags & ~7 == 0
+        assert flags & ~15 == 0 and (not flags & 8 or flags == 9)
     per_layer_q = version == 2 and flags & 1
     has_r = version == 2 and flags & 2
     ffn_all = version == 2 and flags & 4
@@ -71,10 +71,11 @@ def read_like_ablit_cu(path, layers=40, dim=5120, inter=2304, kmax=4):
 
     q = take((layers if per_layer_q else 1) * dim * k).reshape(-1, dim, k)
     sc = take(layers * 2).reshape(layers, 2)
-    g = None if ffn_all else take(layers * inter * k).reshape(layers, inter, k)
+    g = None if ffn_all or flags & 8 else take(layers * inter * k).reshape(layers, inter, k)
     r = take(layers * dim).reshape(layers, dim) if has_r else None
+    z = take(layers * 8192 * k).reshape(layers, 8192, k) if flags & 8 else None
     assert pos == len(data), "trailing bytes"
-    return dict(version=version, k=k, flags=flags, sha=data[32:64], q=q, sc=sc, g=g, r=r)
+    return dict(version=version, k=k, flags=flags, sha=data[32:64], q=q, sc=sc, g=g, r=r, z=z)
 
 
 class SameBytesOnAnyMachine(unittest.TestCase):
@@ -218,6 +219,54 @@ class DirectionFile(unittest.TestCase):
     def test_edit_and_bank_still_need_a_checkpoint(self):
         self.refused(("--edit", "e.npz"), "need --ckpt or --hf")
         self.refused(("--bank", "b.npz", "--alpha", "4.0", "--layers", "14-39", "--norm-restore", "row"), "need --ckpt or --hf")
+
+
+class UpdateFile(unittest.TestCase):
+    """--update: one output direction and one input vector of wo_b per layer, a version 2 file with bits 0 and 3."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        rng = np.random.default_rng(3)
+        self.good = dict(layers=np.array([14, 30, 15]), wo_b_output_direction=rng.standard_normal((3, 5120)), wo_b_input_vector=rng.standard_normal((3, 8192)))
+        self.out = os.path.join(self.tmp.name, "out.bin")
+
+    def run_tool(self, arrays, *more):
+        path = os.path.join(self.tmp.name, "up.npz")
+        np.savez(path, **arrays)
+        return path, subprocess.run([sys.executable, TOOL, "--update", path, "--out", self.out, *more], capture_output=True, text=True)
+
+    def test_it_reads_back_and_applied_as_the_engine_does_is_the_edited_weight(self):
+        path, p = self.run_tool(self.good)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        f = read_like_ablit_cu(self.out)
+        self.assertEqual((f["version"], f["k"], f["flags"]), (2, 1, 9))
+        self.assertEqual(f["sha"], hashlib.sha256(open(path, "rb").read()).digest())
+        rng = np.random.default_rng(4)
+        for L in range(40):
+            if L not in (14, 15, 30):
+                self.assertFalse(f["q"][L].any() or f["z"][L].any() or f["sc"][L].any(), L)
+                continue
+            i = self.good["layers"].tolist().index(L)
+            q, z = self.good["wo_b_output_direction"][i], self.good["wo_b_input_vector"][i]
+            W, x = rng.standard_normal((5120, 8192)), rng.standard_normal(8192)
+            s, Q, Z = float(f["sc"][L, 0]), f["q"][L, :, 0].astype(np.float64), f["z"][L, :, 0].astype(np.float64)
+            self.assertEqual(f["sc"][L, 1], 0.0)
+            np.testing.assert_allclose(W @ x - s * Q * (Z @ x), (W + np.outer(q, z)) @ x, rtol=1e-5, atol=1e-3)
+
+    def test_bad_input_is_refused(self):
+        g = self.good
+        nan, zero = g["wo_b_input_vector"].copy(), g["wo_b_output_direction"].copy()
+        nan[1, 7], zero[2] = np.nan, 0.0
+        for change, says in ((dict(layers=np.array([14, 14, 15])), "different numbers"), (dict(layers=np.array([14, 40, 15])), "different numbers"),
+                             (dict(layers=np.array([14.0, 30.0, 15.0])), "different numbers"), (dict(layers=np.array([14, 30])), "expected"),
+                             (dict(wo_b_input_vector=nan), "not finite"), (dict(wo_b_output_direction=zero), "is zero"), (dict(more=np.ones(1)), "arrays")):
+            _, p = self.run_tool({**g, **change})
+            self.assertNotEqual(p.returncode, 0, says)
+            self.assertIn(says, p.stderr + p.stdout)
+            self.assertFalse(os.path.exists(self.out))
+        for more in (("--alpha", "1"), ("--ckpt", "x"), ("--layers", "1-2")):
+            self.assertIn("--update reads no checkpoint", self.run_tool(g, *more)[1].stderr)
 
 
 class SourceFormats(unittest.TestCase):

@@ -83,14 +83,14 @@ class Engine:
     def submit(self, session, prompt, max_new=32, base=0, temp=0.0, top_p=1.0, top_k=0, seed=None, keep=True,
                n_top=None, stop=(1,), prefix=None, ablit=False):
         """prefix=(epoch, n_prefix): the prompt is only the suffix (kFlagPrefix); the engine builds the rest from its history.
-        ablit: the runtime abliteration on this request's rows (kFlagAblit; the engine needs --ablit)."""
+        ablit: the runtime abliteration on this request's rows (kFlagAblit; the engine needs --ablit); a number names its slot."""
         rid = self.next_id
         self.next_id += 1
         flags = (F_KEEP if keep else 0) | (F_SEED if seed is not None else 0) | (F_LOGPROBS if n_top is not None else 0)
         if prefix is not None:
             flags |= F_PREFIX
         if ablit:
-            flags |= F_ABLIT
+            flags |= F_ABLIT | (0 if ablit is True else int(ablit)) << 16
         hdr = struct.pack('<QQQQffIIIIIIII', rid, session, base, seed or 0, temp, top_p, top_k, max_new, flags,
                           n_top or 0, 0, len(stop), len(prompt), 0)
         assert len(hdr) == 72

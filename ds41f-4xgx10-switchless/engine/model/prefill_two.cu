@@ -416,6 +416,7 @@ void Model::Impl::half_rest(Half& h, int L) {
   auto out = [&](size_t o, int m) {
     if (m < 1) return;
     rowattn::output(rw, m, Q, r.o + o * kQ, r.oqa + o * kOPart, r.osa + o * (kOPart / 32), r.part, r.sub + o * kDim, st, wide != nullptr);
+    ablit_input_p(L, m, Q, r.oqa + o * kOPart, r.osa + o * (kOPart / 32), r.sub + o * kDim);
     ablit::rows_bf16_lam(U(r.sub + o * kDim), m, kDim, ab, L, pf_ablit, st);
     boundary_p(m, r.sub + o * kDim, r.x + o * kHcDim, r.a_post + o * 4, r.a_comb + o * 16, r.a_pre + o * 4, nullptr, L, 1, r.pm + o * 4, r.f_post + o * 4, r.f_comb + o * 16,
                nullptr, (int)o);

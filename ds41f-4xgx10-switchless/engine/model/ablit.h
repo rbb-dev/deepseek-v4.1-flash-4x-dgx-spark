@@ -1,6 +1,7 @@
 // Runtime abliteration (--ablit FILE, repeatable up to kMaxSlots; tools/ablit/make_ablit.py): low-rank linear edits
 // of attn.wo_b's and the shared expert's outputs, applied per request instead of baked into weights:
 //   wo_b:  y' = R_L * (y - s_0 Q_L (Q_L^T y))    (R_L optional per-row L2 norm restoration, 1 when absent)
+//   or:    y' = y - s_0 Q_L (Z_L^T x)            (x: wo_b's input)
 //   shexp: y' = y - s_1 Q_L (G_L^T h)
 // Q_L is an orthonormal [5120][k] basis (k <= 2; shared across layers in v1, shared or per-layer in v2). StepSamp::ablit
 // carries the 1-based slot index (0 = stock, untouched bit for bit; 1..n_slots = loaded variant). Each rank projects its
@@ -26,6 +27,7 @@ constexpr int kMaxSlots = 4;   // concurrent loaded variants (slot 0 = stock, sl
 constexpr uint32_t kFlagPerLayerQ = 1u;  // v2: Q is [layers][5120][k] instead of shared [5120][k]
 constexpr uint32_t kFlagRowScale = 2u;   // v2: per-layer row scale R [layers][5120], last (after G, or after the scales with bit 2)
 constexpr uint32_t kFlagFfnAll = 4u;     // v2: s[L][1] projects full FFN output (routed + shared experts) directly; G omitted
+constexpr uint32_t kFlagInput = 8u;      // v2, with bit 0 alone: Z [layers][8192][k] on wo_b's input; no G
 
 struct Slot {
   bool ffn_all = false;
@@ -33,12 +35,14 @@ struct Slot {
   float* Q[kLayers] = {};     // device [5120][kK] per layer (shared pointer when v1 or !(flags & kFlagPerLayerQ))
   float* R[kLayers] = {};     // device [5120] per-row scale on wo_b output (nullptr when absent or s[L][0] == 0)
   float* G[kLayers] = {};     // device [576][kK], this rank's rows; nullptr where s[L][1] is 0 or ffn_all
+  float* Z[kLayers] = {};     // device [8192][kK] on wo_b's input, or nullptr
   uint64_t print = 0;          // FNV-1a 64 of the whole file (ablit_print.h)
 };
 
 struct Pack {
   bool on = false;
   int n_slots = 0;
+  int rank = 0;
   Slot slots[kMaxSlots] = {};
   // prefill: the shared expert's dot products of the chunk's rows on this rank, and every rank's
   float *c_part = nullptr, *c_all = nullptr;
@@ -56,6 +60,12 @@ struct Pack {
       if (slots[i].s[L][0] != 0.f) return true;
     return false;
   }
+  bool any_input(int L) const {
+    for (int i = 0; i < n_slots; ++i)
+      if (slots[i].Z[L]) return true;
+    return false;
+  }
+  bool slot_input(int slot, int L) const { return slot >= 1 && slot <= n_slots && slots[slot - 1].Z[L]; }
   bool any_shexp(int L) const {
     for (int i = 0; i < n_slots; ++i)
       if (!slots[i].ffn_all && slots[i].s[L][1] != 0.f) return true;
@@ -85,7 +95,9 @@ void reserve(Pack& p, int M);
 
 // The rows of a step (decode, verify, a batch, a wide step): row r's slot from in->samp[in->sess[r]].ablit.
 // One launch handles mixed batches of stock and all loaded variants simultaneously.
-void rows_bf16(uint16_t* y, int R, int ld, const Pack& p, int L, const ops::StepIn* in, cudaStream_t st);
+// xq [R][2048], xs [R][64]: this rank's wo_b input, for slots with Z
+void rows_bf16(uint16_t* y, int R, int ld, const Pack& p, int L, const ops::StepIn* in, cudaStream_t st, const uint8_t* xq = nullptr,
+               const uint8_t* xs = nullptr);
 // The shared expert's share of a step's MoE partial y (fp32 [R][ld]): hq / hs the shared expert's activations as
 // the MoE kernels left them (e4m3 [R][576] with row stride hq_row; ue8m0 per 32 with row stride hs_row).
 void shexp(float* y, int R, int ld, const uint8_t* hq, size_t hq_row, const uint8_t* hs, size_t hs_row, const Pack& p,
@@ -94,7 +106,15 @@ void shexp(float* y, int R, int ld, const uint8_t* hq, size_t hq_row, const uint
 void ffn_rows_f32(float* y, int R, int ld, const Pack& p, int L, const ops::StepIn* in, cudaStream_t st);
 
 // Prefill (one session a chunk, so one slot for every row; the caller skips all of it at slot 0):
-void rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit, cudaStream_t st);
+void rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit, cudaStream_t st);  // slots without Z
+// Slots with Z, on whole sums y (bf16 [n][ld])
+struct Input4 {
+  const uint8_t *xq[4], *xs[4];  // quarter k: [n][2048], [n][64]
+};
+void input_rows_bf16_lam(uint16_t* y, int n, int ld, const Input4& x, const Pack& p, int L, float ablit, cudaStream_t st);
+// The same from gathered dot products (c_all), rows [r0, r0 + n) of M
+void input_dots(const Pack& p, int L, int M, const uint8_t* xq, const uint8_t* xs, float ablit, cudaStream_t st);
+void input_apply_bf16(uint16_t* y, int n, int ld, int r0, int M, const Pack& p, int L, float ablit, cudaStream_t st);
 // Full FFN output projection on prefill sub-layer output (kFlagFfnAll slots, bf16 [n][ld]).
 void ffn_rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float ablit, cudaStream_t st);
 // c_part [M][kK] = G^T h for the chunk's M rows (this rank's share of the dot products)

@@ -787,6 +787,7 @@ struct Model::Impl {
   void index_scan_p(int L, int i, int n, int end, const attn::IndexKeys& ik, int* mine);
   void attn_in_p(int L, int ncomp);
   void attn_out_p(int L, int M);
+  void ablit_input_p(int L, int n, int Q, const uint8_t* xq, const uint8_t* xs, __nv_bfloat16* sub, const uint8_t* own_q = nullptr, const uint8_t* own_s = nullptr);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo = -1);

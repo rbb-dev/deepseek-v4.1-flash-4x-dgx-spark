@@ -615,6 +615,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   }
   if (rows) {  // by rows: every group's wo_a and wo_b are this rank's work, nothing travels
     rowattn::output(rw, n, Q, p.rs->o, p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st, Q >= 128);
+    ablit_input_p(L, n, Q, p.rs->oqa, p.rs->osa, p.rs->sub);
   } else {
     attn_out_p(L, M);
   }
@@ -646,6 +647,11 @@ void Model::Impl::attn_out_p(int L, int M) {
     const comm::A2aSeg wseg{p.rs->q, (size_t)kDim * 2, p.rs->part, (size_t)kDim * 2, (size_t)kDim * 2};
     comm::alltoall_rows(ch, &wseg, 1, Q, st, dsk::prefill_rs_blocks());
     if (n > 0) dsk::sum4_bf16_p(p.rs->part, (size_t)Q * kDim, (size_t)n * kDim, p.rs->sub, st);
+    if (ab.slot_input(ablit::slot_of(pf_ablit), L)) {  // a collective: every rank takes part
+      ablit::input_dots(ab, L, M, p.rs->oq, p.rs->os, pf_ablit, st);
+      comm::allgather(ch, ab.c_part, ab.c_all, (size_t)((M + 1) & ~1) * ablit::kK * 4, st);
+      ablit::input_apply_bf16(U(p.rs->sub), n, kDim, r0, M, ab, L, pf_ablit, st);
+    }
   } else {
     cs_after(p, st, 0);
     const comm::A2aSeg oa[2] = {{p.rs->oq, kOPart, p.rs->oqa, kOPart, kOPart},
@@ -662,8 +668,17 @@ void Model::Impl::attn_out_p(int L, int M) {
       for (int k = 0; k < kRanks; ++k)
         if (k != rank) wob(k, p.rs->oqa + (size_t)k * Q * kOPart, p.rs->osa + (size_t)k * Q * (kOPart / 32));
       dsk::sum4_bf16_p(p.rs->part, (size_t)Q * kDim, (size_t)n * kDim, p.rs->sub, st);
+      ablit_input_p(L, n, Q, p.rs->oqa, p.rs->osa, p.rs->sub, p.rs->oq + (size_t)r0 * kOPart, p.rs->os + (size_t)r0 * (kOPart / 32));
     }
   }
+}
+
+// The edit through wo_b's input; own_q, own_s: this rank's quarter, if apart
+void Model::Impl::ablit_input_p(int L, int n, int Q, const uint8_t* xq, const uint8_t* xs, __nv_bfloat16* sub, const uint8_t* own_q, const uint8_t* own_s) {
+  ablit::Input4 x;
+  for (int k = 0; k < kRanks; ++k) x.xq[k] = xq + (size_t)k * Q * kOPart, x.xs[k] = xs + (size_t)k * Q * (kOPart / 32);
+  if (own_q) x.xq[rank] = own_q, x.xs[rank] = own_s;
+  ablit::input_rows_bf16_lam(U(sub), n, kDim, x, ab, L, pf_ablit, st);
 }
 
 // ---- FFN ---------------------------------------------------------------------------------------------
@@ -1062,7 +1077,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (!bound) die("model: prefill before bind");
   sf = slot_fac[cur_slot];  // a batch step before it may have left another factor
   pf_ablit = ab.on ? ablit : 0.f;  // every rank gets the same command, so every rank takes the same branches
-  if (pf_ablit != 0.f) ablit::reserve(ab, M);
+  if (pf_ablit != 0.f) ablit::reserve(ab, ced ? std::max(M, kReplay) : M);
   prefill_alloc();
   prefill_use(rows_set);
   Prefill& p = *pf;

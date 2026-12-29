@@ -254,7 +254,7 @@ uint64_t Model::Impl::prefill_group(const GroupPrompt* g, int S, int cap) {
   for (int k = 0; k < S; ++k) ensure_mapped(g[k].slot, g[k].a + g[k].M - 1);  // before any work is queued
   sf = slot_fac[g[0].slot];
   pf_ablit = ab.on ? g[0].sp.ablit : 0.f;
-  if (pf_ablit != 0.f) ablit::reserve(ab, M);
+  if (pf_ablit != 0.f) ablit::reserve(ab, std::max(M, Md));
   drain();  // the buffers are free
   const int set = 1 - p.rs->e_last;
   group_engram(enc, M, set);

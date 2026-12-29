@@ -28,6 +28,15 @@ vector), scales f32 [layers][2] (alpha on wo_b's output and on the layer's summe
 layers; zero elsewhere); no G (bit 2 leaves it out) and no R. The engine applies y' = y - alpha d (d^T y) to both outputs, the same
 map as editing every writer. An edit that also changes other weights (the embeddings, Engram's value rows) is only reproduced in
 the parts this file can carry.
+
+An update of wo_b alone, W' = W + q z^T in each edited layer, q on its output and z on its input (deploy/ablit/derisked-v2.npz),
+makes a version 2 file with bits 0 and 3, and needs no checkpoint:
+
+  make_ablit.py --update derisked-v2.npz --out derisked.bin
+
+Header: version 2, k 1, flags 9 (per-layer Q, the input vectors), the update file's sha256. Q f32 [layers][dim][1] (q), scales
+f32 [layers][2] (-1, 0 on the edited layers, zero elsewhere), Z f32 [layers][8192][1] (z). The engine applies
+y' = y - s Q (Z^T x), x being wo_b's input: W' x.
 """
 import argparse
 import hashlib
@@ -243,6 +252,31 @@ def main_direction(a):
     write_v2(a.out, head, [Q.tobytes(), scales.tobytes()])
 
 
+def main_update(a):
+    if not a.update.endswith(".npz"):
+        sys.exit(f"{a.update}: only .npz files are read")
+    f = np.load(a.update, allow_pickle=False)
+    names = ("layers", "wo_b_output_direction", "wo_b_input_vector")
+    if sorted(f.files) != sorted(names):
+        sys.exit(f"update: arrays {sorted(f.files)}, expected {sorted(names)}")
+    layers, q, z = (f[n] for n in names)
+    n = len(layers) if layers.ndim == 1 else 0
+    if not n or layers.dtype.kind not in "iu" or len(set(layers.tolist())) != n or layers.min() < 0 or layers.max() >= LAYERS:
+        sys.exit(f"update: layers must be different numbers from 0 to {LAYERS - 1}")
+    if q.shape != (n, DIM) or z.shape != (n, WO_B_COLS):
+        sys.exit(f"update: output directions {q.shape}, input vectors {z.shape}, expected {(n, DIM)} and {(n, WO_B_COLS)}")
+    Q = np.zeros((LAYERS, DIM, 1), dtype=np.float32)
+    Z = np.zeros((LAYERS, WO_B_COLS, 1), dtype=np.float32)
+    scales = np.zeros((LAYERS, 2), dtype=np.float32)
+    Q[layers, :, 0], Z[layers, :, 0], scales[layers, 0] = q, z, -1.0
+    if not (np.isfinite(Q).all() and np.isfinite(Z).all()):
+        sys.exit("update: a value is not finite in float32")
+    if not (np.abs(q).max(axis=1) > 0).all() or not (np.abs(z).max(axis=1) > 0).all():
+        sys.exit("update: a layer's direction or input vector is zero")
+    head = MAGIC + struct.pack("<6I", 2, LAYERS, DIM, INTER, 1, 9) + hashlib.sha256(open(a.update, "rb").read()).digest()
+    write_v2(a.out, head, [Q.tobytes(), scales.tobytes(), Z.tobytes()])
+
+
 def write_v2(path, head, parts):
     assert len(head) == 64
     with open(path + ".tmp", "wb") as f:
@@ -285,6 +319,7 @@ def main():
     m.add_argument("--edit")
     m.add_argument("--bank")
     m.add_argument("--direction")
+    m.add_argument("--update")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ckpt")
     g.add_argument("--hf")
@@ -301,6 +336,10 @@ def main():
         if a.ckpt or a.hf or a.norm_restore:
             sys.exit("--direction reads no checkpoint and takes no --norm-restore")
         return main_direction(a)
+    if a.update:
+        if a.ckpt or a.hf or a.norm_restore or a.alpha is not None or a.layers:
+            sys.exit("--update reads no checkpoint and takes no --alpha, --layers or --norm-restore")
+        return main_update(a)
     if not (a.ckpt or a.hf):
         sys.exit("--edit and --bank need --ckpt or --hf")
     if a.bank:
