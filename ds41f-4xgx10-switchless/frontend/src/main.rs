@@ -55,7 +55,7 @@ fn usage() -> ! {
       --table-save-s N          while serving, save the table every N seconds when it has changed
                                 (30; 0 = only at the stop); written whole or not at all, off the
                                 request path
-      --table-days N            sessions unused for longer are not kept: 7
+      --table-days N            sessions unused for longer are not kept: 3650 (the engine's --keep-days decides)
       --front-table-mib N       the most memory the session table may hold, counted by what its buffers allocate:
                                 0 = from --front-mib (the cap / 1.1, less 107; the default),
                                 or no limit when --front-mib is 0; the oldest idle sessions go first, beside the
@@ -251,7 +251,7 @@ fn serve(args: &[String]) {
     let node_stats: Vec<String> = opt(args, "--node-stats").map_or(Vec::new(), |v| v.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect());
     let admin = opt(args, "--admin-socket");
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
-    let table_age_s = (parse_opt(args, "--table-days", 7f64) * 86400.0) as u64;
+    let table_age_s = (parse_opt(args, "--table-days", dsfront::session::TABLE_DAYS) * 86400.0) as u64;
     let table_save_s = parse_opt(args, "--table-save-s", 30u64);
     dsfront::session::cap_heap_arenas(2);
     let tok = std::sync::Arc::new(load_tokenizer(args));

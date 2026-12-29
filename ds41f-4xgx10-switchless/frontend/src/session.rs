@@ -504,6 +504,9 @@ pub fn write_table(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// Longer than the engine keeps any session (`--keep-days`).
+pub const TABLE_DAYS: f64 = 3650.0;
+
 /// Whether a session is in a saved table: a session in a request is saved as its last finished turn left it (its cuts, epoch and
 /// history size change only at `finish`); one with no finished turn, or unused for longer than `max_age_s`, is left out.
 fn saved_in(s: &Session, now: u64, max_age_s: u64) -> bool {
@@ -3041,6 +3044,11 @@ mod tests {
         b[8..16].copy_from_slice(&1u64.to_le_bytes());
         std::fs::write(&path, &b).unwrap();
         assert!(SessionTable::new(8, 1 << 20).load(&path, 3600).unwrap_err().starts_with("saved"));
+        // as served: whatever the engine may still hold is kept
+        let served = (TABLE_DAYS * 86400.0) as u64;
+        t.sessions.get_mut(&plan.session_id).unwrap().t_used = unix_now() - 29 * 86400;
+        assert_eq!(t.save(&path, served), Ok(1));
+        assert_eq!(SessionTable::new(8, 1 << 20).load(&path, served), Ok(1));
         t.sessions.get_mut(&plan.session_id).unwrap().t_used = 1;
         assert_eq!(t.save(&path, 3600), Ok(0));
         std::fs::remove_dir_all(&dir).unwrap();
