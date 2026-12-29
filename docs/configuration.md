@@ -112,7 +112,7 @@ dsfront serve --listen 127.0.0.1:18890 --api-key-file KEYFILE --engine-socket /p
 | `--api-key-file PATH` | `/v1` and the dashboard require this key. Without it, requests are not authenticated. |
 | `--tokenizer PATH` | The checkpoint's `tokenizer.json` (`~/dsgb10/model/tokenizer.json`, where the setup links it). |
 | `--engine-socket PATH` | Rank 0's socket. |
-| `--table-file PATH` | The session table, kept across restarts. `--table-save-s` (30) and `--table-days` (7) need it. |
+| `--table-file PATH` | The session table, kept across restarts. `--table-save-s` (30) and `--table-days` (3650) need it. |
 | `--media-addr ADDR:PORT,...` | The media workers, rank 0's first. Without it, image requests are refused. |
 | `--node-stats ADDR:PORT,...` | Each rank's node sampler (port 9760), for the dashboard's node health table. |
 | `--fan-tool PATH` | The fan and clock tool behind the dashboard's COOLING AND CLOCK box. |

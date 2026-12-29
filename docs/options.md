@@ -405,7 +405,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--front-table-mib N` | 0 | The session table's cap. 0 derives it from `--front-mib` (the cap divided by 1.1, minus 107 MiB); with both 0, no limit. |
 | `--table-file PATH` | none | The session table, saved while serving and at a stop, read back at start (hashes and counts, never text). |
 | `--table-save-s S` | 30 | How often a changed table is saved. Needs `--table-file`. |
-| `--table-days N` | 7 | How long an unused session is kept. Needs `--table-file`. |
+| `--table-days N` | 3650 | How long an unused session is kept. The engine's `--keep-days` decides before that. Needs `--table-file`. |
 | `--hold-s N` | 900 | While the engine is down, a request waits this long, then is answered 503 with `Retry-After: 60`. |
 | `--admin-socket PATH` | none | Commands from `service.sh`: status, hold, release. |
 | `--no-loop-guard` | | Do not stop repetition loops. |

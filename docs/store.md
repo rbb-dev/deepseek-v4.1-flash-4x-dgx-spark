@@ -145,10 +145,11 @@ Rank 0 prints, after sizing, a table of the lines outside the store (each with i
 differs by more than 64 MiB between ranks is marked), the store's size, and what each Spark keeps free with the store full and every
 line at its cap. The start is refused, with the reason in the log, when
 
-- `--pool-free-gib` is given without `--front-mib` (give the engine `--front-mib` and `dsfront serve` the same value),
-- one of the engine's own lines already holds more than its cap at the read, or
+- `--pool-free-gib` is given without `--front-mib` (give the engine `--front-mib` and `dsfront serve` the same value), or
 - the store is smaller than one conversation of `--max-ctx` plus the Engram cache's groups (cut to fit, never a refusal), the
   largest window a request may open and the encoder's work areas the start takes (without `--leases`). There is no image term.
+
+A line that holds more than its cap at the read is a warning in the table, and takes nothing more off the store.
 
 A rank projected to have under 2 GiB available once the store and the lines are full gets a warning line. A start by
 `--pool-tokens` alone leaves nothing aside by this rule and needs no front-end cap.
