@@ -172,7 +172,7 @@ MUTS = [
     ("a second place opens the disk tier through another name for the model", 'server/main.cpp', 'if (all[0][6]) m.results_open();',
      'auto& mdl = m;\n      mdl.state_disk(disk_base, bytes, 512ull << 20, reuse, all[0][4]);\n      if (all[0][6]) m.results_open();'),
     ("the tier's block is closed before the call: it opens whether or not there is a tier", 'server/main.cpp',
-     '    if (disk) {\n      const uint64_t fr = spill_free(disk_dir, disk_base),', '    if (disk) {}\n    {\n      const uint64_t fr = spill_free(disk_dir, disk_base),'),
+     '    if (disk) {\n      uint64_t own = 0;', '    if (disk) {}\n    {\n      uint64_t own = 0;'),
     ("a disk tier whatever --disk-gib says", 'server/main.cpp', 'const bool disk = a.disk_gib > 0 && !in_git_tree(disk_dir);', 'const bool disk = !in_git_tree(disk_dir);'),
     ("the core takes a disk tier without the imager", 'model/store_core.cpp',
      '  if (bytes && !g.imager) die("state: the disk tier is written by the imager only (every serve with a disk tier has it)");\n', ''),
@@ -206,8 +206,8 @@ MUTS = [
     ("an engine target defines the host tests' rule switch in the server's build file", 'server/CMakeLists.txt', 'target_link_libraries(dsgb10_rank PRIVATE dsmodel vit_device)',
      'target_link_libraries(dsgb10_rank PRIVATE dsmodel vit_device)\ntarget_compile_definitions(dsgb10_rank PRIVATE STORE_CORE_TEST_RULES)'),
     ("a digit separator in front of the end of the tier's block: it is closed before the call", 'server/main.cpp',
-     '    if (disk) {\n      const uint64_t fr = spill_free(disk_dir, disk_base),',
-     "    if (disk) { const uint64_t kGrain = 4'096; }  // it's closed here\n    {\n      const uint64_t fr = spill_free(disk_dir, disk_base),"),
+     '    if (disk) {\n      uint64_t own = 0;',
+     "    if (disk) { const uint64_t kGrain = 4'096; }  // it's closed here\n    {\n      uint64_t own = 0;"),
 ]
 
 copies = queue.Queue()

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Source scan of what stands on a request's path (host only, no GPU, no sockets). Each row reads a function's
 body (comments and string literals blanked, braces matched) in server/serve.cpp, cmd.cpp or cmd.h and says where a call stands:
-  V3  pf_piece publishes the STATS frame between run_prefill( and m_.drain() (the device computes the chunk meanwhile) and nowhere else;
+  V3  pf_piece publishes the STATS frame between each run_prefill( (a piece, a paused pass going on) and the pf_ran( that waits for it, and nowhere
+      else (the device computes the chunk meanwhile); control: a publish after the wait and a missing one are seen;
       loop()'s publish is guarded by an empty prompt queue; idle_wait publishes (a long prompt waiting for a line)
   V4  watch_tick returns while a prompt is being read (pfq_.front()->begun) unless the watch is two periods late; pf_piece asks
-      chunk_ride_due and sets kPfWatch; run_prefill calls mem_watch_run after m.prefill( and only under kPfWatch; cmd.h names kPfWatch = 4
+      chunk_ride_due and sets kPfWatch; run_prefill calls mem_watch_run after m.prefill_slice( and m.prefill_resume( and only under kPfWatch
+      (control: the call moved above them is seen); cmd.h names kPfWatch = 4
   V2  the two step callbacks (decode_one's, decode_batch's) hold no publish(, lend_pause_due(, ride_watch( or
       ride_split( and read the clock only where the turn rule needs it; each of the four loops calls step()
       once, as the last statement of its turn, and holds no ride.
   L1  an image read that lent room reserves its line by its current reservation (Flight::line_upto()), never by f.upto: no kStReserve and no
       room_for in img_grow, img_trim, line_regrow, img_lend_open, img_lend_settle or img_lend_repay names f.upto (img_lend_whole alone takes the
       whole, at the read's end); control: the same bodies with line_upto() put back to upto fail the row
-  L2  the lend's order: pf_end sends the first token (emit) before img_lend_whole (a park for the reply's horizon is not on the read's way), and
+  L2  the lend's order: pf_end is pf_first, which sends the first token (emit), then pf_rest, which calls img_lend_whole (a park for the reply's horizon is not on the read's way), and
       park_borrower pushes the next lend out (reclaim::lend_next_after_park) after park_flight; control: the call moved above the token, the push-out
       taken out, and both are seen
   L3  the wait line_regrow says ends wherever the read's piece goes on: every `return true` of line_regrow ends it first (lend_wait_end), and
@@ -117,10 +119,15 @@ def count(pat, text):
 if 'V3' in rows:
     pf = body(serve, r'bool pf_piece\b')
     if have('V3', pf, 'pf_piece'):
-        pubs = [m.start() for m in re.finditer(r'\bpublish\(', pf)]
-        a, d = pf.find('run_prefill('), pf.find('m_.drain()')
-        report('V3', len(pubs) == 1 and a >= 0 and d > a and a < pubs[0] < d,
-               'pf_piece: %d publish( call(s); the one stands %s run_prefill( and m_.drain()' % (len(pubs), 'between' if pubs and a < pubs[0] < d else 'NOT between'))
+        def between(b):  # run_prefill, publish, pf_ran, in this order
+            calls = re.findall(r'\b(run_prefill|publish|pf_ran|m_\.wait|m_\.drain)\(', b[b.find('run_prefill('):].replace('m_.wait(k)', 'm_.wait('))
+            return calls == ['run_prefill', 'publish', 'pf_ran'] + ROWS + ['run_prefill', 'publish', 'pf_ran']
+        ROWS = ['m_.wait']  # run_rows' own wait
+        ran = body(serve, r'bool pf_ran\b') or ''
+        report('V3', between(pf) and 'm_.drain()' in ran and 'm_.wait(' in ran and 'publish(' not in ran,
+               'pf_piece: %d publish( call(s), one between each run_prefill( and its pf_ran(, which waits' % count(r'\bpublish\(', pf))
+        report('V3', not between(pf.replace('publish();', '', 1)) and not between(re.sub(r'publish\(\);(\s*)return pf_ran\(r, R, k, cut\);', r'const bool ok = pf_ran(r, R, k, cut);\1publish(); return ok;', pf, count=1)),
+               'control: a missing publish and one after the wait are seen')
     lp = body(serve, r'void loop\b')
     if have('V3', lp, 'loop'):
         bare = count(r'(?m)^\s*publish\(\);', lp)
@@ -142,9 +149,12 @@ if 'V4' in rows:
                'pf_piece asks chunk_ride_due(, sets kPfWatch and sets watch_at_ after run_prefill')
     rp = body(cmdcpp, r'uint64_t run_prefill\b')
     if have('V4', rp, 'run_prefill'):
-        a, w = rp.find('m.prefill('), rp.find('mem_watch_run(')
-        report('V4', a >= 0 and w > a and re.search(r'if \(c\.flags & kPfWatch\)\s*mem_watch_run\(', rp) is not None,
-               'run_prefill: mem_watch_run( %s m.prefill( and under `c.flags & kPfWatch`' % ('after' if a >= 0 and w > a else 'NOT after'))
+        def rides(b):
+            a, z, w = b.find('m.prefill_slice('), b.find('m.prefill_resume('), b.find('mem_watch_run(')
+            return min(a, z) >= 0 and w > max(a, z) and count(r'\bmem_watch_run\(', b) == 1 and re.search(r'if \(c\.flags & kPfWatch\)\s*mem_watch_run\(', b) is not None
+        ride = 'if (c.flags & kPfWatch) mem_watch_run(m.rank());'
+        report('V4', rides(rp), 'run_prefill: mem_watch_run( %s m.prefill_slice( and m.prefill_resume( and under `c.flags & kPfWatch`' % ('after' if rides(rp) else 'NOT after'))
+        report('V4', ride in rp and not rides(ride + rp.replace(ride, '')), 'control: the call moved above the pass is seen')
     report('V4', re.search(r'kPfWatch\s*=\s*4\b', cmdh) is not None, 'cmd.h names kPfWatch = 4 beside kPfSample and kPfCed')
 
 CALLBACKS = (('decode_one callback', serve, r'decode_loop\(m_, c, wd_, \[&\]'), ('decode_batch callback', serve, r'const OnBatch cb = \[&\]'))
@@ -204,18 +214,19 @@ if 'L1' in rows:
         report('L1', re.search(WHOLE, g.replace('line_upto()', 'upto')) is not None, 'control: img_grow with line_upto() put back to upto is seen')
 
 if 'L2' in rows:
-    def whole_after_token(b):
-        t, w = b.find('emit(f, first, first_row)'), b.find('img_lend_whole(r)')
-        return 0 <= t < w
+    def whole_after_token(end, first, rest):
+        return re.fullmatch(r'\s*return pf_first\(r\) && pf_rest\(r\);\s*', end) is not None and 'emit(f, r.first, r.first_row)' in first and \
+            'img_lend_whole(' not in first and 'img_lend_whole(r)' in rest
     def pushed_after_park(b):  # between park_flight( and the `return true` that follows it: the success path
         k = b.find('park_flight(')
         n, r_ = b.find('lend_next_after_park(', k), b.find('return true', k)
         return 0 <= k < n < r_
     pe, pb = body(serve, r'bool pf_end\b'), body(serve, r'bool park_borrower\b')
-    if have('L2', pe, 'pf_end'):
-        report('L2', whole_after_token(pe), 'pf_end: img_lend_whole( stands after the first token is emitted')
-        moved = pe.replace('img_lend_whole(r);', '').replace('const int s = r.s', 'img_lend_whole(r); const int s = r.s', 1)
-        report('L2', not whole_after_token(moved), 'control: the call moved above the token is seen')
+    p1, p2 = body(serve, r'bool pf_first\b'), body(serve, r'bool pf_rest\b')
+    if have('L2', pe, 'pf_end') and have('L2', p1, 'pf_first') and have('L2', p2, 'pf_rest'):
+        report('L2', whole_after_token(pe, p1, p2), 'pf_end: img_lend_whole( stands after the first token is emitted')
+        report('L2', not whole_after_token(pe, 'img_lend_whole(r);' + p1, p2.replace('img_lend_whole(r);', '')), 'control: the call moved above the token is seen')
+        report('L2', not whole_after_token(' return pf_rest(r) && pf_first(r); ', p1, p2), 'control: the two parts the other way round are seen')
     if have('L2', pb, 'park_borrower'):
         report('L2', pushed_after_park(pb), 'park_borrower: lend_next_after_park( stands after park_flight(')
         report('L2', not pushed_after_park(pb.replace('lend_next_after_park(', 'lend_next_gone(')), 'control: the push-out taken out is seen')

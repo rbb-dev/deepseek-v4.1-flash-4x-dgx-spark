@@ -70,7 +70,7 @@ assert old in s
 s = s.replace(old, '', 1)
 "
 mutate "lease_tick queues a request for admission without telling the table" server/serve.cpp "
-old = 'if (a == lease::Admit::Go) table_.promoted(conn_key(rq.conn), rq.h.req_id);'
+old = 'if (a == lease::Admit::Go && rq.needs_areas) table_.promoted(conn_key(rq.conn), rq.h.req_id);'
 assert old in s
 s = s.replace(old, '', 1)
 "
