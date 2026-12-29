@@ -29,6 +29,7 @@ constexpr size_t kEntryBytes = 24;    // conv u64, save u64, handle u32, saved i
 constexpr size_t kEntriesPerCall = kWire / kEntryBytes;
 constexpr int kPerRound = 2;          // candidates per conversation offered in a round
 constexpr int kMaxRounds = 64;
+constexpr size_t kZonesPerRead = 1024;  // zones held in memory at once
 
 struct Entry {
   uint64_t conv = 0, save = 0;
@@ -126,7 +127,7 @@ inline bool recovered_of(const Chosen& c, const blockhead::ScanResult& scan, con
 }
 
 // The conversations the four files keep. `rank` is this file's rank, `read` reads this file's zones; the result is the same set of conversations, with the same marker, on every rank.
-inline std::vector<Chosen> choose(const blockhead::ScanResult& scan, uint32_t rank, const scancmp::ZoneReader& read, Transport& net, Stats* stats) {
+inline std::vector<Chosen> choose(const blockhead::ScanResult& scan, uint32_t rank, const scancmp::ZoneReader& read, Transport& net, Stats* stats, size_t zones_per_read = kZonesPerRead) {
   using namespace blockhead;
   Stats local;
   Stats& st = stats ? *stats : local;
@@ -151,6 +152,17 @@ inline std::vector<Chosen> choose(const blockhead::ScanResult& scan, uint32_t ra
       walks.push_back(Walk{conv, std::move(v), 0, 0});
     }
   }
+  // the zones of `blocks`, a batch at a time: a batch's bytes are let go before the next is read
+  const auto each_zone = [&](const std::vector<size_t>& blocks, const auto& f) {
+    for (size_t at = 0; at < blocks.size(); at += zones_per_read) {
+      const std::vector<size_t> part(blocks.begin() + at, blocks.begin() + std::min(blocks.size(), at + zones_per_read));
+      std::vector<std::vector<uint8_t>> pages;
+      std::vector<uint8_t> ok;
+      read(part, &pages, &ok);
+      st.zone_reads += part.size();
+      for (size_t j = 0; j < part.size(); ++j) f(at + j, j < pages.size() && ok[j] ? pages[j] : std::vector<uint8_t>());
+    }
+  };
   std::map<uint64_t, Chosen> chosen;
   for (int round = 0; round < kMaxRounds; ++round) {
     // 1. rank 0 finds the next candidates of the conversations that have none yet
@@ -167,21 +179,17 @@ inline std::vector<Chosen> choose(const blockhead::ScanResult& scan, uint32_t ra
           blocks.push_back(w.cand[w.next]->block), who.push_back(i);
         }
         if (blocks.empty()) break;
-        std::vector<std::vector<uint8_t>> pages;
-        std::vector<uint8_t> ok;
-        read(blocks, &pages, &ok);
-        st.zone_reads += blocks.size();
-        for (size_t j = 0; j < who.size(); ++j) {
+        each_zone(blocks, [&](size_t j, const std::vector<uint8_t>& page) {
           Walk& w = walks[who[j]];
           const ScanHead* m = w.cand[w.next++];
           record::Table t;
-          const scancmp::Why why = scancmp::detail::whole(scan, *m, rank, true, j < pages.size() && ok[j] ? pages[j] : std::vector<uint8_t>(), &t, nullptr, &cont);
+          const scancmp::Why why = scancmp::detail::whole(scan, *m, rank, true, page, &t, nullptr, &cont);
           ++st.why[why];
-          if (why != scancmp::kWhole) continue;
+          if (why != scancmp::kWhole) return;
           ++w.offered;
           mine_entries.push_back({w.conv, m->save, m->handle, t.saved});
           tables.emplace(m->save, std::move(t));
-        }
+        });
       }
     }
     // 2. how many candidates rank 0 offers: every rank makes the calls that follow from it
@@ -216,21 +224,17 @@ inline std::vector<Chosen> choose(const blockhead::ScanResult& scan, uint32_t ra
         blocks.push_back(it->second->block), who.push_back(i);
       }
       if (!blocks.empty()) {
-        std::vector<std::vector<uint8_t>> pages;
-        std::vector<uint8_t> ok;
-        read(blocks, &pages, &ok);
-        st.zone_reads += blocks.size();
-        for (size_t j = 0; j < who.size(); ++j) {
+        each_zone(blocks, [&](size_t j, const std::vector<uint8_t>& page) {
           const Entry& e = entries[who[j]];
           record::Table t;
-          const scancmp::Why why = scancmp::detail::whole(scan, *by_save.at(e.save), rank, false, j < pages.size() && ok[j] ? pages[j] : std::vector<uint8_t>(), &t, nullptr, &cont);
+          const scancmp::Why why = scancmp::detail::whole(scan, *by_save.at(e.save), rank, false, page, &t, nullptr, &cont);
           if (why != scancmp::kWhole || t.saved != e.saved) {
             ++st.own_not_whole;
-            continue;
+            return;
           }
           mask[who[j] / 8] |= (uint8_t)(1u << (who[j] % 8));
           tables.emplace(e.save, std::move(t));
-        }
+        });
       }
     }
     // 5. every rank's mask, in chunks

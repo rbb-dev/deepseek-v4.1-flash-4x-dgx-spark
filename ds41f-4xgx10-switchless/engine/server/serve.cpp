@@ -1179,6 +1179,7 @@ class Server {
     const double t0 = now_s();
     const bool gen = m_.state_reused();  // the conversations come from the disk tier's blocks; nothing else is read
     std::map<uint64_t, Session> kept;
+    std::set<int> named;  // the store's sessions they name
     const std::vector<model::Model::KeptConv> back = gen ? m_.state_take_kept() : std::vector<model::Model::KeptConv>();
     const bool encoder_differs = gen && m_.state_encoder_stale();
     const uint64_t image_from_save = gen ? m_.state_image_from_save() : 0;
@@ -1209,11 +1210,12 @@ class Server {
       ok = ok && (s.factor == 16 || s.factor == 32 || s.factor == 64) && (s.factor == 16 || window_of(s.factor) / 2 < o_.max_ctx) && s.owner != id;
       const model::Model::StateInfo si = m_.state_info(s.h);
       ok = ok && si.on_disk && si.saved <= nh && si.end_pos <= nh && m_.state_factor(s.h) == s.factor;
-      for (const auto& [kk, x] : kept) ok = ok && x.h != s.h;
+      ok = ok && !named.count(s.h);
       s.lo = s.clo = s.w = s.dec_lo = 0;  // nothing is live
       if (ok) {
         s.ids_out = true, s.ids_n = (size_t)nh;  // the ids are in the pieces; they are read back, and checked, when a request uses the conversation
         ids_files_ += 1;
+        named.insert(s.h);
         kept.emplace(id, std::move(s));
       } else {
         ++refused;
@@ -1221,8 +1223,6 @@ class Server {
     }
     // the store's sessions that no kept session names go
     std::vector<StateOp> v;
-    std::set<int> named;
-    for (const auto& [id, s] : kept) named.insert(s.h);
     int top = 0;
     size_t dropped = 0;  // the store's sessions that no kept conversation names
     for (const int h : m_.state_sessions()) {

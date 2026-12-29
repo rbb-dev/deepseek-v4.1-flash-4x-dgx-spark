@@ -89,10 +89,10 @@ struct File {
     for (const auto& [b, h] : head)
       if (!unreadable.count(b)) scan.note(h);
   }
-  size_t reads = 0, rounds = 0;
+  size_t reads = 0, rounds = 0, largest_read = 0;
   sc::ZoneReader reader() {
     return [this](const std::vector<size_t>& blocks, std::vector<std::vector<uint8_t>>* out, std::vector<uint8_t>* ok) {
-      ++rounds;
+      ++rounds, largest_read = std::max(largest_read, blocks.size());
       out->assign(blocks.size(), {});
       ok->assign(blocks.size(), 0);
       for (size_t i = 0; i < blocks.size(); ++i) {
@@ -195,6 +195,7 @@ struct Run {
   std::vector<sr::Stats> stats = std::vector<sr::Stats>(4);
   Bus bus;
   std::string error;
+  size_t zones_per_read = sr::kZonesPerRead;
   void go(File f[4]) {
     for (int r = 0; r < 4; ++r) f[r].finish();
     std::vector<std::thread> th;
@@ -203,7 +204,7 @@ struct Run {
       th.emplace_back([&, r] {
         try {
           Net net(bus, r);
-          chosen[r] = sr::choose(f[r].scan, (uint32_t)r, f[r].reader(), net, &stats[r]);
+          chosen[r] = sr::choose(f[r].scan, (uint32_t)r, f[r].reader(), net, &stats[r], zones_per_read);
         } catch (const std::exception& e) {
           std::lock_guard<std::mutex> l(em);
           error = e.what();
@@ -229,6 +230,19 @@ struct Run {
 }  // namespace
 
 int main() {
+  {  // more conversations than one read holds: read in batches, all found
+    File f[4];
+    Conv c[5];
+    for (int i = 0; i < 5; ++i) write_conv(f, &c[i], 0xC0DE1 + (uint64_t)i, 7 + i, 16384, true);
+    Run run;
+    run.zones_per_read = 2;
+    run.go(f);
+    bool all = run.error.empty() && run.same_everywhere() && run.chosen[0].size() == 5;
+    for (int i = 0; i < 5; ++i) all = all && run.saved(3, 0xC0DE1 + (uint64_t)i) == 16384;
+    check(all, "batches of 2 zones: all five conversations are kept, the same on every rank");
+    check(f[0].largest_read == 2 && f[3].largest_read == 2, "red: no read holds more than the batch");
+    check(run.stats[0].zone_reads == f[0].reads && run.stats[3].zone_reads == f[3].reads, "and every zone is read as often as before");
+  }
   {  // every file whole: the newest marker (the end marker) on all four
     File f[4];
     Conv c;
