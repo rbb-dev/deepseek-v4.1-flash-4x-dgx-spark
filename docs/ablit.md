@@ -29,7 +29,7 @@ rank 0 from its publisher's file at a pinned revision and from the checkpoint's 
 | Slot, name suffix | Publisher's file | What it edits |
 |---|---|---|
 | 1, `ablit` | `abliteration-edit.npz` in mrfakename/DeepSeek-V4.1-Flash-1214-abliterated, revision `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7` (MIT), sha256 `a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4` | A rank-2 subspace with strength 1.6 on `wo_b` and on the shared expert of every layer 0-39: 80 sites |
-| 2, `derisked` | `DWM_RECIPE/direction-bank/fresh-1214-hard32-direction-bank-l0-l39.npz` in Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8, revision `aa4197369d1c97db667bf5ae2f0cdd40b8489311` (MIT), sha256 `c10b578ca02590ba08a7296769053cc9663fb04a863c39eb863b2f2cab5168fd` | One direction per layer on `wo_b` of layers 14-39, strength 4.0, with each row's norm restored: 26 sites |
+| 2, `derisked` | `recipes/deepseek-v4.1-flash-1214-a4.0/DWM_RECIPE/direction-bank/fresh-1214-hard32-direction-bank-l0-l39.npz` in Blackfrost-AI/Ablagent on GitHub, revision `a502811df19e8f9f1d550bc997a875e49de36f79` (MIT), sha256 `c10b578ca02590ba08a7296769053cc9663fb04a863c39eb863b2f2cab5168fd` | One direction per layer on `wo_b` of layers 14-39, strength 4.0, with each row's norm restored: 26 sites |
 
 The built files are `~/dsgb10/ablit/ablit.bin` (version 1, 778,624 bytes, sha256 `79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361`) and
 `~/dsgb10/ablit/derisked.bin` (version 2, 2,007,424 bytes, sha256 `ed4d41cece5a37fe0a2ca548053be47a14843e31ddc5fa1c0c4db1e2ea4a7666`). Both are made for the
@@ -44,7 +44,7 @@ Blackfrost's base revision `8108c1f4`, whose `wo_b` weights are the same files (
 | Field | Meaning |
 |---|---|
 | suffix | The model name suffix: `NAME-suffix` is served. Lower-case letters and digits, each used once. |
-| source repository, revision, file | Where the publisher's file is: `https://huggingface.co/REPOSITORY/resolve/REVISION/FILE`. The revision is the full 40-digit commit. |
+| source repository, revision, file | Where the publisher's file is: `https://huggingface.co/REPOSITORY/resolve/REVISION/FILE`, or for `github:REPOSITORY` `https://raw.githubusercontent.com/REPOSITORY/REVISION/FILE`. The revision is the full 40-digit commit. |
 | source sha256 | The publisher's file must have it; a different file stops the setup. |
 | kind | `edit`: a published low-rank edit (`Q`, strengths) in an `.npz`. `bank`: a bank of one direction per layer in an `.npz`. |
 | parameters | `-` for an edit. For a bank, `alpha=A,layers=LO-HI,norm-restore=row`. |

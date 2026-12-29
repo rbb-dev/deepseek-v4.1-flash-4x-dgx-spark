@@ -1,5 +1,5 @@
-Vendored for the tests: dwm.py is copied unchanged from DWM_RECIPE/scripts/blackfrost_engine/dwm.py of the Hub repository
-Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 at revision aa4197369d1c97db667bf5ae2f0cdd40b8489311 (MIT). Its notice follows.
+Vendored for the tests: dwm.py is copied unchanged from recipes/deepseek-v4.1-flash-1214-a4.0/DWM_RECIPE/scripts/blackfrost_engine/dwm.py of the
+GitHub repository Blackfrost-AI/Ablagent at revision a502811df19e8f9f1d550bc997a875e49de36f79 (MIT). Its notice follows.
 
 DeepSeek-V4.1-Flash-1214-DERISKED-FP8 — Attribution & License Notice
 =====================================================================

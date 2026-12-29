@@ -25,10 +25,11 @@ NUMPY_VERSION=2.5.5                          # the numpy the abliteration builde
 # INDEX_SHA256 is the checkpoint's model.safetensors.index.json, which names its files: an edit or weights made for another
 # checkpoint are silently wrong. SETUP_INDEX_SHA256 is for the tests' stand-in checkpoint.
 # deploy/ablit.conf lists the abliteration variants, each built here from its publisher's pinned file (docs/ablit.md);
-# SETUP_ABLIT_CONF and SETUP_HUB are for the tests.
+# SETUP_ABLIT_CONF, SETUP_HUB and SETUP_GITHUB are for the tests.
 INDEX_SHA256=${SETUP_INDEX_SHA256:-defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e}
 ABLIT_CONF=${SETUP_ABLIT_CONF:-$REPO/deploy/ablit.conf}
 HUB=${SETUP_HUB:-https://huggingface.co}
+GITHUB=${SETUP_GITHUB:-https://raw.githubusercontent.com}
 STEPS=(check network build install weights settings ring media units start)
 declare -A ABOUT=(  # what each step does and how long it took on four Sparks
   [check]="a few seconds: what the later steps need, on all four Sparks"
@@ -436,11 +437,12 @@ ablit_variants() {
 file_sha256() { sha256sum < "$1" | cut -d' ' -f1; }
 # The publisher's file at its pinned revision, downloaded once on one connection, kept when it is there and correct.
 fetch_ablit_source() {
-  local suffix=$1 repo=$2 rev=$3 file=$4 sha=$5 dir=$PICO/ablit/source/$1
+  local suffix=$1 repo=$2 rev=$3 file=$4 sha=$5 dir=$PICO/ablit/source/$1 url=$HUB/$2/resolve/$3/$4
+  [[ $repo != github:* ]] || url=$GITHUB/${repo#github:}/$rev/$file
   mkdir -p "$dir"
   if [[ -r $dir/${file##*/} && $(file_sha256 "$dir/${file##*/}") == "$sha" ]]; then say "$suffix: its source file is already here"; return; fi
   say "$suffix: downloading $file from $repo at ${rev:0:8}"
-  curl -fsSL --retry 3 -o "$dir/${file##*/}.part" "$HUB/$repo/resolve/$rev/$file" || die "$suffix: downloading $HUB/$repo/resolve/$rev/$file failed"
+  curl -fsSL --retry 3 -o "$dir/${file##*/}.part" "$url" || die "$suffix: downloading $url failed"
   [[ $(file_sha256 "$dir/${file##*/}.part") == "$sha" ]] || die "$suffix: the downloaded $file is not the pinned one (sha256 $sha)"
   mv "$dir/${file##*/}.part" "$dir/${file##*/}"
 }

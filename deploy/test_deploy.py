@@ -50,9 +50,9 @@ exec cp "${args[@]}" "$t"
                  "if [[ \" $* \" == *\" show -p ActiveState --value \"* ]]; then u=${*: -1}; s=$(sed -n \"s/^$u //p\" \"$FAKE_ROOT/state\" 2>/dev/null); "
                  "grep -qxF -e \"$u\" \"$FAKE_ROOT/active\" 2>/dev/null && s=active; echo \"${s:-inactive}\"; exit 0; fi\n",
     # curl: /health answers at once (the first-answer checks after it then fail: no engine here)
-    # a download (-o FILE URL) is a copy from $FAKE_ROOT/hub/REPO/REV/FILE
+    # a download (-o FILE URL) is a copy from $FAKE_ROOT/hub/REPO/REV/FILE, or $FAKE_ROOT/github/REPO/REV/FILE for https://github.invalid
     "curl": "#!/bin/bash\nout=; url=; while (($#)); do case $1 in -o) out=$2; shift 2;; -*) shift;; *) url=$1; shift;; esac; done\n"
-            "[[ -z $out ]] || { p=${url#*://*/}; cp \"$FAKE_ROOT/hub/${p/\\/resolve\\//\\/}\" \"$out\" || exit 22; }\nexit 0\n",
+            "[[ -z $out ]] || { p=${url#*://*/}; d=hub; [[ $url != https://github.invalid/* ]] || d=github; cp \"$FAKE_ROOT/$d/${p/\\/resolve\\//\\/}\" \"$out\" || exit 22; }\nexit 0\n",
     # the build's tools: their arguments logged, nothing built
     "cmake": "#!/bin/bash\necho \"cmake $*\" >> \"$FAKE_ROOT/build.log\"\n",
     "cargo": "#!/bin/bash\necho \"cargo $*\" >> \"$FAKE_ROOT/build.log\"\n",
@@ -72,7 +72,7 @@ open(out, "wb").write(" ".join([a[0]] + a[2:a.index("--ckpt")]).encode() + b"\\n
 """
 STAND_IN_VARIANTS = [
     ("ablit", "pub/edits", "a" * 40, "abliteration-edit.npz", b"the edit", "edit", "-"),
-    ("derisked", "pub/banks", "b" * 40, "dir/bank.npz", b"the bank", "bank", "alpha=4.0,layers=14-39,norm-restore=row"),
+    ("derisked", "github:pub/banks", "b" * 40, "dir/bank.npz", b"the bank", "bank", "alpha=4.0,layers=14-39,norm-restore=row"),
 ]
 
 
@@ -127,7 +127,7 @@ class SetupTests(unittest.TestCase):
         """A stand-in hub holding each variant's source file, and a deploy/ablit.conf naming them (built: the expected sha256s)."""
         lines = ["# stand-in list"]
         for i, (suffix, repo, rev, file, source, kind, params) in enumerate(variants):
-            path = os.path.join(self.root, "hub", repo, rev, file)
+            path = os.path.join(self.root, *(("github", repo[7:]) if repo.startswith("github:") else ("hub", repo)), rev, file)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:
                 f.write(source)
@@ -138,6 +138,7 @@ class SetupTests(unittest.TestCase):
             f.write("\n".join(lines) + "\n")
         self.env["SETUP_ABLIT_CONF"] = self.conf
         self.env["SETUP_HUB"] = "https://hub.invalid"
+        self.env["SETUP_GITHUB"] = "https://github.invalid"
         self.env["SETUP_ABLIT_PYTHON"] = "python3"  # the stand-in builder needs no numpy: nothing is installed
 
     def run_steps(self, *steps):
@@ -283,6 +284,7 @@ class SetupTests(unittest.TestCase):
     def test_built_and_downloaded_files_are_kept_and_nothing_is_downloaded_again(self):
         self.run_steps("settings")
         shutil.rmtree(os.path.join(self.root, "hub"))  # a run that downloaded anything would fail now
+        shutil.rmtree(os.path.join(self.root, "github"))
         self.run_steps("settings")
         built = {s: os.path.join(self.home[0], "dsgb10", "ablit", s + ".bin") for s in ("ablit", "derisked")}
         os.remove(built["derisked"])
@@ -1370,7 +1372,7 @@ class AgreeTests(unittest.TestCase):
         self.assertEqual(by["ablit"][2:6], ["3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7", "abliteration-edit.npz",
                                              "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4", "edit"])
         self.assertEqual(by["ablit"][7], "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
-        self.assertEqual(by["derisked"][2], "aa4197369d1c97db667bf5ae2f0cdd40b8489311")
+        self.assertEqual(by["derisked"][1:3], ["github:Blackfrost-AI/Ablagent", "a502811df19e8f9f1d550bc997a875e49de36f79"])
         self.assertEqual(by["derisked"][4], "c10b578ca02590ba08a7296769053cc9663fb04a863c39eb863b2f2cab5168fd")
         self.assertEqual((by["derisked"][5], by["derisked"][6]), ("bank", "alpha=4.0,layers=14-39,norm-restore=row"))
         for doc in ("docs/setup.md", "docs/ablit.md"):
