@@ -927,6 +927,11 @@ const EFFORT_LEVELS: &[(&str, Option<i64>)] = &[
     ("high", Some(75)), ("xhigh", Some(75)), ("ultra", Some(95)), ("max", Some(100)),
 ];
 
+/// Whether the effort is one of the names above, not a number.
+pub fn is_effort_name(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| EFFORT_LEVELS.iter().any(|(name, _)| s.trim().eq_ignore_ascii_case(name)))
+}
+
 fn invalid_effort(v: &Value) -> String {
     format!("invalid reasoning_effort {v}; allowed values: none, minimal, low, medium, high, xhigh, ultra, max, or a number from 1 to 100")
 }

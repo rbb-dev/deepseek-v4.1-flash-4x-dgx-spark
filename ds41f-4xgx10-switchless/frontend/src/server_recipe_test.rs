@@ -1816,8 +1816,8 @@ async fn chat_a_template_effort_alone_does_not_switch_thinking_on() {
     assert!(!m["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("").is_empty(), "a top-level effort switches it on: {m}");
 }
 
-/// The effort a chat request names reaches the prompt as recipe renders it: the low name and a budget near it render low's line,
-/// max and ultra render max's, high, xhigh and a budget near 75 render what a silent request renders (the served default).
+/// The effort a chat request names reaches the prompt: low renders its level's line, max and ultra render max's, high, xhigh and 75
+/// render what a silent request renders (the served default), and a number renders itself.
 #[tokio::test]
 async fn chat_effort_reaches_the_prompt() {
     let r = rig("chateffort", None, true).await;
@@ -1831,7 +1831,7 @@ async fn chat_effort_reaches_the_prompt() {
         let p = v["prompt"].as_str().unwrap();
         p.split("Reasoning Effort: ").nth(1).map_or("(none)".to_string(), |t| t.chars().take_while(char::is_ascii_digit).collect())
     };
-    let cases = [json!(null), json!("low"), json!(40), json!("max"), json!("ultra"), json!("high"), json!("xhigh"), json!(75), json!("medium")];
+    let cases = [json!(null), json!("low"), json!(50), json!("max"), json!("ultra"), json!("high"), json!("xhigh"), json!(75), json!("medium"), json!(10), json!(37), json!("100")];
     let mut lines = Vec::new();
     for (i, e) in cases.iter().enumerate() {
         let mut b = json!({"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": "hello"}]});
@@ -1841,9 +1841,10 @@ async fn chat_effort_reaches_the_prompt() {
         whole(r.addr, "/v1/chat/completions", &b).await;
         lines.push(line(i as u64 + 1));
     }
-    let (silent, low, n40, max, ultra, high, xhigh, n75, medium) =
+    let (silent, low, n50, max, ultra, high, xhigh, n75, medium) =
         (&lines[0], &lines[1], &lines[2], &lines[3], &lines[4], &lines[5], &lines[6], &lines[7], &lines[8]);
-    assert_eq!(low, n40, "{lines:?}");
+    assert_eq!(low, n50, "{lines:?}");
+    assert_eq!(lines[9..], ["10", "37", "100"], "{lines:?}");
     assert_eq!(max, ultra, "{lines:?}");
     assert_ne!(low, max, "{lines:?}");
     for same in [high, xhigh, n75, medium] {

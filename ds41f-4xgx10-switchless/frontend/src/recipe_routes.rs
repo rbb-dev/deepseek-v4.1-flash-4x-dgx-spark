@@ -198,7 +198,7 @@ pub(super) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
         Ok(c) => c,
         Err(r) => return api_error(api, r.0, &r.1, r.2),
     };
-    let (prompt, images) = match render(&cr, &app.tok) {
+    let (prompt, images) = match render(&cr, None, &app.tok) {
         Ok(r) => r,
         Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
@@ -349,6 +349,8 @@ struct ChatExtras {
     /// Loop Repair's clients): `</think>` closes the prompt and recipe's parser starts in the content
     close_reasoning: bool,
     single_call: bool,
+    /// an effort the request gives as a number, 1 to 100
+    effort: Option<u8>,
 }
 
 /// The chat route's translation onto recipe's request: what OpenAI's and DeepSeek's APIs accept and
@@ -429,7 +431,7 @@ fn chat_prepass(req: &mut Value, cap: u32, default_thinking: bool) -> Result<Cha
         }
     }
     // Thinking and effort by the chat route's rule, written in recipe's fields: every switch clients send
-    // (DeepSeek's `thinking`, a plain boolean, chat_template_kwargs.thinking / .enable_thinking, OpenRouter's reasoning.enabled),
+    // (DeepSeek's `thinking`, a plain boolean, chat_template_kwargs.thinking_mode / .thinking / .enable_thinking, OpenRouter's reasoning.enabled),
     // every effort field (top-level, chat_template_kwargs, reasoning.effort); any off-switch or effort `none` wins. A request
     // that names none of them is left alone: recipe applies the served default.
     let ctk = r.get("chat_template_kwargs").and_then(Value::as_object);
@@ -444,14 +446,24 @@ fn chat_prepass(req: &mut Value, cap: u32, default_thinking: bool) -> Result<Cha
         effort_off |= effort_budget(Some(e), 75)? == 0;
     }
     let switch = |v: Option<&Value>| v.filter(|v| !v.is_null()).map(|v| truthy(Some(v)));
+    let mode = match given(ctk.and_then(|c| c.get("thinking_mode"))) {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some("thinking") => Some(true),
+            Some("chat") => Some(false),
+            _ => return Err(format!("invalid thinking_mode {v}; allowed values: chat, thinking")),
+        },
+    };
     let switches = [
+        mode,
         r.get("thinking").filter(|v| !v.is_null()).map(thinking_switch).transpose()?.flatten(),
         switch(ctk.and_then(|c| c.get("thinking"))),
         switch(ctk.and_then(|c| c.get("enable_thinking"))),
         switch(reasoning.and_then(|c| c.get("enabled"))),
     ];
     let nested = given(reasoning.and_then(|c| c.get("effort").or_else(|| c.get("reasoning_effort"))));
-    let effort = template_effort.as_ref().or(top_effort.as_ref()).or(nested.as_ref()).map(|e| effort_budget(Some(e), 75)).transpose()?;
+    let asked = template_effort.as_ref().or(top_effort.as_ref()).or(nested.as_ref());
+    let effort = asked.map(|e| effort_budget(Some(e), 75)).transpose()?;
     let off = effort_off || switches.contains(&Some(false));
     let on = switches.contains(&Some(true)) || top_effort.is_some() || nested_effort.is_some();
     for k in ["thinking", "chat_template_kwargs", "reasoning", "reasoning_effort"] {
@@ -465,8 +477,9 @@ fn chat_prepass(req: &mut Value, cap: u32, default_thinking: bool) -> Result<Cha
     }
     if off || on || effort.is_some() {
         r.insert("thinking".into(), json!({"type": if thinking { "enabled" } else { "disabled" }}));
-        // a budget of 1-100 as recipe's nearest name (it renders 50, 75 and 100)
+        // recipe takes a name: a number goes as its nearest one, and the prompt gets the number itself
         if let Some(b) = effort.filter(|_| thinking) {
+            x.effort = asked.filter(|e| !crate::server::is_effort_name(e)).map(|_| b as u8);
             r.insert("reasoning_effort".into(), json!(match b { b if b >= 88 => "max", b if b >= 63 => "high", _ => "low" }));
         }
     }
@@ -634,9 +647,9 @@ pub(crate) fn numbers_as_python_writes_them(cr: &mut ConversationRequest) {
 
 /// The prompt as recipe renders it, with its special ranges, and the media worker's image records in prompt order. A range whose
 /// spelling is no added token of `tok` is refused here (500): past this, encoding the prompt cannot fail.
-fn render(cr: &ConversationRequest, tok: &crate::tokenizer::Tokenizer) -> Result<(Rendered, Vec<Value>), ApiError> {
+fn render(cr: &ConversationRequest, effort: Option<u8>, tok: &crate::tokenizer::Tokenizer) -> Result<(Rendered, Vec<Value>), ApiError> {
     let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), m);
-    let rendered = DeepseekV41Encoding::new().render_conversation(&cr.conversation);
+    let rendered = DeepseekV41Encoding::new().with_effort_score(effort).render_conversation(&cr.conversation);
     let prompt = Rendered { text: rendered.prompt, ranges: rendered.special_ranges };
     tok.check_ranges(&prompt.text, &prompt.ranges).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e))?;
     // `detail: low` goes with its image (DeepSeek: downscaled to 512 x 512 before inference; the worker does it, and puts the detail in
@@ -738,7 +751,7 @@ where
         (body, ChatExtras::default(), None)
     };
     let worked = {
-        let app = app.clone();
+        let (app, effort) = (app.clone(), extras.effort);
         off_runtime(big, move || -> Result<(ConversationRequest, Asked, Rendered, Vec<Value>), ApiError> {
             let (mut cr, asked) = convert::<T>(&app.cfg, &body, &app.repair, api)?;
             drop(body);
@@ -750,7 +763,7 @@ where
                     return Err(e);
                 }
             }
-            let (prompt, images) = render(&cr, &app.tok)?;
+            let (prompt, images) = render(&cr, effort, &app.tok)?;
             forget_image_payloads(&mut cr); // the records are the one copy of the images kept for the request's life
             // what the request itself shows of its images is checked before its stream opens, so a refusal is the protocol's 400 and
             // not an error event in a 200: their number on the way it will go (image_limit), and DeepSeek's limits on its inline

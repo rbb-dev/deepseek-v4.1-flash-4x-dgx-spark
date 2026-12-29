@@ -3,7 +3,7 @@
 //!
 //! Each test reads two things: the fields chat_prepass writes (`thinking {type}` and `reasoning_effort` as low / high / max, nothing
 //! for a request that names no switch and no effort), and what recipe makes of them (its thinking mode, its reasoning effort and the
-//! prompt it renders: "Reasoning Effort: 50 / 75 / 100" and the opened reasoning).
+//! prompt it renders: "Reasoning Effort: " with the level's 50, 75 or 100, or the number asked for, and the opened reasoning).
 
 use super::*;
 use deepseek_recipe_core::conversation::ReasoningEffort;
@@ -50,7 +50,7 @@ pub(crate) fn answer(cfg: &ServerConfig, req: &Value) -> Result<Answer, String> 
     let repair = crate::repair::LoopRepair::new(false, None);
     let (cr, asked) = convert::<ChatCompletionRequest>(cfg, &body, &repair, Api::Chat).map_err(|e| e.2)?;
     let tok = crate::tokenizer::synthetic::tokenizer();
-    let (rendered, images) = render(&cr, &tok).map_err(|e| e.2)?;
+    let (rendered, images) = render(&cr, extras.effort, &tok).map_err(|e| e.2)?;
     clean_prompt_invariant(&tok, &body, &rendered);
     Ok(Answer { thinking, effort, thinks: cr.conversation.thinking_mode, level: cr.conversation.reasoning_effort, prompt: rendered.text, ranges: rendered.ranges, images, extras, cr, asked })
 }
@@ -86,9 +86,13 @@ fn assert_chat(a: &Answer, what: &str) {
     assert!(!a.prompt.contains("Reasoning Effort:") && !a.prompt.ends_with("<think>"), "{what}: {}", a.prompt);
 }
 
-/// Answered with thinking at `budget`: recipe's level for it, that level's line in the prompt, the prompt opening the reasoning.
+/// Answered with thinking at `budget`: recipe's level for it, the budget itself in the prompt, the prompt opening the reasoning.
 fn assert_thinks(a: &Answer, budget: i64, what: &str) {
-    let (_, l, score) = level(budget);
+    assert_thinks_as(a, budget, budget as u32, what)
+}
+
+fn assert_thinks_as(a: &Answer, budget: i64, score: u32, what: &str) {
+    let (_, l, _) = level(budget);
     assert!(a.thinks && a.level == Some(l), "{what}: thinks {} level {:?}, wants {l:?} (budget {budget})", a.thinks, a.level);
     assert!(a.prompt.contains(&format!("Reasoning Effort: {score} ")) && a.prompt.ends_with("<think>"), "{what}: wants {score}: {}", a.prompt);
 }
@@ -99,7 +103,7 @@ fn with(req: &Value, extra: Value) -> Value {
     r
 }
 
-/// Every budget 1-100 is written as its nearest level, and recipe reads that level.
+/// Every budget 1-100 reaches the prompt as it is; recipe reads its nearest level.
 #[test]
 fn chat_effort_budgets_map_to_recipes_levels() {
     for b in 1..=100i64 {
@@ -130,7 +134,9 @@ fn chat_efforts_keep_their_earlier_values() {
             }
             let a = answer(&cfg, &r).unwrap_or_else(|e| panic!("{field} {v}: {e}"));
             assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), Some(level(budget).0)), "{field} {v}");
-            assert_thinks(&a, budget, &format!("{field} {v}"));
+            // a name renders its level, also `minimal` and `ultra`; a number renders itself
+            let score = if crate::server::is_effort_name(&v) { level(budget).2 } else { budget as u32 };
+            assert_thinks_as(&a, budget, score, &format!("{field} {v}"));
         }
     }
 }
@@ -169,7 +175,7 @@ fn chat_default_thinking_and_named_efforts() {
         } else {
             let budget = budget.unwrap_or(75);
             assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), Some(level(budget).0)), "{name}");
-            assert_thinks(&a, budget, name);
+            assert_thinks_as(&a, budget, level(budget).2, name);
         }
     }
 }
@@ -207,6 +213,8 @@ fn chat_thinking_field_is_honoured() {
             json!({"thinking": {"type": "enabled"}, "chat_template_kwargs": {"thinking": false}}),
             json!({"thinking": true, "chat_template_kwargs": {"enable_thinking": false}}),
             json!({"thinking": true, "reasoning": {"enabled": false}}),
+            json!({"chat_template_kwargs": {"thinking_mode": "chat"}}),
+            json!({"reasoning_effort": "max", "chat_template_kwargs": {"thinking_mode": "chat"}}),
         ] {
             let a = answer(&cfg, &with(&request(), off.clone())).unwrap();
             assert_eq!(a.thinking.as_deref(), Some("disabled"), "{off}");
@@ -216,6 +224,8 @@ fn chat_thinking_field_is_honoured() {
         for (on, budget, written) in [
             (json!({"thinking": {"type": "enabled"}}), 75, None),
             (json!({"thinking": true}), 75, None),
+            (json!({"chat_template_kwargs": {"thinking_mode": "thinking"}}), 75, None),
+            (json!({"chat_template_kwargs": {"thinking_mode": "thinking", "reasoning_effort": 10}}), 10, Some("low")),
             (json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}), 75, None),
             (json!({"thinking": {"type": "enabled"}, "reasoning_effort": "max"}), 100, Some("max")),
             (json!({"thinking": {"type": "enabled"}, "chat_template_kwargs": {"reasoning_effort": 40}}), 40, Some("low")),
@@ -238,6 +248,10 @@ fn chat_thinking_field_is_honoured() {
         for bad in [json!({"thinking": {"type": "banana"}}), json!({"thinking": "sometimes"}), json!({"thinking": 1}), json!({"thinking": {"type": true}})] {
             let e = answer(&cfg, &with(&request(), bad.clone())).err().unwrap_or_else(|| panic!("{bad} must fail"));
             assert!(e.contains("allowed values: enabled, disabled, auto"), "{e}");
+        }
+        for bad in [json!("on"), json!(true)] {
+            let e = answer(&cfg, &with(&request(), json!({"chat_template_kwargs": {"thinking_mode": bad}}))).err().unwrap_or_else(|| panic!("{bad} must fail"));
+            assert!(e.contains("allowed values: chat, thinking"), "{e}");
         }
     }
 }
@@ -446,10 +460,10 @@ fn chat_what_differs_from_main_is_a_400_or_a_new_name() {
             }
         }
     }
-    for (name, now) in [("minimal", 1), ("ultra", 95)] {
+    for (name, now, score) in [("minimal", 1, 50), ("ultra", 95, 100)] {
         let r = with(&request(), json!({"reasoning_effort": name}));
         assert_eq!(main_rule(&cfg, &r), (true, 75));
-        assert_thinks(&answer(&cfg, &r).unwrap(), now, name);
+        assert_thinks_as(&answer(&cfg, &r).unwrap(), now, score, name);
     }
     // `none` switches off in any case and with spaces (main: only the exact lower-case word)
     let r = with(&request(), json!({"reasoning_effort": " None "}));
