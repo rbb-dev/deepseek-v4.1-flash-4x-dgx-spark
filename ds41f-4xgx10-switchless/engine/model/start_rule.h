@@ -1,13 +1,13 @@
 // Whether a start reuses the disk tier's files, and how big the tier is (host only; tested by tests/start_rule_test.cpp, four_rank_test.cpp and store_crash_test.cpp).
-// Each rank brings what it found: the offer of space (its free space less the margin, at most --disk-gib), whether its file is fit to reuse (its header is whole and written
+// Each rank brings what it found: the offer of space (`offer` below), whether its file is fit to reuse (its header is whole and written
 // with this build's sizes and version numbers; none with --cache-wipe), the file's size, the identity of its header (the file set and the three version numbers), the size
-// the file had before an earlier start cut it for want of room (model/disk_want.h) and whether its offer is its free space.
+// the file had before an earlier start cut it for want of room (model/disk_want.h) and whether its offer is below --disk-gib.
 //
 // The four reuse their files when every one is fit and the identities are the same, whatever the sizes: a cut that reached only some ranks (the engine died in between)
 // leaves files of different sizes, and starting new files then would lose every kept conversation. Every file is then cut to `shrink_to`, the smaller of the smallest
 // file and the smallest offer, once the start has taken the conversations back (StoreCore::disk_resize drops the conversations with a piece past the cut and cuts the
-// file): a few GiB short of the kept size is not a reason to lose every kept conversation. When that cut was forced by free space, the size the files had is recorded
-// (`want`); the next start with room grows them back to it (`grow_to`), never past the smallest offer (which has --disk-gib in it), and never when the size was chosen
+// file): a few GiB short of the kept size is not a reason to lose every kept conversation. A file cut for want of room has the size it had recorded beside it
+// (`want`); the next start with room grows it back to it (`grow_to`), never past the smallest offer (which has --disk-gib in it), and never when the size was chosen
 // (a cut because --disk-gib was lowered clears the record, as the dashboard's resize does; so does a start whose --disk-gib holds the files at their size with no room to
 // grow, and the next one after a growth up to a --disk-gib below the record). An offer under the least a tier is made of is no tier this start; fit files
 // are then left as they are (`keep`), for the next start. Otherwise (a file that is not fit, identities that differ, --cache-wipe) all four make new files of the
@@ -21,13 +21,20 @@ namespace model::startrule {
 constexpr uint64_t kMinTier = 1ull << 30;  // an offer under this is no tier (server/main.cpp makes none of it)
 constexpr uint64_t kGrowMin = 1ull << 20;  // a growth under this is none: a tier is whole blocks (under 1 MiB each), so an offer this close above the files holds them
 
+// The bytes a rank can give the tier: `free` (its own file's blocks counted as free) less the margin, at most `cap` (--disk-gib). A file that is reused
+// is offered what it already holds (`own`) at the least: that space is reserved, so a short disk takes nothing from the cache. `own` is 0 for a new file.
+inline uint64_t offer(uint64_t free, uint64_t own, uint64_t cap, uint64_t margin) {
+  return std::min(cap, std::max(free > margin ? free - margin : 0, own));
+}
+
 struct Check {
   uint64_t offer = 0;    // the bytes this rank can give the tier
   uint64_t fit = 0;      // its file can be reused (0 for no file, a bad header, another layout or version, or --cache-wipe)
   uint64_t bytes = 0;    // the file's size
   uint64_t ident = 0;    // the header's file set and version numbers
   uint64_t want = 0;     // the size the file had before a start cut it for want of room (0: none recorded)
-  uint64_t by_room = 0;  // 1: the offer is the free space (below --disk-gib); 0: --disk-gib is the offer
+  uint64_t by_room = 0;  // 1: the offer is the room (below --disk-gib); 0: --disk-gib is the offer
+  uint64_t fresh = UINT64_MAX;  // the offer to a new file
 };
 struct Decision {
   bool reuse = false;       // the files are reused (each rank opens its own file at its own size)
@@ -54,7 +61,10 @@ inline Decision decide(const Check all[4], uint64_t min_tier = kMinTier) {
     want_any = std::max(want_any, all[r].want), want_top = std::max(want_top, eff), want_low = std::min(want_low, eff);
   }
   d.bytes = min_offer;
-  if (!fit || !alike) return d;  // new files of the smallest offer
+  if (!fit || !alike) {  // new files of the smallest offer to a new file
+    for (int r = 0; r < 4; ++r) d.bytes = std::min(d.bytes, all[r].fresh);
+    return d;
+  }
   if (min_offer < min_tier) {    // no tier this start; these files are fit and alike: left alone for the next
     d.keep = true;
     return d;

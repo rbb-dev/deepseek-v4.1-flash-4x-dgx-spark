@@ -77,7 +77,7 @@ Result apply(Ops& o, const startrule::Decision& d, const std::string& base, int 
     uint64_t goods[4];
     o.gather(&good, sizeof good, goods, kVoteCut);
     const bool all_good = goods[0] && goods[1] && goods[2] && goods[3];
-    o.log("rank %d: kept sessions: the cache file (%.2f GiB) is reused and the tier is cut from %.2f to %.2f GiB, %s (free space minus 32 GiB or --disk-gib, "
+    o.log("rank %d: kept sessions: the cache file (%.2f GiB) is reused and the tier is cut from %.2f to %.2f GiB, %s (offers of "
           "ranks 0-3: %.2f %.2f %.2f %.2f GiB): %zu of %zu kept conversations had a piece past the cut and are dropped, %zu stay%s\n",
           rank, kbytes / gib, was / gib, o.capacity() / gib,
           d.want ? "the offer is the free space, the size is recorded beside the file to grow back to" : "the smallest file or the smallest offer", offers[0] / gib, offers[1] / gib,

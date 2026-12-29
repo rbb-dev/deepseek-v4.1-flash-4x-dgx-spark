@@ -4,6 +4,7 @@
 // identity of its header, the size the file had before a start cut it for want of room (recorded beside the file) and whether its offer is its free space; the
 // decision is made from the four ranks' answers alone, so every rank reaches the same one.
 //
+//   K  a rank's offer is never less than what its file holds of the disk, up to --disk-gib
 //   A  every file fit, of one size and identity, every offer at least the size: reused as it is, nothing cut, nothing grown
 //   B  the files fit and are alike but the smallest offer is below their size (a start that was offered 511.93 GiB for a 512.00 GiB file because other tags' files
 //      filled the disk): reused, and the tier is cut to the smallest offer after the start
@@ -73,6 +74,22 @@ int main() {
     check(d.reuse && d.bytes == 512 * GiB && d.shrink_to == 0 && nothing_else(d), "A: every offer above the file: reused, the tier is the file's size, nothing cut, nothing recorded, nothing grown");
     const Decision e = Four(512 * GiB, 512 * GiB, 700 * GiB, 512 * GiB, 900 * GiB).decide();
     check(e.reuse && e.bytes == 512 * GiB && e.shrink_to == 0 && nothing_else(e), "A: an offer exactly the file's size is enough: reused, no cut");
+  }
+
+  // ---- K: a rank's offer
+  {
+    using model::startrule::offer;
+    const uint64_t margin = 32 * GiB, cap = 512 * GiB;
+    check(offer(900 * GiB, 0, cap, margin) == cap && offer(100 * GiB, 0, cap, margin) == 68 * GiB && offer(20 * GiB, 0, cap, margin) == 0, "K: no file yet: the free space less the margin, at most --disk-gib");
+    check(offer(cap + 31 * GiB, cap, cap, margin) == cap && offer(cap, cap, cap, margin) == cap, "K: red: other files leave under 32 GiB, or nothing: the file's own space is offered whole");
+    const uint64_t o = offer(cap + GiB, cap, cap, margin), roomy = offer(900 * GiB, cap, cap, margin);
+    const Decision d = Four(cap, roomy, o, roomy, roomy).decide();
+    check(d.reuse && d.shrink_to == 0 && nothing_else(d), "K: red: so a full disk on one Spark cuts nothing on any");
+    Four fresh(cap, cap, cap, cap, cap);  // a full disk everywhere, and files that are not fit
+    for (Check& c : fresh.c) c.fit = 0, c.fresh = offer(cap + 10 * GiB, 0, cap, margin);
+    check(!fresh.decide().reuse && fresh.decide().bytes == cap - 22 * GiB, "K: red: new files leave the margin free again");
+    check(offer(900 * GiB, cap, 256 * GiB, margin) == 256 * GiB && offer(cap, cap, 256 * GiB, margin) == 256 * GiB, "K: a lowered --disk-gib still makes it smaller");
+    check(offer(300 * GiB, 200 * GiB, cap, margin) == 268 * GiB, "K: and with room it can grow");
   }
 
   // ---- B: the files fit, the smallest offer is a little below them

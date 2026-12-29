@@ -1,6 +1,6 @@
-// The size a cache file is to grow back to (host only; tested by tests/start_rule_test.cpp). A start whose smallest offer is below the kept files' size cuts them to
-// the offer (model/start_rule.h); when the offer is the free space, that cut is a loss of room, not a choice, so each rank records beside its file, in
-// `<base>.want` (base = `<dir>/rank<r>.<tag>`), the size the file had before the cut. A later start with room grows the file back to it. The record is removed when a
+// The size a cache file is to grow back to (host only; tested by tests/start_rule_test.cpp). After a cut for want
+// of room, a loss and not a choice, the size the file had before it stands beside it, in
+// `<base>.want` (base = `<dir>/rank<r>.<tag>`). A start with room grows the file back to it. The record is removed when a
 // size is chosen: by the dashboard (the engine's resize while serving), by --disk-gib lowered, and when the files are made anew. It holds one decimal number and a newline;
 // anything else reads as no record.
 #pragma once

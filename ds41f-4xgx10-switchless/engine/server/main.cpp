@@ -381,7 +381,7 @@ Props read_props(const std::string& path) {
 
 // Free bytes in dir (made if missing; mode 0700: the sessions' state is what conversations left), this
 // rank's file (base.spill) counted as free: the start reuses it (cut to the offer when the offer is smaller: model/start_rule.h) or makes it again.
-uint64_t spill_free(const std::string& dir, const std::string& base) {
+uint64_t spill_free(const std::string& dir, const std::string& base, uint64_t* own) {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   struct stat s;
@@ -389,8 +389,8 @@ uint64_t spill_free(const std::string& dir, const std::string& base) {
   struct statvfs v;
   if (statvfs(dir.c_str(), &v) != 0) return 0;
   uint64_t fr = (uint64_t)v.f_bavail * v.f_frsize;
-  if (lstat((base + ".spill").c_str(), &s) == 0 && S_ISREG(s.st_mode)) fr += (uint64_t)s.st_blocks * 512;
-  return fr;
+  if (lstat((base + ".spill").c_str(), &s) == 0 && S_ISREG(s.st_mode)) *own = (uint64_t)s.st_blocks * 512;
+  return fr + *own;
 }
 
 // dir, or a directory above it, holds .git: a repository or a worktree, where no session's state goes
@@ -1283,7 +1283,7 @@ int main(int argc, char** argv) {
     if (a.spec) m.spec_graphs();
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's
-    // free space less 32 GiB (its own file counted as free), at most --disk-gib; every rank takes the
+    // free space less 32 GiB (its own file counted as free, and never less than a reused file), at most --disk-gib; every rank takes the
     // smallest offer (under 1 GiB means no tier this start). Kept sessions: when every rank's file checks out (state_kept_check:
     // header, version numbers, file set), every rank opens its file as it is, whatever the sizes (a cut that reached only some ranks), and the start's
     // scan takes the conversations back. Then every file above the smaller of the smallest file and the smallest offer is cut to it (model/start_rule.h):
@@ -1295,7 +1295,8 @@ int main(int argc, char** argv) {
     if (a.disk_gib > 0 && !disk) std::printf("rank %d: no disk tier: %s is in a git tree\n", a.rank, disk_dir.c_str());
     if (a.encoder_mib_given && a.rank == 0) std::printf("serve: --encoder-mib and --encoder-now-mib are ignored: no image encoder runs outside the engine (remove the options)\n");
     if (disk) {
-      const uint64_t fr = spill_free(disk_dir, disk_base), margin = 32ull << 30;
+      uint64_t own = 0;  // what this rank's file holds of the disk
+      const uint64_t fr = spill_free(disk_dir, disk_base, &own), margin = 32ull << 30;
       size_t kbytes = 0;
       std::string why;
       const double tk1 = now_s();
@@ -1309,16 +1310,18 @@ int main(int argc, char** argv) {
       std::random_device rd;  // the file set of a new file: rank 0's number, used in all four files
       const uint64_t drawn = ((uint64_t)rd() << 32 | rd()) | 1;
       const char* results_env = std::getenv("DSGB10_IMAGE_RESULTS");  // rank 0's setting applies to every rank (a DSGB10_ line in rank 0's environment reaches no other rank)
-      const uint64_t room = fr > margin ? fr - margin : 0, cap = (uint64_t)(a.disk_gib * gib);
-      const uint64_t mine[9] = {std::min<uint64_t>(cap, room), fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct), (uint64_t)!(results_env && results_env[0] == '0'),
-                                model::diskwant::read(disk_base), (uint64_t)(room < cap)};  // the size a cut for room took this file from; whether the offer is the room
-      uint64_t all[4][9];
+      const uint64_t cap = (uint64_t)(a.disk_gib * gib), offer = model::startrule::offer(fr, own, cap, margin);
+      const uint64_t mine[10] = {offer, fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct), (uint64_t)!(results_env && results_env[0] == '0'),
+                                model::diskwant::read(disk_base), (uint64_t)(offer < cap), model::startrule::offer(fr, 0, cap, margin)};  // the size a cut for room took this file from; whether the offer is the room
+      uint64_t all[4][10];
       ring.allgather_host(mine, all, sizeof mine, comm::kCallMain0 + 3);
       model::startrule::Check checks[4];
-      for (int r = 0; r < 4; ++r) checks[r] = {all[r][0], all[r][1], all[r][2], all[r][3], all[r][7], all[r][8]};
+      for (int r = 0; r < 4; ++r) checks[r] = {all[r][0], all[r][1], all[r][2], all[r][3], all[r][7], all[r][8], all[r][9]};
       const model::startrule::Decision decision = model::startrule::decide(checks);
       keep_files = decision.keep;
       const bool reuse = decision.reuse;
+      if (reuse && !decision.shrink_to && fr < own + margin)
+        std::printf("rank %d: only %.1f GiB are free beside the cache file, which stays as it is\n", a.rank, (fr - own) / gib);
       const uint64_t bytes = decision.bytes;
       bool all_fit = true, one_set = true;
       for (int r = 0; r < 4; ++r) all_fit = all_fit && all[r][1] != 0, one_set = one_set && all[r][3] == all[0][3];
@@ -1326,7 +1329,7 @@ int main(int argc, char** argv) {
         std::printf("kept sessions: every rank's file is fit, but they are not of one file set and version numbers (identities %016llx %016llx %016llx %016llx): they do not belong together, so new cache files\n",
                     (unsigned long long)all[0][3], (unsigned long long)all[1][3], (unsigned long long)all[2][3], (unsigned long long)all[3][3]);
       if (decision.keep) {
-        std::printf("rank %d: kept sessions: the smallest offer is %.2f GiB (free space minus 32 GiB or --disk-gib, ranks 0-3: %.2f %.2f %.2f %.2f GiB), under 1 GiB: no disk tier this start; "
+        std::printf("rank %d: kept sessions: the smallest offer is %.2f GiB (ranks 0-3: %.2f %.2f %.2f %.2f GiB), under 1 GiB: no disk tier this start; "
                     "every rank's cache file is fit and is left as it is (%.2f GiB here) for the next start\n",
                     a.rank, bytes / gib, all[0][0] / gib, all[1][0] / gib, all[2][0] / gib, all[3][0] / gib, kbytes / gib);
       } else if (model::startrule::tier_opens(decision)) {  // reused files are opened whatever their size; new ones when the offer makes a tier
@@ -1341,7 +1344,7 @@ int main(int argc, char** argv) {
         }
       }
       if (all[0][6]) m.results_open();  // the stored image results' file side and writer thread are made now, with the tier, never at a request; none are made when results are off
-      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space minus 32 GiB, ranks 0-3: "
+      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; offers of ranks 0-3: "
                   "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
                   m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
                   all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);

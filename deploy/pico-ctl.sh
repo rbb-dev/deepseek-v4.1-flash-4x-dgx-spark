@@ -45,8 +45,8 @@ reap_text() {
 }
 
 # ---- the SSD cache files in each Spark's spill directory: rank<r>.<tag>.spill (and .index) for the serving tag (`service`, or the last --disk-tag of
-# the serving settings) and for every other tag a test or an arm used. The serving start offers each Spark's free space minus 32 GiB with its own file counted as free, so the other
-# tags' files are what can make it offer less than its kept file (docs/engine.md, "Start-up").
+# the serving settings) and for every other tag a test or an arm used. The serving start offers each Spark's free space minus 32 GiB with its own file counted as free, and never less than that file, so the other
+# tags' files can keep it from growing but take nothing from it (docs/engine.md, "Start-up").
 
 # rank $1's spill directory as the fleet file writes it ({rank} replaced; a leading ~/ is that Spark's home, which its own shell expands)
 spill_dir() {
@@ -85,7 +85,7 @@ EOF
 }
 
 # one Spark's lines from its "TAG BYTES" lines on stdin: the line to show, then "@S\tlabel\tfile\toffer\twant\tbyroom\thead" for the summary. The serving start's offer is the
-# free space plus its own file (the engine counts it as free), less 32 GiB, at most --disk-gib ($2, in GiB); $3 is the serving tag; byroom: the offer is the free space
+# free space plus its own file (the engine counts it as free), less 32 GiB but never less than that file, at most --disk-gib ($2, in GiB); $3 is the serving tag; byroom: the offer is the room, not --disk-gib
 cache_line() {
   sort | awk -v label="$1" -v cap="$2" -v tag="${3:-service}" '
     function gib(b) { return sprintf("%.2f GiB", b / 1073741824) }
@@ -96,7 +96,7 @@ cache_line() {
     $1 == tag { sv = $2 + 0; have = 1; next }
     { oth += $2; list = list (list == "" ? "" : ", ") ($1 == "-" ? "(untagged)" : $1) " " gib($2); n++ }
     END {
-      room = free + sv - 34359738368; if (room < 0) room = 0
+      room = free + sv - 34359738368; if (room < sv) room = sv
       offer = cap * 1073741824; byroom = 0; if (room < offer) { offer = room; byroom = 1 }
       printf "pico-ctl: cache files on %s: %s %s (the serving tag)", label, tag, have ? gib(sv) : "none"
       if (n) printf "; other tags %s: %s", gib(oth), list
@@ -206,7 +206,7 @@ cache_note() {
   else
     echo "pico-ctl: the next serving start: not every Spark's cache files were read, so what it will do with them is not said"
   fi
-  [ "$others" = 0 ] || log "note: the other tags' files take space the serving tag's offer is made from (free space plus its own file, less 32 GiB); pico-ctl.sh drop-tag TAG removes a finished tag's files"
+  [ "$others" = 0 ] || log "note: the other tags' files take space the serving tag's cache could grow into; pico-ctl.sh drop-tag TAG removes a finished tag's files"
   return 0
 }
 

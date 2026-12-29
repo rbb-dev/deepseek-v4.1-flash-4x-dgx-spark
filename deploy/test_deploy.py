@@ -921,7 +921,7 @@ class CacheFilesTests(unittest.TestCase):
                 f.write("x")
         else:
             with open(path, "wb") as f:
-                f.truncate(gib << 30)
+                f.truncate(int(gib * (1 << 30)))
                 if gib and head and name.endswith(".spill"):
                     words = [0x3130484647514344, 1, 0, 0, head[0] | head[1] << 32, (head + (1,))[3], 1, 1, 1, 0, 0, 0, head[2], 0, 0, 0]
                     for at in (0, 384 << 10):
@@ -1038,14 +1038,14 @@ class CacheFilesTests(unittest.TestCase):
         with open(os.path.join(self.home, "dsgb10", "pico.env"), "w") as f:
             f.write(text)
 
-    def test_cache_says_the_serving_start_will_cut_and_to_what(self):
+    def test_cache_says_a_full_disk_takes_nothing_from_the_file(self):
         self.put(self.home, "rank0.service.spill", 50), self.put(self.worker, "rank1.service.spill", 50)
-        self.df(self.home, 70), self.df(self.worker, 20)  # rank 0 offers 70 + 50 - 32 = 88 GiB, the worker 20 + 50 - 32 = 38 GiB: under the file
+        self.df(self.home, 70), self.df(self.worker, 20)  # rank 0 offers 70 + 50 - 32 = 88 GiB, the worker its file: 20 + 50 - 32 is less
         p = self.ctl("cache")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("will cut", p.stdout)
-        self.assertIn("50.00 GiB to 38.00 GiB", p.stdout)
-        self.assertIn("tester@w1", p.stdout)  # whose offer it is
+        self.assertNotIn("will cut", p.stdout)
+        self.assertIn("holds", p.stdout)
+        self.assertIn("the smallest offer, 50.00 GiB on tester@w1", p.stdout)
         l0 = [l for l in p.stdout.splitlines() if "cache files on rank 0" in l][0]
         self.assertIn("offer 88.00 GiB", l0)
 
@@ -1099,12 +1099,12 @@ class CacheFilesTests(unittest.TestCase):
         self.pico_env("ENGINE_ARGS=--weights w --disk-gib 40 --pool-free-gib 6\n")
         p = self.ctl("cache")
         self.assertIn("50.00 GiB to 40.00 GiB", p.stdout)
-        self.df(self.worker, 0)  # 0 + 50 - 32 = 18 GiB is a tier: cut to 18; with a smaller file it would be under 1 GiB
+        self.df(self.worker, 0)
         self.pico_env("ENGINE_ARGS=--weights w\n")
-        self.put(self.worker, "rank1.service.spill", 33)  # 0 + 33 - 32 = 1 GiB: still a tier
+        self.put(self.worker, "rank1.service.spill", 33)
         p = self.ctl("cache")
-        self.assertIn("will cut", p.stdout)
-        self.put(self.worker, "rank1.service.spill", 32)  # 0 + 32 - 32 = 0: no tier this start, the files are left
+        self.assertIn("50.00 GiB to 33.00 GiB (the smallest file)", p.stdout)
+        self.put(self.worker, "rank1.service.spill", 0.5)  # under 1 GiB: no tier this start, the files are left
         p = self.ctl("cache")
         self.assertIn("no tier", p.stdout)
         self.assertIn("left", p.stdout)
