@@ -3,61 +3,57 @@
   "target": 32000,
   "prompt_tokens": 32000,
   "completion_tokens": 64,
-  "ttft_s": 1.9544892311096191,
-  "prefill_tok_s": 16372.563987898102,
-  "decode_tok_s": 140.46855179914743,
+  "ttft_s": 1.905529260635376,
+  "prefill_tok_s": 16793.23464669862,
+  "decode_tok_s": 130.1293368869558,
   "chunks": 64
  },
  {
   "target": 128000,
   "prompt_tokens": 128000,
   "completion_tokens": 64,
-  "ttft_s": 7.641343832015991,
-  "prefill_tok_s": 16750.980300572362,
-  "decode_tok_s": 124.78543836219355,
+  "ttft_s": 7.559179306030273,
+  "prefill_tok_s": 16933.05513971458,
+  "decode_tok_s": 119.04786988409282,
   "chunks": 64
  },
  {
   "target": 256000,
   "prompt_tokens": 256000,
   "completion_tokens": 64,
-  "ttft_s": 15.443208932876587,
-  "prefill_tok_s": 16576.86567038598,
-  "decode_tok_s": 123.46125079195393,
+  "ttft_s": 15.202093124389648,
+  "prefill_tok_s": 16839.78633108644,
+  "decode_tok_s": 124.56067710481595,
   "chunks": 64
  },
  {
   "target": 512000,
   "prompt_tokens": 512000,
   "completion_tokens": 64,
-  "ttft_s": 31.75546360015869,
-  "prefill_tok_s": 16123.209739486889,
-  "decode_tok_s": 132.60218714370595,
+  "ttft_s": 31.17875361442566,
+  "prefill_tok_s": 16421.438981547675,
+  "decode_tok_s": 140.8182129210699,
   "chunks": 64
  },
  {
   "target": 1000000,
   "prompt_tokens": 1000000,
-  "completion_tokens": 64,
-  "ttft_s": 65.0724585056305,
-  "prefill_tok_s": 15367.484539000066,
-  "decode_tok_s": 131.71410626805678,
-  "chunks": 64
+  "completion_tokens": 256,
+  "ttft_s": 64.4198625087738,
+  "prefill_tok_s": 15523.162593894123
  },
  {
   "target": 2050000,
-  "prompt_tokens": 2049999,
+  "prompt_tokens": 2050000,
   "completion_tokens": 256,
-  "ttft_s": 148.15526580810547,
-  "prefill_tok_s": 13836.828470580396
+  "ttft_s": 146.97867965698242,
+  "prefill_tok_s": 13947.60114041215
  },
  {
   "target": 4000000,
-  "prompt_tokens": 3999999,
-  "completion_tokens": 64,
-  "ttft_s": 339.0857639312744,
-  "prefill_tok_s": 11796.422691489684,
-  "decode_tok_s": 117.2108308652068,
-  "chunks": 64
+  "prompt_tokens": 4000000,
+  "completion_tokens": 256,
+  "ttft_s": 337.02804160118103,
+  "prefill_tok_s": 11868.448634115028
  }
 ]

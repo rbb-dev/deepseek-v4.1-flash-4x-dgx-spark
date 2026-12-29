@@ -11,7 +11,7 @@ front-end's memory limits with the image memory the engine lends; `pico-engine` 
 
 | To | Command | What happens |
 |---|---|---|
-| start everything | `systemctl --user start pico-memlimit pico-media pico-engine pico-front` | `prepare` sets the GPU clock (`tools/gpu-clock`, in the `ds41f-4xgx10-switchless` folder), copies the engine, `fleet.conf`, `cfmlp_cml.bin` and every abliteration file (`~/dsgb10/ablit/*.bin`) to the workers, drops the page cache of every model file and then every Spark's clean cache, checks `MIN_AVAIL_GIB`, starts ranks 1-3; rank 0 loads; `ready` waits for its socket |
+| start everything | `systemctl --user start pico-memlimit pico-media pico-engine pico-front` | `prepare` sets the GPU clock (`tools/gpu-clock`, in the `ds41f-4xgx10-switchless` folder), copies the engine, `fleet.conf`, `cfmlp_cml.bin` and every abliteration file (`~/dsgb10/ablit/*.bin`) to the workers, drops the page cache of every model file and then every Spark's clean cache, has the kernel compact the free memory and switches its [background compaction](#background-compaction) off, checks `MIN_AVAIL_GIB`, starts ranks 1-3; rank 0 loads; `ready` waits for its socket |
 | stop the engine | `systemctl --user stop pico-engine` | rank 0 ends the request in flight, writes every conversation to the SSD cache, syncs the files and stops ranks 1-3; `reap` ends what is left on the workers. `pico-front` stays up and holds new requests for `HOLD_S`, then answers 503 with `Retry-After` |
 | restart the engine | `systemctl --user restart pico-engine` | a stop and a start; the conversations come back from the SSD cache |
 | restart the front-end alone | `systemctl --user restart pico-front` | the engine is untouched; the session table (`run/front.table`) keeps the conversations |
@@ -25,6 +25,15 @@ table below). To keep the units across a reboot: `systemctl --user enable ...` a
 **Without systemd.** `engine/server/service.sh start | stop | status | restart | forget` runs the same engine under a supervisor
 process, with its settings in the environment (the script's header lists them), and the logs in `~/dsgb10/service/logs`. Use one
 way on a set of Sparks.
+
+## Background compaction
+
+Linux compacts free memory in the background (`kcompactd0`, `vm.compaction_proactiveness`). Beside the engine this takes a CPU core and slows the steps, so
+`pico-ctl.sh prepare` sets it to 0 on every Spark, and `reap` puts each Spark's own value back when the engine stops. The value is kept in
+`~/dsgb10/run/compaction.was`; one you set while the engine runs stays. It needs the sudo line of [setup.md](setup.md); without it the start goes on and logs
+a refusal.
+
+Background: Oracle's [Linux Memory Compaction](https://blogs.oracle.com/linux/linux-memory-compaction-part-1).
 
 ## The ring lend
 

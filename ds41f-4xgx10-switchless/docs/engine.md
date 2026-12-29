@@ -961,6 +961,7 @@ What it does:
 - **Where a turn started.** Both logs say it in counts, never text or ids, under the same request
   number. dsfront's `req N plan:` names the session the request continues in place, the one it
   forks from, or a new one, with the bytes of text and the ids it shares with the best match.
+  A repeated conversation goes on in its own session, unless a fork saves 1,024 tokens or more.
   With `DSGB10_LOG_DETAIL=1`, rank 0's `serve: req N restart:` says where the state came from, and for a cold start why:
   - no base named: the best match shared under 64 bytes;
   - a session or base the engine does not hold: lost at an engine restart, or evicted;

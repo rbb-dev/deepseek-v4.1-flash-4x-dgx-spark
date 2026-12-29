@@ -128,7 +128,7 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 | `--interleave-whole-rows N` | 32768 | 32768 | With nobody decoding, a prompt of at most N rows to compute is processed whole. |
 | `--interleave-gap-ms N` | 600 | 600 | The longest a decoder waits between steps; the piece size follows from it (at least 100). |
 | `--interleave-rows N` | 0 | 0 | A fixed piece size instead (0 means from the gap). |
-| `--interleave-share P` | 40 | 40 | The decoders' share of the time, per cent (10 to 90). |
+| `--interleave-share P` | 10 | 10 | The decoders' share of the time, per cent (10 to 90). |
 | `--interleave-burst-max-ms N` | 1000 | 1000 | One decode window at most (at least 50). |
 | `--interleave-push-rows N` | 131072 | 131072 | A queued prompt of at most N rows starts beside the one being processed. 0 means none. |
 | `--wait-bound-ms N` | 2000 | 2000 | The longest a request goes without a token while others decode (0 means no turns; otherwise at least 100). |
@@ -214,6 +214,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_DRAFT1` | 4 | off | A batch step of this many sessions or more makes all their drafts in one pass. Every rank. |
 | `DSGB10_DRAFT_MAX` | 7 | 5 | Block rows of a one-session draft pass (5 to 7). Every rank. |
 | `DSGB10_DRAFT_SEE` | 5 | 7 | With `DRAFT_MAX` above 5: the block's first places that look at each other alone. At 5 the first five drafts are those of the block the drafter was trained on. Every rank. |
+| `DSGB10_PATTERN` | 1 | off | Record drafts: in tables, lists and JSON the last records tell how the next one goes on ([batching.md](batching.md#record-drafts)). Needs `DRAFT_MAX=7` and `COPY_ROWS` above 8. No reply changes. Every rank. |
 | `DSGB10_DRAFT_DYN` | 4 | off | With `DRAFT_MAX` above 5: the long block runs only after a step that accepted at least this many drafts. Every rank. |
 | `DSGB10_HEAD4_C1` | 1 | off | Keeps the FP8 copy of the draft head beside the 4-bit one. Every rank. |
 | `DSGB10_CF_MLP` | none (`pico.env` names the file) | none | The confidence network (`tools/stack4/cfmlp_cml.bin`). Without it the batch confidence setting does nothing. A start whose file is missing or of the wrong size stops. Compared by content across ranks. |
@@ -293,6 +294,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_LOG_DETAIL=1` | off in serve | A serving engine also prints per-request detail (how far a prompt is read after each piece, with the time), the per-step timeline and the spill and split lines. Every other mode prints them. The line with a request's verify steps and drafts is printed for every request that verified drafts, with or without it. |
 | `DSGB10_STORE_CHECK=1` | off | Print the store's digest after each window, state and reservation command; the four ranks' lines must agree. |
 | `DSGB10_LCP_CHECK=1` | off | A test switch. A request that waits for room keeps its common prefix with its conversation instead of comparing the two again; with this, rank 0 also compares them every time and stops the engine if the kept value differs. The start prints a line when it is on. Rank 0's environment is enough. |
+| `DSGB10_SIEVE=0` | on | Do not hold spare memory while the weights are read. |
 | `DSGB10_NO_GATHER_ALIAS=1`, `DSGB10_ALIAS_CHECK=1` | off | Keep separate copies of gathered weights, or check every slot's checksum in place. |
 | `DSGB10_VMM_POISON=1` | off | Freed chunks are filled, so a stale read shows. |
 | `DSGB10_CERT_SAMPLED=0` | on | With `DSGB10_CERT=1`, sampled rows keep the full head. Every rank. |
@@ -326,6 +328,7 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_NO_AHEAD=1` | No step queued behind the running one. |
 | `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step. |
 | `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget per gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
+| `DSGB10_PF_GROUP=0` | Prompts that wait at the same moment are read one after another, not by one pass. |
 | `DSGB10_RUN_EDGE=0\|1\|2\|3` | `3` (both bits) is the default, `0` neither. Bit 1: a unit of prompt work is charged the decoders' measured first step, plus the largest overrun of the last eight units, instead of a full step. Bit 2: the decoders' window between a reader's units is a count of steps the run ends itself, instead of milliseconds ended by the pause word. |
 | `DSGB10_REST_UNITS=N` | The budget of the copy at a request's end. |
 | `DSGB10_IMAGE_SCRATCH=1` | Make a piece's image through device scratch. |
@@ -365,7 +368,7 @@ carries none of their code.
 `DSGB10_LEND_FAIL`, `DSGB10_PFLOAN_FAIL`, `DSGB10_LOAN_GATE`, `DSGB10_VIT_FAIL`, `DSGB10_VIT_FREEZE`, `DSGB10_VIT_POISON`,
 `DSGB10_VIT_DUMP`, `DSGB10_VIT_MIDTEST`, `DSGB10_VIT_BUDGET_MS`, `DSGB10_IMAGE_SLOW`, `DSGB10_PULL_STALL_MS`, `DSGB10_YIELD_WAITS`,
 `DSGB10_JOIN_SHORT`, `DSGB10_JOIN_SHORT_MS`, `DSGB10_ALLOC_TOP`, `DSGB10_ALLOC_OUTSIDE`, `DSGB10_VACATE_BUSY`, `DSGB10_MOVE_FAULT`,
-`DSGB10_ENGRAM_BREAK`, `DSGB10_IMAGES_ANY_MODE`, `DSGB10_NO_LEND`. Each is read only by the tests that use it. `DSGB10_LEND_FAIL=rank:R,step:B|C|back|win
+`DSGB10_ENGRAM_BREAK`, `DSGB10_IMAGES_ANY_MODE`, `DSGB10_NO_LEND`, `DSGB10_END_FAULT`. Each is read only by the tests that use it. `DSGB10_LEND_FAIL=rank:R,step:B|C|back|win
 [,skip:N][,tenant:T][,count:C]` fails that rank's step of tenant T's changes at its occurrences N+1 to N+C (once by default;
 `engine/model/lend_fault.h`). `DSGB10_NO_LEND=1` (rank 0) stops an image read that waits for pixels from lending its line (ds41f-4xgx10-switchless/docs/vision.md "The known limit"): the
 control arm of `pull_store_test.py lend`.
@@ -396,7 +399,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--ablit-alias SUFFIX` | `ablit` | Serve `NAME-SUFFIX` on the next abliteration slot (repeatable, up to 4, in the engine's `--ablit` order). A name whose slot the engine did not load is refused, never run as `NAME`. |
 | `--no-ablit-alias` | | Serve `NAME` only. |
 | `--thinking`, `--no-thinking` | thinking on | Thinking for a request that does not say. The later of the two wins. |
-| `--temperature T`, `--top-p P` | 1.0, 1.0 | Sampling defaults for a request that names none (temperature 0 to 2; top_p above 0 and at most 1). DeepSeek's rules apply: thinking on, temperature 1.0 and top_p at least 0.95; thinking off, top_p 1.0. |
+| `--temperature T`, `--top-p P` | 1.0, 1.0 | Sampling defaults for a request that names none (temperature 0 to 2; top_p above 0 and at most 1). DeepSeek's rules for top_p apply: thinking on, at least 0.95; thinking off, 1.0. |
 | `--max-tokens N` | 1048576 | Default and cap for `max_tokens`. |
 | `--front-mib N` | 840 | The memory the process may hold, read every 10 s. The same number as the engine's. 0 means not watched. |
 | `--front-table-mib N` | 0 | The session table's cap. 0 derives it from `--front-mib` (the cap divided by 1.1, minus 107 MiB); with both 0, no limit. |

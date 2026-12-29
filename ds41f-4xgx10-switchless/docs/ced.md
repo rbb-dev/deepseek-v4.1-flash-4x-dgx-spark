@@ -43,6 +43,7 @@ These use model.py's 0-indexed layers, with L/2 = 20 and n_win = W = 128.
   - Global attention is unchanged: each query takes its top 512 of the compressed positions [0, i]
     through layer 20's pool, so it reaches the whole prompt.
 - **Output.** Logits are needed at P−1 only. Nothing in the decoder exists for positions before s.
+  - In layer 39 only the last row goes on into the experts: the head reads no other (`Model::Impl::ffn_last_p`).
 - **Decode.** Each decoder ring now holds the replay's keys for [P−128, P), which is a full window. A
   decode step at t ≥ P sees [t−127, t], which lies inside [s, t], so decode is unchanged.
   - The approximation survives only in hidden states. Through the chain of windows, layer 39 at t

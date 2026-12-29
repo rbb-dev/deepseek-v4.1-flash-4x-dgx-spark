@@ -270,8 +270,8 @@ is parallel. A prompt longer than the window is a 400 that says, in Anthropic's 
 "prompt is too long: N tokens > M maximum" (Claude Code compacts on it). A request the engine will not run gets its HTTP status
 streamed too (400, or 503 with `Retry-After` for one it may run later): a stream's headers wait up to a second for the engine's
 first answer, and a request that waits longer opens its stream then. Sampling defaults to temperature 1.0 and top-p 1.0
-(`--temperature`, `--top-p`) and follows DeepSeek's rules for this model: thinking on samples at temperature 1.0 and top-p at
-least 0.95, thinking off at top-p 1.0 and the request's temperature (0 is greedy); top-p 0 is refused with a 400. `max_tokens` defaults to its cap, `--max-tokens` (1,048,576).
+(`--temperature`, `--top-p`) and the request's temperature counts with thinking on and off (0 is greedy); top-p follows
+DeepSeek's rules for this model: at least 0.95 with thinking on, 1.0 with thinking off; top-p 0 is refused with a 400. `max_tokens` defaults to its cap, `--max-tokens` (1,048,576).
 With no session id, a request that extends an earlier one's messages resumes from its state;
 `usage.prompt_tokens_details.cached_tokens` (`cache_read_input_tokens` on Messages) counts the prompt tokens reused. For pi (0.84.3 here), put
 [bench/piturn/models.json](bench/piturn/models.json)'s `dsgb10` provider in `~/.pi/agent/models.json`

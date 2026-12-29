@@ -117,6 +117,11 @@ with `DSGB10_VMM_POISON=1`).
 - **Bookmarks.** A window bookmark takes 2 chunks and the end bookmark 3, used as raw bytes in their KV slices. A bookmark
   takes only chunks that leave every line's reservation covered, counting what is free and what evicting can give back
   (`take_extra`); with none to spare it is not taken, and a later restart starts at an earlier one.
+- **The end of a prompt.** A window bookmark alone gives no first token, and it keeps no ratio-2 carry. For the 256 latest prompts of
+  128 positions or more each Spark also keeps the prompt's last row before the output head and one position of the carry
+  (`server/kept_end.h`, 7 MiB). The same prompt sent again restores the bookmark at its end, takes that row and carry into its line,
+  reads nothing, and draws its first token with its own sampling settings. Not for a prompt that asks for its log-probabilities, one that ends with
+  an image, or after a restart of the engine: those restart at an earlier bookmark.
 - **The fork point.** Bookmarks are thinned with the distance from a conversation's end, so a long one has none near its
   beginning. A conversation that began as a fork also keeps the one at the last multiple of `--snap-every` it has in common with
   its base: the next conversation that begins the same way restarts there. It is a bookmark like any other when memory is short

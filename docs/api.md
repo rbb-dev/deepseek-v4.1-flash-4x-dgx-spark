@@ -2,18 +2,20 @@
 
 Endpoints, sampling rules, images and video, errors and limitations.
 
-The front-end serves three APIs on one port and key, as `Authorization: Bearer KEY` or Anthropic's `x-api-key: KEY`:
+The front-end serves these APIs on one port and key, as `Authorization: Bearer KEY` or Anthropic's `x-api-key: KEY`:
 
 | Route | API |
 |---|---|
 | `/v1/chat/completions` | OpenAI Chat Completions, streamed or whole: reasoning, tool calls, images, log-probabilities. |
 | `/v1/responses` | OpenAI Responses, streamed or whole: reasoning items, function calls, images. Stateless: each request carries the whole conversation; `previous_response_id` is ignored. |
 | `/v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages, streamed or whole: thinking blocks, tool use and results, Claude Code's deferred tools and tool references, images. |
+| `/v1/completions` | OpenAI's legacy Completions, streamed or whole: one prompt as it is, text or token ids, with no chat template around it. `echo` with `logprobs` gives the prompt's own log-probabilities (whole replies only). `cache_salt` keeps a prompt's cached part apart from everyone else's. |
+| `/tokenize`, `/detokenize` | A text's token ids (`{"prompt": "..."}`), and the text of ids (`{"tokens": [...]}`). |
 | `/v1/models` | The served name and one name per loaded abliteration variant (served: `-ablit`, `-derisked`). |
 | `/health` | Plain text, no key: `ok`, or 503 while the engine is not connected or the ring is lent. |
 | `/dashboard` | The dashboard ([Dashboard](dashboard.md)). |
 
-All three are converted and rendered by DeepSeek's [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0, which also
+The three chat APIs are converted and rendered by DeepSeek's [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0, which also
 reads the model's reply back into each API's events; it is vendored with small fixes, each listed in its `PATCHES.md`. Sessions, prefix
 reuse, stop strings, the loop guard and images are shared, so a conversation costs the same whichever API it comes by.
 
@@ -24,9 +26,9 @@ order written, on every route. A request that turns this off (`parallel_tool_cal
 **Model names.** `deepseek-v4.1-flash-1214-ablit` and `deepseek-v4.1-flash-1214-derisked`, the served name with `-ablit` or `-derisked` added, run those variants (`deploy/ablit.conf` lists them); any other `model`
 value runs the served model. `deepseek-v4.1-flash-1017` and its `-ablit` are accepted too.
 
-**Sampling.** A request that names no value gets the front-end's defaults. DeepSeek's rules for this model apply on all three
-routes: with thinking on, temperature is 1.0 and top_p at least 0.95, whatever the request names; with thinking off, top_p is
-1.0 and the temperature is the request's (0 is greedy). A value the mode ignores is accepted, as DeepSeek's API accepts it. A
+**Sampling.** A request that names no value gets the front-end's defaults. On all three routes the temperature is the request's
+(0 is greedy), with thinking on too; DeepSeek's own API ignores it there and samples at 1.0. For top_p DeepSeek's rules apply:
+at least 0.95 with thinking on, 1.0 with thinking off, and a value the mode ignores is accepted. A
 temperature outside 0 to 2, or a top_p outside (0, 1], is refused with 400; top_p 0 is an error, not greedy. A request without
 an effort gets `high`. A temperature above 0 samples at max(T, 1e-5), as DeepSeek's reference sampler does.
 

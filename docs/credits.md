@@ -15,6 +15,7 @@ The work this project builds on, and what comes from where. Licences and files: 
 - **bonellisystems**: the MXFP4 kernels of the head, the draft model and the shared expert (all
   from shan-krish/pico-dgx-ds4); the design of the prompt attention split by tokens (`DSGB10_PF_DP`) and the idea behind the L2
   prefetch control (`DSGB10_L2PF_SKIP`).
+- **[SmallTide](https://github.com/raspy135/SmallTide) by raspy135** and **[cohorra-ds41-fast](https://github.com/Cohorra/cohorra-ds41-fast) by Cohorra** (MIT): the idea of drafting from the pattern of the last records.
 - **[ds41-fast](https://github.com/knapcio/ds41-fast) by knapcio** (MIT): the way a prompt's passes run: two at a time with one read of the
   experts, their sums by bands of columns in the L2 cache, and passes that pause between layers for the sessions that decode;
   [`NOTICE`](../NOTICE) lists the files.
@@ -22,6 +23,7 @@ The work this project builds on, and what comes from where. Licences and files: 
   expert and other kernel forms; [`NOTICE`](../NOTICE) lists each.
 - **[deep-pico](https://github.com/aidendle94/deep-pico) by aidendle94** (MIT): the idea of the sampler's last block exchanging a whole row when the
   candidates do not reach the cut.
+- **[local-llm](https://github.com/evanwtf/local-llm) by evanwtf**: the idea to hold spare memory while the weights are read (`docs/connectx-slowdown.md` there).
 - **xCreate**: the idea behind Loop Repair, from the Inferencer app's "Thinking Detection", "to stop thinking loops and gracefully
   continue the response" (Inferencer 2.2.2).
 - **The coding agent pi** (MIT): its system prompt, tool definitions and tool texts in the agentic edit bench; `NOTICE` lists

@@ -50,6 +50,19 @@ a chain. Each checked draft moves an offset for its place in the chain, kept apa
 drafts and other sampled ones. `3` (served) applies it to shared steps and to a request alone, `1` to shared steps only,
 `2` to a request alone only, `0` turns it off.
 
+### Record drafts
+
+In a table, a list or JSON the last records tell how the next one goes on (`engine/model/pattern.h`, `DSGB10_PATTERN`). Behind the
+drafter's whole block the text of the last 4,096 tokens is searched for places that read the same with every number left open: the
+last eight units first, then four, a number being one unit however many tokens it has. Fixed text repeats, a number that stays
+repeats, and a number goes on when it rose or fell evenly over the last three records; at anything else the drafts end. Up to eight
+follow, and the step checks them like the drafter's own, so no reply changes.
+
+The search is the same for one request and for 32: a block of the GPU per request, all at the same time, and a request whose drafter
+is unsure leaves it at the first look. How many are checked depends on how often they held in that conversation. A request alone
+takes a step of up to 16 rows. In a shared step they stand in the same choice as every other request's drafts; two requests of a
+step (all three of three) may take up to 16 rows, the others up to 8.
+
 ## Sampled requests: the Gumbel path and coupled drafts
 
 A sampled request can draw through the Gumbel-max sampler, and its drafts can be chosen with the request's

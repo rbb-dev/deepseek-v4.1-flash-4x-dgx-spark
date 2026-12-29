@@ -98,7 +98,7 @@ Reference: [vision.md](vision.md), [media.md](media.md), [protocol.md](protocol.
 - A text prompt with 8,192 rows or more left runs in passes of up to 32,768 rows. A pass stops between two of the model's layers, the other requests
   take a step, and the pass continues.
 - Other prompts run in pieces. A piece and one decoding step fit into `--interleave-gap-ms` (600).
-- `--interleave-share` (40) is the share of the time, in percent, that the generating requests keep.
+- `--interleave-share` (10) is the share of the time, in percent, that the generating requests keep.
 - At most two long prompts run at once. A prompt of up to `--interleave-push-rows` (131,072) does not wait behind a longer one.
 - The switch, the share, the gap and both row limits can be changed on the dashboard.
 
@@ -133,7 +133,7 @@ A greedy request, or a sampled one with a seed, gets the same reply bit for bit 
 | Case | How |
 |---|---|
 | Beside other requests | Every row of a shared step is computed with the arithmetic of a small step. |
-| Sent again | The rest of a reused prompt takes the same path as a new one (`DSGB10_REUSE_EXACT=1`). |
+| Sent again | The end of the prompt is kept: nothing is read, and the first token is drawn anew. Otherwise the rest of a reused prompt takes the same path as a new one (`DSGB10_REUSE_EXACT=1`). |
 | After a conversation that begins the same way | Its last 128 tokens are read as they would be alone. |
 | A long prompt beside other users | The passes and pieces give the result of one pass. |
 | Growing into a larger window | The conversation is processed again, not converted. |

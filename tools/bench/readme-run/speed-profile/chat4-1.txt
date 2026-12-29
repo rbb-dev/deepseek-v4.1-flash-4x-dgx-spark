@@ -1,2 +1,2 @@
-chat 4 users: 174.1 tok/s total  (7219 tokens in 41.5 s)
-chat 4 users: TG 195.9 tok/s while all 4 decode (29.1 s of the 41.5 s run)
+chat 4 users: 165.3 tok/s total  (6625 tokens in 40.1 s)
+chat 4 users: TG 192.8 tok/s while all 4 decode (23.4 s of the 40.1 s run)

@@ -35,6 +35,8 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   while a burst is read, only the sessions that decoded before it run (a member of the burst joins them once its wait reaches
   `--wait-bound-ms`), so the decode runs stay narrow, but a member's own reply pauses after its first token for up to that bound. A prompt that only waits (for an image's pixels, the image encoder or
   memory) is not a burst: nobody is held for it. `=0`: a burst is read whole.
+- **Short prompts that wait together are read together** (`model/prefill_group.cu`), each with exactly the bits it gets alone: at most 16 prompts and 2,400
+  rows a pass, text only. Beside decoding sessions the pass keeps the gap. Nobody waits for a request that has not come.
 - **The run's edge (on by default, both bits, `DSGB10_RUN_EDGE=3`; `--setenv DSGB10_RUN_EDGE=1`, `=2` or `=0` are test controls; the start line says which runs).** Bit 1 charges what is measured: the runs' first step or
   the measured edge, whichever is longer, plus the largest overrun of the last eight units, measured against the session longest
   silent among the sessions the next run can take (one parked, waiting for the pool or held out of the runs is not counted); before any
@@ -81,7 +83,7 @@ prompt with 8,192 rows or more to process, read on the lent set of buffers, keep
   command names it returns to the command loop, and `Model::prefill_resume` goes on from that line. Its rows stay in the lent set, where no
   other pass runs while it is paused; a short prompt that arrives is read on the standing set.
 - **Its layers run inside the decoders' own run.** The run's command carries a rate, layers per step (`Cmd::weave_rate`, from the share, the
-  measured time of a step on the device and of a layer): before step k the pass is brought to rate x k layers past where the run found it, queued
+  measured time of a step on the device and of a layer; learned while the prompt is read, and never more layers at a time than the gap leaves): before step k the pass is brought to rate x k layers past where the run found it, queued
   ahead of the step. The count of steps decides, never a clock, so every rank queues the same layers before the same step. The run ends with
   the step behind the pass's last layer; the next pass, or the prompt's end with its first token, starts between two runs.
 - **An arrival ends the run at the step in progress.** No step is queued behind the next layers, and rank 0 looks for arrivals while it waits.
@@ -113,7 +115,7 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
   left whole when the part before the cut would be under 128 rows. A prompt read in one piece is judged with the replay counted; where
   no piece fits, only a prompt too short to cut (under 256 rows) is read in one piece.
 - **The window follows the share.** After a piece of T ms the decoders get T x share / (100 - share) ms of decode
-  (`--interleave-share`, 40 %: 0.67 x T), at most `--interleave-burst-max-ms` (1,000). The window's end is set at its
+  (`--interleave-share`, 10 %: 0.11 x T), at most `--interleave-burst-max-ms` (1,000). The window's end is set at its
   first step, and a decode run ends at the step that crosses it.
 - **Arrivals and pieces alternate.** While a prompt is processed, a new request is admitted between two pieces, never two in
   a row, so a stream of short prompts cannot starve the long one; a short prompt waits for at most one piece and one
@@ -129,7 +131,7 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
 | `--interleave-whole-rows N` | 32,768 | yes | with nobody decoding, processed whole up to this many rows to compute (at least `--prefill-rows`); beside decoding sessions the gap decides, and a prompt under it is a brief reader |
 | `--interleave-push-rows N` | 131,072 | yes | a second reader up to this many rows to compute; 0 means none |
 | `--interleave-gap-ms N` | 600 | yes | the longest silence of a decoding session (at least 100) |
-| `--interleave-share N` | 40 | yes | % of the time decoders get while a prompt is processed (10 to 90) |
+| `--interleave-share N` | 10 | yes | % of the time decoders get while a prompt is processed (10 to 90) |
 | `--interleave-burst-max-ms N` | 1,000 | yes | one decode window at most (at least 50) |
 | `--interleave-rows N` | 0 | no | a fixed piece size (0 means from the gap) |
 

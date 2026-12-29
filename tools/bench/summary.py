@@ -99,8 +99,8 @@ def main():
     row('one user, chat: TG (average of 27, tok/s)', lambda r: f1(r['chat']))
     row('one user, code: TG (average of 27, tok/s)', lambda r: f1(r['code']))
     for key, label in [(k + str(u), f'{u} users, {n}') for u in (4, 8, 16, 32) for k, n in (('h', 'chat'), ('d', 'code'), ('c', 'copies'))]:
-        row(f'{label}: TG while all users decode (median of 3, tok/s)', lambda r, key=key: f1(r[key + '_tg']))
-        row(f'{label}: all tokens over the whole run (median of 3, tok/s)', lambda r, key=key: f1(r[key]))
+        row(f'{label}: TG while all users decode (median, tok/s)', lambda r, key=key: f1(r[key + '_tg']))
+        row(f'{label}: all tokens over the whole run (median, tok/s)', lambda r, key=key: f1(r[key]))
     for i in range(max((len(r['prefill']) for r in R.values()), default=0)):
         row(f'one cold prompt (PP) {i + 1} (tokens: time, tok/s)',
             lambda r, i=i: f"{r['prefill'][i][0]:,}: {r['prefill'][i][1]:.1f} s, {r['prefill'][i][2]:,.0f}" if i < len(r['prefill']) else '-')

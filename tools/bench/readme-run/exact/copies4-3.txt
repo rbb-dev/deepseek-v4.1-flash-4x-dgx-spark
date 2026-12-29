@@ -1,2 +1,0 @@
-copies 4 users: 281.8 tok/s total  (6697 tokens in 23.8 s)
-copies 4 users: TG 297.1 tok/s while all 4 decode (21.8 s of the 23.8 s run)

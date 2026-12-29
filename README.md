@@ -3,7 +3,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header-light.svg" width="100%" alt="Context up to 4M tokens, 32.5M tokens of KV cache, prompts at 16,751 tokens/s, and Token Generation for 1, 4, 8, 16 and 32 users">
+    <img src="assets/header-light.svg" width="100%" alt="Context up to 4M tokens, 32.3M tokens of KV cache, prompts at 16,933 tokens/s, and Token Generation for 1, 4, 8, 16 and 32 users">
   </picture>
 </p>
 
@@ -26,22 +26,22 @@ Four Dell Pro Max GB10, tokens/s. [How it was measured](docs/benchmarks.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/prompt-processing-dark.svg">
-  <img src="assets/prompt-processing-light.svg" width="100%" alt="Prompt Processing: 32K tokens at 16,373 tokens/s, first token after 2.0 s; 128K tokens at 16,751 tokens/s, first token after 7.6 s; 256K tokens at 16,577 tokens/s, first token after 15.4 s; 512K tokens at 16,123 tokens/s, first token after 31.8 s; 1M tokens at 15,367 tokens/s, first token after 65.1 s; 2.05M tokens at 13,837 tokens/s, first token after 148.2 s; 4M tokens at 11,796 tokens/s, first token after 339.1 s">
+  <img src="assets/prompt-processing-light.svg" width="100%" alt="Prompt Processing: 32K tokens at 16,793 tokens/s, first token after 1.9 s; 128K tokens at 16,933 tokens/s, first token after 7.6 s; 256K tokens at 16,840 tokens/s, first token after 15.2 s; 512K tokens at 16,421 tokens/s, first token after 31.2 s; 1M tokens at 15,523 tokens/s, first token after 64.4 s; 2.05M tokens at 13,948 tokens/s, first token after 147.0 s; 4M tokens at 11,868 tokens/s, first token after 337.0 s">
 </picture>
 
 ### Token Generation after a long prompt
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/long-context-dark.svg">
-  <img src="assets/long-context-light.svg" width="100%" alt="Token Generation of one user after a long prompt, tokens/s: Short prompt: chat 94.1, code 164.4; 1M: chat 95.6, code 158.6; 2.05M: chat 91.9, code 156.7; 4.15M: chat 89.1, code 151.8">
+  <img src="assets/long-context-light.svg" width="100%" alt="Token Generation of one user after a long prompt, tokens/s: Short prompt: chat 94.3, code 167.3; 1M: chat 92.4, code 165.9; 2.05M: chat 94.9, code 157.4; 4M: chat 90.0, code 152.4">
 </picture>
 
 ### Long prompts alongside other users
 
 | 180K prompt beside | First token | Longest pause for the others |
 |:--|--:|--:|
-| 4 users | 21.6 s | 0.33 s |
-| 16 users | 22.9 s | 0.48 s |
+| 4 users | 16.5 s | 0.52 s |
+| 16 users | 19.6 s | 0.59 s |
 
 ## Features
 
@@ -57,7 +57,7 @@ Four Dell Pro Max GB10, tokens/s. [How it was measured](docs/benchmarks.md)
 - **Runtime abliteration.** Optional model variants, served from the same weights.
 - **Dashboard.** Live throughput, cache, system health, engine settings, fans and GPU clock.
 
-![The dashboard with several coding agents running](assets/dashboard.gif)
+![The dashboard with eleven sessions running](assets/dashboard.gif)
 
 ## Requirements
 

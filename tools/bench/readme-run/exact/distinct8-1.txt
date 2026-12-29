@@ -1,2 +1,2 @@
-distinct 8 users: 324.1 tok/s total  (11536 tokens in 35.6 s)
-distinct 8 users: TG 373.7 tok/s while all 8 decode (19.6 s of the 35.6 s run)
+distinct 8 users: 334.0 tok/s total  (11536 tokens in 34.5 s)
+distinct 8 users: TG 378.8 tok/s while all 8 decode (19.8 s of the 34.5 s run)

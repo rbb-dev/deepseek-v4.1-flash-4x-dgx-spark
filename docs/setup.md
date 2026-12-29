@@ -272,7 +272,7 @@ does. The ones you will most likely change:
 | `--prefill-rows-max 16384` | long prompts are processed 16,384 rows per pass on a second set of row buffers lent by the store, taken at the start and given back last ([How it works](how-it-works.md#long-prompts)) | `0` reads 8,192 rows per pass only |
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down,sf` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | for the plain prefill and reduce-scatter, add `--setenv DSGB10_RING_RSBAL=0 --setenv DSGB10_PF_TUNE=` (empty value) to `ENGINE_ARGS` |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
-| `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
+| `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's rules for top_p apply to them as to a request's: at least 0.95 with thinking on, 1.0 with thinking off | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
 
 `--front-mib` is 840 on both sides by default; if you change it, give `ENGINE_ARGS` and `FRONT_ARGS` the same number (the engine refuses 0 with `--pool-free-gib`).
 Images need the memory lease and each Spark's memory-limit helper: `--leases` and `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock`
@@ -284,17 +284,20 @@ the helper's config is `~/dsgb10/pico-memlimit.json`, from `deploy/pico-memlimit
 
 ## 7. Sudo, the services and the ring check
 
-**Sudo.** `pico-ctl.sh prepare` needs two commands without a password on every Spark: the GPU clock lock and the page-cache drop. The
+**Sudo.** `pico-ctl.sh prepare` needs four commands without a password on every Spark: the GPU clock lock, the page-cache drop, the memory compaction and the
+switch for the kernel's background compaction ([operations.md](operations.md#background-compaction)). The
 narrowest lines for a login `<user>` (put them in `/etc/sudoers.d/pico-dgx` with `sudo visudo -f /etc/sudoers.d/pico-dgx`, and check the
-program paths with `command -v nvidia-smi sh`; review them against your own policy before use):
+program paths with `command -v nvidia-smi sh sysctl`; review them against your own policy before use):
 
 ```
 <user> ALL=(root) NOPASSWD: /usr/bin/nvidia-smi -lgc 0\,2400, /usr/bin/nvidia-smi -lgc 0\,2200, /usr/bin/nvidia-smi -lgc 0\,2000, /usr/bin/nvidia-smi -lgc 0\,1800
 <user> ALL=(root) NOPASSWD: /bin/sh -c sync; echo 3 > /proc/sys/vm/drop_caches
+<user> ALL=(root) NOPASSWD: /bin/sh -c echo 1 > /proc/sys/vm/compact_memory
+<user> ALL=(root) NOPASSWD: /usr/sbin/sysctl -qw vm.compaction_proactiveness\=[0-9], /usr/sbin/sysctl -qw vm.compaction_proactiveness\=[0-9][0-9], /usr/sbin/sysctl -qw vm.compaction_proactiveness\=100
 ```
 
-The comma in `0,2200` is escaped because sudoers reads a comma as a list separator. A refused page-cache drop is logged and the start goes
-on; a refused clock lock stops the start. Check with `sudo -n -l` that the login lists both, and with `sudo -n nvidia-smi -lgc 0,2200`.
+The comma in `0,2200` is escaped because sudoers reads a comma as a list separator, the `=` because it has a meaning of its own there. A refused page-cache drop, compaction or switch is logged and the start goes
+on; a refused clock lock stops the start. Check with `sudo -n -l` that the login lists all four, and with `sudo -n nvidia-smi -lgc 0,2200`.
 
 **The ring check.** With the engine stopped, run the engine's own transport test on all four Sparks (each rank prints `passed`), once as
 the fleet file describes and once in the direct mode the served line uses:

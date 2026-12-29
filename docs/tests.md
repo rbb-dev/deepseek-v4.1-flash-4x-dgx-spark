@@ -35,7 +35,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `hist_vec_test` | A session's token ids and images are changed only through calls that move their version (no write, `clear` or `swap` compiles; capacity grows as a plain vector's), and the ids leave memory and come back in one call each. |
 | `head4_test` | The head's two 4-bit planes: every weight read back from its place, exact rests, bounds above the rests they stand for. |
 | `own_rows_test` | Every rank's plan for a prompt's token rows and Engram cells, put together: each rank gets exactly its rows, and little more is sent. |
-| `restart_plan_test` | The restart a request takes from a conversation it continues: the line's state, the end bookmark or a window snapshot, never past the common prefix, the read reaching what is restored; a join that stopped short reads no stored bookmark. |
+| `restart_plan_test` | The restart a request takes from a conversation it continues: the line's state, the end bookmark or a window snapshot, never past the common prefix, the read reaching what is restored; a join that stopped short reads no stored bookmark; the same prompt sent again with its end kept reads nothing, and never without the snapshot there. |
 | `arg_refusal_test` | A bad argument refuses the start (the message, then exit 78, which the unit does not restart), never a crash. |
 | `start_vote_test` | The start-up vote of the encoder beside decode: a rank that cannot start ends the start in a refusal on every rank, never a hang (with controls that show a hang is seen). |
 | `stream_prio_test` | The engine's stream priorities: the main stream one level above the encoder, the side streams highest, the store's image stream at the main stream's level; a tie is refused. |
@@ -66,6 +66,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `pmaudit_test` | The `DSGB10_COPY_DELTA=2` audit, with faults of the tail's path; red cases fail against the earlier audit (`-DPICO_PMAUDIT_V1`). |
 | `pmirror_test` | The prompt's tokens under `DSGB10_COPY_DELTA`: what rank 0 sends, the ranks' records, a record out of step. |
 | `pool_rules_test` | The chunk pool's rules. |
+| `sieve_test` | The start's sieve (`common/sieve.h`) against a model of the kernel's free memory. |
 | `preload_test` | The encoder beside decode loads every kernel it launches before anything decodes; and, read from the sources, the wiring of the dropped-flight book, the promoted request, `encode_finished` and `agree_env_hash` (each deletion is held by `preload_mutations.sh`). |
 | `prefix_test` | A request that carries only its suffix: the prompt built from the server's history, the epoch rule, the conversation's record in a marker. |
 | `publish_bench` | What publishing STATS from the decode loops costs on the host (prints ns). |
@@ -119,6 +120,8 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `chunks_test` | Lowest free chunk first, all-or-none multi-takes, counts, and an order-free digest, against a reference over a million random operations; four simulated ranks replaying one stream agree; one that skips an operation does not. |
 | `copy_adapt_test` | Copy drafting's learner against its cases and a simulated stream. |
 | `copy_match_test` | Copy drafting's matcher against a plain reference. |
+| `pattern_test` | Record drafts (`model/pattern.h`) on constructed tables, with a wrong-rule control (`-DPICO_PATTERN_ANY`). |
+| `pattern_kernel_test` | The same rule in the engine's two kernels against the host, a step at a time (GPU, a few MiB). |
 | `copy_run_test` | Long copy steps (`DSGB10_COPY_ROWS`, `_ENTER`, the 7-draft block's rule) on planted streams, each rule with a wrong-rule control. |
 | `embed_shard_test` | The embedding's vocabulary cut and its exchange against the replicated row, all 129,280 ids. |
 | `exact_rule_test` | The exact shared steps' settings: their ranges and refusals, and which settings the four ranks must agree on (`DSGB10_PF_WOB_DIST` by its effective value, the others by text). |
@@ -210,6 +213,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `model/vmm_probe` | A graph captured over a reserved range replays after more is mapped; maps and unmaps beside a replaying graph. | Engine stopped |
 | `model/vmm_giveback` | A window's memory leaves the pool and comes back; a graph over the arrays replays after. | Engine stopped |
 | `model/embed_shard_dev_test` | The embedding lookup's kernels for all 129,280 ids against the replicated row. | Engine stopped |
+| `model/group_rows_test` | A prompt's rows inside a pass of several prompts and in a pass of their own, every kernel of the pass, bit for bit, with controls. | On request, engine stopped |
 | `model/row_attn_test` | Attention by rows and by heads from the same inputs, bit for bit, with three controls. | On request, engine stopped |
 | `dspark/dspark_tests` | The DSpark drafter at TP=4 against the reference, four ranks emulated on one GPU. | |
 | `dspark/lite_tests` | The draft pass's cheaper formats reproduce their simulations bit for bit. | |
@@ -246,6 +250,8 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `serve_test.py` | Cold prefill, an exact continuation, a divergence rebuilt from a snapshot, a fork, a resumed session, a regenerate, seeded sampling with log-probabilities, cancel, release; every reuse equal to a cold run. `--ced` is the correctness check of [setup](setup.md#10-first-start-and-checks) (without it the server must run `--exact`); `--reuse-exact` checks that a regenerate equals the first reply. |
 | `logprob_temperature_test.py` | A request's log-probabilities are the model's own distribution (temperature 1): the same reply at two temperatures reports the same values; greedy rows report what they did. |
 | `batch_test.py` | Requests decoding together each give what they give alone, bit for bit (greedy and seeded); a cancel reaches its own request with any number of lines. |
+| `group_test.py` | Short prompts read by one pass each give what they give alone, bit for bit. |
+| `paused_set_test.py` | A prompt read whole beside a paused pass gives the reply it gives alone (an engine without its front-end). |
 | `slice_test.py` | Overlapping requests under turns give what they give alone; cancels of paused requests. |
 | `resume_test.py` | More sessions than a run holds take turns, each equal to its run alone; a paused request keeps its line. |
 | `lines_test.py` | 32 sessions live at once; second turns resume from their slots with nothing through the store; `--decode` (24 by default) sessions decoding together all get their tokens. |

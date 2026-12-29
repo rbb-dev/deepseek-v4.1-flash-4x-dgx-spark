@@ -134,9 +134,16 @@ time. Based on pico-dgx-ds4's `a40eeb8` by Pico.
 - Setting: `DSGB10_REUSE_EXACT=0` turns it off.
 - Measured: bit-equal to the first send; the first token comes 10 to 20 ms later.
 
+**The same prompt sent again reads nothing.** The engine keeps the end of the 256 latest prompts: the last row before the output head and
+one position of the attention carry, beside the restart point there. The first token is drawn anew, with the request's own sampling.
+[`docs/engine.md`](docs/engine.md#bookmarks-forks-and-growth)
+- Measured: bit-equal to the first send, also after the conversation went to the SSD.
+
 **New conversations reuse a shared beginning.** A conversation that branched off another keeps a restart point at the branch. A sub-agent with
 the same system prompt and tools starts from there.
 - Measured: a 40,000-token prompt sharing 13,500 tokens, beside 4 decoding users: first token in 2.6 s instead of 9.3 s.
+
+**A repeated conversation goes on in its own cache.** A retry or an agent run again continues its own session, not a copy of the first one.
 
 ## Prompts
 
@@ -144,7 +151,7 @@ the same system prompt and tools starts from there.
 
 **Interleaved prefill.** A long prompt is read in pieces between the decoding users' steps. A short prompt that arrives meanwhile goes
 first.
-- Settings: `--interleave-gap-ms` (600; the longest a decoding user should wait), `--interleave-share` (40), `--no-interleave`. All can be
+- Settings: `--interleave-gap-ms` (600; the longest a decoding user should wait), `--interleave-share` (10; the share of the time they keep), `--no-interleave`. All can be
   changed on the dashboard.
 - Measured: beside a cold 200K-token prompt, one user keeps 79.3 t/s with a longest pause of 0.60 s; without it the user stops for 20.2 s.
 
@@ -249,6 +256,8 @@ from ordinary memory. Four helper threads on the small cores copy a prompt's row
 written straight into place at the other Sparks, and its output projections run in two launches instead of nine.
 - Measured: 1,400 to 3,100 new tokens in a conversation, first token 3.3 to 3.8 % sooner. Bit-equal.
 
+**The last layer computes the one row that is read** ([ced.md](ds41f-4xgx10-switchless/docs/ced.md)). Bit-equal.
+
 **Straight into place at the other Sparks.** The inputs of a prompt pass's experts, and the window keys of two passes together, went through a send
 and a receive buffer. Each Spark's network card now writes them into the arrays the next kernels read.
 - Setting: `DSGB10_PF_PLACED` (`1`; `0` turns it off).
@@ -263,6 +272,10 @@ for each. A prompt with 8,192 rows or more to process now keeps its full passes;
 goes on. The method is ds41-fast's.
 - Setting: `DSGB10_PF_SLICE=0` turns it off.
 - Measured: a 131K-token document beside 4 decoding sessions is read at 7,952 t/s instead of 4,998, beside 8 sessions at 7,807 instead of 4,501.
+
+**Long prompts beside running replies are read sooner.** The replies keep 10 % of the time, and as many layers go between two of their steps as the longest
+wait leaves.
+- Settings: `--interleave-share` (10), `--interleave-gap-ms` (600).
 
 **Of two long prompts, the one with less left goes first.** They were read in turns, so both first tokens came late.
 - Measured with 4 documents of 100K tokens at once: first tokens after 6.9, 13.6, 20.5 and 28.0 s instead of 9.7, 18.3, 27.8 and 35.3 s.
@@ -387,6 +400,7 @@ partial sums went through memory.
 
 **Weights fetched ahead by the step's size.** Steps of 9 rows and more also fetch the query projection, and up to 16 rows the shared expert's first
 matrices, while an exchange leaves the memory idle. Naming the shared expert's matrices in the plan is from pico-dgx-ds4's `a40eeb8`.
+Steps of 9 to 32 rows ask for 64 KB at a time.
 
 **Sums over the network in two rounds.** From 8 rows on, the experts' partial sums travel in quarters and come back added up, in the kernel that also
 applies them; from 16 to 32 rows the attention's too.
@@ -432,6 +446,10 @@ after all lookups, and go out in an order that keeps the reads in flight spread 
 such requests of a shared step now take 15 each, and give way first when rows are short.
 - Setting: `DSGB10_COPY_SHARE` (`1`; `0`: at most 7).
 - Measured: 4 users who rewrite their text at once, 325.0 to 415.2 t/s; one beside 3 chat users, 163.0 to 172.6 in all; others equal. Bit-equal.
+
+**Record drafts.** In tables, lists and JSON the last records tell how the next one goes on; up to eight such drafts follow the
+drafter's own ([batching.md](docs/batching.md#record-drafts)). The idea: SmallTide and Cohorra's ds41-fast.
+- Settings: `DSGB10_PATTERN` (`1`).
 
 **Seven drafts for up to eight users.** A shared draft pass over up to eight sessions also makes seven drafts instead of five while the last two pay for
 their time, and one over 4 to 16 sessions makes three while the fourth and fifth do not. Choosing the length by what drafts brought lately is
@@ -561,8 +579,8 @@ routes. `parallel_tool_calls: false` and `disable_parallel_tool_use: true` limit
 off ends with `finish_reason: length`, so clients do not run it. The design is from
 [zhuacloud/pico-dgx-ds4](https://github.com/zhuacloud/pico-dgx-ds4).
 
-**DeepSeek's sampling rules.** With thinking on, temperature is 1.0 and top_p at least 0.95; with thinking off, top_p is 1.0 and the temperature
-is the request's. Values out of range are refused with a 400.
+**Sampling.** The temperature is the request's, with thinking on too. top_p follows DeepSeek's rules: at least 0.95 with thinking on, 1.0 with thinking off.
+Values out of range are refused with a 400.
 [DeepSeek's thinking mode guide](https://api-docs.deepseek.com/guides/thinking_mode), [Configuration](docs/configuration.md#the-front-end)
 - Settings: `--temperature`, `--top-p` (1.0).
 
@@ -627,6 +645,13 @@ reader and the wait for a step. With `DSGB10_SPIN_NAP=1` each stops its core's c
 
 **Repeatable benchmarks.** `tools/bench/bench.py` sends the same prompts for the same `BENCH_SEED` and measures TG only while every user is
 generating. `BENCH_LONG=1` asks for longer replies, and `BENCH_DUMP=FILE` records each reply's hash.
+
+**The weights stand on whole memory.** The start drops the page cache, compacts the free memory and holds spare memory while the weights are read (the idea:
+evanwtf's local-llm).
+- Settings: `DSGB10_SIEVE=0` turns the last part off. The compaction needs one more sudo line ([setup.md](docs/setup.md)).
+
+**No background compaction beside the engine.** `vm.compaction_proactiveness` is 0 on every Spark while the engine runs, and its own value comes back afterwards
+([operations.md](docs/operations.md#background-compaction)).
 
 ## Fixes
 

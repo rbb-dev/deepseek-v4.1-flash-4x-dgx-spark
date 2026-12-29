@@ -44,6 +44,7 @@ Rank 0 → front-end
 | 0x81 | `HELLO` | `{u32 version; u32 max_context; u32 vocab_size; u32 eos_id; u32 max_sessions; u32 name_len}`, `char name[name_len]` |
 | 0x82 | `TOKENS` | `{u64 req_id; u32 n; u32 flags}`, `u32 ids[n]`, then `f32 logprob[n]` if `flags & 1`, then `n * n_top` pairs `{u32 id; f32 logprob}` if `flags & 2` |
 | 0x83 | `DONE` | `DoneHeader`, `char error[error_len]` |
+| 0x8D | `PROMPT_LP` | `{u64 req_id; u32 at; u32 n}`, `f32 logprob[n]`, `u32 top[n]`, `f32 top_logprob[n]`: the log-probabilities of the prompt's tokens from position `at` on, and the likeliest token at each (a `SUBMIT` with flag 512), a frame for each piece read, before the first `TOKENS` |
 
 ```
 struct SubmitHeader {            // 72 bytes
@@ -82,6 +83,8 @@ struct DoneHeader {              // 56 bytes
 - Stored image results (version 10): a `SUBMIT` that pulls its pixels may carry `FLAG_IMAGE_KEYS` (256) and, after the grids, a 40-byte key an image (`u8 sha256[32]` of the
   image's bytes, `u32 low` the detail setting, `u32 0`). The engine reads the rows of an image it holds under that key back from the SSD cache instead of asking for its pixels.
   A front-end of version 9 sends none, and an engine of version 9 refuses the version and is spoken to in 9.
+- `FLAG_PROMPT_LP` (512): the engine reads the whole prompt through every layer, in a session of its own that is not kept, and sends `PROMPT_LP` frames before the first `TOKENS`. An engine without it
+  sends none.
 - Every `SUBMIT` gets exactly one `DONE`, also when it is rejected, cancelled or fails. `TOKENS`
   frames carry the sampled ids in order, as soon as they are accepted (a speculative step may send
   several at once). A sampled stop id is sent as the last token and ends the request with `STOP`.

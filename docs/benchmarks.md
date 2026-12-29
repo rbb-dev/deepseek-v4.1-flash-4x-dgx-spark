@@ -4,37 +4,38 @@
 |:--|:--|
 | Hardware | Four Dell Pro Max GB10, one switch, GPU clock limited to 2,200 MHz, fan profiles Performance and Medium |
 | Model | DeepSeek-V4.1-Flash-1214, native FP8/MXFP4 weights |
-| Settings | Defaults with `--pool-free-gib 3` (32.5M tokens of KV cache; the default `6.3` holds 28.5M) |
+| Settings | Defaults with `--pool-free-gib 3` (32.3M tokens of KV cache; the default `6.3` holds 28.5M) |
 | Client | [`bench.py`](../tools/bench/bench.py), [`longctx_bench.py`](../tools/bench/longctx_bench.py), [`longctx_tg.py`](../tools/bench/longctx_tg.py), [`interleave_bench.py`](../tools/bench/interleave_bench.py) |
 
 | Test | Default | Speed profile |
 |---|---|---|
-| One user, TG (t/s) | chat 94.1, code 164.4 | the same |
-| 4 users, TG total | chat 173.7, code 287.0, copies 300.9 | 192.7, 331.8, 349.8 |
-| 8 users, TG total | chat 226.4, code 371.2, copies 398.2 | 258.8, 448.9, 480.1 |
-| 16 users, TG total | chat 301.7, code 466.3, copies 518.5 | 352.6, 557.3, 615.3 |
-| 32 users, TG total | chat 396.2, code 592.3, copies 652.2 | 463.4, 695.4, 765.6 |
-| A new prompt of about 180K tokens beside 4 users | first token 21.6 s; longest pause for the others 0.33 s; short prompts' first token 0.21 s median | |
-| A new prompt of about 850K tokens beside 4 users | first token 90.4 s | |
-| The 180K prompt beside 16 users (median of 3) | first token 22.9 s; longest pause for the others 0.48 s; short prompts' first token 0.31 s median | |
+| One user, TG (t/s) | chat 94.3, code 167.3 | the same |
+| 4 users, TG total | chat 175.4, code 294.0, copies 308.4 | 192.8, 344.5, 351.5 |
+| 8 users, TG total | chat 226.2, code 378.8, copies 408.6 | 260.9, 451.8, 489.2 |
+| 16 users, TG total | chat 303.5, code 468.7, copies 536.1 | 353.3, 567.4, 637.4 |
+| 32 users, TG total | chat 402.7, code 591.1, copies 669.7 | 468.5, 700.4, 778.0 |
+| A new prompt of about 180K tokens beside 4 users (median of 3) | first token 16.5 s; longest pause for the others 0.52 s; short prompts' first token 0.27 s median | |
+| A new prompt of about 850K tokens beside 4 users | first token 70.8 s | |
+| The 180K prompt beside 16 users (median of 3) | first token 19.6 s; longest pause for the others 0.59 s; short prompts' first token 0.43 s median | |
 | Agent edit sessions | 146.9 t/s thinking high (36 of 36 tasks passed), 156.8 thinking off (36 of 36) | |
 
 | Prompt length | 32K | 128K | 256K | 512K | 1M | 2.05M | 4M |
 |:--|--:|--:|--:|--:|--:|--:|--:|
-| Throughput (tokens/s) | 16,373 | 16,751 | 16,577 | 16,123 | 15,367 | 13,837 | 11,796 |
-| Time to first token (s) | 2.0 | 7.6 | 15.4 | 31.8 | 65.1 | 148.2 | 339.1 |
+| Throughput (tokens/s) | 16,793 | 16,933 | 16,840 | 16,421 | 15,523 | 13,948 | 11,868 |
+| Time to first token (s) | 1.9 | 7.6 | 15.2 | 31.2 | 64.4 | 147.0 | 337.0 |
 
-| One user, tokens/s | Short prompt | 1M | 2.05M | 4.15M |
+| One user, tokens/s | Short prompt | 1M | 2.05M | 4M |
 |:--|--:|--:|--:|--:|
-| Chat | 94.1 | 95.6 | 91.9 | 89.1 |
-| Code | 164.4 | 158.6 | 156.7 | 151.8 |
+| Chat | 94.3 | 92.4 | 94.9 | 90.0 |
+| Code | 167.3 | 165.9 | 157.4 | 152.4 |
 
 - **TG** is Token Generation: all tokens generated while every user is generating. **PP** is Prompt Processing: one prompt that is not in the cache, alone.
 - **Chat** and **code** are different prompts for every user, with replies of 1-2K tokens. **Copies** is 3 code prompts repeated across users.
-- One user: average of 27 chat and 27 code requests. Several users, and the 180K prompt beside 16 users: median of 3 runs. Other rows: one run. Each test is warmed up once.
-- **Prompt lengths:** 2.05M comes from the long-context run. In that run the GPU clock was lowered while the 4.15M prompt was read, so its reading time is not used here.
+- 32K to 512K: every prompt is read twice, without the conversation cache, and the second read counts. The first read of a new text also loads its Engram rows from the SSDs, 0.1 to 0.2 s. 1M and longer: one read.
+- One user: average of 27 chat and 27 code requests. The 180K prompt beside 4 and 16 users: median of 3 runs. Other rows: one run. Each test is warmed up once.
+- **Prompt lengths:** 1M, 2.05M and 4M come from the long-context run.
 - **Speed profile:** an optional approximate mode, off by default ([details](how-it-works.md#exact-replies)).
-- **Long contexts:** one conversation. A new prompt of Python source, then 9 chat and 9 code requests in the same conversation; the values are the averages.
+- **Long contexts:** one conversation. A new prompt of Python source, then 3 chat and 3 code requests in the same conversation; the values are the averages.
 - Results vary by 4-5 % between two boots.
 
 The outputs of every run are in [`tools/bench/readme-run`](../tools/bench/readme-run/SUMMARY.md). [`readme-bench.sh`](../tools/bench/readme-bench.sh) runs the same tests on your systems
