@@ -1502,7 +1502,7 @@ int main(int argc, char** argv) {
     // and the store must hold them as the pool lends them (rules::start_need)
     const uint64_t need_min = rules::start_need(whole, m.lend_room_numbers(), engram_groups, window_groups, start_work_g);
     const size_t keep_bytes = a.pool_free_gib >= 0 ? (size_t)(a.pool_free_gib * gib) : 0;
-    const rules::StoreCheck chk = rules::store_check(ledgers, pool, need_min);
+    const rules::StoreCheck chk = rules::store_check(pool, need_min);
     if (a.rank == 0) {
       std::printf("%s", rules::store_table(ledgers, rd, have, cache, pool, img, keep_bytes, engram_groups, window_groups, chk).c_str());
       if (!rules::unequal_lines(ledgers).empty()) std::printf("memory ledger: a line differs between ranks (marked above)\n");
@@ -1512,9 +1512,6 @@ int main(int argc, char** argv) {
                       "the fixed lines are taken (below %.0f GiB)\n", r, projected[r] / gib, rules::kProjectedFloor / gib);
     }
     if (a.pool_free_gib >= 0 && chk.refuse) {
-      if (chk.why == rules::Refuse::OwnLineOver)
-        refuse_start("the start is refused: rank %d's own line %s holds %.2f GiB at the read, more than its cap of %.2f GiB (table above)", chk.rank,
-            rules::kLines[chk.line].name, ledgers[chk.rank].now[chk.line] / gib, ledgers[chk.rank].cap[chk.line] / gib);
       rules::FloorTerms ft;
       ft.store = chk.store, ft.need = chk.need, ft.max_ctx = a.max_ctx, ft.conversation = whole, ft.engram_groups = engram_groups,
       ft.window_groups = window_groups, ft.work_groups = start_work_g, ft.room_whole = m.lend_room_numbers();

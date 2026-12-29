@@ -298,19 +298,19 @@ int main() {
                  std::to_string(bad_g) + ")").c_str());
     rules::Ledger A[4];
     caps(A, 0, 0);
-    const rules::StoreCheck ok = rules::store_check(A, need + 1, need);
+    const rules::StoreCheck ok = rules::store_check(need + 1, need);
     check(!ok.refuse, "a store that holds the minimum starts");
-    const rules::StoreCheck small = rules::store_check(A, need - 1, need);
+    const rules::StoreCheck small = rules::store_check(need - 1, need);
     check(small.refuse && small.why == rules::Refuse::TooSmall, "red: a store under its floor (one conversation, the Engram cache and the largest window) is refused with the reason");
     rules::Ledger H[4];
     caps(H, 0, 0);
     H[2].now[kHeap] = 2 * GiB;  // a worker's heap over its cap at the read: the engine's own line
-    const rules::StoreCheck own = rules::store_check(H, need + 100, need);
-    check(own.refuse && own.why == rules::Refuse::OwnLineOver && own.rank == 2 && own.line == kHeap,
-          "red: one of the engine's own lines over its cap at the read refuses the start and names the rank and the line");
+    const rules::StoreCheck own = rules::store_check(need + 100, need);
+    check(!own.refuse, "red: the engine's heap over its cap at the read starts");
+    check(rules::line_room(H[2], kHeap) == 0 && rules::over_cap_lines(H).size() == 1, "red: and is listed as over its cap");
     rules::Ledger F[4];
     caps(F, 3200 * MiB, 0);  // dsfront holding 3.1 GiB against a cap of 840 MiB: a neighbour, not the engine
-    const rules::StoreCheck other = rules::store_check(F, need + 100, need);
+    const rules::StoreCheck other = rules::store_check(need + 100, need);
     check(!other.refuse, "control: another process over its cap at the read does not refuse the start (passes on both rule sets)");
     check(rules::line_room(F[0], kFront) == 0 && rules::over_cap_lines(F).size() == 1 && rules::over_cap_lines(F)[0].second == kFront,
           "its outside term is 0 and the line is listed as over its cap");
@@ -321,8 +321,8 @@ int main() {
               t.find("left free with the store full, every line at its cap") != std::string::npos && t.find("(rank 0 only)") != std::string::npos,
           "the table prints the neighbour's overrun as a warning, the left-free row and the rank 0 lines");
     const std::string t2 = rules::store_table(H, rd, have, 0, 6272, img, keep10, 14, 15, own);
-    check(t2.find("refused: rank 2's own line glibc heap holds 2.00 GiB at the read, more than its cap 1.00 GiB") != std::string::npos,
-          "the table gives the refusal's reason");
+    check(t2.find("over its cap at the read: glibc heap holds 2.00 GiB, cap 1.00 GiB (rank 2;") != std::string::npos && t2.find("refused") == std::string::npos,
+          "the table prints it as a warning");
     const std::string t3 = rules::store_table(A, rd, have, 0, need - 1, img, keep10, 14, 15, small);
     check(t3.find("refused: the store is") != std::string::npos, "the table gives the too-small reason");
     const std::string why3 = t3.find("refused: the store is") == std::string::npos ? t3 : t3.substr(t3.find("refused: the store is"));  // the reason's line on
@@ -343,13 +343,13 @@ int main() {
     const std::vector<int> bad_lines = rules::unequal_lines(skew);
     check(bad_lines.size() == 2 && bad_lines[0] == kHeap && bad_lines[1] == kDrift,
           "red: a line whose cap differs by more than 64 MiB between ranks and is not rank 0's own is flagged");
-    const std::string t4 = rules::store_table(skew, rd, have, 0, 6272, img, keep10, 14, 15, rules::store_check(skew, 6272, need));
+    const std::string t4 = rules::store_table(skew, rd, have, 0, 6272, img, keep10, 14, 15, rules::store_check(6272, need));
     check(t4.find("DIFFERS") != std::string::npos, "red: the table marks the flagged line");
     check(t4.find("image process outside the engine") != std::string::npos, "an encoder process beside the engine has its line in the table");
     rules::Ledger noenc[4];
     for (int r = 0; r < 4; ++r) noenc[r] = skew[r];
     noenc[0].set(kEncoder, 0, 0, false);
-    const std::string t5 = rules::store_table(noenc, rd, have, 0, 6272, img, keep10, 14, 15, rules::store_check(noenc, 6272, need));
+    const std::string t5 = rules::store_table(noenc, rd, have, 0, 6272, img, keep10, 14, 15, rules::store_check(6272, need));
     // with the engine encoding (--vision-weights) the media worker is the line: its cap comes off the store
     {
       check(rules::image_process_cap(true, 512) == 512 * MiB, "red: with vision weights the image-process line is the media worker's cap (--media-mib)");
@@ -370,7 +370,7 @@ int main() {
                                              rules::outside_sum(media[0]), 0, img);
       check(rules::outside_sum(media[0]) - rules::outside_sum(zero[0]) == 512 * MiB && om < oz,
             "red: with vision weights and --media-mib 512 the lines outside the store are 512 MiB higher and the offer lower than with 0");
-      const std::string t6 = rules::store_table(media, rd, have, 0, 6272, img, keep10, 14, 15, rules::store_check(media, 6272, need));
+      const std::string t6 = rules::store_table(media, rd, have, 0, 6272, img, keep10, 14, 15, rules::store_check(6272, need));
       check(t6.find("(media worker)") != std::string::npos, "the table names the media worker");
     }
     check(t5.find("image process outside the engine") == std::string::npos, "no image process beside the engine: the table has no such line");
@@ -384,8 +384,8 @@ int main() {
     check(R::split_buffer_bytes(true) == want && want > 50000000ull && want < 70000000ull,
           "the split's buffers: a quarter, the batch's quarters to send, the exchange twice, the sums of a batch and of every slot at the pool's largest count (about 57 MiB)");
     check(std::string(R::kLines[R::kSplit].name).find("split") != std::string::npos && R::kLines[R::kSplit].kind == R::Kind::Counted &&
-              R::kLines[R::kSplit].own && !R::kLines[R::kSplit].rank0_only,
-          "red: the split's buffers are a line of the start table, a Counted line of the engine's own, on every rank (made before the read)");
+              !R::kLines[R::kSplit].rank0_only,
+          "red: the split's buffers are a line of the start table, a Counted line, on every rank (made before the read)");
     R::Ledger l;
     l.set(R::kSplit, R::split_buffer_bytes(true), 0, true);
     check(R::outside_sum(l) == 0, "the store is not shortened again by the split's buffers: the free-memory read already lacks them (Counted)");

@@ -328,19 +328,18 @@ struct LineInfo {
   const char* name;
   Kind kind;
   bool rank0_only;
-  bool own;
 };
 inline constexpr LineInfo kLines[] = {
-    {"glibc heap", Kind::Outside, false, true},
-    {"Engram cache still to grow", Kind::Counted, false, true},
-    {"front-end process", Kind::Outside, true, false},
-    {"image process outside the engine", Kind::Outside, true, false},
-    {"front-end output queue", Kind::Outside, true, true},
-    {"request frames (frame + rows)", Kind::Outside, true, true},
-    {"server token ids", Kind::Outside, true, true},
-    {"state gather buffer", Kind::Outside, false, true},
-    {"kernel drift", Kind::Outside, false, false},
-    {"the split's buffers (--kv-split cache)", Kind::Counted, false, true},
+    {"glibc heap", Kind::Outside, false},
+    {"Engram cache still to grow", Kind::Counted, false},
+    {"front-end process", Kind::Outside, true},
+    {"image process outside the engine", Kind::Outside, true},
+    {"front-end output queue", Kind::Outside, true},
+    {"request frames (frame + rows)", Kind::Outside, true},
+    {"server token ids", Kind::Outside, true},
+    {"state gather buffer", Kind::Outside, false},
+    {"kernel drift", Kind::Outside, false},
+    {"the split's buffers (--kv-split cache)", Kind::Counted, false},
 };
 static_assert(sizeof kLines / sizeof kLines[0] == kLineCount, "one entry in kLines for every Line");
 constexpr int kLedgerSlots = 16;  // the exchanged width of a ledger: room for lines to come
@@ -404,39 +403,29 @@ inline std::vector<int> unequal_lines(const Ledger* all, int n = kRanks) {
   return v;
 }
 
-// The lines of other processes that hold more than their cap at the read: (rank, line). They take nothing more off the
+// The lines that hold more than their cap at the read: (rank, line). They take nothing more off the
 // store; the table prints them and the watch repeats them.
 inline std::vector<std::pair<int, int>> over_cap_lines(const Ledger* all, int n = kRanks) {
   std::vector<std::pair<int, int>> v;
   for (int r = 0; r < n; ++r)
     for (int i = 0; i < kLineCount; ++i)
-      if (kLines[i].kind == Kind::Outside && !kLines[i].own && all[r].now[i] > all[r].cap[i]) v.push_back({r, i});
+      if (kLines[i].kind == Kind::Outside && all[r].now[i] > all[r].cap[i]) v.push_back({r, i});
   return v;
 }
 
-// The start check. Refused: (1) the store holds less than `need_min` numbers (one conversation of --max-ctx, the Engram
-// cache's groups, the largest window and the start's work areas); (2) one of the engine's own lines holds
-// more than its cap.
-enum class Refuse : uint8_t { None, TooSmall, OwnLineOver };
+// The start check. Refused: the store holds less than `need_min` numbers (one conversation of --max-ctx, the Engram
+// cache's groups, the largest window and the start's work areas).
+enum class Refuse : uint8_t { None, TooSmall };
 struct StoreCheck {
   bool refuse = false;
   Refuse why = Refuse::None;
-  int rank = 0, line = -1;
   uint64_t store = 0, need = 0;
 };
-inline StoreCheck store_check(const Ledger* all, uint64_t store, uint64_t need_min, int n = kRanks) {
+inline StoreCheck store_check(uint64_t store, uint64_t need_min) {
   StoreCheck c;
   c.store = store, c.need = need_min;
 #ifndef PICO_OLD_RULES
-  for (int r = 0; r < n && !c.refuse; ++r)
-    for (int i = 0; i < kLineCount; ++i)
-      if (kLines[i].kind == Kind::Outside && kLines[i].own && all[r].now[i] > all[r].cap[i]) {
-        c.refuse = true, c.why = Refuse::OwnLineOver, c.rank = r, c.line = i;
-        return c;
-      }
   if (store < need_min) c.refuse = true, c.why = Refuse::TooSmall;
-#else
-  (void)all, (void)n;
 #endif  // without the rule: every combination starts
   return c;
 }
@@ -586,11 +575,7 @@ inline std::string store_table(const Ledger* all, const StoreRead& rd, uint64_t 
                 (unsigned long long)citizens_window_groups);
   o += b;
   if (c.refuse) {
-    if (c.why == Refuse::OwnLineOver)
-      std::snprintf(b, sizeof b, "refused: rank %d's own line %s holds %.2f GiB at the read, more than its cap %.2f GiB\n", c.rank, kLines[c.line].name,
-                    all[c.rank].now[c.line] / gib, all[c.rank].cap[c.line] / gib);
-    else
-      std::snprintf(b, sizeof b, "refused: the store is %llu numbers, under the %llu one conversation of --max-ctx, the Engram cache, the largest window and the work areas the start takes need\n",
+    std::snprintf(b, sizeof b, "refused: the store is %llu numbers, under the %llu one conversation of --max-ctx, the Engram cache, the largest window and the work areas the start takes need\n",
                     (unsigned long long)c.store, (unsigned long long)c.need);
     o += b;
   }
