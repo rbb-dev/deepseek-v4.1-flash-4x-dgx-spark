@@ -16,17 +16,17 @@ built into the engine ([`engine/server/served.h`](../ds41f-4xgx10-switchless/eng
 ## Start-up
 
 Serve mode makes the disk tier first: each rank offers its spill directory's free space minus 32 GiB, at most `--disk-gib`
-(default 32; 512 as served; a rank's own cache file counts as free). When every rank's cache file is fit to reuse and the four are of one
-identity (one file set and version numbers; the sizes may differ), they are reused, whatever the smallest offer is: below the files' size (other tags' files fill the disk, or `--disk-gib` was lowered) the
+(default 32; 512 as served; a rank's own cache file counts as free) and never less than its own file already holds. When every rank's cache file is fit to reuse and the four are of one
+identity (one file set and version numbers; the sizes may differ), they are reused, whatever the smallest offer is. A full disk takes nothing from them. When `--disk-gib` was lowered below the files' size the
 tier is cut to the offer right after the start has taken the kept conversations back, with the resize the dashboard uses: the conversations with a
 piece past the cut are dropped, on all four ranks alike (if the four ranks' plans differ, the engine serves without the kept conversations and the log says so),
 and every other one stays whole. The cut goes to the block the tier ends at, so nothing of the block that was cut stays in the file. The blocks of a dropped conversation that lie below the cut do
 stay, with their heads, and a later start may find the conversation again at an older marker whose blocks all lie below the cut: whole, as written, and shorter than before. Each rank logs `kept sessions: the cache file (A GiB) is
 reused and the tier is cut from C to B GiB, ...: D of K kept conversations had a piece past the cut and are dropped, S stay`. Files of different sizes (a cut that reached only some ranks
-before the engine died) are reused too, every one cut to the shortest. When the offer was the free space the size the files had is recorded beside each (`rank<r>.<tag>.want`) and a
-later start with room grows the tier back to it, never past the offer (which has `--disk-gib` in it); a size chosen (the dashboard's, `--disk-gib` lowered) removes the record. An
+before the engine died) are reused too, every one cut to the shortest. A size recorded beside each file (`rank<r>.<tag>.want`) is the one it had before a cut for want of room: a
+start with room grows the tier back to it, never past the offer (which has `--disk-gib` in it); a size chosen (the dashboard's, `--disk-gib` lowered) removes the record. An
 offer under 1 GiB is no tier for that start, and fit files are left as they are for the next. Otherwise (no fit file, files of another file set, `--cache-wipe`) every rank makes a file
-of the smallest offer. After a cut that leaves the tier nearly full, the reserve (`--ssd-reserve-pct`) frees the oldest survivors at the first write, and the dropped conversations count
+of the smallest offer, which then leaves 32 GiB free. After a cut that leaves the tier nearly full, the reserve (`--ssd-reserve-pct`) frees the oldest survivors at the first write, and the dropped conversations count
 as freed to make room in STATS. Then it makes the chunk pool: each rank offers a
 count of chunks from `--pool-free-gib` (its free device memory and its available host memory, the Engram row cache still to grow
 counted as used, every user of memory outside the store at its cap) and/or `--pool-tokens`; one all-gather, and every rank takes

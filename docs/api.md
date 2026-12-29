@@ -32,6 +32,14 @@ at least 0.95 with thinking on, 1.0 with thinking off, and a value the mode igno
 temperature outside 0 to 2, or a top_p outside (0, 1], is refused with 400; top_p 0 is an error, not greedy. A request without
 an effort gets `high`. A temperature above 0 samples at max(T, 1e-5), as DeepSeek's reference sampler does.
 
+**Thinking effort.** Names: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, `max`. On the chat route it can also be a whole number from 1
+to 100, which reaches the model as it is, or a fraction of 1 (0.4 is 40). The effort stands at the start of the prompt, so a conversation that
+changes it is read again.
+
+**Thinking off.** On `/v1/chat/completions` by the effort `none`, by `thinking: {"type": "disabled"}`, or in `chat_template_kwargs` by
+`thinking_mode: "chat"` or `enable_thinking: false`; any of them wins. On `/v1/messages` by `thinking: {"type": "disabled"}`, or by the effort `none`
+when no `thinking` is sent. On `/v1/responses` by `reasoning: {"effort": "none"}`.
+
 **Log-probabilities.** On `/v1/chat/completions`, `logprobs: true` with `top_logprobs` 0 to 20 returns each answer token's log-probability in
 `choices[].logprobs.content` and each reasoning token's in `logprobs.reasoning_content`. On `/v1/responses`,
 `include: ["message.output_text.logprobs"]` or `top_logprobs` above 0 returns the answer's log-probabilities. They are the model's own, at temperature 1

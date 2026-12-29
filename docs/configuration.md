@@ -51,7 +51,7 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 | `--slots N` | 32 | Lines (session slots). Up to 64; served and tested at 32. Every line can grow to the whole context. |
 | `--pool-free-gib G` | 6.3 | Memory left to the host on every Spark, with every component outside the store at its cap. A larger G gives a smaller store: 3 gives 32.3M positions and leaves about 5.5 GiB available at idle; 6.3 gives 28.5M and leaves about 8.8 GiB. |
 | `--front-mib N` | 840 | The front-end's memory cap. Give the engine and `dsfront serve` the same value; an engine start with `--pool-free-gib` refuses 0. |
-| `--disk-gib G` | 512 | The SSD tier's maximum size. Each Spark offers its free space minus 32 GiB. 0 means no tier. |
+| `--disk-gib G` | 512 | The SSD tier's maximum size. Each Spark offers its free space minus 32 GiB; a cache file it already has keeps its size on a full disk. 0 means no tier. |
 | `--engram-vram on\|off\|require` | on | Put the Engram cache in the display reservation. The engine's user must own `/dev/dri/card0` and no screen may be connected. |
 | `--engram-cache-mib N` | 2032 | The Engram row cache's size at start. Changes live from the dashboard. |
 | `--prefill-rows-max N` | 16384 | Long prompts are processed 16,384 rows per pass on a second set of buffers lent by the store. 0 means 8,192 rows only. |

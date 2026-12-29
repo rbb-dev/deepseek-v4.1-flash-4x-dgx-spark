@@ -58,7 +58,7 @@ Reference: [engine.md](engine.md#context-past-1m-a-yarn-factor-per-request).
 ## The SSD tier and crash recovery
 
 Each Spark writes a quarter of every conversation to a file on its own NVMe drive. The file is at most `--disk-gib` and leaves 32 GiB of the
-drive free.
+drive free when it is made or grows.
 
 - **Writing** happens in the background, never between two decoding steps. Every block has a checksum.
 - **Eviction.** A conversation nobody is using, and that is on the SSDs, can be overwritten in memory. If nothing has overwritten it, it returns

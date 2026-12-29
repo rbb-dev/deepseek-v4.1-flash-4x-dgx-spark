@@ -61,7 +61,7 @@ rank 0 only:  ~/dsgb10/pico.env, api-key, model/ (the checkpoint)
   from rank 0).
 - **One switch** that forwards 200 Gb/s RoCE v2 with priority flow control, one 200G cable to each Spark; or four cables and no switch ([section 2](#2-the-network)).
 - **Disk, per Spark:** its weight file (about 71.4 GiB, computed; `python3 engine/weights/toc.py FILE` prints a file's exact size), its two Engram shards (about 50.6 GB together), its vision file (233 MiB) and room for the
-  SSD tier (`--disk-gib`, 512 in the served line; the engine offers at most the Spark's free space minus 32 GiB). **On rank 0 also:** the
+  SSD tier (`--disk-gib`, 512 in the served line; the engine offers at most the Spark's free space minus 32 GiB, never less than the cache file already there). **On rank 0 also:** the
   checkpoint (about 510 GB) and room to cut all four ranks' files (four of about 71.4 GiB) before they are copied out.
 - **Software on every Spark:** NVIDIA driver 580 and CUDA 13.0 (`/usr/local/cuda-13.0`), `rdma-core` with `libibverbs-dev`, Python 3.12,
   `openssl`, `rsync`, `curl`, and Docker, run by the login without sudo (membership of the `docker` group), for the media worker.
