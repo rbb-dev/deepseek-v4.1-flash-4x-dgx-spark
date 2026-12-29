@@ -15,6 +15,7 @@ named on its first lines; [`docs/setup.md`](../docs/setup.md) gives the order an
 - `pico-ctl.sh` is the helper the units call: `prepare`, `ready`, `reap`, `install SRC_TREE`, `status`; `cache` lists each Spark's SSD cache file of every tag (`prepare` prints it before the ranks start) and `drop-tag TAG` removes a finished temporary tag's files on all four Sparks; `tag-files TAG` says whether a tag has files on any Spark.
 - `setup.sh` takes four Sparks from the downloaded checkpoint to the served, checked engine, from the facts in `setup.conf`
   (copy `setup.conf.example`; the filled-in copy is not committed). [Quick start](../README.md#quick-start).
+- `ablit.conf` lists the abliteration variants setup builds; `ablit/` holds the source file of `-derisked`, with its credits.
 - `fabric-xfer/` sends the workers their files over RDMA on both rails, each file read once on rank 0 and every chunk
   checked on arrival (C, libibverbs; its README says how). `setup.sh` builds it and sends the weight files and Engram shards with it.
 - `pico-front.service` waits for the addresses it listens on (`ExecStartPre`: [`tools/wait-addr`](../ds41f-4xgx10-switchless/tools/wait-addr),

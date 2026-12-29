@@ -2,7 +2,8 @@
 
 A published abliteration edits two weights of each layer, `attn.wo_b` and `ffn.shared_experts.w2`, as
 `W' = W - s Q Q^T W`, where Q is an orthonormal basis of a few directions and s is a strength per layer and weight. The engine applies the
-same edit to those weights' outputs, `y' = y - s Q (Q^T y)`, on the rows of the requests that ask for it. The weights
+same edit to those weights' outputs, `y' = y - s Q (Q^T y)`, on the rows of the requests that ask for it. An edit that also depends on the
+matrix's input, `W' = W + q z^T`, is applied as `y' = y + q (z . x)`, x the input. The weights
 stay the checkpoint's: one set of rank files serves the model as published and its abliterated variant, in the same
 batch, and each request picks one.
 
@@ -23,19 +24,21 @@ in the front end's hold like any other and is checked when the engine is back.
 
 ## The variants and how setup builds them
 
-This repository holds no abliteration file. `deploy/ablit.conf` lists the variants, and `deploy/setup.sh` (its `settings` step) builds each one on
-rank 0 from its publisher's file at a pinned revision and from the checkpoint's own weights. Two are listed, in slot order:
+`deploy/ablit.conf` lists the variants, and `deploy/setup.sh` (its `settings` step) builds each one on rank 0: from its publisher's file at a pinned
+revision and the checkpoint's own weights, or from a file of this repository. Two are listed, in slot order:
 
-| Slot, name suffix | Publisher's file | What it edits |
+| Slot, name suffix | Source file | What it edits |
 |---|---|---|
 | 1, `ablit` | `abliteration-edit.npz` in mrfakename/DeepSeek-V4.1-Flash-1214-abliterated, revision `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7` (MIT), sha256 `a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4` | A rank-2 subspace with strength 1.6 on `wo_b` and on the shared expert of every layer 0-39: 80 sites |
-| 2, `derisked` | `recipes/deepseek-v4.1-flash-1214-a4.0/DWM_RECIPE/direction-bank/fresh-1214-hard32-direction-bank-l0-l39.npz` in Blackfrost-AI/Ablagent on GitHub, revision `a502811df19e8f9f1d550bc997a875e49de36f79` (MIT), sha256 `c10b578ca02590ba08a7296769053cc9663fb04a863c39eb863b2f2cab5168fd` | One direction per layer on `wo_b` of layers 14-39, strength 4.0, with each row's norm restored: 26 sites |
+| 2, `derisked` | [`deploy/ablit/derisked-v2.npz`](../deploy/ablit/README.md) of this repository, read from Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8, revision `492de51351f7e1c579df7a09a947a4c27e98e1e3` (MIT), sha256 `36ec8c17a4ed56d981a0f766c0e961bc495758246f75be5268f31816b59116c4` | One output direction and one input vector per layer on `wo_b` of layers 14-37: 24 sites |
 
 The built files are `~/dsgb10/ablit/ablit.bin` (version 1, 778,624 bytes, sha256 `79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361`) and
-`~/dsgb10/ablit/derisked.bin` (version 2, 2,007,424 bytes, sha256 `ed4d41cece5a37fe0a2ca548053be47a14843e31ddc5fa1c0c4db1e2ea4a7666`). Both are made for the
-checkpoint DeepSeek-V4.1-Flash-1214 at revision `1589ebaa`: the first holds `G = W2^T Q` from that checkpoint's shared experts, the second the row factors
-from its `wo_b`, so a file made for another checkpoint is silently wrong. Setup builds only from the checkpoint this release serves. The `derisked` directions were made on
-Blackfrost's base revision `8108c1f4`, whose `wo_b` weights are the same files (same Git LFS sha256) as in `1589ebaa`.
+`~/dsgb10/ablit/derisked.bin` (version 2, 2,130,304 bytes, sha256 `e17a7b2e0569496007778cacfc3e4979fea5a114194556a46444cde61032a5e4`). Both are made for the
+checkpoint DeepSeek-V4.1-Flash-1214 at revision `1589ebaa`: the first holds `G = W2^T Q` from that checkpoint's shared experts, the second what the publisher changed in
+its `wo_b`, so a file made for another checkpoint is silently wrong. Setup builds only for the checkpoint this release serves.
+
+The source of `derisked` is the second version of Blackfrost AI's DERISKED model. Its publisher gives the finished weights, and
+[`deploy/ablit/`](../deploy/ablit/README.md) holds their change in a small form, with how it was made and how to check it.
 
 ### The list
 
@@ -44,17 +47,18 @@ Blackfrost's base revision `8108c1f4`, whose `wo_b` weights are the same files (
 | Field | Meaning |
 |---|---|
 | suffix | The model name suffix: `NAME-suffix` is served. Lower-case letters and digits, each used once. |
-| source repository, revision, file | Where the publisher's file is: `https://huggingface.co/REPOSITORY/resolve/REVISION/FILE`, or for `github:REPOSITORY` `https://raw.githubusercontent.com/REPOSITORY/REVISION/FILE`. The revision is the full 40-digit commit. |
-| source sha256 | The publisher's file must have it; a different file stops the setup. |
-| kind | `edit`: a published low-rank edit (`Q`, strengths) in an `.npz`. `bank`: a bank of one direction per layer in an `.npz`. |
-| parameters | `-` for an edit. For a bank, `alpha=A,layers=LO-HI,norm-restore=row`. |
+| source repository, revision, file | Where the publisher's file is: `https://huggingface.co/REPOSITORY/resolve/REVISION/FILE`, or for `github:REPOSITORY` `https://raw.githubusercontent.com/REPOSITORY/REVISION/FILE`. The revision is the full 40-digit commit. `-` and `-` for a file of this repository. |
+| source sha256 | The source file must have it; a different file stops the setup. |
+| kind | `edit`: a published low-rank edit (`Q`, strengths) in an `.npz`. `bank`: a bank of one direction per layer in an `.npz`. `update`: one output direction and one input vector of `wo_b` per layer, in an `.npz`. |
+| parameters | `-` for an edit or an update. For a bank, `alpha=A,layers=LO-HI,norm-restore=row`. |
 | built sha256 | The file built from the source and the checkpoint must have it; a different file is removed and stops the setup. |
 
 At most 4 lines, the engine's slot count. Setup does the following for each line:
 
 1. If `~/dsgb10/ablit/SUFFIX.bin` exists with the built sha256, it is kept and nothing is downloaded.
-2. Otherwise the source file is downloaded once, on one connection, into `~/dsgb10/ablit/source/SUFFIX/` (kept when it is already there with the right sha256), and checked.
-3. `tools/ablit/make_ablit.py` builds the file from the source and the local checkpoint (a few minutes), and the result is checked.
+2. Otherwise the source file is downloaded once, on one connection, into `~/dsgb10/ablit/source/SUFFIX/` (kept when it is already there with the right sha256), and checked. A file of this repository is
+   checked where it is.
+3. `tools/ablit/make_ablit.py` builds the file from the source and, for an edit or a bank, the local checkpoint (a few minutes), and the result is checked.
 4. `pico.env` gets one `--ablit FILE` per line in `ENGINE_ARGS` and one `--ablit-alias SUFFIX` per line in `FRONT_ARGS`, from the same list in the same order, so slot
    `n` and alias `n` always agree. The start helper copies `~/dsgb10/ablit/*.bin` to the workers.
 
@@ -71,13 +75,17 @@ makes the table forget its variant conversations; the stock model's stay. A repl
 lines of `deploy/ablit.conf` in another order therefore start each variant's conversations afresh, and never continue one under
 an edit it was not made with.
 
+An engine that does not know a file's flags refuses to start. Going back to an earlier release therefore includes its `deploy/setup.sh settings`,
+which builds that release's files.
+
 ### Adding a variant
 
 1. Find the publisher's file and pin it: the repository, the full commit of the revision, and the sha256 of the file.
 2. Choose its kind. An edit needs `Q` and `scales` arrays as in mrfakename's file; a bank needs `direction__boundary__ffn_input` (`[40][5120]`, one direction per layer; the tool normalises each) and, optionally,
    the matching `valid_mask__...`. A direction is one `[5120]` vector (SEAL's `direction_r.npy`, for one) applied to every writer
-   of the chosen layers, and makes a bit-2 file; setup's `deploy/ablit.conf` builds edits and banks only, so a direction's file is
-   built by hand (below) and installed beside the others. An edit is read from `.npz` only; a bank from `.npz` or `.safetensors`;
+   of the chosen layers, and makes a bit-2 file; setup's `deploy/ablit.conf` builds edits, banks and updates only, so a direction's file is
+   built by hand (below) and installed beside the others. An update needs `layers`, `wo_b_output_direction` (`[n][5120]`) and
+   `wo_b_input_vector` (`[n][8192]`), for an edit `W' = W + q z^T` of `wo_b`. An edit and an update are read from `.npz` only; a bank from `.npz` or `.safetensors`;
    a direction from `.npy`, `.npz` or `.safetensors`; an `.npz` or `.npy` is never unpickled.
 3. Build it once by hand (below), and note the built file's sha256. A bank's build reads `wo_b` of the edited layers from the checkpoint: from the Hub it is about 1 GB, over one connection.
 4. Add the line to `deploy/ablit.conf`, after the existing ones (the slot order is the file's order, and an existing alias keeps its slot only if the lines before it do not change).
@@ -88,7 +96,8 @@ To build a file by hand, outside setup, run in `ds41f-4xgx10-switchless/` with a
 
 ```bash
 python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz --ckpt ~/dsgb10/model --out ablit.bin
-python3 tools/ablit/make_ablit.py --bank bank.npz --alpha 4.0 --layers 14-39 --norm-restore row --ckpt ~/dsgb10/model --out derisked.bin
+python3 tools/ablit/make_ablit.py --bank bank.npz --alpha 4.0 --layers 14-39 --norm-restore row --ckpt ~/dsgb10/model --out bank.bin
+python3 tools/ablit/make_ablit.py --update ../deploy/ablit/derisked-v2.npz --out derisked.bin   # bits 0 and 3, no checkpoint
 python3 tools/ablit/make_ablit.py --direction direction_r.npy --alpha 1.0 --layers 0-39 --out lessthink.bin   # bit 2: one direction on wo_b and the summed expert output, no checkpoint
 # or straight from the Hub, reading only the tensors it needs (the 40 shared-expert w2 tensors, about 470 MB, or the 26 wo_b tensors and their scales, about 1 GB):
 python3 tools/ablit/make_ablit.py --edit abliteration-edit.npz \
@@ -110,12 +119,15 @@ scaled by the ratio of its norm before and after (norms in float64). The engine 
 Header (64 bytes, little-endian): magic `DSGB10AB`, six `u32` words `(version, layers, dim, inter, k, flags)`, and the 32-byte sha256 of the source edit.
 
 - **v1** (`flags == 0`): shared `Q f32 [dim][k]`, `scales f32 [layers][2]`, `G f32 [layers][inter][k]`.
-- **v2** (`flags` bitmask: `1` = per-layer `Q`, `2` = per-layer row-scale `R`, `4` = full FFN output projection):
+- **v2** (`flags` bitmask: `1` = per-layer `Q`, `2` = per-layer row-scale `R`, `4` = full FFN output projection, `8` = input vectors `Z`):
   - `Q`: `f32 [layers][dim][k]` when bit 0 is set, else shared `f32 [dim][k]`.
   - `scales`: `f32 [layers][2]`.
-  - `G`: `f32 [layers][inter][k]` when bit 2 is **clear** (omitted when bit 2 is set).
+  - `G`: `f32 [layers][inter][k]` when bits 2 and 3 are **clear** (omitted when one is set).
   - `R` (when bit 1 is set): `f32 [layers][dim]`, static per-row L2 norm-restoration factor `‖W_stock[i]‖₂ / ‖W_proj[i]‖₂` applied to `wo_b`'s output (`y'_i = R[L][i] * (y_i - s Q_L[i] (Q_L^T y))`). Because `diag(R_L) (I - s Q_L Q_L^T)` is linear, it commutes with TP=4 all-reduce and runs in the same single `k_rows` kernel without FP8 weight requantization.
   - Full FFN output projection (bit 2, `kFlagFfnAll`): `scales[L][1]` projects `Q` out of the combined FFN output (`ymoe` in decode/wide, `sub` in prefill — covering both shared and all routed experts simultaneously) directly via `k_rows`, with no `G` matrix or prefill all-gather.
+
+  - Input vectors (bit 3, `kFlagInput`, with bit 0 alone): `Z f32 [layers][8192][k]`, last in the file; `scales[L][1]` is 0. `wo_b`'s edit is
+    `y' = y - s Q (Z^T x)`, x being `wo_b`'s input, the map of `W' = W - s Q Z^T`.
 
 ## What the engine does
 
@@ -125,6 +137,9 @@ Header (64 bytes, little-endian): magic `DSGB10AB`, six `u32` words `(version, l
   input: `Q^T (W2 h) = G^T h`, where h is the shared expert's activations as the MoE kernels left them (`moe_routed`'s workspace,
   `moe_prefill_shared` for the wide steps and prefill). The kernels reading h and correcting the MoE's partial run
   after the MoE (model/ablit.cu); the MoE kernels are unchanged.
+- With input vectors, each rank takes the dot product of its quarter of `wo_b`'s input (its 2,048 of the 8,192 columns) with its quarter of `Z`. In
+  decode it edits its own partial with it, in the same launch. In prefill the four quarters' dot products are added in rank order and the edit goes
+  on the whole sum, the same bits whichever form the pass takes; where a rank holds only its own quarter (passes of up to 128 rows) they are all-gathered.
 - Prefill (a chunk is one session's): attention's sums are projected on each rank's own rows; the shared expert's dot
   products of every row are all-gathered (8 bytes per row) and each rank corrects its rows. CED's replay goes through the
   same code.
@@ -141,4 +156,4 @@ reads its 5,120 values once more.
 
 ## Tests
 
-`model/tests/ablit_test` (one GB10): v1 per-rank G slices; v2 per-layer Q + per-row R loading; simultaneous mixed batches of stock (slot 0), v1 (slot 1), and v2 (slot 2) against a double-precision reference; rows at slot 0 bit for bit; prefill paths for both v1 and v2; bit 2 (full FFN output) in decode and prefill, in a shared-expert batch where only its exclusion keeps the edit off its rows, and combined with bits 0 and 1 in slot 4; a bit-2 file with a G section refused; a bit-2 file's fingerprint, which changes with its header or any value. `tools/ablit/tests` (host, no GPU): make_ablit's files read back as the engine reads them, `--direction` included.
+`model/tests/ablit_test` (one GB10): v1 per-rank G slices; v2 per-layer Q + per-row R loading; simultaneous mixed batches of stock (slot 0), v1 (slot 1), and v2 (slot 2) against a double-precision reference; rows at slot 0 bit for bit; prefill paths for both v1 and v2; bit 2 (full FFN output) in decode and prefill, in a shared-expert batch where only its exclusion keeps the edit off its rows, and combined with bits 0 and 1 in slot 4; a bit-2 file with a G section refused; a bit-2 file's fingerprint, which changes with its header or any value; input vectors (bit 3) in a mixed step on every rank's quarter, on whole sums, and gathered with the same bits, their refusals and their fingerprint. `tools/ablit/tests` (host, no GPU): make_ablit's files read back as the engine reads them, `--direction` and `--update` included. `tools/ablit/check_update.py` checks an update's file against the published model it was read from.

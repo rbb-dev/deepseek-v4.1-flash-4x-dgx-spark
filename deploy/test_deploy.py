@@ -68,7 +68,8 @@ exec cp "${args[@]}" "$t"
 STAND_IN_MAKE_ABLIT = """import sys
 a = sys.argv[1:]
 out = a[a.index("--out") + 1]
-open(out, "wb").write(" ".join([a[0]] + a[2:a.index("--ckpt")]).encode() + b"\\n" + open(a[1], "rb").read())
+end = a.index("--ckpt") if "--ckpt" in a else a.index("--out")
+open(out, "wb").write(" ".join([a[0]] + a[2:end]).encode() + b"\\n" + open(a[1], "rb").read())
 """
 STAND_IN_VARIANTS = [
     ("ablit", "pub/edits", "a" * 40, "abliteration-edit.npz", b"the edit", "edit", "-"),
@@ -281,6 +282,35 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(raw.count("--ablit-alias %s " % suffix) + raw.count("--ablit-alias %s\n" % suffix), 1, suffix)
             self.assertEqual(raw.count("%s/%s.bin" % (d, suffix)), 1, suffix)
 
+    def test_a_variant_from_a_file_of_this_repository(self):
+        source = b"the update"
+        path = os.path.join(os.path.dirname(self.setup_sh), "ablit", "up.npz")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(source)
+        built = b"--update\n" + source
+        row = "own - - deploy/ablit/up.npz %s update - %s\n" % (hashlib.sha256(source).hexdigest(), hashlib.sha256(built).hexdigest())
+        with open(self.conf, "w") as f:
+            f.write(row)
+        d = os.path.join(self.home[0], "dsgb10", "ablit")
+        for old in ("own", "other"):  # what an earlier release downloaded
+            os.makedirs(os.path.join(d, "source", old))
+        self.run_steps("settings")
+        with open(os.path.join(d, "own.bin"), "rb") as f:
+            self.assertEqual(f.read(), built, "no checkpoint, no parameters")
+        self.assertEqual(os.listdir(os.path.join(d, "source")), ["other"], "nothing downloaded, the variant's former download gone")
+        os.remove(os.path.join(d, "own.bin"))
+        with open(path, "wb") as f:
+            f.write(b"another")
+        for text, want in ((row, "missing or not the pinned one"), (row.replace("- -", "- " + "a" * 40, 1), "needs a 40-digit revision"),
+                           (row.replace("- -", "pub/x -", 1), "needs a 40-digit revision")):
+            with open(self.conf, "w") as f:
+                f.write(text)
+            p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(p.returncode, 0, want)
+            self.assertIn(want, p.stdout + p.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, "own.bin")))
+
     def test_built_and_downloaded_files_are_kept_and_nothing_is_downloaded_again(self):
         self.run_steps("settings")
         shutil.rmtree(os.path.join(self.root, "hub"))  # a run that downloaded anything would fail now
@@ -315,7 +345,7 @@ class SetupTests(unittest.TestCase):
     def test_a_bad_variant_list_stops_before_anything_is_built(self):
         five = [(n, "pub/edits", "a" * 40, "f%s.npz" % n, b"x" + n.encode(), "edit", "-") for n in ("one", "two", "three", "four", "five")]
         for variants, want in ((five, "more than 4 variants"), (STAND_IN_VARIANTS + STAND_IN_VARIANTS[:1], "used once"),
-                               ([("a", "p/e", "a" * 40, "f.npz", b"x", "pickle", "-")], "not edit or bank"),
+                               ([("a", "p/e", "a" * 40, "f.npz", b"x", "pickle", "-")], "not edit, bank or update"),
                                ([("Bad-Name", "p/e", "a" * 40, "f.npz", b"x", "edit", "-")], "lower-case suffix")):
             self.write_ablit_conf(variants)
             p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
@@ -1365,16 +1395,18 @@ class AgreeTests(unittest.TestCase):
         self.assertEqual([r[0] for r in rows], ["ablit", "derisked"], "the slot order")
         for r in rows:
             self.assertEqual(len(r), 8, r)
-            self.assertRegex(r[2], r"^[0-9a-f]{40}$")
+            self.assertRegex(r[2], r"^[0-9a-f]{40}$" if r[1] != "-" else r"^-$")
             self.assertRegex(r[4], r"^[0-9a-f]{64}$")
             self.assertRegex(r[7], r"^[0-9a-f]{64}$")
         by = {r[0]: r for r in rows}
         self.assertEqual(by["ablit"][2:6], ["3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7", "abliteration-edit.npz",
                                              "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4", "edit"])
         self.assertEqual(by["ablit"][7], "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
-        self.assertEqual(by["derisked"][1:3], ["github:Blackfrost-AI/Ablagent", "a502811df19e8f9f1d550bc997a875e49de36f79"])
-        self.assertEqual(by["derisked"][4], "c10b578ca02590ba08a7296769053cc9663fb04a863c39eb863b2f2cab5168fd")
-        self.assertEqual((by["derisked"][5], by["derisked"][6]), ("bank", "alpha=4.0,layers=14-39,norm-restore=row"))
+        self.assertEqual(by["derisked"][1:4], ["-", "-", "deploy/ablit/derisked-v2.npz"])
+        with open(os.path.join(REPO, by["derisked"][3]), "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), by["derisked"][4], "the repository's own file")
+        self.assertIn(by["derisked"][4], read("deploy/ablit/README.md"))
+        self.assertEqual((by["derisked"][5], by["derisked"][6]), ("update", "-"))
         for doc in ("docs/setup.md", "docs/ablit.md"):
             for r in rows:
                 self.assertIn(r[7], read(doc), "%s does not give the sha256 of %s's built file" % (doc, r[0]))

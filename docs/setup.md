@@ -207,19 +207,19 @@ Put both shards of rank `r` and `engram_hashmap.bin` in `~/dsgb10/engram/` of Sp
 map's constants at its start and names a bad file ([engram.md](../ds41f-4xgx10-switchless/docs/engram.md)).
 
 **5.4 The abliteration files** (`~/dsgb10/ablit/<suffix>.bin`, serve the `-ablit` and `-derisked` model names; [ablit.md](ablit.md)). `deploy/setup.sh settings` builds them
-on rank 0: it downloads each publisher's file at its pinned revision (mrfakename's edit and Blackfrost's direction bank, under 1 MB each), checks its sha256, builds the
-variant from the checkpoint with `tools/ablit/make_ablit.py` and checks the built file's sha256. The step then writes `pico.env` anew from `pico.env.example`,
+on rank 0: it downloads mrfakename's edit at its pinned revision (under 1 MB) and takes Blackfrost's from `deploy/ablit/`, checks their sha256, builds the
+variants with `tools/ablit/make_ablit.py`, the first from the checkpoint, and checks the built files' sha256. The step then writes `pico.env` anew from `pico.env.example`,
 with the `--ablit` and `--ablit-alias` arguments (a previous file that differs is kept as `pico.env.before-setup`), and each Spark's `media.env`. Nothing is
 to be copied by hand; to see the result:
 
 ```bash
 sha256sum ~/dsgb10/ablit/*.bin
 # 79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361  ablit.bin
-# ed4d41cece5a37fe0a2ca548053be47a14843e31ddc5fa1c0c4db1e2ea4a7666  derisked.bin
+# e17a7b2e0569496007778cacfc3e4979fea5a114194556a46444cde61032a5e4  derisked.bin
 ```
 
 Keep the files on rank 0 only (the start helper copies them to the workers). To serve the checkpoint's own behaviour alone, take every `--ablit FILE` out of `ENGINE_ARGS` in `pico.env`
-and every `--ablit-alias SUFFIX` out of `FRONT_ARGS`, adding `--no-ablit-alias` there. The files hold `G = W2^T Q` from the checkpoint's shared experts and the rows' norms of its `wo_b`, so a file made for another checkpoint is silently wrong:
+and every `--ablit-alias SUFFIX` out of `FRONT_ARGS`, adding `--no-ablit-alias` there. The files hold `G = W2^T Q` from the checkpoint's shared experts and the change of its `wo_b`, so a file made for another checkpoint is silently wrong:
 its header names the publisher's file, not the checkpoint, which is why setup builds only from the checkpoint it serves.
 
 **5.5 The confidence network.** `tools/stack4/cfmlp_cml.bin` is in the repository ([stack4.md](../ds41f-4xgx10-switchless/docs/stack4.md)); `pico-ctl.sh install` puts it in

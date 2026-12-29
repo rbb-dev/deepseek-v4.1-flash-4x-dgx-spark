@@ -173,6 +173,6 @@ by vocabulary over the four ranks. Kernel changes are checked bit for bit agains
 ## Runtime abliteration
 
 An abliteration edits two weights of each layer, `W' = W - s Q Q^T W`. The engine keeps the original weights and applies the edit to their output,
-`y' = y - s Q (Q^T y)`, only for requests that ask for the variant's name (`-ablit`, `-derisked`). Both kinds of request run in the same batch.
+`y' = y - s Q (Q^T y)` (or, for an edit `W' = W + q z^T`, `y' = y + q (z . x)` with the matrix's input x), only for requests that ask for the variant's name (`-ablit`, `-derisked`). Both kinds of request run in the same batch.
 
 Reference: [ablit.md](ablit.md).
