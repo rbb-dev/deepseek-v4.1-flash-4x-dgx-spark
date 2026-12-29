@@ -26,6 +26,17 @@ table below). To keep the units across a reboot: `systemctl --user enable ...` a
 process, with its settings in the environment (the script's header lists them), and the logs in `~/dsgb10/service/logs`. Use one
 way on a set of Sparks.
 
+## Other services on the nodes
+
+The engine takes its memory at startup, on all four nodes at the same time. Services that start before it can fragment that memory. Start them after the engine:
+
+- **On the first node**, a systemd user service waits for the engine with `After=pico-engine.service` in its `[Unit]` section. The unit counts as started once the
+  engine accepts connections.
+- **On the other nodes** there is no engine unit to wait for: the first node starts the engine there. Start services on them from the first node, once the engine is up.
+- **Docker containers with a restart policy** and system services start at boot, before the engine. Start them from a user service on the first node instead.
+
+`--pool-free-gib` in `ENGINE_ARGS` of `~/dsgb10/pico.env` is the memory the engine leaves free on each node. Raise it by what the other services need.
+
 ## Background compaction
 
 Linux compacts free memory in the background (`kcompactd0`, `vm.compaction_proactiveness`). Beside the engine this takes a CPU core and slows the steps, so

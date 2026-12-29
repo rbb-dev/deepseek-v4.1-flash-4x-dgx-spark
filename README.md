@@ -107,6 +107,12 @@ Run these commands on the first system, after setting up the [network](NETWORK.m
 
 The dashboard is at `http://<first system>:8000/dashboard`. For upgrades, see [Operations](docs/operations.md#upgrade).
 
+**Let the engine start first.** The engine claims its memory once, at startup, and runs fastest when that memory is contiguous. Anything that runs before it can fragment the memory, which slows the engine down and can leave less room for the KV cache. For full speed:
+
+- Reboot all four nodes after the installation. The engine then starts automatically.
+- Start other services only once the engine is up, on every node. On the first node, a systemd user service can wait for it with `After=pico-engine.service` ([details](docs/operations.md#other-services-on-the-nodes)).
+- Reserve enough memory for those services with `--pool-free-gib` in `~/dsgb10/pico.env`. It sets how much memory the engine leaves free on each node: 6.3 GiB by default, 3 GiB in our benchmarks. A higher value means a smaller KV cache.
+
 ## Documentation
 
 | | |
