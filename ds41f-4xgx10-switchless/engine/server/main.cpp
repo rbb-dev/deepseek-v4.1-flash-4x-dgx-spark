@@ -1784,6 +1784,7 @@ int main(int argc, char** argv) {
                 e.verified ? 100.0 * e.accepted / e.verified : 0.0, 1.0 + (double)e.accepted / e.vsteps, e.rows_hist[0],
                 e.rows_hist[1], e.rows_hist[2], e.rows_hist[3], e.rows_hist[4], e.rows_hist[5]);
     if (e.rows_hist[6] + e.rows_hist[7]) std::printf("  steps verifying 6, 7 drafts: %d %d\n", e.rows_hist[6], e.rows_hist[7]);
+    if (e.pat_steps) std::printf("  record drafts in %d steps, %d of %d held\n", e.pat_steps, e.pat_held, e.pat_rows);
     std::printf("  verify-length gate (%s): mean %.3f, min %.3f, max %.3f over %d steps\n",
                 a.spec_gate == model::ops::kGateRatio      ? "ratio; lambda, tokens per ms"
                 : a.spec_gate == model::ops::kGateMarginal ? "marginal; lambda, tokens per ms"

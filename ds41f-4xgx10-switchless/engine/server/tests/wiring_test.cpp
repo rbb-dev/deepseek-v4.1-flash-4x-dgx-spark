@@ -447,7 +447,7 @@ int main() {
   }
   {  // W16: the step time kept for the next plan
     const std::string serve = read("server/serve.cpp");
-    check(has(serve, "if (steps > 1) last_step_ms_ = ms / steps, last_step_n_ = 1;") && has(serve, "r <= model::copy::kStepRows; ++r) ms += e.gpu_ms[r]"), "W16 serve.cpp: a run of one, long copies left out");
+    check(has(serve, "if (steps > 1) last_step_ms_ = ms / steps, last_step_n_ = 1;") && has(serve, "r < model::copy::kSoloLong; ++r) ms += e.gpu_ms[r]"), "W16 serve.cpp: a run of one, long copies left out");
     check(has(serve, "ran.step(L, (size_t)(n - std::count_if(ended.begin(), ended.end()"), "W16 serve.cpp: who is left after a step");
     check(has(serve, "last_step_n_ = ran.mean_n();") && has(serve, "if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = ran.n;"), "W16 serve.cpp: a shared run");
     check(has(serve, "double plan_step_ms(size_t n) const { return turns::decoders_step_ms("), "W16 serve.cpp: a plan carries it to its own entries");

@@ -14,6 +14,7 @@ namespace model::copy {
 
 constexpr int kMaxFails = 3;
 constexpr int kStepRows = 8;                            // rows of one session's step before long steps (config.h kMaxSessRows)
+constexpr int kSoloLong = 17;                           // the fewest rows of a long step of a session alone; 10 .. 16 hold record drafts (pattern.h)
 constexpr int kMaxLong = 127;                           // the most drafts of a long step: 128 rows less the bonus
 // The ladder: drafts a step may hold at rung 0 / 1 / 2 / 3. (Functions, not arrays: the device reads them too.)
 CPY_HD constexpr int long_drafts(int idx) { return idx >= 3 ? 127 : idx == 2 ? 63 : idx == 1 ? 31 : kMaxDrafts; }
@@ -81,10 +82,10 @@ CPY_HD inline void run_walk(Run& r, const Unit& u, int pos0, const int32_t* rows
 
 // The ladder, from the device's own verdict on the step just run (step_rows rows, count tokens emitted) and the walk: a step whose
 // drafts were all accepted and whose tokens all walked the cursor raises the rung by one up to the top (cap), but from 0 only when the
-// match is at least `enter << fails` long; any other step sets it to 0. A long step (more than 8 rows) not accepted whole adds one
+// match is at least `enter << fails` long; any other step sets it to 0. A long step (of long_from rows or more) not accepted whole adds one
 // to fails (at most 3); one accepted whole clears it.
-CPY_HD inline void run_ladder(Run& r, int step_rows, int count, int cap, int enter) {
-  const bool longs = step_rows > kStepRows;
+CPY_HD inline void run_ladder(Run& r, int step_rows, int count, int cap, int enter, int long_from = kStepRows + 1) {
+  const bool longs = step_rows >= long_from;
   const bool whole = count == step_rows && r.cur > 0;
   if (longs) r.fails = whole ? 0 : (int8_t)(r.fails + 1 < kMaxFails ? r.fails + 1 : kMaxFails);
   if (!whole) {
@@ -130,7 +131,7 @@ CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int ste
     run_reset(r);
   } else {
     run_walk(r, u, pos0, rows, count, bonus);
-    run_ladder(r, step_rows, count, cap, enter);
+    run_ladder(r, step_rows, count, cap, enter, kSoloLong);
   }
   run_find(r, u, P);
   r.pos = P;
@@ -186,7 +187,7 @@ CPY_HD inline bool share_takes(const int* len, int n, int k) {
 struct LongRows {
   int rows = 0, past = 0;
   void add(int step_rows, int count) {
-    if (step_rows <= kStepRows || count < 1 || count > step_rows) return;
+    if (step_rows < kSoloLong || count < 1 || count > step_rows) return;
     rows += step_rows - 1;
     if (count < step_rows) past += step_rows - count - 1;
   }

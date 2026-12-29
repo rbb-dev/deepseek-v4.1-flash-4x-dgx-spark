@@ -914,6 +914,7 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
   a.copy_rows_verified += b.copy_rows_verified, a.copy_rows_accepted += b.copy_rows_accepted;
   a.copy_rows_past_reject += b.copy_rows_past_reject;
   a.copy_long.merge(b.copy_long);
+  a.pat_steps += b.pat_steps, a.pat_rows += b.pat_rows, a.pat_held += b.pat_held;
   if (b.copy_rho256) a.copy_rho256 = b.copy_rho256;
   if (b.copy_chance[0] | b.copy_chance[1] | b.copy_chance[2] | b.copy_chance[3]) std::copy(b.copy_chance, b.copy_chance + 4, a.copy_chance);
   for (int r = 0; r <= model::ops::kDrafts; ++r) a.rows_hist[r] += b.rows_hist[r];
@@ -6123,7 +6124,7 @@ class Server {
     {  // the next plan's step time
       double ms = 0;
       int steps = 0;
-      for (int r = 0; r <= model::copy::kStepRows; ++r) ms += e.gpu_ms[r], steps += e.gpu_n[r];  // long copy steps do not count
+      for (int r = 0; r < model::copy::kSoloLong; ++r) ms += e.gpu_ms[r], steps += e.gpu_n[r];  // long copy steps do not count
       if (steps > 1) last_step_ms_ = ms / steps, last_step_n_ = 1;
       if (weaving_ && woven_.k <= e.vsteps) woven_.step(1e3 * (f.t_tok - t_hook));  // the run's last step
       if (e.copy_long.rows) woven_.ms = 0;  // a long copy step does not count
@@ -6781,18 +6782,20 @@ class Server {
       char h67[48] = "";  // only with a longer block, so the default log line is as before
       if (dspark::draft_rows() > dspark::kDraftModel)
         std::snprintf(h67, sizeof h67, " 6..7: %d %d;", de->rows_hist[6], de->rows_hist[7]);
+      char rec[96] = "";
+      if (de->pat_steps) std::snprintf(rec, sizeof rec, " record drafts in %d steps, %d of %d held;", de->pat_steps, de->pat_held, de->pat_rows);
       char pr[224] = "";  // a sampled request without a client seed: the copied rows verified past a run's first reject, then the long steps'
       if (h.temperature > 0 && !(h.flags & fe::kFlagSeed)) {
         const int pn = std::snprintf(pr, sizeof pr, ", copied rows past the first reject %d of %d (sampled)", de->copy_rows_past_reject, de->copy_rows_verified);
         model::copy::long_line(pr + pn, sizeof pr - pn, de->copy_long, de->vsteps + de->verified);
       }
       std::printf("serve: req %llu drafts: %d verify steps, %.2f drafts verified and %.2f accepted per step, "
-                  "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f)%s; GPU ms by rows:",
+                  "steps verifying 0..5: %d %d %d %d %d %d;%s%s gate %.3f (%.3f-%.3f)%s; GPU ms by rows:",
                   (unsigned long long)h.req_id, de->vsteps, (double)de->verified / de->vsteps,
                   (double)de->accepted / de->vsteps, de->rows_hist[0], de->rows_hist[1], de->rows_hist[2],
-                  de->rows_hist[3], de->rows_hist[4], de->rows_hist[5], h67, de->gate_sum / std::max(1, de->gate_n),
+                  de->rows_hist[3], de->rows_hist[4], de->rows_hist[5], h67, rec, de->gate_sum / std::max(1, de->gate_n),
                   de->gate_min, de->gate_max, pr);
-      for (int r = 1; r <= model::ops::kDrafts + 1; ++r)
+      for (int r = 1; r < model::copy::kSoloLong; ++r)
         if (de->gpu_n[r]) std::printf(" %d: %.2f (%d)", r, de->gpu_ms[r] / de->gpu_n[r], de->gpu_n[r]);
       std::printf("\n");
     }

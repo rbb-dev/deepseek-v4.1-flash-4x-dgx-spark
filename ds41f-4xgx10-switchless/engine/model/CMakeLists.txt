@@ -73,6 +73,9 @@ target_include_directories(copy_match_test PRIVATE ${CMAKE_SOURCE_DIR})
 # A call that pauses in the middle (coroutine.h). No CUDA.
 add_executable(coroutine_test tests/coroutine_test.cpp)
 target_include_directories(coroutine_test PRIVATE ${CMAKE_SOURCE_DIR})
+# Record drafts (pattern.h), host only
+add_executable(pattern_test tests/pattern_test.cpp)
+target_include_directories(pattern_test PRIVATE ${CMAKE_SOURCE_DIR})
 # Long copy steps (copy_run.h: the cursor, the ladder, copy_fit, DSGB10_COPY_ROWS / _ENTER, the 7-draft block's rule) against a plain
 # reference on planted streams, each rule with its wrong-rule control; host only, no GPU
 add_executable(copy_run_test tests/copy_run_test.cpp)
@@ -94,6 +97,11 @@ target_link_libraries(copy_kernel_test dsmodel)
 add_executable(copy_gate_test tests/copy_gate_test.cu)
 target_include_directories(copy_gate_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(copy_gate_test dsmodel)
+
+# Record drafts on a GPU against the host's rule (not run by the build)
+add_executable(pattern_kernel_test tests/pattern_kernel_test.cu)
+target_include_directories(pattern_kernel_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(pattern_kernel_test dsmodel)
 
 # The slot memory pool (vmm.h) against a fake backend; host only, no GPU
 add_executable(vmm_test tests/vmm_test.cpp vmm.cpp)

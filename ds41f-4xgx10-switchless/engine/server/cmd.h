@@ -269,6 +269,7 @@ struct DecodeEnd {
   // DSpark: verify steps, the drafts they verified and accepted, and how many verified 0..5
   int vsteps = 0, verified = 0, accepted = 0;
   int rows_hist[model::ops::kDrafts + 1] = {};
+  int pat_steps = 0, pat_rows = 0, pat_held = 0;  // record drafts (model/pattern.h): steps with them, verified, held
   double gpu_ms[model::kMaxRows + 1] = {};  // spec steps' GPU time (rows, draft pass) by rows, summed
   int gpu_n[model::kMaxRows + 1] = {};
   // the verify-length gate: the threshold each spec step was given (lambda * dC, or --spec-thresh)

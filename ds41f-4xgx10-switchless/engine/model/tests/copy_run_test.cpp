@@ -539,7 +539,7 @@ void l8_ms() {
 struct Wrong1 {  // the first rejected row counted too
   int rows = 0, past = 0;
   void add(int sr, int n) {
-    if (sr <= kStepRows || n < 1 || n > sr) return;
+    if (sr < kSoloLong || n < 1 || n > sr) return;
     rows += sr - 1, past += n < sr ? sr - n : 0;
   }
 };
@@ -553,7 +553,7 @@ struct Wrong2 {  // a step of kStepRows rows counted
 struct Wrong3 {  // the bonus row counted among the rows
   int rows = 0, past = 0;
   void add(int sr, int n) {
-    if (sr <= kStepRows || n < 1 || n > sr) return;
+    if (sr < kSoloLong || n < 1 || n > sr) return;
     rows += sr, past += n < sr ? sr - n - 1 : 0;
   }
 };
@@ -565,7 +565,7 @@ bool p1_cases() {
     int sr, n, rows, past;
   };
   const C cs[] = {
-      {1, 1, 0, 0},    {6, 3, 0, 0},   {8, 1, 0, 0},    {8, 8, 0, 0},    // short steps count nothing, the 8-row step included
+      {1, 1, 0, 0},    {6, 3, 0, 0},   {8, 1, 0, 0},    {8, 8, 0, 0},    {11, 4, 0, 0},  // short steps count nothing, nor record drafts
       {32, 32, 31, 0},                                                    // every draft accepted
       {32, 1, 31, 30},                                                    // the first draft rejected: the other 30 were for nothing
       {32, 31, 31, 0},                                                    // the last draft rejected: nothing after it
@@ -616,7 +616,7 @@ void p1_count() {
       int acc = 0;  // the engine's accept: the longest matching prefix
       while (acc < n && draft[acc] == sample[acc]) ++acc;
       lr.add(sr, 1 + acc);
-      if (sr > kStepRows) {
+      if (sr >= kSoloLong) {  // up to 16 rows: record drafts, not a copy step
         bool rejected = false;
         rows += n;
         for (int j = 0; j < n; ++j) {

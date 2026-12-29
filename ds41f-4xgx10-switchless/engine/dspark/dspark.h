@@ -293,6 +293,11 @@ class Draft {
   // More than kMaxAcc rows an entry: at most kAccLong entries of a step, up to twice as many each (a copying session, model/copy_run.h)
   static constexpr int kAccLong = 2;
   static constexpr int kAccAllRows = kMaxAcc * kMaxEnts;  // rows of an accept_all at most
+  // The rows accept_all takes of a step of n entries
+  __host__ __device__ static constexpr int accept_room(int n) {
+    const int m = kMaxAcc * (n == 3 ? 6 : n + (n < kAccLong ? n : kAccLong));  // copy_run.h share_ents
+    return m < kAccAllRows ? m : kAccAllRows;
+  }
   static constexpr int kAccGatherRows = 48;         // main_proj outputs a gather carries: 48 x 2,560 B
   static constexpr int kAccKvGatherRows = 192;      // wkv outputs a gather carries: 192 x 3 x 256 B
   void accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s);

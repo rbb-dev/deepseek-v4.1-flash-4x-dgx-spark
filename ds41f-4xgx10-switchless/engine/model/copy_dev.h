@@ -7,6 +7,7 @@
 #include "model/copy.h"
 #include "model/copy_run.h"
 #include "model/ops.h"
+#include "model/pattern.h"
 
 namespace model::ops {
 struct Trust;  // spec_batch.h
@@ -90,3 +91,10 @@ class Index {
 };
 
 }  // namespace model::copy
+
+// Test hook (tests/pattern_kernel_test.cu): record drafts and their gate.
+namespace model::pattern::test {
+void step(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, copy::Args cp, const Numbers* nt, Guess* g, Learn* l, cudaStream_t s);
+void shared_step(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride, const float* surv0, int surv_stride, ops::SampleOut* outs, copy::Args cp, const Numbers* nt,
+                 Guess* g, Learn* l, cudaStream_t s);
+}

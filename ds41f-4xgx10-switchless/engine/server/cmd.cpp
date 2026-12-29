@@ -492,7 +492,9 @@ void SpecRate::add(const Cmd& c, int emitted, int rows) {
   if (c.spec_gate != model::ops::kGateThresh) {
     if (ms == 0) ms = c.spec_row_ms[0];
     tok += a * (emitted - tok);
-    ms += a * (c.spec_row_ms[std::clamp(rows - 1, 0, model::ops::kDrafts)] - ms);
+    constexpr int K = model::ops::kDrafts;
+    const double past = std::max(rows - 1 - K, 0) * (double)(c.spec_row_ms[K] - c.spec_row_ms[K - 1]);  // record drafts
+    ms += a * (c.spec_row_ms[std::clamp(rows - 1, 0, K)] + past - ms);
     return;
   }
   if (ms == 0) ms = c.spec_cost[0] + c.spec_cost[2];
@@ -658,12 +660,14 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (i > 0) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       e.copy_long.add(o.step_rows, o.rows);
+      if (o.step_rows > model::copy::kStepRows && o.step_rows < model::copy::kSoloLong)
+        ++e.pat_steps, e.pat_rows += o.step_rows - model::copy::kStepRows, e.pat_held += std::max(0, o.rows - model::copy::kStepRows);
       ++e.rows_hist[std::min(o.step_rows - 1, kD)];
     }
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       e.gpu_ms[prev_rows] += m.gpu_ms(first + i - 1), ++e.gpu_n[prev_rows];
     prev_rows = o.step_rows;
-    if (o.step_rows <= model::copy::kStepRows)  // a long copy step feeds neither the drafts' rate nor the step-ms model
+    if (o.step_rows < model::copy::kSoloLong)  // a long copy step feeds neither the drafts' rate nor the step-ms model
       rate.add(c, o.rows, o.step_rows);
     e.spec_tok = rate.tok, e.spec_ms = rate.ms;
     if (o.ctl & kCtlPause) paused = e.paused = true;  // every rank reads the same word: the same step

@@ -7,6 +7,7 @@
 #include "dspark/dspark.h"
 #include "model/copy_dev.h"
 #include "model/impl.h"
+#include "model/pattern.h"
 #include "model/spec_batch.h"
 
 namespace model::detail {
@@ -49,6 +50,9 @@ struct Spec {
   int* bent = nullptr;   // device [kMaxSess]: the entries on, in order (spec_batch_passes)
   ops::Trust* trust = nullptr;  // device: how far the drafter's confidence can be trusted (spec_batch.h; DSGB10_TRUST: 1 in shared steps, 2 in those of one session, 3 both)
   bool trust_shared = false, trust_one = false;
+  pattern::Numbers* numbers = nullptr;  // device: record drafts (pattern.h, DSGB10_PATTERN); null: off
+  pattern::Guess* guess = nullptr;      // [kMaxSess]
+  pattern::Learn* learned = nullptr;    // [kMaxUnits]
   ops::DraftDepth* depth = nullptr;  // device: the drafts an entry a batch pass makes (spec_batch.h; null: always kBatchDrafts)
   ops::DepthTimes dt;                // the time drafts 4 and 5, and 6 and 7, take
   ops::PassBodies pbod{};            // the draft passes' bodies

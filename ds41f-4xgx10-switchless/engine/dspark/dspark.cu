@@ -1237,7 +1237,7 @@ void Draft::accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s) {
   int* const apos = reinterpret_cast<int*>(mkv + kBlocks * A * 512);
   int* const aslot = apos + A;
   int* const rows_n = aslot + A;
-  const int M = std::min(kMaxAcc * (a.n == 3 ? 6 : a.n + std::min(a.n, kAccLong)), kAccAllRows);  // copy_run.h share_ents
+  const int M = accept_room(a.n);
   dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
   c8.tiled = c8k.tiled = true;
   int* const live = rows_n + 1;  // the rows there are: a step of eight sessions has about 16, not 64
