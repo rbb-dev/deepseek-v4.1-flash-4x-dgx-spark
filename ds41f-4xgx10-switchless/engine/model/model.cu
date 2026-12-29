@@ -540,6 +540,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
   ctl_h = halloc<uint64_t>(1);
   samp_ctr = dalloc<uint32_t>(ops::kSamplerWords);
+  prompt_end_alloc();
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_pf) CUDA_CHECK(cudaEventCreate(&e));

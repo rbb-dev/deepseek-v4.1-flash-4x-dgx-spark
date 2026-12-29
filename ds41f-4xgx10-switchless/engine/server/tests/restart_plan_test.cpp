@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "server/kept_end.h"
 #include "server/restart_plan.h"
 
 namespace {
@@ -133,6 +134,56 @@ int main() {
     expect(choose(s, Info{1000, -1, {960}}, false, 1000, 1050, false), 960, kSnap, 960, 960, "and, with CED off, a short one");
     s.enc_snaps.clear();
     expect(choose(s, Info{1000, -1, {960}}, false, 1000, 1050), 960, kSnap, 960, 960, "a snapshot of every layer serves a short tail");
+  }
+
+  // ---- the same prompt sent again (kept_end.h) ----
+  {
+    const auto end = [](const Sess& s, const Info& i, bool live, int p, int n, bool oth = false) { return restartplan::choose(s, i, live, p, n, true, oth, true); };
+    const Info i{5000, 5000, {3072, 4096, 4300}};
+    for (const int n : {4096, 4300}) {
+      expect(end(whole(5000), i, true, n - 1, n), n, kSnap, n, n, "from the snapshot at its end, on a line");
+      expect(end(whole(5000), i, false, n - 1, n, true), n, kSnap, n, n, "from the store, by another conversation too");
+    }
+    check(end(whole(5000), i, true, 4299, 4300).end && !choose(whole(5000), i, true, 4299, 4300).end, "the plan says so, and never without a kept end");
+    expect(end(whole(5000), Info{5000, 5000, {4301}}, true, 4300, 4301), 4301, kSnap, 4301, 4301, "an odd length: the kept carry serves it");
+    check(!end(whole(5000), i, true, 4298, 4300).end, "another last token but one: read as before");
+    check(!end(whole(5000), Info{5000, 5000, {4096}}, true, 4299, 4300).end, "no snapshot there: read as before");
+    check(!end(whole(5000), Info{4200, 5000, {4300}}, false, 4299, 4300).end, "the store holds less than the prompt: read as before");
+    Sess e = whole(5000);
+    e.enc_snaps = {4300};
+    check(!end(e, i, true, 4299, 4300).end, "a snapshot of the encoder half only: read as before");
+    const std::vector<int> at{1024, 4300};
+    check(keptend::keeps(4300, 0, at) && keptend::keeps(4300, 7, at) && keptend::keeps(128, 0, {128}), "a prompt's end is kept: its row and its snapshot are there");
+    check(!keptend::keeps(4300, -1, at) && !keptend::keeps(4299, 0, at) && !keptend::keeps(127, 0, {127}), "no row, no snapshot, a short prompt: nothing kept");
+    {  // the read-back before the plan reaches what either plan reads
+      const Info b{4400, 4400, {4096, 4300}};
+      Sess x = whole(4400);
+      const int with = end(x, b, false, 4299, 4300).upto, without = choose(x, b, false, 4299, 4300).upto, read = restartplan::read_upto(x, b, 4299, 4300, true, false, true);
+      check(with == 4300 && without == 4400 && read == 4400, "the end bookmark above the kept end: read back to the bookmark");
+      uint64_t seed = 7;
+      const auto rnd = [&seed](int m) { return (seed = seed * 6364136223846793005ull + 1442695040888963407ull, (int)((seed >> 33) % (uint64_t)m)); };
+      int bad = 0, more = 0;
+      for (int it = 0; it < 200000; ++it) {
+        const int len = 200 + rnd(3000), n = 129 + rnd(len - 128);
+        Sess y = whole(len);
+        y.end_lo = rnd(2) ? 0 : rnd(len + 1), y.end_clo = rnd(2) ? 0 : rnd(len + 1), y.end_dec_lo = rnd(2) ? 0 : rnd(len + 1);
+        Info j{rnd(4) ? len : rnd(len + 1), rnd(3) ? len : -1, {}};
+        for (int k = 1 + rnd(700); k < n; k += 1 + rnd(700)) j.snaps.push_back(k);
+        if (rnd(4)) j.snaps.push_back(n);
+        const bool ced = rnd(2) != 0, o = rnd(2) != 0, e = rnd(4) != 0;
+        const int up = restartplan::read_upto(y, j, n - 1, n, ced, o, e), a = restartplan::choose(y, j, false, n - 1, n, ced, o).upto, c = restartplan::choose(y, j, false, n - 1, n, ced, o, true).upto;
+        bad += up < a || (e && up < c), more += e && a > c;
+      }
+      check(bad == 0 && more > 1000, "200000 random conversations: the plan made after the read-back is never above it");
+    }
+    keptend::Table t;
+    const keptend::Mark a = t.take(4300, 0.f), b = t.take(4300, 0.f);
+    check(t.row(a, 4300) >= 0 && t.row(b, 4300) >= 0 && t.row(a, 4300) != t.row(b, 4300), "two prompts of one length: two rows");
+    check(t.row(a, 4299) < 0 && t.row(keptend::Mark{}, -1) < 0, "another length, or none kept: no row");
+    for (int k = 0; k < keptend::kPrompts - 2; ++k) t.take(200 + k, 0.f);
+    check(t.row(a, 4300) >= 0, "the oldest of a full table stands");
+    t.take(77, 0.f);
+    check(t.row(a, 4300) < 0 && t.row(b, 4300) >= 0, "one more: the oldest is gone, the next one stands");
   }
 
   // ---- over random conversations: never past the common prefix, the read reaches what is restored ----

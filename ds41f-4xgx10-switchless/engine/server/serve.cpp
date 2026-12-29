@@ -51,6 +51,7 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/admission_ops.h"
+#include "server/kept_end.h"
 #include "server/lcp_memo.h"
 #include "server/hist_vec.h"
 #include "server/bounds.h"
@@ -776,6 +777,7 @@ struct Session {
   uint64_t used = 0;           // LRU clock
   uint64_t ids_used = 0;       // the LRU clock when a request last read it (as its own or as a fork's base): which ids stay in memory
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
+  keptend::Mark end_mark;      // its last prompt's
   // The snapshot a request that sends its last prompt again restarts from, when that prompt's length n is even (-1: none; resend.h):
   // it has n - 1 ids in common, an odd position, which no window snapshot gives (one keeps no carry). When the prompt ran every layer:
   // at its own restart point for a turn of fewer than 128 new positions (a prompt that edits those restarts there too), else at
@@ -807,6 +809,7 @@ using restartplan::kLive;
 using restartplan::kSnap;
 using restartplan::Plan;
 const char* const kHow[] = {"cold", "live", "end", "snapshot"};
+const char* how_of(const Plan& p) { return p.end ? "all of it kept" : kHow[p.how]; }
 
 int lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
   const size_t n = std::min(a.size(), b.size());
@@ -1759,7 +1762,19 @@ class Server {
 
   // The restart point for continuing session s (its state live or stored) after a common prefix of p,
   // for a prompt of n positions (restart_plan.h).
-  Plan choose(const Session& s, bool live, int p, int n, bool other) const { return restartplan::choose(s, m_.state_info(s.h), live, p, n, o_.ced, other); }
+  Plan choose(const Session& s, bool live, int p, int n, bool other, bool end) const { return restartplan::choose(s, m_.state_info(s.h), live, p, n, o_.ced, other, end); }
+  // The kept end of a prompt with p positions in common with s (-1: none)
+  keptend::Table kept_;
+  static_assert(keptend::kPrompts == model::Model::kPromptEnds);
+  int kept_row(const Session& s, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans, int p) const {
+    const size_t n = prompt.size();
+    if (p != (int)n - 1 || s.hist.size() < n || s.hist[n - 1] != prompt[n - 1] || (!spans.empty() && (size_t)spans.back().start + spans.back().rows >= n)) return -1;
+    return kept_.row(s.end_mark, (int)n);
+  }
+  // the same, where flight f may start from it
+  int kept_end(const Session& s, const Flight& f, bool resume, int p) const {
+    return resume || (f.rq.h.flags & fe::kFlagPromptLp) || s.end_mark.ablit != f.sp.ablit ? -1 : kept_row(s, f.rq.prompt, f.rq.spans, p);
+  }
 
   // The one way a sampled token reaches its client and the response (the prompt's first token, decode_one's and the batch's runs,
   // drafts and copy rows included: they all come here). A row with no token (refusal::sample_end) is not sent: the flight is marked
@@ -2240,7 +2255,7 @@ class Server {
     if (b == Begin::Began) {
       x->begun = true;
       const il::GroupCand now = group_cand(x->f, x->r.pos, false, g.sessions);
-      const bool in = now.rows == c.rows || group_takes(g.sum, now, x->f);
+      const bool in = x->r.end < 0 && (now.rows == c.rows || group_takes(g.sum, now, x->f));  // a kept end reads nothing
       g.sessions.insert(x->f.rq.h.session_id);
       if (in) g.sum.add(now);
       (in ? g.x : g.other).push_back(std::move(x));
@@ -2299,7 +2314,7 @@ class Server {
     std::vector<Long*> c;
     std::vector<il::BurstCand> v;
     for (const auto& y : pfq_) {
-      if (!y->brief || y->resume || y->joining || y->ahead || reads_images(*y) || y->r.mid_rows > 0 || std::find(g.begin(), g.end(), y.get()) != g.end()) continue;
+      if (!y->brief || y->resume || y->joining || y->ahead || y->r.end >= 0 || reads_images(*y) || y->r.mid_rows > 0 || std::find(g.begin(), g.end(), y.get()) != g.end()) continue;
       c.push_back(y.get()), v.push_back({y->begun ? rows_left(y->r) : y->rows, y->arrival, y->passed, true});
     }
     for (int i; (i = il::burst_pick(v)) >= 0;) {
@@ -2327,7 +2342,7 @@ class Server {
         sessions.insert(q.f.rq.h.session_id);
       }
       const il::GroupCand now = group_cand(q.f, q.r.pos, false, in);
-      if (now.rows != v_rows && !group_takes(sum, now, q.f)) {  // it restarts elsewhere: read alone
+      if (q.r.end >= 0 || (now.rows != v_rows && !group_takes(sum, now, q.f))) {  // it restarts elsewhere: read alone
         seat(&q);
         continue;
       }
@@ -2386,7 +2401,7 @@ class Server {
       std::string ids;
       for (size_t k = 0; k < g.size(); ++k) {
         Reader& r = g[k]->r;
-        r.first = first, r.first_row = (int)k;
+        r.first = first, r.first_row = (int)k, r.last_row = (int)k;
         r.tu->pending = true, ++r.tu->chunks, r.tu->group = (int)g.size();
         r.S->w = std::max(r.S->w, r.n);
         pf_read(r, r.n - r.pos);
@@ -2443,7 +2458,7 @@ class Server {
     if (!src) return n;
     const int p = std::min(lcp_img(*src, prompt, f.rq.spans), n - 1);
     const Long* const mid = paused_read();  // a conversation whose pass is paused gives no fork its end (persist_ops)
-    return n - choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n, other).q;
+    return std::max(1, n - choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n, other, kept_end(*src, f, resume, p) >= 0).q);
   }
 
   // The decoders' step (ms) for the piece size: the last run's measured step carried to this many decoders (turns::decoders_step_ms)
@@ -3014,7 +3029,7 @@ class Server {
           // as many layers as the gap leaves; when the runs carry slices themselves a short one, the rest goes on between the decoders' steps
           if (dec) cut = il::next_cut(slice_cost_, from > 0 ? paused_part() : il::Part{R}, from, r.pos + R >= r.n, st.gap_ms - sz, wove_);
         }
-        if (P.brief && !P.resume && !sliced && (budget || !dec) && r.pos + R >= r.n) {  // brief readers of the queue join
+        if (P.brief && !P.resume && !sliced && r.end < 0 && (budget || !dec) && r.pos + R >= r.n) {  // brief readers of the queue join
           std::vector<Long*> g;
           il::Group sum;
           if (const il::GroupCand c = group_cand(P.f, r.pos, false, {}); group_takes(sum, c, P.f)) {
@@ -3038,7 +3053,7 @@ class Server {
         const double ms = 1e3 * (now_s() - t0);
         const bool paused = r.mid_rows > 0;
         if (sliced && ok && !two && m_.prefill_layers() == il::kSliceLayers) il::observe_slice(slice_cost_, R, from, (paused ? r.mid_from : m_.prefill_layers()) - from, !paused, r.pos >= r.n, ms);
-        if (!sliced && ok && r.pos > before) il::observe_piece(il_cost_, R, img_in, ms, r.ced && r.pos >= r.n);
+        if (!sliced && ok && r.pos > before && r.end < 0) il::observe_piece(il_cost_, R, img_in, ms, r.ced && r.pos >= r.n);
         if (ok && (r.pos > before || paused)) note_unit(P.f.rq.h.req_id, 1, ms);  // every request read in pieces: the line's second half (a text prompt is the control)
         if (ok && P.brief) brief_reqs_.insert(P.f.rq.h.req_id);  // its line says so
         if (dec && !budget) owe(il::reader_window_ms(st, ms, P.brief, edge_ms(step_ms()), step_ms()));
@@ -3259,6 +3274,8 @@ class Server {
     std::vector<int32_t> cont;  // a resume's prompt: the request's and the tokens sent so far
     Session* S = nullptr;
     int s = -1, n = 0, q = 0, pos = 0, first_row = 0;
+    int end = -1;       // its kept end (kept_end.h)
+    int last_row = -1;  // its place in the last pass's sampled rows
     double t_first = 0;  // its first token's time
     model::SampleOut first{};
     Turn resumed;
@@ -4325,9 +4342,12 @@ class Server {
     if (src && join_incomplete_) {  // the join stopped for want of a number: the restart is planned from what is whole, never past the first slot the store's guard would cut at
       p = model::rules::whole_below(p, [&](int u) { return lists_split(src->h, u); });
     }
-    Plan pl = src ? choose(*src, src_live, p, n, src != S) : Plan{};
+    const int end = src ? kept_end(*src, f, resume, p) : -1;
+    Plan pl = src ? choose(*src, src_live, p, n, src != S, end >= 0) : Plan{};
     pl = restartplan::whole_only(pl, src && join_incomplete_, [&] { return m_.state_info(src->h).slots; });  // a bookmark that may still be a quarter slot is not read
-    const int q = pl.q;
+    // From a kept end the state is at n, and one row counts as read (end_token)
+    const int at = pl.q, q = std::min(at, n - 1);
+    r.end = pl.end ? end : -1;
     // A pulling request takes its image rows only for a read that reaches an image (pull::reaches_images), and only the rows of the spans
     // that read reaches, from its restart q on (pull::take_rows: a follow-up turn whose restart is past all but its newest
     // image takes that image's). A whole read asks for them here, as admission asks for a request's room: note_image_ask, then room_for,
@@ -4409,11 +4429,11 @@ class Server {
       }
       if (g_log_detail)
         std::printf("serve: req %llu factor %d (window %d): restart: %s; reused %d (%s)\n", (unsigned long long)h.req_id, fac,
-                  window_of(fac), from, q, kHow[pl.how]);
+                  window_of(fac), from, q, how_of(pl));
     }
     if (src && q > 0) {  // the cut at q copies the chunks the session shares with another (own_tail), a fork's partial piece
       // takes a number per list: those numbers must be there before the operations run (the model dies on a pool held by lines)
-      const int64_t cow = (int64_t)m_.state_cow_numbers(src->h, S ? S->h : -1, q);
+      const int64_t cow = (int64_t)m_.state_cow_numbers(src->h, S ? S->h : -1, at);
       // one count with the request's own reservation (room_for above): the copy's numbers must not come out of what the
       // reservation was admitted against
       if (cow > 0)
@@ -4422,7 +4442,7 @@ class Server {
     }
     // the operations of this admission (admission_ops.h builds the list from what is decided here)
     admission::In ad;
-    ad.slot = s, ad.need = need, ad.src_live = src_live, ad.fac = fac, ad.q = q, ad.how = pl.how, ad.snap = pl.snap, ad.upto = pl.upto;
+    ad.slot = s, ad.need = need, ad.src_live = src_live, ad.fac = fac, ad.q = at, ad.how = pl.how, ad.snap = pl.snap, ad.upto = pl.upto, ad.end_row = r.end;
     static_assert(int(kCold) == int(admission::kHowCold) && int(kLive) == int(admission::kHowLive) && int(kEnd) == int(admission::kHowEnd) &&
                       int(kSnap) == int(admission::kHowSnap), "the admission's restart kinds are the server's");
     if (slot_[s] && slot_[s] != h.session_id) {  // the slot's session (a fork's base too) keeps its state in the store
@@ -4464,25 +4484,27 @@ class Server {
     if (fork_base >= 0) fork_base_ = fork_base;
     // the new live state's exact ranges
     if (pl.how == kCold) S->lo = S->clo = S->w = 0;
-    else if (pl.how == kSnap) S->lo = pl.snap - 128, S->clo = q, S->w = q;
+    else if (pl.how == kSnap) S->lo = pl.snap - 128, S->clo = r.end >= 0 ? at - 1 : at, S->w = at;
     else if (pl.how == kEnd) S->lo = src->end_lo, S->clo = src->end_clo, S->w = src->end_w;
     else S->lo = src->lo, S->clo = src->clo, S->w = src->w;
     slot_[s] = h.session_id;
     S->slot = s;
     S->used = ++clock_;
     S->t_used = unix_now();
-    prefix::lose_below(&S->ep, (uint64_t)q, [&] { return new_epoch(); });  // the epoch's first site: the history is cut below what a DONE reported
-    S->hist.assign(prompt.begin(), prompt.begin() + q);
+    prefix::lose_below(&S->ep, (uint64_t)at, [&] { return new_epoch(); });  // the epoch's first site: the history is cut below what a DONE reported
+    S->hist.assign(prompt.begin(), prompt.begin() + at);  // as the store
     S->img = f.rq.spans;  // the request's images: those below q are the base's too (lcp_img), the rest are written by this prefill
-    if (S->pe_snap > q) S->pe_snap = -1;  // dropped
-    if (S->pe_enc > q) S->pe_enc = -1;
+    if (r.end >= 0 && src != S) S->pe_snap = src->pe_snap, S->pe_enc = src->pe_enc, S->end_mark = src->end_mark;
+    if (S->pe_snap > at) S->pe_snap = -1;  // dropped
+    if (S->pe_enc > at) S->pe_enc = -1;
+    if (S->end_mark.n > at) S->end_mark = {};
     S->fork_snap = src && src != S ? winsnaps::fork_point(parted, o_.snap_every) : winsnaps::fork_after(S->fork_snap, parted);
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
-    S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(), [q](int x) { return x > q; }),
+    S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(), [at](int x) { return x > at; }),
                        S->enc_snaps.end());
     S->dec_lo = !src || pl.how == kCold ? 0
-                : pl.how == kSnap       ? std::max(0, q - 127)
+                : pl.how == kSnap       ? std::max(0, at - 127)
                 : pl.how == kEnd        ? src->end_dec_lo
                                         : src->dec_lo;
     // scored: every layer over every row
@@ -4783,6 +4805,13 @@ class Server {
       publish();
       return pf_ran(r, R, k, cut);
     }
+#ifdef DSGB10_TEST_FAULTS
+    if (r.end >= 0 && test_end_fault() && h.max_new_tokens == 7) {
+      for (const double t = now_s(); !Io::cancelled(f.rq) && now_s() - t < 5;) usleep(1000);
+      return r.cancelled = true, false;
+    }
+#endif
+    if (r.end >= 0) return end_token(r);
     if (f.rq.pixel)  // vision: an image the piece reaches is encoded first, as a unit of its own (2: its pixels are pending, r.pending)
       if (const int e = vit_step(r, R)) return e > 0;
     if ((f.lent_upto > 0 || r.lend_noted) && !line_regrow(r, R)) return true;  // its lent line has no room for this piece yet: nothing ran (r.pending, r.room)
@@ -4836,6 +4865,34 @@ class Server {
     }
     return pf_read(r, R);
   }
+#ifdef DSGB10_TEST_FAULTS
+  // DSGB10_END_FAULT, by max_tokens. 6: the kept end's entry goes to another prompt; 7: the client leaves before the first token
+  static bool test_end_fault() {
+    static const bool on = std::getenv("DSGB10_END_FAULT") != nullptr;
+    return on;
+  }
+#endif
+  // The first token from the kept end in the slot
+  bool end_token(Reader& r) {
+#ifdef DSGB10_TEST_FAULTS
+    if (test_end_fault() && r.f->rq.h.max_new_tokens == 6) {
+      Cmd t{};
+      t.op = kCmdState;
+      t.slot = r.s;
+      t.ops[t.n_ops++] = {kStEndKeep, r.S->h, r.end, r.n};
+      issue(t);
+    }
+#endif
+    Cmd c{};
+    c.op = kCmdPromptEnd;
+    c.slot = r.s, c.handle = r.S->h;
+    c.pos0 = r.n, c.rows = 1, c.sp = r.f->sp;
+    wd_.started = now_s();
+    issue(c);
+    r.first = m_.wait(m_.prompt_end_sample(c.pos0, c.sp)), r.first_row = 0;
+    r.tu->rows_ms += m_.last_gpu_ms();
+    return pf_read(r, 1);
+  }
   // A prefill command ran (`k`: the step that sampled, ~0 without one): the pass paused, or it is read. Only a command with a cut can leave its pass paused:
   // another read's may be, while this one ran.
   bool pf_ran(Reader& r, int R, uint64_t k, int cut) {
@@ -4848,7 +4905,7 @@ class Server {
     }
     r.mid_rows = r.mid_from = 0;
     Turn& tu = *r.tu;
-    if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0;
+    if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0, r.last_row = 0;
     if (r.score) {
       m_.drain();
       const model::PromptScores sc = m_.scores();
@@ -4875,7 +4932,7 @@ class Server {
     const bool resume = r.resume;
     int& pos = r.pos;
     wd_.started = 0;
-    S->hist.append(prompt.begin() + pos, prompt.begin() + pos + R);
+    if (r.end < 0) S->hist.append(prompt.begin() + pos, prompt.begin() + pos + R);
     pos += R;
     r.piece_at.push_back({now_s(), pos});
     if (g_log_detail) std::printf("serve: req %llu read to %d of %d, %.1f ms since its start\n", (unsigned long long)h.req_id, pos, n, 1e3 * (r.piece_at.back().first - f.t_start));
@@ -4991,7 +5048,7 @@ class Server {
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
     // not what was generated after it (an agent dropping the reasoning, say) restarts there
     const resend::Point rp = resume ? resend::Point{} : resend_point(f, r, *S, n);
-    if (!resume && n >= 128 && n % o_.snap_every != 0 && n != S->pe_snap) {
+    if (!resume && r.end < 0 && n >= 128 && n % o_.snap_every != 0 && n != S->pe_snap) {
       Cmd c{};
       c.op = kCmdState;
       c.slot = s;
@@ -4999,12 +5056,28 @@ class Server {
       c.ops[c.n_ops++] = {kStSnap, S->h, n, 0};
       S->pe_snap = n;
       room_for_bookmarks(1, {}, h.session_id, bk(h, f.fac));
+      keep_end(r, &c, {n});
       issue(c);
+    } else if (!resume) {
+      Cmd c{};
+      c.op = kCmdState;
+      c.slot = s;
+      if (keep_end(r, &c, m_.state_info(S->h).snaps)) issue(c);
     }
-    if (!resume) pe_enc_snap(f, S, s, rp);
+    if (!resume && r.end < 0) pe_enc_snap(f, S, s, rp);
     if (stop_id(f, tok0)) return ended(f, fe::kStop);
     if ((int)f.out.size() >= (int)h.max_new_tokens) return ended(f, fe::kLength);
     if (f.lent_upto > 0) img_lend_whole(r);  // after the first token: the park, if one is due, is not on the read's way
+    return true;
+  }
+
+  // Keeps the prompt's end: adds the operation to c. False: nothing to keep
+  bool keep_end(Reader& r, Cmd* c, const std::vector<int>& snaps) {
+    if (r.end >= 0) return false;  // it is
+    r.S->end_mark = {};
+    if (!keptend::keeps(r.n, r.last_row, snaps)) return false;
+    r.S->end_mark = kept_.take(r.n, r.f->sp.ablit);
+    c->ops[c->n_ops++] = {kStEndKeep, r.S->h, r.S->end_mark.row | r.last_row << 16, r.n};
     return true;
   }
 
@@ -5183,7 +5256,7 @@ class Server {
       if (si.on_disk || si.split) {
         const int n = (int)pr.ids->size();
         if (p < 0) p = prefix_of(it->second, it->first);
-        read = choose(it->second, false, p, n, it->first != sid).upto;
+        read = restartplan::read_upto(it->second, si, p, n, o_.ced, it->first != sid, kept_row(it->second, *pr.ids, *pr.spans, p) >= 0);
       }
     }
     a.upto = read;
@@ -6809,7 +6882,7 @@ class Server {
                     f.paused_s, 1e3 * f.resume_s, f.batched);
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
                 "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s%s\n",
-                (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, kHow[f.pl.how],
+                (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, how_of(f.pl),
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),

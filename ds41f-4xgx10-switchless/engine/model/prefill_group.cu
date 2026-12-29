@@ -216,6 +216,7 @@ uint64_t Model::Impl::group_head(const GroupPrompt* g, const std::vector<GroupRo
   for (int k = 0; k < S; ++k) {
     const bf16* const x = p.sc_gath + ((size_t)(last(k) / p.rq) * S + k) * kDim;
     float* const to = logits + (size_t)k * kVocabPart;
+    prompt_end_last(k, x);
     if (head_coded) dsk::gemv_bf16x_norm(x, norm_w, kNormEps, 1, head, kVocabPart, kDim, to, nullptr, chead, st);
     else dsk::gemv_bf16_norm(x, norm_w, kNormEps, 1, head, kVocabPart, kDim, to, nullptr, chead, st);
   }

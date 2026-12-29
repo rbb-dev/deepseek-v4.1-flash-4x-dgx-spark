@@ -114,6 +114,8 @@ enum : int32_t {
   kCmdPrefillGroup = 30,
   // tests: digests of a slot's state, every rank's
   kCmdDigest = 31,
+  // the first token of a prompt that ends at pos0, from its kept end
+  kCmdPromptEnd = 32,
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfWatch: after queuing the chunk every rank runs the memory watch's reading and
 // joins its one host all-gather while the device computes (run_prefill; rank 0 asks for it when the period has passed: mem_watch.h chunk_ride_due).

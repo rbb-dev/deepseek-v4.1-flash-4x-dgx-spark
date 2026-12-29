@@ -25,6 +25,7 @@ struct In {
   int32_t src_h = 0;
   bool src_is_s = false;                 // the base is the request's own session
   int q = 0, how = kHowCold, snap = 0, fac = 0;  // the restart position, how the restart is taken, its snapshot, the factor
+  int end_row = -1;                      // the prompt's kept end (kept_end.h)
   int upto = INT32_MAX;                  // how far the attach brings the base back: restart_upto of this restart (the server computes it once, in choose()). Not set: everything (fail safe)
 };
 
@@ -60,6 +61,7 @@ inline std::vector<srv::StateOp> build(const In& in, int32_t* fork_base) {
   if (in.has_src) {
     if (in.q > 0 && (!in.src_live || !in.src_is_s)) v.push_back({kStLoad, in.src_h, in.q, 0});
     if (in.how == kHowSnap) v.push_back({kStRestore, in.src_h, in.snap, 0});
+    if (in.end_row >= 0) v.push_back({kStEndTake, in.src_h, in.end_row, in.q});
     if (in.how == kHowEnd) v.push_back({kStRestoreEnd, in.src_h, 0, 0});
     if (!in.src_is_s) v.push_back({kStCopySnaps, in.src_h, in.s_h, in.q}), *fork_base = in.src_h;
     else v.push_back({kStDrop, in.s_h, in.q, 0});
@@ -68,8 +70,8 @@ inline std::vector<srv::StateOp> build(const In& in, int32_t* fork_base) {
 }
 
 // The most operations build() gives: the slot's turn (two ops, saved before or after the reservation), the release (no live base), the reservation, the attach,
-// the factor, the conversation's id, a load, a restore, and a copy of the base's snapshots or a drop.
-constexpr int kMostOps = 2 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1;
+// the factor, the conversation's id, a load, a restore, a kept end's carry, and a copy of the base's snapshots or a drop.
+constexpr int kMostOps = 2 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1;
 static_assert(kMostOps <= srv::kMaxOps, "a request's admission fits one command");
 
 }  // namespace admission

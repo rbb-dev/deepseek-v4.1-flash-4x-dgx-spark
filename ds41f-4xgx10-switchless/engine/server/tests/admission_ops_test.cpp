@@ -35,6 +35,7 @@ std::vector<StateOp> reference(const admission::In& in, int32_t* fork_base) {
   if (src) {
     if (in.q > 0 && (!in.src_live || !in.src_is_s)) v.push_back({kStLoad, in.src_h, in.q, 0});
     if (in.how == admission::kHowSnap) v.push_back({kStRestore, in.src_h, in.snap, 0});
+    if (in.end_row >= 0) v.push_back({kStEndTake, in.src_h, in.end_row, in.q});  // a kept end's carry
     if (in.how == admission::kHowEnd) v.push_back({kStRestoreEnd, in.src_h, 0, 0});
     if (!in.src_is_s) v.push_back({kStCopySnaps, in.src_h, in.s_h, in.q}), *fork_base = in.src_h;
     else v.push_back({kStDrop, in.s_h, in.q, 0});
@@ -56,13 +57,15 @@ int main() {
           for (const bool src_is_s : {false, true})
             for (const int how : {0, 1, 2, 3})
               for (const int q : {0, 1, 5000})
-                for (const bool new_session : {false, true}) {
+                for (const bool new_session : {false, true})
+                for (const int end_row : {-1, 7}) {
                   if (!slot_other && np > 0) continue;
                   if (!has_src && src_is_s) continue;
+                  if (end_row >= 0 && (!has_src || how != admission::kHowSnap || !q)) continue;  // only with the snapshot at the end
                   admission::In in;
                   in.slot_other = slot_other, in.src_live = src_live, in.has_src = has_src, in.src_is_s = src_is_s;
                   in.slot = 2, in.need = 70000, in.img_extra = 3, in.s_h = 41, in.new_session = new_session, in.conv = conv;
-                  in.src_h = src_is_s ? 41 : 17, in.q = q, in.how = how, in.snap = 8192, in.fac = 32, in.upto = q + (how == 2 ? 100 : how == 3 ? 1 : 0);
+                  in.src_h = src_is_s ? 41 : 17, in.q = q, in.how = how, in.snap = 8192, in.fac = 32, in.upto = q + (how == 2 ? 100 : how == 3 ? 1 : 0), in.end_row = end_row;
                   for (int i = 0; i < np; ++i) in.persist.push_back({i == 0 ? kStSave : kStSnapEnd, 9, 100 + i, 200 + i});
                   int32_t fb = -2, rb = -2;
                   const std::vector<StateOp> v = admission::build(in, &fb);

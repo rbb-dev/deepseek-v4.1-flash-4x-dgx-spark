@@ -60,6 +60,8 @@ enum : int32_t {
                    // holds and no request runs on) are imaged now, the image stream is waited for, and the jobs are settled. This happens when a consumer was short and only
                    // uncopied cache was left (Server::give_back). It names no session itself; the command's kStPin operations name the consumer's own
                    // conversation and its fork base, which are not copied for it
+  kStEndKeep,      // prompt_end_keep(a & 0xffff, a >> 16, b)
+  kStEndTake,      // prompt_end_take(a, b)
   kStConv,         // state_set_conv(h, a | b << 32): session h belongs to the front end's conversation a | b << 32 (never 0); every block the store images for it
                    // records this in its head, on every rank alike. Sent once with the attach of a session made for a request, and for each kept session at a start
 };

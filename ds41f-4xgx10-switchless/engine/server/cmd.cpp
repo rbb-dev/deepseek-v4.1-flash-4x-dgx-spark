@@ -231,6 +231,8 @@ void apply_state(model::Model& m, const StateOp& o) {
       break;
     case kStImage: m.state_image(o.h, o.a); break;
     case kStClean: m.state_clean(o.a); break;
+    case kStEndKeep: m.prompt_end_keep(o.a & 0xffff, o.a >> 16, o.b); break;
+    case kStEndTake: m.prompt_end_take(o.a, o.b); break;
     case kStConv: m.state_set_conv(o.h, (uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
     case kStRide: die("state: a ride is a command of its own");
     default: die("state: unknown operation %d", o.op);
@@ -1427,6 +1429,10 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdRows) {
       wd.started = now_s();
       m.wait(run_rows(m, c));
+      wd.started = 0;
+    } else if (c.op == kCmdPromptEnd) {
+      wd.started = now_s();
+      m.wait(m.prompt_end_sample(c.pos0, c.sp));
       wd.started = 0;
     } else if (c.op != kCmdState) {
       die("rank %d: unknown command %d", rank, c.op);

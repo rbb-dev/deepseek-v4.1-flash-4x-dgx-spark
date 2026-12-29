@@ -747,6 +747,13 @@ struct Model::Impl {
   void forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   cudaGraphExec_t graph(int R, int ctx);  // of the current level sf; captured on first use
   uint64_t launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink);
+  uint64_t head_row(const bf16* last, int end, const Sampling& sp);
+  bf16* pe_last = nullptr;     // [kGroupMax][kDim]: the last pass's sampled rows
+  uint8_t* pe_kept = nullptr;  // [kPromptEnds] kept ends of prompts
+  bf16* pe_slot = nullptr;     // [nunits][kDim]: the row a slot took
+  void prompt_end_alloc();
+  void prompt_end_last(int k, const bf16* row);
+  void prompt_end_carry(int i, int end, bool keep);
   uint64_t launch_batch(const Batch& b);
   void engram_late_batch(const int32_t* tokens);
   // a launch's device work, once its StepIn slot n is filled: the graph of R rows, or eagerly

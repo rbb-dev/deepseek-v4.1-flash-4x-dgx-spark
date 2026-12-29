@@ -60,6 +60,14 @@ MUTS = [
     # W16: the step's time for the next plan
     ("a run's last step counted with all its entries", 'server/serve.cpp', 'if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = ran.n;', 'if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = (size_t)n;'),
     ("a plan takes the last step as it is", 'server/serve.cpp', 'double plan_step_ms(size_t n) const { return turns::decoders_step_ms(', 'double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : turns::decoders_step_ms('),
+    # W18: the kept end of a prompt
+    ("a kept end's first token from the table, whoever has the entry by then", 'server/cmd.cpp', 'case kStEndTake: m.prompt_end_take(o.a, o.b); break;', 'case kStEndTake: break;'),
+    ("the history one short of the store until a kept end's token", 'server/serve.cpp', 'S->hist.assign(prompt.begin(), prompt.begin() + at);', 'S->hist.assign(prompt.begin(), prompt.begin() + q);'),
+    ("a kept end's last token twice in the history", 'server/serve.cpp', 'if (r.end < 0) S->hist.append(', 'S->hist.append('),
+    ("the count of rows takes another variant's kept end", 'server/serve.cpp', 'p, n, other, kept_end(*src, f, resume, p) >= 0).q);', 'p, n, other, kept_row(*src, prompt, f.rq.spans, p) >= 0).q);'),
+    ("the read-back stops at the kept end", 'server/serve.cpp', 'read = restartplan::read_upto(it->second, si, p, n, o_.ced, it->first != sid, kept_row(it->second, *pr.ids, *pr.spans, p) >= 0);', 'read = choose(it->second, false, p, n, it->first != sid, kept_row(it->second, *pr.ids, *pr.spans, p) >= 0).upto;'),
+    ("a kept end teaches a piece's cost", 'server/serve.cpp', ' && r.pos > before && r.end < 0) il::observe_piece(', ' && r.pos > before) il::observe_piece('),
+    ("an end kept without its snapshot", 'server/serve.cpp', 'if (keep_end(r, &c, m_.state_info(S->h).snaps)) issue(c);', 'if (keep_end(r, &c, {n})) issue(c);'),
     # W14: a scored prompt read again
     ("a parked scored prompt is scored again, and ends the engine", 'server/serve.cpp', 'r.score = every && !resume;', 'r.score = every;'),
     # W13: short prompts read together

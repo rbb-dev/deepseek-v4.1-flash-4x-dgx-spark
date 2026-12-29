@@ -669,7 +669,7 @@ int main() {
               sv.find("owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));") != std::string::npos,
           "a brief reader's unit is the gap's budget, and the decoders run (the edge) when nothing more fits");
     check(sv.find("resend::save_moves_end(info.end_pos, E, fork_restores_end, mid && mid->r.S == &x)") != std::string::npos &&
-              sv.find("choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n, other)") != std::string::npos,
+              sv.find("choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n, other, kept_end(*src, f, resume, p) >= 0)") != std::string::npos,
           "a conversation whose pass is paused gives no end bookmark, and the choice of a fork's read counts on none");
     const size_t pick = sv.find("Long& Q = burst_reader("), held = sv.find("Long& P = held ? *held : Q;");
     check(pick != std::string::npos && held != std::string::npos && held > pick && held < pick + 600,

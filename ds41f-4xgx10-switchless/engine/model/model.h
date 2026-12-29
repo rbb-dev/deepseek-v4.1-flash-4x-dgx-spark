@@ -619,6 +619,12 @@ class Model {
   uint64_t prefill_group(const GroupPrompt* g, int n);
   // Tests: digests of the state a prompt leaves.
   std::array<uint64_t, 4> state_digest(int n);
+  // The end of a prompt, kept (server/kept_end.h): prompt k of the last pass into entry i,
+  // entry i into the current slot, the first token from there.
+  static constexpr int kPromptEnds = 256;
+  void prompt_end_keep(int i, int k, int end);
+  void prompt_end_take(int i, int end);
+  uint64_t prompt_end_sample(int end, const Sampling& sp);
   // The same chunk in slices of layers: it pauses before encoder layer `cut` (1 to 19; 0: it runs to its end) and returns ~0; prefill_paused() is then
   // that layer. prefill_resume goes on, to the next cut or the end, with the chunk's slot in use again. Between them decode steps may run.
   uint64_t prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut);

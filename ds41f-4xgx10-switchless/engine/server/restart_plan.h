@@ -14,6 +14,7 @@ enum { kCold, kLive, kEnd, kSnap };
 struct Plan {
   int q = 0, how = kCold, snap = -1;
   int upto = INT32_MAX;  // how far the restart reads its source back (admission::restart_upto; choose() sets it): the read-back before the command, its attach, one value. Not set: everything (fail safe, as admission::In::upto)
+  bool end = false;  // from the kept end (kept_end.h): q is n
   static Plan cold() {  // a restart at 0 restores nothing, so nothing is read
     Plan p;
     p.upto = 0;
@@ -23,11 +24,18 @@ struct Plan {
 
 // The restart point for continuing session s (its state live or stored) after a common prefix of p, for a prompt of n positions; `ced`: CED prefill is on.
 // `other`: s is not the request's own conversation (its base).
+// `end`: s holds the prompt's kept end.
 // Sess: `hist`, the live state's ranges `lo`, `clo`, `w`, `dec_lo`, the end snapshot's `end_lo`, `end_clo`, `end_w`, `end_dec_lo` and `enc_snaps`, as Session has them;
 // Info: `saved`, `end_pos` and `snaps`, as Model::StateInfo has them.
 template <class Sess, class Info>
-Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced, bool other = false) {
+Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced, bool other = false, bool end = false) {
   Plan best;
+  if (end && p == n - 1 && (live || info.saved >= n) && std::find(info.snaps.begin(), info.snaps.end(), n) != info.snaps.end() &&
+      std::find(s.enc_snaps.begin(), s.enc_snaps.end(), n) == s.enc_snaps.end()) {
+    best.q = n, best.how = kSnap, best.snap = n, best.end = true;
+    best.upto = admission::restart_upto(kSnap, n, n, info.end_pos);
+    return best;
+  }
   p = live ? p : std::min(p, info.saved);  // a stored session's compressed caches go as far as its pages
   auto consider = [&](int q, int how, int snap) {
     if (q > best.q) best = Plan{q, how, snap};
@@ -62,6 +70,13 @@ Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced, 
   // after it is never above this one, and everything below this one has been read.
   best.upto = admission::restart_upto(best.how, best.q, best.snap, info.end_pos);
   return best;
+}
+
+// How far a stored conversation is read back: for the plan with the kept end and the one without.
+template <class Sess, class Info>
+int read_upto(const Sess& s, const Info& info, int p, int n, bool ced, bool other, bool end) {
+  const int upto = choose(s, info, false, p, n, ced, other).upto;
+  return end ? std::max(upto, choose(s, info, false, p, n, ced, other, true).upto) : upto;
 }
 
 // The plan where a join stopped for want of a number (some lists are still quarter slots): a stored bookmark may still be one, so it is not read, and only the line's own

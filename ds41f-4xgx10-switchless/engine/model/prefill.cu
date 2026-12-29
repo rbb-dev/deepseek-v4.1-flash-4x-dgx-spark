@@ -1164,15 +1164,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     // the last row's collapsed stream, from the rank that owns it
     comm::allgather(ch, p.rs->yraw + (size_t)std::max(p.n - 1, 0) * kDim, p.gath, (size_t)kDim * 2, st);
     const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)((Mh - 1) / p.rq) * kDim;
-    n = n_steps;
-    if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
-    const int32_t t = hist.at(a + M - 1) < 0 ? 129264 : hist.at(a + M - 1);  // vision: -1 marks an image position
-    next_in(n, 1, a + M - 1, &t, *sp);
-    ops::step_in(in_h, in_ctr, fb, in_d, st);
-    if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
-    n_steps = n + 1;
+    prompt_end_last(0, last);
+    n = head_row(last, a + M, *sp);
   }
   if (p.score) p.score = false, score_rows(a, M);
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
@@ -1184,7 +1177,64 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   return n;
 }
 
+// A prompt's last row through the head and the sampling, as a step of one row.
+uint64_t Model::Impl::head_row(const bf16* last, int end, const Sampling& sp) {
+  const uint64_t n = n_steps;
+  if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
+  const int32_t t = hist.at(end - 1) < 0 ? 129264 : hist.at(end - 1);  // vision: -1 marks an image position
+  next_in(n, 1, end - 1, &t, sp);
+  ops::step_in(in_h, in_ctr, fb, in_d, st);
+  if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+  else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
+  n_steps = n + 1;
+  return n;
+}
+
+// ---- kept ends of prompts (server/kept_end.h): row, then carry ----
+namespace {
+constexpr size_t kEndRow = (size_t)kDim * 2, kEndCarry = (size_t)kHead * 4;  // bytes: the row, one source's carry (twice: keys, scales)
+constexpr size_t kEndEntry = kEndRow + 2 * kKvSlots * kEndCarry;
+}  // namespace
+
+void Model::Impl::prompt_end_alloc() {
+  pe_last = dalloc<bf16>((size_t)Model::kGroupMax * kDim);
+  pe_kept = dalloc<uint8_t>(Model::kPromptEnds * kEndEntry);
+  pe_slot = dalloc<bf16>((size_t)nunits * kDim);
+}
+void Model::Impl::prompt_end_last(int k, const bf16* row) {
+  CUDA_CHECK(cudaMemcpyAsync(pe_last + (size_t)k * kDim, row, kEndRow, cudaMemcpyDeviceToDevice, st));
+}
+void Model::Impl::prompt_end_carry(int i, int end, bool keep) {
+  uint8_t* e = pe_kept + (size_t)i * kEndEntry + kEndRow;
+  const size_t at = (size_t)((end - 1) & 15) * kHead;
+  for (int k = 0; k < kKvSlots; ++k)
+    for (float* c : {kvs[k].carry_kv + at, kvs[k].carry_sc + at}) {
+      CUDA_CHECK(cudaMemcpyAsync(keep ? (void*)e : c, keep ? (void*)c : e, kEndCarry, cudaMemcpyDeviceToDevice, st));
+      e += kEndCarry;
+    }
+}
+
 // ---- Model -----------------------------------------------------------------------------------------
+
+void Model::prompt_end_keep(int i, int k, int end) {
+  if (i < 0 || i >= kPromptEnds || k < 0 || k >= kGroupMax || end < 1) die("model: prompt_end_keep(%d, %d, %d)", i, k, end);
+  CUDA_CHECK(cudaMemcpyAsync(d_->pe_kept + (size_t)i * kEndEntry, d_->pe_last + (size_t)k * kDim, kEndRow, cudaMemcpyDeviceToDevice, d_->st));
+  d_->prompt_end_carry(i, end, true);
+}
+void Model::prompt_end_take(int i, int end) {
+  if (i < 0 || i >= kPromptEnds || end < 1) die("model: prompt_end_take(%d, %d)", i, end);
+  CUDA_CHECK(cudaMemcpyAsync(d_->pe_slot + (size_t)d_->cur_unit * kDim, d_->pe_kept + (size_t)i * kEndEntry, kEndRow, cudaMemcpyDeviceToDevice, d_->st));
+  d_->prompt_end_carry(i, end, false);
+}
+uint64_t Model::prompt_end_sample(int end, const Sampling& sp) {
+  if (end < 1) die("model: prompt_end_sample(%d)", end);
+  const int slot = (int)(d_->n_steps % ops::kOutSlots);
+  CUDA_CHECK(cudaEventRecord(d_->ev_beg[slot], d_->st));
+  const uint64_t n = d_->head_row(d_->pe_slot + (size_t)d_->cur_unit * kDim, end, sp);
+  CUDA_CHECK(cudaEventRecord(d_->ev_end[slot], d_->st));
+  return n;
+}
 
 void Model::set_tokens(int pos0, int n, const int32_t* tokens, bool mirror_whole) {
   auto& h = d_->hist;

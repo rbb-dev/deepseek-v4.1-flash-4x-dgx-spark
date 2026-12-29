@@ -472,6 +472,18 @@ int main() {
     check(has(serve, "group_queued(g, sum, {});\n            if (g.size() > 1) {\n              read_group(g, sum, true);\n              break;"), "W13 serve.cpp: the queue's brief readers go together");
     check(has(cmd, "m.wait(run_group(m, c, g));\n      m.drain();"), "W13 cmd.cpp: every rank runs the group's pass");
   }
+  // W18: the kept end of a prompt (kept_end.h)
+  {
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp");
+    const std::string end = member(serve, "  bool end_token(Reader& r) {"), begin = member(serve, "  Begin pf_begin(Flight& f"), rest = member(serve, "  bool pf_rest(Reader& r) {"), ask = member(serve, "  RestoreAsk restore_ask(uint64_t sid"),
+                      count = member(serve, "  int rows_to_compute(const Flight& f");
+    check(has(cmd, "case kStEndTake: m.prompt_end_take(o.a, o.b);") && has(end, "m_.prompt_end_sample(c.pos0, c.sp)"), "W18: the row is taken into the slot at the admission, and the token is drawn from the slot's");
+    check(has(begin, "S->hist.assign(prompt.begin(), prompt.begin() + at);") && has(serve, "if (r.end < 0) S->hist.append("), "W18: the history is what the store holds from the begin on");
+    check(has(begin, "src ? kept_end(*src, f, resume, p) : -1") && has(count, "kept_end(*src, f, resume, p) >= 0"), "W18: the count of rows and the begin ask by the same rule");
+    check(has(ask, "restartplan::read_upto("), "W18: the read-back reaches either plan");
+    check(has(serve, "if (!sliced && ok && r.pos > before && r.end < 0) il::observe_piece("), "W18: a kept end teaches no piece cost");
+    check(has(rest, "keep_end(r, &c, m_.state_info(S->h).snaps)"), "W18: an end is kept with its snapshot only");
+  }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }
