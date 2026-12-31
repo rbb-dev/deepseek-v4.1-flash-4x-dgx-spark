@@ -879,6 +879,9 @@ struct Flight {
   int line_upto() const { return lent_upto > 0 ? lent_upto : upto; }
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
+  runstart::Kept kept;               // the rows its last run left for the next one's first step
+  int kept_runs = 0;                 // runs that started from kept rows
+  int whole_set = -1;                // whole_now's row set; -1: none
   bool done_sent = false;            // its DONE went out when it ended inside a batch (finish() sends no other)
   double t_done = 0;                 // ... and when (now_s): its DONE line's decode ends there, not at the run's end
   int fac = kBaseFactor;             // the factor its next run needs: its prompt's, then what its response has grown to
@@ -1063,6 +1066,7 @@ class Server {
       img_lend_tick();  // before a tenant's change or an admission can take what a borrower gave up
       lease_tick();
       publish_held();
+      beside_lines();
       lend_tick();
       split_tick();
       watch_tick();
@@ -1454,8 +1458,7 @@ class Server {
     const int E = (int)x.hist.size();
     const model::Model::StateInfo info = m_.state_info(x.h);
     if (info.saved < E) v.push_back({kStSave, x.h, info.saved, E});
-    const Long* const mid = paused_read();
-    if (resend::save_moves_end(info.end_pos, E, fork_restores_end, mid && mid->r.S == &x)) {
+    if (resend::save_moves_end(info.end_pos, E, fork_restores_end, pass_paused(&x))) {
       v.push_back({kStSnapEnd, x.h, E, 0});
       x.end_lo = x.lo, x.end_clo = x.clo, x.end_w = x.w, x.end_dec_lo = x.dec_lo;
     }
@@ -1916,6 +1919,7 @@ class Server {
   uint64_t rescued_req_ = 0;  // the waiting request the idle engine last took off the queue
   // `front`: the request comes off the head of the waiting queue (nothing waits ahead of it).
   void admit(Request&& rq, bool front = false) {
+    if (!rot_.empty()) silence_.begin(now_s());
     if (Io::cancelled(rq)) {  // its client left (or the server stops) while it queued: nothing is made for it
       done(rq, fe::kCancelled, 0, 0, now_s(), 0);
       return Io::forget(rq);
@@ -2231,17 +2235,18 @@ class Server {
   // The time the gap leaves a pass; infinite when nobody decodes.
   double group_room(const Flight& f, int more) const {
     if (rot_.empty()) return INFINITY;
-    return il::room_ms(il_, std::max(run_edge_ms(f), edge_ms(plan_step_ms(decoders_now() + more))), spent_ms());
+    return il::room_ms(il_, std::max(run_edge_ms(f), edge_of(decoders_now() + more)), spent_ms());
   }
   bool group_takes(const il::Group& g, const il::GroupCand& c, const Flight& f) const {
-    return groups_on() && il_.on && il::group_takes(g, c, il_cost_, group_cost_, group_room(f, g.prompts + 1), model::Model::kGroupMax, m_.group_rows_cap());
+    return groups_on() && il_.on && !paused_on(0) && il::group_takes(g, c, il_cost_, group_cost_, group_room(f, g.prompts + 1), model::Model::kGroupMax, m_.group_rows_cap());
   }
 
   void read_now(Flight&& f, int rows) {
     Gather own;
     Gather& g = gather_ ? *gather_ : own;
     const il::GroupCand c = group_cand(f, (int)f.rq.prompt.size() - rows, false, g.sessions);
-    if (!group_takes(g.sum, c, f)) {
+    const bool kept = gather_ && rows == 1 && starts_kept(f);
+    if (!kept && !group_takes(g.sum, c, f)) {
       if (!gather_) return begin_whole(std::move(f));
       flying_.erase(f.rq.h.session_id);  // admitted again after this pass
       ready_.push_front(std::move(f.rq));
@@ -2252,10 +2257,11 @@ class Server {
     x->f = std::move(f), x->rows = rows, x->brief = true, x->r.whole = true;
     const Begin b = pf_begin(x->f, false, g.sessions, x->r);
     if (b == Begin::Waits) back_to_wait(x->f), g.open = false;
+    if (b == Begin::Began && gather_ && x->r.end >= 0) return answer_kept(*x);
     if (b == Begin::Began) {
       x->begun = true;
       const il::GroupCand now = group_cand(x->f, x->r.pos, false, g.sessions);
-      const bool in = x->r.end < 0 && (now.rows == c.rows || group_takes(g.sum, now, x->f));  // a kept end reads nothing
+      const bool in = x->r.end < 0 && ((!kept && now.rows == c.rows) || group_takes(g.sum, now, x->f));  // a kept end reads nothing
       g.sessions.insert(x->f.rq.h.session_id);
       if (in) g.sum.add(now);
       (in ? g.x : g.other).push_back(std::move(x));
@@ -2305,6 +2311,20 @@ class Server {
     else if (!brief_) brief_ = q;
   }
 
+  // Whether f's prompt has a kept end to start from.
+  bool starts_kept(const Flight& f) {
+    const Session* const own = find_at(f.rq.h.session_id, f.fac);
+    const Session* const src = own || !f.rq.h.base_session_id ? own : find_at(f.rq.h.base_session_id, f.fac);
+    if (!src) return false;
+    const int n = (int)f.rq.prompt.size(), p = std::min(lcp_img(*src, f.rq.prompt, f.rq.spans), n - 1);
+    return kept_end(*src, f, false, p) >= 0 && choose(*src, src->slot >= 0 && !pass_paused(src), p, n, !own, true).end;
+  }
+  // A begun prompt with a kept end: its first token, then it decodes.
+  void answer_kept(Long& x) {
+    pf_piece(x.r, 1, x.r.cap);
+    if (pf_end(x.r)) decodes_now(std::move(x.f));
+  }
+
   // Brief readers of the queue that fit g's pass, the fewest rows first.
   void group_queued(std::vector<Long*>& g, il::Group& sum, std::set<uint64_t> sessions) {
     std::set<uint64_t> in;
@@ -2321,7 +2341,8 @@ class Server {
       Long& q = *c[(size_t)i];
       const int v_rows = std::exchange(v[(size_t)i].rows_left, 0);  // asked once
       const int pos = q.begun ? q.r.pos : (int)q.f.rq.prompt.size() - q.rows;
-      if (!group_takes(sum, group_cand(q.f, pos, false, in), q.f)) continue;
+      const bool kept = !q.begun && q.rows == 1 && starts_kept(q.f);
+      if (kept ? group_cost_.ms(il_cost_, sum.prompts, sum.rows, sum.last_rows) > group_room(q.f, sum.prompts) : !group_takes(sum, group_cand(q.f, pos, false, in), q.f)) continue;
       if (!q.begun) {
         const double t0 = now_s();
         if (base_reads(q) || !il::begin_fits(pick_slot(sessions, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, t0)) continue;
@@ -2339,10 +2360,15 @@ class Server {
         q.begun = true, q.start_waited = false, cb_grant_.moved(q.f.rq.h.req_id);
         burst_began(q);
         wait_end(q.f.rq, "it goes on");
+        if (q.r.end >= 0) {
+          answer_kept(q);
+          drop_long(&q);
+          continue;
+        }
         sessions.insert(q.f.rq.h.session_id);
       }
       const il::GroupCand now = group_cand(q.f, q.r.pos, false, in);
-      if (q.r.end >= 0 || (now.rows != v_rows && !group_takes(sum, now, q.f))) {  // it restarts elsewhere: read alone
+      if ((kept || now.rows != v_rows) && !group_takes(sum, now, q.f)) {  // it restarts elsewhere: read alone
         seat(&q);
         continue;
       }
@@ -2397,21 +2423,26 @@ class Server {
       publish();
       const model::SampleOut first = m_.wait(n);
       const double ms = 1e3 * (now_s() - t0);
-      group_cost_.observe(il_cost_, sum.prompts, sum.rows, sum.last_rows, ms);
+      pass_ran(g[0]->r, ms);
+      for (const Long* x : g) part_read(x->f.rq.h.req_id);
       std::string ids;
       for (size_t k = 0; k < g.size(); ++k) {
         Reader& r = g[k]->r;
-        r.first = first, r.first_row = (int)k, r.last_row = (int)k;
+        r.first = first, r.first_row = (int)k, r.last_row = (int)k, r.sampled = sampled_ + (k == 0), sampled_ = r.sampled;
         r.tu->pending = true, ++r.tu->chunks, r.tu->group = (int)g.size();
         r.S->w = std::max(r.S->w, r.n);
         pf_read(r, r.n - r.pos);
         ids += " " + std::to_string(g[k]->f.rq.h.req_id);
       }
-      std::printf("serve: %zu prompts read by one pass: %d rows in %.1f ms (the plan %.0f), req%s\n", g.size(), sum.rows, ms, est, ids.c_str());
       for (size_t k = 0; unit && k < g.size(); ++k) note_unit(g[k]->f.rq.h.req_id, 1, ms), brief_reqs_.insert(g[k]->f.rq.h.req_id);
       for (size_t k = 0; k < g.size(); ++k) on[k] = pf_first(g[k]->r);  // first tokens go out before the pass's tail
       for (size_t k = 0; k < g.size(); ++k)
         if (on[k]) on[k] = pf_rest(g[k]->r);
+      const bool all_on = std::find(on.begin(), on.end(), 0) == on.end();  // else a request's end lies in it
+      const double taught = all_on ? 1e3 * (now_s() - t0) : ms;
+      const bool replay = std::any_of(p.begin(), p.end(), [](const model::GroupPrompt& x) { return x.ced; });
+      group_cost_.observe(il_cost_, sum.prompts, sum.rows, sum.last_rows, taught, replay);
+      std::printf("serve: %zu prompts read by one pass: %d rows in %.1f ms (the plan %.0f), req%s; %s %.1f ms\n", g.size(), sum.rows, ms, est, ids.c_str(), replay ? "learned from" : "not learned from", taught);
     }
     if (beside) budget_ran_ = true;
     for (size_t k = 0; k < g.size(); ++k) {
@@ -2457,8 +2488,7 @@ class Server {
     if (!src && h.base_session_id) src = find_at(h.base_session_id, f.fac);
     if (!src) return n;
     const int p = std::min(lcp_img(*src, prompt, f.rq.spans), n - 1);
-    const Long* const mid = paused_read();  // a conversation whose pass is paused gives no fork its end (persist_ops)
-    return std::max(1, n - choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n, other, kept_end(*src, f, resume, p) >= 0).q);
+    return std::max(1, n - choose(*src, src->slot >= 0 && !pass_paused(src), p, n, other, kept_end(*src, f, resume, p) >= 0).q);
   }
 
   // The decoders' step (ms) for the piece size: the last run's measured step carried to this many decoders (turns::decoders_step_ms)
@@ -2486,14 +2516,13 @@ class Server {
   // What read_whole adds to an image request's read: for a request with pixels the run's edge (measured: il::Edge), else one step
   double run_edge_ms(const Flight& f) const { return il::read_edge_ms(f.rq.pixel, step_ms(), edge_ms(step_ms())); }
   // The decoders' silence across the units of requests read in pieces beside them (il::Edge): the last TOKENS before a unit and the first
-  // after it. `tok_at_` is the time of the last token sent; `pend_` the unit whose silence is open.
+  // after it. `pend_`: the unit whose silence is open.
   il::Edge edge_;
   double edge_ms(double step_ms) const { return edge_.value(step_ms, first_ms_, il_.edge_measured); }
-  double tok_at_ = 0;
+  il::Silence silence_;
+  bool in_run_ = false;  // the tokens sent now are a run's
   struct Pend {
     uint64_t req = 0;
-    double pre = 0, unit_ms = 0;
-    double oldest = 0;
     int kind = -1;  // 0 an encode unit, 1 a row piece; -1 none
   } pend_;
   struct UnitStat {
@@ -2505,23 +2534,35 @@ class Server {
   std::map<uint64_t, UnitStat> unit_stats_;
   // A unit of request `req` of unit_ms ran beside decoders: its silence is read at the next token
   void note_unit(uint64_t req, int kind, double unit_ms) {
-    if (rot_.empty() || !tok_at_) return;
+    if (rot_.empty() || !silence_.tok) return;
     unit_stats_[req].n[kind]++;
     unit_stats_[req].longest_ms[kind] = std::max(unit_stats_[req].longest_ms[kind], unit_ms);
     const double oldest = il::oldest_tok(decoders_runnable());
-    pend_ = {req, tok_at_, unit_ms, oldest, kind};
+    silence_.read(now_s(), unit_ms, oldest);
+    pend_ = {req, kind};
   }
   void note_token() {
-    const double now = now_s();
-    if (pend_.kind >= 0) {
-      const double sil = il::edge_silence_ms(il_.edge_measured, now, pend_.pre, pend_.oldest);
+    double sil = 0, reads = 0;
+    if (silence_.token(now_s(), in_run_, il_.edge_measured, &sil, &reads)) {
       UnitStat& u = unit_stats_[pend_.req];
       u.silence_ms[pend_.kind] = std::max(u.silence_ms[pend_.kind], sil);
-      u.edge_sum += std::max(0.0, sil - pend_.unit_ms), u.edge_n++;
-      edge_.observe(sil, pend_.unit_ms);
-      pend_.kind = -1;
+      u.edge_sum += std::max(0.0, sil - reads), u.edge_n++;
+      if (!kept_run_) edge_.observe(sil, reads);  // the edge of a run that starts with one row a request
     }
-    tok_at_ = now;
+  }
+  // the log's lines of reads
+  il::BesideLog beside_;
+  void part_read(uint64_t req) {
+    if (il::BesideRead* const b = beside_.of(req)) ++b->parts;
+  }
+  void beside_lines() {
+    if (beside_.v.empty()) return;
+    beside_.close(
+        [&](double to) { return std::any_of(rot_.begin(), rot_.end(), [&](const Flight& f) { return il::decodes(f.parked, f.rq.wait.waits()) && f.t_tok > 0 && f.t_tok < to; }); },
+        [](const il::BesideRead& b) {
+          std::printf("serve: req %llu beside replies: %d rows in %d parts, %d windows, %d from kept drafts, the longest silence %.0f ms\n", (unsigned long long)b.req, b.rows, b.parts, b.windows,
+                      b.kept, b.longest_ms);
+        });
   }
   // one line a request that was read in pieces beside decoders (at its end)
   void unit_line(uint64_t req) {
@@ -2551,20 +2592,26 @@ class Server {
       const int q = (int)(f.rq.prompt.size() + (resume ? f.out.size() : 0)) - rows;
       enc = vitsched::encode_ms(vit_imgs(f), q, enc_cost_);
     }
-    return il::whole_read_ms(il_cost_, rows, true, image_read(f, rows, resume), enc + last_extra_ms(rows));
+    return il::whole_read_ms(cost_of(f), rows, true, image_read(f, rows, resume), enc + last_extra_ms(f, rows));
   }
-  double last_extra_ms(int rows) const { return o_.ced && rows >= kReplay ? il_cost_.last_extra_ms() : 0.0; }
+  static bool scored(const Flight& f) { return (f.rq.h.flags & fe::kFlagPromptLp) != 0; }
+  const il::Cost& cost_of(const Flight& f) const { return scored(f) ? score_cost_ : il_cost_; }
+  double last_extra_ms(const Flight& f, int rows) const { return o_.ced && rows >= kReplay ? cost_of(f).last_extra_ms() : 0.0; }
 
   // Whether a request is read whole now (il::read_whole_now): the gap rule, a burst (prompts arriving together are read
   // whole as before), or a text prompt beside decoders whose rows fit one brief piece
-  bool whole_now(const Flight& f, int rows, bool resume = false) {
+  // set: a begun read's
+  bool whole_now(Flight& f, int rows, bool resume = false, int set = -1) {
+    f.whole_set = set >= 0 ? set : rows_set_of((f.rq.h.flags & fe::kFlagPromptLp) != 0, rows);
+    if (turns::whole_on_standing(f.whole_set, paused_on(1) != nullptr)) f.whole_set = 0;
+    if (goes_in_parts(f, rows, resume) || paused_on(f.whole_set)) return false;
     if (il_.burst_gap && !rot_.empty()) {
       const double sp = spent_ms(), edge = std::max(run_edge_ms(f), burst_edge_ms());
       if (il::read_whole(il_, rows, whole_ms(f, rows, resume), edge + sp)) return true;
-      return il::short_turn_whole(budget_ran_, sp) && il::read_whole_now(il_, il_cost_, rows, image_read(f, rows, resume), whole_ms(f, rows, resume), edge, step_ms(), false, last_extra_ms(rows));
+      return il::short_turn_whole(budget_ran_, sp) && il::read_whole_now(il_, cost_of(f), rows, image_read(f, rows, resume), whole_ms(f, rows, resume), edge, step_ms(), false, last_extra_ms(f, rows));
     }
     const bool b = il::burst_for(resume, (int)ready_.size() + (io_.submit_waiting() ? 1 : 0), briefs_unbegun(), false);
-    return il::read_whole_now(il_, il_cost_, rows, image_read(f, rows, resume), whole_ms(f, rows, resume), run_edge_ms(f), step_ms(), b, last_extra_ms(rows));
+    return il::read_whole_now(il_, cost_of(f), rows, image_read(f, rows, resume), whole_ms(f, rows, resume), run_edge_ms(f), step_ms(), b, last_extra_ms(f, rows));
   }
   // The gap's budget: time spent since the decoders' last run, the next run's edge, the runnable sessions.
   std::vector<il::Decoder> decoders_runnable() const {
@@ -2577,7 +2624,14 @@ class Server {
     if (rot_.empty() || (il_.burst_gap == 2 && !decoding_established())) return 0.0;
     return il::spent_since_ms(now_s(), decoders_runnable());
   }
-  double burst_edge_ms() const { return edge_ms(plan_step_ms(decoders_now() + 1)); }
+  double burst_edge_ms() const { return edge_of(decoders_now() + 1); }
+  // The edge before a run of n replies: a row for each
+  double edge_of(size_t n) const {
+    const auto of = [](double x) { return std::clamp((int)std::lround(x), 2, model::ops::kMaxSess); };
+    float p[model::ops::kPriceBodies];
+    const float* const t = prices_.fill(of((double)n), p) ? p : prices_.set;  // both from one table
+    return edge_ms(plan_step_ms(n)) + il::longer_first(t[model::ops::spec_body(of((double)n))], t[model::ops::spec_body(of(first_n_))]);
+  }
   bool decoding_established() const {
     for (const Flight& f : rot_)
       if (!f.burst_member) return true;
@@ -2795,7 +2849,8 @@ class Server {
     il::State s;
     s.decoders = !rot_.empty();
     s.owed_ms = owed_ms_;
-    s.reader = L.begun || il::join_reads(L.joining, L.jw.may_try(now_s()));  // a join in flight reads like a piece: a command, then the decoders'
+    const bool answers = std::any_of(pfq_.begin(), pfq_.end(), [](const auto& q) { return reads_nothing(*q); });
+    s.reader = L.begun || answers || il::join_reads(L.joining, L.jw.may_try(now_s()));  // a join in flight reads like a piece: a command, then the decoders'
                                                                               // window; one that waits for the pool is not read until its retry time
     s.queued = !L.begun && !L.joining;
     const bool picked = !L.begun && pick_slot({}, need_long(L), L.f.rq.h.session_id, bkf(L.f), ask_of(L.f.rq)) >= 0;
@@ -2832,7 +2887,7 @@ class Server {
     const bool waiting = !wait_.empty() && start_wait_.may_try(now_s()) && !vit_gated(wait_.front()) && window_ready(wait_.front()) &&
                          pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), ask_of(wait_.front())) >= 0;
     // a join is a store change, and a return that waits for the pool waits for room an admission would take: nothing is admitted meanwhile
-    s.arrivals = !join_active() && !return_holds() && (!ready_.empty() || waiting || io_.submit_waiting());
+    s.arrivals = !join_active() && !return_holds() && !answers && (!ready_.empty() || waiting || io_.submit_waiting());
     s.admitted_last = il_admitted_;
     const double t0 = now_s();
     const il::Next nx = il::next(s);
@@ -2890,19 +2945,21 @@ class Server {
             wait_say(L.f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
           }
         }
+        if (s.decoders) silence_.begin(t0);
         if (s.decoders && !(il_.burst_gap && X.brief)) owe(il::window_ms(st, 1e3 * (now_s() - il::credit_start(dec_end_, t0, owed_upto_))));
         else if (s.decoders) budget_ran_ = true;
         break;
       }
       case il::Next::Piece: {
-        if (L.joining && !rot_.empty() && il_.burst_gap) {
+        const bool joins = L.joining && !answers;
+        if (joins && !rot_.empty() && il_.burst_gap) {
           const double sp = spent_ms();
           if (il::decoders_first(il_.burst_gap, false, budget_ran_, sp)) {
             owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));
             break;
           }
         }
-        if (L.joining) {  // the request's first units: the join, one command at a time, each followed by the decoders' window
+        if (joins) {  // the request's first units: the join, one command at a time, each followed by the decoders' window
           if (!L.jw.may_try(t0)) {  // no number a moment ago: arrivals, releases and the other commands go on while it waits
             idle_wait();
             break;
@@ -2929,18 +2986,19 @@ class Server {
         }
         // a brief third reader first, then of the second reader and the front the one with fewer rows left; one whose pixels are pending reads nothing (pull_waits)
         const bool second = push_ && !pull_waits(*push_) && (pull_waits(L) || il::second_first(rows_left(push_->r), rows_left(L.r)));
-        Long& Q = burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : second ? *push_ : L);
-        // a paused pass keeps its rows in the lent set: another prompt that is read there waits for the pass's end, not for the prompt's
-        Long* held = Q.r.rows_set == 1 ? paused_read() : nullptr;
-        if (turns::leaves_second_set(held && held != &Q, Q.r.mid_rows, Q.r.n - Q.r.pos, o_.prefill_rows)) Q.r.rows_set = 0, Q.r.cap = m_.prefill_rows_cap(0), held = nullptr;
-        Long& P = held ? *held : Q;
-        Reader& r = P.r;
+        Long& Q = due_reader(burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : second ? *push_ : L));
         const bool dec = !rot_.empty();
+        // another pass is paused on its set
+        const auto taken = [&] { const Long* const p = paused_on(Q.r.rows_set); return p && p != &Q; };
+        if (turns::leaves_second_set(Q.r.rows_set == 1 && taken() && !paused_on(0), Q.r.mid_rows, Q.r.n - Q.r.pos, o_.prefill_rows)) Q.r.rows_set = 0, Q.r.cap = m_.prefill_rows_cap(0);
+        Long& P = taken() && !reads_nothing(Q) ? *paused_read() : Q;
+        Reader& r = P.r;
         const bool sliced = r.mid_rows > 0 || (dec && slices(r));
+        if (sliced && !r.mid_rows) r.part_ms = part_of(r);
         const bool budget = il_.burst_gap && dec && P.brief && !reads_images(P) && !P.ahead && !sliced;
         if (dec && il_.burst_gap) {
           const double sp = spent_ms();
-          if (il::decoders_first(il_.burst_gap, budget, budget_ran_, sp)) {
+          if (sliced && r.part_ms > 0 ? il::steps_before_part(budget_ran_, sp, r.part_ms) : il::decoders_first(il_.burst_gap, budget, budget_ran_, sp)) {
             owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));
             break;
           }
@@ -2954,14 +3012,16 @@ class Server {
             break;
           }
           if (e == 1) {  // a unit ran beside decoders: their window, as after a piece (with interleaving off nothing is owed: a whole read)
-            if (dec && il_.on) owe(il::reader_window_ms(st, 1e3 * (now_s() - t0), false, edge_ms(step_ms()), step_ms()));
+            const double ms = 1e3 * (now_s() - t0);
+            pass_ran(r, ms);
+            if (dec && il_.on) owe(il::reader_window_ms(st, ms, false, edge_ms(step_ms()), step_ms()));
             break;
           }
           // every image the read encodes is written: phase 2, the whole read through go()'s own pieces (it encodes nothing, waits for
           // nothing). With interleaving on the gap rule is asked again for the rows left, as for any request; a read it no longer allows
           // whole goes on in pieces
           P.ahead = false;
-          if (il_.on && !whole_now(P.f, r.n - r.pos, P.resume)) break;
+          if (il_.on && !whole_now(P.f, r.n - r.pos, P.resume, r.rows_set)) break;
           const bool went = whole_rest(r);
           if (dec && il_.on) owe(il::window_ms(st, 1e3 * (now_s() - t0)));  // the decoders' window for this whole read, as an admission's
           if (went) {  // it decodes from here, first in the next run
@@ -2988,18 +3048,22 @@ class Server {
         }();
         if (one_step && !P.brief) sz = step_ms();
 #endif
+        const il::Cost& cost = cost_of(P.f);
         // no piece keeps the gap at this edge: logged when it begins and when it ends
-        if (const bool fits = !dec || il::gap_state(piece_fits_, sr, il_cost_, sz); fits != piece_fits_) {
+        if (const bool fits = !dec || il::gap_state(piece_fits_, sr, cost, sz); fits != piece_fits_) {
           piece_fits_ = fits;
           if (fits) std::printf("serve: a long prompt's pieces keep the gap again (the decoders' wait beyond a piece %.0f ms)\n", sz);
           else
             std::printf("serve: no piece of a long prompt keeps the gap of %d ms beside decoders (the wait beyond a piece %.0f ms): pieces of %d rows, "
-                        "the decoders wait about %.0f ms\n", sr.gap_ms, sz, il::piece_rows(sr, il_cost_, sz, dec), il_cost_.piece_ms(il::piece_rows(sr, il_cost_, sz, dec)) + sz);
+                        "the decoders wait about %.0f ms\n", sr.gap_ms, sz, il::piece_rows(sr, cost, sz, dec), cost.piece_ms(il::piece_rows(sr, cost, sz, dec)) + sz);
         }
+        const double edge = sz;
+        if (dec && !budget) sz += std::min(silence_.spent_ms(t0), spent_ms());  // an admission before it, in the same silence
+        if (dec && sliced) sz += next_first().more_ms;
         // an image request's piece is sized so its image rows cost no more than a text piece (il::piece_rows_img)
         const auto img_of = [&](int rows) { return img_rows_in(P.f, r.pos, rows); };
-        const int last_fit = r.ced && dec ? il::last_piece_rows(sr, il_cost_, sz, dec) : 0;
-        int R = il::adjust_piece(il::piece_rows_img(sr, il_cost_, sz, dec, img_of), r.pos, r.n, r.ced, r.cap, last_fit);
+        const int last_fit = r.ced && dec ? il::last_piece_rows(sr, cost, sz, dec) : 0;
+        int R = il::adjust_piece(il::piece_rows_img(sr, cost, sz, dec, img_of), r.pos, r.n, r.ced, r.cap, last_fit);
         if (budget) {
           const double sp = spent_ms(), be = burst_edge_ms();
           if (il_.burst_gap == 2 && !decoding_established()) {
@@ -3010,7 +3074,7 @@ class Server {
               break;
             }
           }
-          const il::Unit u = il::burst_unit(sr, il_cost_, r.pos, r.n, r.ced, be, sp, budget_ran_);
+          const il::Unit u = il::burst_unit(sr, cost, r.pos, r.n, r.ced, be, sp, budget_ran_);
           if (u.rows == 0) {
             owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));
             break;
@@ -3018,7 +3082,7 @@ class Server {
           R = u.rows;
           budget_ran_ = true;
         }
-        int next = il::piece_rows(sr, il_cost_, sz, dec);
+        int next = il::piece_rows(sr, cost, sz, dec);
         // beside decoders a long text prompt keeps its full passes and pauses between layers
         int cut = 0;
         const int from = r.mid_from;
@@ -3027,9 +3091,12 @@ class Server {
           else R = r.mid_rows;
           next = r.cap;
           // as many layers as the gap leaves; when the runs carry slices themselves a short one, the rest goes on between the decoders' steps
-          if (dec) cut = il::next_cut(slice_cost_, from > 0 ? paused_part() : il::Part{R}, from, r.pos + R >= r.n, st.gap_ms - sz, wove_);
+          const bool ends = r.pos + R >= r.n, parts = r.part_ms > 0;
+          if (dec) cut = il::next_cut(slice_cost_, from > 0 ? paused_part(r) : new_part(R, ends), from, ends, parts ? il::part_room(r.part_ms, st.gap_ms - sz) : st.gap_ms - sz, wove_ && !parts);
+          if (dec && parts) budget_ran_ = true;
         }
-        if (P.brief && !P.resume && !sliced && r.end < 0 && (budget || !dec) && r.pos + R >= r.n) {  // brief readers of the queue join
+        double others = 0;  // ms before the piece
+        if (P.brief && !P.resume && r.end < 0 && (sliced ? !r.mid_rows : budget || !dec) && r.pos + R >= r.n) {  // brief readers of the queue join
           std::vector<Long*> g;
           il::Group sum;
           if (const il::GroupCand c = group_cand(P.f, r.pos, false, {}); group_takes(sum, c, P.f)) {
@@ -3039,35 +3106,28 @@ class Server {
               read_group(g, sum, true);
               break;
             }
+            others = 1e3 * (now_s() - t0);
           }
         }
         const int img_in = img_rows_in(P.f, r.pos, R);
         const int before = r.pos;
         bool ok = pf_piece(r, R, next, cut);
         bool two = false;  // a pass ended and the next one began in this pause
-        if (ok && &P == &Q && wove_ && sliced && dec && from > 0 && !r.mid_rows && r.pos > before && r.n - r.pos >= il::kSliceMinRows && spent_ms() + slice_cost_.start_ms + il::kSliceMs + sz <= st.gap_ms) {
+        if (ok && &P == &Q && wove_ && sliced && dec && from > 0 && !r.mid_rows && r.pos > before && r.n - r.pos >= il::kSliceMinRows && spent_ms() + slice_cost_.start_ms + il::kSliceMs + edge <= st.gap_ms) {
           const int R1 = il::adjust_piece(r.cap, r.pos, r.n, r.ced, r.cap);
+          r.part_ms = part_of(r);
           ok = pf_piece(r, R1, r.cap, il::slice_layers(slice_cost_, R1, il::kSliceMs)), two = true;
         }
         if (ok && r.pending >= 0) break;  // its unit's pixels are not here: nothing ran, nothing is owed or measured
-        const double ms = 1e3 * (now_s() - t0);
+        const double ms = 1e3 * (now_s() - t0) - others;
         const bool paused = r.mid_rows > 0;
-        if (sliced && ok && !two && m_.prefill_layers() == il::kSliceLayers) il::observe_slice(slice_cost_, R, from, (paused ? r.mid_from : m_.prefill_layers()) - from, !paused, r.pos >= r.n, ms);
-        if (!sliced && ok && r.pos > before && r.end < 0) il::observe_piece(il_cost_, R, img_in, ms, r.ced && r.pos >= r.n);
+        if (sliced && ok && !two && paused_part(r).all == il::kSliceLayers) il::observe_slice(slice_cost_, paused_part(r), from, paused ? r.mid_from : paused_part(r).total(), ms);
+        if (!sliced && ok && r.pos > before && r.end < 0 && r.score == scored(P.f)) il::observe_piece(r.score ? score_cost_ : il_cost_, R, img_in, ms, r.ced && r.pos >= r.n);
+        if (ok) pass_ran(r, ms);
         if (ok && (r.pos > before || paused)) note_unit(P.f.rq.h.req_id, 1, ms);  // every request read in pieces: the line's second half (a text prompt is the control)
         if (ok && P.brief) brief_reqs_.insert(P.f.rq.h.req_id);  // its line says so
-        if (dec && !budget) owe(il::reader_window_ms(st, ms, P.brief, edge_ms(step_ms()), step_ms()));
-        if (!ok || r.pos >= r.n) {
-          if (pf_end(r)) {  // it decodes from here, first in the next run
-            P.f.t_paused = now_s();
-            turns::reader_token(P.f.t_tok, P.f.gap_max, P.resume, P.f.t_first, P.f.t_paused);  // as the whole resume below (run())
-            P.f.wt = turns::Wait{false, P.f.t_tok};
-            P.f.burst_member = il_.burst_gap == 2 && budget && burst_on_beside(P);
-            enter_rot(std::move(P.f));
-            stalled_ = false;  // a request that just began to decode is not behind an idle command
-          }
-          drop_long(&P);
-        }
+        if (dec && !budget) owe(il::reader_window_ms(st, ms + others, P.brief, edge_ms(step_ms()), step_ms()));
+        if (!ok || r.pos >= r.n) read_ends(P, budget);
         break;
       }
       case il::Next::Decode: {
@@ -3077,26 +3137,47 @@ class Server {
         pull_run_ = s.pending && owed_ms_ <= 0 ? pixel_waits : 0;  // the decoders' turn while the reads' pixels are pending: it ends when one can
                                                                    // read (pause_wanted); a wait for the store's room is asked again after the window
         // DSGB10_RUN_EDGE bit 2: the window as a count of steps the run ends by itself
-        window_steps_ = il_.window_counted && o_.turn_rule && !pull_run_ ? il::window_steps(burst_ms_, first_ms_, step_ms()) : 0;
+        window_steps_ = il_.window_counted && o_.turn_rule && !pull_run_ ? -1 : 0;
+        weave_step_ms_ = step_ms();
         burst_held_ = il_.burst_gap == 2 && il::hold_members(burst_on(), s);
         weave_rate_ = 0;
         il::Part part;
-        if (Long* p = pull_run_ ? nullptr : paused_read()) {
+        il::Slices in;  // of a prompt's last pass
+        Long* const p = pull_run_ ? nullptr : paused_read();
+        if (p) {
           const Reader& r = p->r;
-          part = paused_part();
-          weave_slot_ = r.s, weave_from_ = r.mid_from, weave_to_ = il::weave_end(part, r.pos + r.mid_rows >= r.n);
+          part = paused_part(r);
+          weave_slot_ = r.s, weave_set_ = r.rows_set, weave_from_ = r.mid_from, weave_to_ = il::weave_end(part, r.pos + r.mid_rows >= r.n);
           weave_shut_ = weave_to_ == part.end() && part.end() < part.all;
-          weave_step_ms_ = step_ms();  // before the run takes its replies out of the turns
+          if (r.part_ms > 0 && part.end() >= part.all) {
+            in = il::run_slices(slice_cost_, part, weave_from_, std::min(r.part_ms, st.gap_ms - edge_ms(weave_step_ms_)));
+            weave_to_ = in.end;
+            if (window_steps_ != 0) window_steps_ = 1;
+          }
+          if (shorter_waits(*p)) weave_to_ = std::min(weave_to_, weave_from_ + il::due_layers(slice_cost_, part.rows, r.due_ms));
           if (weave_to_ > weave_from_) weave_rate_ = il::weave_rate(slice_cost_, part.rows, st.share, weave_step_ms_, st.gap_ms, o_.spec ? turns::step_groups((int)decoders_now(), m_.spec_batch_rows()) : 1, weave_shut_);
+          weave_rate_ = std::min(weave_rate_, in.rate);
         }
+        const uint64_t kept = kept_starts_;
+        const double ran = dec_end_;
+        const bool planned = window_steps_ > 0;
         run();
-        if (weaving_) il::observe_woven(slice_cost_, part.rows, woven_);
+        if (dec_end_ != ran)
+          for (const auto& q : pfq_)
+            if (il::BesideRead* const b = q->begun ? beside_.of(q->f.rq.h.req_id) : nullptr) ++b->windows, b->kept += kept_starts_ != kept;
+        if (weaving_ && weave_to_ <= part.end()) il::observe_woven(slice_cost_, part.rows, woven_);
         if (weave_rate_ > 0) wove_ = weaving_;
+        const int weaving_run = weaving_ ? weave_rate_ : 0;
         weave_rate_ = 0, weaving_ = false;
-        if (Long* p = paused_read()) {
+        if (p && std::any_of(pfq_.begin(), pfq_.end(), [&](const auto& q) { return q.get() == p; }) && p->r.mid_rows > 0) {
           Reader& r = p->r;
-          const int at = m_.prefill_paused();
+          const int at = m_.prefill_paused(r.rows_set);
           r.pauses += at != r.mid_from;
+          if (il::BesideRead* const b = beside_.of(p->f.rq.h.req_id); b && weaving_run) {
+            const int layers = (at > 0 ? at : weave_to_) - r.mid_from;
+            b->parts += std::min(layers, il::weave_steps(weaving_run, layers));
+          }
+          if (weaving_run) pass_ran(r, il::span_ms(slice_cost_, part, r.mid_from, at > 0 ? at : weave_to_));
           if (at > 0) r.mid_from = at;
           else pf_ran(r, r.mid_rows, ~0ull, 0);  // it ended inside the run
         }
@@ -3104,7 +3185,7 @@ class Server {
         window_steps_ = 0;
         pull_run_ = 0;
         burst_ms_ = 0;
-        owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t0), true);
+        owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t0), true, planned && dec_end_ != ran ? weave_step_ms_ : 0.0);
         break;
       }
       case il::Next::Idle:
@@ -3211,7 +3292,8 @@ class Server {
     if (splitpace::pause_for_others(o)) return true;
 #ifndef PICO_OLD_RULES
     if (o.pf && o.pf_busy) return false;
-    if (!o.wait && !(pf_waits_ && !pf_reading())) return false;
+    if (ends && waits_beside()) return true;
+    if (!o.wait && !(pf_waits_ && !pf_reading()) && !waits_beside()) return false;
     return can_begin_ask();
 #else
     return false;
@@ -3221,8 +3303,14 @@ class Server {
   // (pick_slot: free, idle lines' reservations, clean pieces; no request in flight loses its line). Never larger than what the loop admits.
   bool can_begin_ask() {
     const double t = now_s();
-    if (!splitpace::ask_due(t, cb_last_, cb_miss_until_)) return false;
-    cb_last_ = t;
+    const splitpace::Ender::Answer a = cb_grant_.ask(t, [&] { return front_ready(t); }, [&] { return waiter_ready(); });
+    for (const uint64_t id : a.missed)
+      if (id) std::printf("serve: req %llu: a run was ended for its start and it waits again\n", (unsigned long long)id);
+    if (a.go) std::printf("serve: req %llu can begin: the run is ended for it\n", (unsigned long long)a.go);
+    return a.go != 0;
+  }
+  // The queue's front that can begin now, 0: none
+  uint64_t front_ready(double t) {
     uint64_t id = 0;
     bool ok = false;
     if (!wait_.empty() && !return_holds()) {  // a return that waits for the pool comes first: wait_'s front is held back meanwhile
@@ -3236,17 +3324,8 @@ class Server {
       ok = L.joining ? L.jw.may_try(t) && (join_unit_fits(L, t) || il::return_wait_over(return_waited_ms(L, t), il_.gap_ms))
                      : il::begin_fits(pick_slot({}, need_long(L), L.f.rq.h.session_id, bkf(L.f), ask_of(L.f.rq)) >= 0, L.jw, t);
     }
-    if (!ok || !id) return false;
-    if (cb_grant_.miss(id)) {  // a run was ended for it and it waits again, not having moved: a miss
-      std::printf("serve: req %llu: a run was ended for its start and it waits again\n", (unsigned long long)id);
-      cb_grant_.give(0), cb_miss_until_ = t + 1.0;
-      return false;
-    }
-    cb_grant_.give(id);
-    std::printf("serve: req %llu can begin: the run is ended for it\n", (unsigned long long)id);
-    return true;
+    return ok ? id : 0;
   }
-  double cb_last_ = 0, cb_miss_until_ = 0;
   int pull_run_ = 0;  // il_pass's run of the decoders while every reader waited, nothing owed: how many of them waited for pixels
   // The readers in the queue that wait for pixels now (pull_waits; not those that wait for the store's room only: r.room stays set while
   // a reader without room for a later image waits for one being encoded)
@@ -3255,7 +3334,7 @@ class Server {
     for (const auto& L : pfq_) n += (!L->r.room || L->r.enc_wait) && pull_waits(*L);
     return n;
   }
-  splitpace::Grant cb_grant_;  // the waiter a run was last ended for (spent when it moves)
+  splitpace::Ender cb_grant_;  // the waiters a run was last ended for (spent when they move)
   bool burst_over() {
     if (weaving_) return io_.submit_waiting();
     const bool pf = !pfq_.empty();
@@ -3276,6 +3355,8 @@ class Server {
     int s = -1, n = 0, q = 0, pos = 0, first_row = 0;
     int end = -1;       // its kept end (kept_end.h)
     int last_row = -1;  // its place in the last pass's sampled rows
+    uint64_t sampled = 0;  // its number (sampled_)
+    double due_ms = 0;     // il::Reading::due_ms
     double t_first = 0;  // its first token's time
     model::SampleOut first{};
     Turn resumed;
@@ -3304,6 +3385,7 @@ class Server {
     int rows_set = 0, cap = 0;
     // a pass in slices of layers: the rows of the one that is paused (0: none), the layer it goes on from, its look-ahead; the read's pauses
     int mid_rows = 0, mid_from = 0, mid_next = 0, pauses = 0;
+    double part_ms = 0;  // il::part_ms; 0: not the last pass
     const std::vector<int32_t>& prompt() const { return resume ? cont : f->rq.prompt; }
   };
 
@@ -4251,11 +4333,16 @@ class Server {
   bool whole_rest(Reader& r) {
     r.whole = true;
     if (const Long* p = paused_read(); p && &p->r != &r) {
-      if (turns::whole_on_standing(r.rows_set, true)) r.rows_set = 0, r.cap = m_.prefill_rows_cap(0);
-      std::printf("serve: req %llu: read whole on the standing set, beside the paused pass of req %llu\n", (unsigned long long)r.f->rq.h.req_id,
-                  (unsigned long long)p->f.rq.h.req_id);
+      if (turns::whole_on_standing(r.rows_set, paused_on(1) != nullptr)) r.rows_set = 0, r.cap = m_.prefill_rows_cap(0);
+      Long* const first = paused_on(r.rows_set);
+      if (first) p = first;
+      std::printf("serve: req %llu: read whole on the %s set, %s the paused pass of req %llu\n", (unsigned long long)r.f->rq.h.req_id, r.rows_set == 1 ? "lent" : "standing",
+                  first ? "after" : "beside", (unsigned long long)p->f.rq.h.req_id);
       std::fflush(stdout);
+      if (first) pf_piece(first->r, 0, 0);
+      if (first && first->r.pos >= first->r.n) read_ends(*first, false);
     }
+    const double t0 = now_s();
     while (r.pos < r.n) {
       if (!pf_piece(r, std::min(r.cap, r.n - r.pos), r.cap)) break;
       if (r.pending >= 0) {  // a pulling request is read whole only with every image it encodes here (read_of): never reached
@@ -4266,6 +4353,7 @@ class Server {
         break;
       }
     }
+    pass_ran(r, 1e3 * (now_s() - t0));
     return pf_end(r);
   }
 
@@ -4574,7 +4662,9 @@ class Server {
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     r.S = S, r.s = s, r.n = n, r.q = q, r.ced = ced, r.pos = q;
-    r.rows_set = every ? 0 : pick_rows_set(r, n - q);
+    if (!r.whole && !rot_.empty()) beside_.v.push_back({h.req_id, t0, n - q});
+    r.rows_set = r.whole && f.whole_set >= 0 && m_.prefill_rows_cap(f.whole_set) > 0 ? f.whole_set : rows_set_of(every, n - q, &r);
+    f.whole_set = -1;
     loan_used_ = loan_used_ || r.rows_set == 1;
     r.cap = m_.prefill_rows_cap(r.rows_set);
     return Begin::Began;
@@ -4603,12 +4693,13 @@ class Server {
 
   // The set of row-sized buffers a prompt that begins now is read on: the lent set when it is held whole on every rank and nobody has asked
   // it back, else the standing one. (Cmd::rows_set; the same value goes to every rank in the piece's command.)
-  // While a pass is paused in the lent set, a shorter prompt is read on the standing one.
-  int pick_rows_set(const Reader& r, int rest) const {
+  // `every`: every row through every layer; `r`: a queued one's.
+  int rows_set_of(bool every, int rest, const Reader* r = nullptr) const {
+    if (every) return 0;
     bool brief = true, first = true;  // read whole
     int there = 0;
     for (const auto& q : pfq_) {
-      if (&q->r == &r) brief = q->brief, first = push_ && q != pfq_.front();
+      if (&q->r == r) brief = q->brief, first = push_ && q != pfq_.front();
       else if (q->begun && q->r.rows_set == 1 && q->r.n - q->r.q > o_.prefill_rows) there = std::max(there, rows_left(q->r));
     }
     return turns::begins_on_set(loan_goal_ == 1 && m_.prefill_rows_cap(1) > 0, rest, o_.prefill_rows, model::Model::pair_rows(), slices_on(), there, brief, first);
@@ -4624,27 +4715,92 @@ class Server {
   }
   il::SliceCost slice_cost_;
   // il_pass's plan for the decoders' run it starts: the layers a step (0: none), the paused read's slot, the layers to go and the last one
-  int weave_rate_ = 0, weave_slot_ = -1, weave_from_ = 0, weave_to_ = 0;
+  int weave_rate_ = 0, weave_slot_ = -1, weave_set_ = 0, weave_from_ = 0, weave_to_ = 0;
   double weave_step_ms_ = 0;  // the planned step
   bool weave_shut_ = false;  // il::Woven::shut
   bool weaving_ = false;  // the run in progress carries slices: it ends by its count, or for an arrival
   bool wove_ = true;      // the last run that was to carry some did: it had drafts and nobody waited for a turn
-  Long* paused_read() {
+  // The paused read with the fewest rows left.
+  Long* paused_read() const {
+    Long* first = nullptr;
     for (const auto& q : pfq_)
-      if (q->begun && q->r.mid_rows > 0) return q.get();
+      if (q->begun && q->r.mid_rows > 0 && (!first || rows_left(q->r) < rows_left(first->r))) first = q.get();
+    return first;
+  }
+  Long* paused_on(int set) const {
+    for (const auto& q : pfq_)
+      if (q->begun && q->r.mid_rows > 0 && q->r.rows_set == set) return q.get();
     return nullptr;
   }
-  il::Part paused_part() const { return {m_.prefill_part_rows(), m_.prefill_part_base(), m_.prefill_layers()}; }
+  bool pass_paused(const Session* S) const {
+    return std::any_of(pfq_.begin(), pfq_.end(), [&](const auto& q) { return q->begun && q->r.mid_rows > 0 && q->r.S == S; });
+  }
+  il::Part paused_part(const Reader& r) const { return {m_.prefill_part_rows(r.rows_set), m_.prefill_part_base(r.rows_set), m_.prefill_layers(r.rows_set), m_.prefill_replay(r.rows_set)}; }
+  static il::Part new_part(int rows, bool ends) { return {rows, 0, il::kSliceLayers, ends ? il::kReplayLayers : 0}; }
   il::Woven woven_;  // the run's silences
-  int rows_left(const Reader& r) const { return il::rows_left(r.n, r.pos, r.mid_rows, m_.prefill_part_rows(), m_.prefill_part_base(), r.mid_from); }
-  // Whether read r goes in full passes that pause between layers (beside decoders).
+  int rows_left(const Reader& r) const { return il::rows_left(r.n, r.pos, r.mid_rows, m_.prefill_part_rows(r.rows_set), m_.prefill_part_base(r.rows_set), r.mid_from); }
+  // Whether r's next pass may pause between layers.
   bool slices(const Reader& r) const {
-    return r.mid_rows > 0 || (slices_on() && r.ced && r.rows_set == 1 && r.f->rq.spans.empty() && r.n - r.pos >= il::kSliceMinRows);
+    const int left = r.n - r.pos;
+    return r.mid_rows > 0 || (r.end < 0 && ((r.ced && r.rows_set == 1 && slices_on() && r.f->rq.spans.empty() && left >= il::kSliceMinRows) || (left <= r.cap && last_pauses(*r.f, left, r.resume))));
+  }
+  // Whether a last pass of `rows` rows may.
+  bool last_pauses(const Flight& f, int rows, bool resume) const {
+    return slices_on() && il_.on && il_.burst_gap && o_.ced && o_.spec && m_.spec() && !image_read(f, rows, resume) && (resume || !(f.rq.h.flags & fe::kFlagPromptLp)) &&
+           !(resume ? rows <= o_.small_rows : stepped((int)f.rq.prompt.size(), rows));
+  }
+  // Reader::part_ms
+  double part_of(const Reader& r) const {
+    const int left = r.n - r.pos;
+    return left <= r.cap && last_pauses(*r.f, left, r.resume) ? il::part_ms(slice_cost_.read_ms(left), step_ms(), il_.gap_ms) : 0.0;
+  }
+  bool goes_in_parts(const Flight& f, int rows, bool resume) const {
+    return decoders_now() > 0 && last_pauses(f, rows, resume) && il::read_parts(slice_cost_.read_ms(rows), step_ms(), il_.gap_ms) > 1;
+  }
+  static bool reads_nothing(const Long& x) { return x.begun && x.r.end >= 0 && !x.ahead; }
+  // il::next_read of the begun readers
+  Long& due_reader(Long& first) const {
+    const bool dues = il_.burst_gap && !rot_.empty();
+    std::vector<Long*> c;
+    std::vector<il::Reading> v;
+    int at = -1;
+    for (const auto& q : pfq_) {
+      if (!q->begun || pull_waits(*q)) continue;
+      if (q.get() == &first) at = (int)c.size();
+      c.push_back(q.get()), v.push_back({rows_left(q->r), dues ? q->r.due_ms : 0.0, q->r.mid_rows > 0 && q->r.part_ms > 0, reads_nothing(*q)});
+    }
+    const int i = il::next_read(v, at);
+    return i < 0 ? first : *c[(size_t)i];
+  }
+  static bool one_pass(const Reader& r) { return r.n - r.q <= r.cap; }
+  // il::due_after for every reader
+  void pass_ran(const Reader& r, double ms) {
+    for (const auto& q : pfq_) {
+      const bool own = &q->r == &r;
+      if (q->begun && (own || (one_pass(r) && r.n - r.q < q->r.n - q->r.q))) q->r.due_ms = il::due_after(q->r.due_ms, own, ms);
+    }
+  }
+  // Whether a shorter prompt waits beside p.
+  bool shorter_waits(const Long& p) const {
+    return std::any_of(pfq_.begin(), pfq_.end(), [&](const auto& q) {
+      return q->begun && !q->r.mid_rows && q->r.rows_set != p.r.rows_set && one_pass(q->r) && !pull_waits(*q) && rows_left(q->r) < rows_left(p.r);
+    });
+  }
+  void read_ends(Long& P, bool member) {
+    if (pf_end(P.r)) {
+      P.f.t_paused = now_s();
+      turns::reader_token(P.f.t_tok, P.f.gap_max, P.resume, P.f.t_first, P.f.t_paused);
+      P.f.wt = turns::Wait{false, P.f.t_tok};
+      P.f.burst_member = il_.burst_gap == 2 && member && burst_on_beside(P);
+      enter_rot(std::move(P.f));
+      stalled_ = false;
+    }
+    drop_long(&P);
   }
   // The plan into a run's command; the run then ends with the step behind its last slice.
   void weave_into(Cmd& c) {
-    if (weave_rate_ < 1) return;
-    c.weave_slot = weave_slot_, c.weave_rate = weave_rate_, c.weave_to = weave_to_;
+    if (weave_rate_ < 1 || !m_.prefill_paused(weave_set_)) return;
+    c.weave_slot = weave_slot_, c.weave_set = weave_set_, c.weave_rate = weave_rate_, c.weave_to = weave_to_;
     c.turn_steps = il::weave_steps(weave_rate_, weave_to_ - weave_from_) + 1;
     c.ahead = 0;  // a step queued behind the next slice would keep an arrival waiting for both; the slice in front of a step hides the launch
     weaving_ = true, woven_ = {weave_rate_, weave_to_ - weave_from_, weave_step_ms_, weave_shut_};
@@ -4801,6 +4957,7 @@ class Server {
       c.flags = kPfResume;
       c.next = r.mid_next, c.cut = cut;
       issue(c);
+      part_read(h.req_id);
       const uint64_t k = run_prefill(m_, c);
       publish();
       return pf_ran(r, R, k, cut);
@@ -4838,6 +4995,7 @@ class Server {
       c.op = kCmdRows;
       std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
       issue(c);
+      part_read(h.req_id);
       const uint64_t k = run_rows(m_, c);
       first = m_.wait(k);
       tu.rows_ms += m_.last_gpu_ms();
@@ -4855,6 +5013,7 @@ class Server {
       c.cut = cut;
       r.mid_next = c.next;
       issue(c);
+      part_read(h.req_id);
       if (watch) mem_watch_note(watch_over(), ids_bytes());
       const uint64_t k = run_prefill(m_, c);
       if (watch) {  // every rank has read: rank 0's run_prefill returns after the all-gather
@@ -4898,7 +5057,7 @@ class Server {
   // another read's may be, while this one ran.
   bool pf_ran(Reader& r, int R, uint64_t k, int cut) {
     const bool last = r.pos + R == r.n;
-    if (const int at = cut > 0 ? m_.prefill_paused() : 0) {
+    if (const int at = cut > 0 ? m_.prefill_paused(r.rows_set) : 0) {
       m_.drain();
       wd_.started = 0;
       r.mid_rows = R, r.mid_from = at, ++r.pauses;
@@ -4906,7 +5065,7 @@ class Server {
     }
     r.mid_rows = r.mid_from = 0;
     Turn& tu = *r.tu;
-    if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0, r.last_row = 0;
+    if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0, r.last_row = 0, r.sampled = ++sampled_;
     if (r.score) {
       m_.drain();
       const model::PromptScores sc = m_.scores();
@@ -4992,8 +5151,10 @@ class Server {
   bool pf_first(Reader& r) {
     if (r.mid_rows > 0) pf_piece(r, 0, 0);  // a paused pass is finished first
     if (r.pauses > 0)
-      std::printf("serve: req %llu: read with %d pauses between layers (a layer of 16,384 rows %.1f ms, a pass's start %.0f, the prompt's end %.0f)\n",
-                  (unsigned long long)r.f->rq.h.req_id, r.pauses, slice_cost_.layer_ms, slice_cost_.start_ms, slice_cost_.end_ms);
+      std::printf("serve: req %llu: read with %d pauses between layers (a layer of 16,384 rows %.1f ms, inside a run %.1f, a pass's start %.0f, the prompt's end %.0f; "
+                  "of 1,000 rows %.1f, inside a run %.1f, the start %.0f; the last pass in parts of %.0f)\n",
+                  (unsigned long long)r.f->rq.h.req_id, r.pauses, slice_cost_.layer_ms, slice_cost_.woven_ms, slice_cost_.start_ms, slice_cost_.end_ms, slice_cost_.layer(1000),
+                  slice_cost_.layer(1000, true), slice_cost_.few_start_ms, r.part_ms);
     Flight& f = *r.f;
     const bool resume = r.resume, ced = r.ced, cancelled = r.cancelled;
     const int s = r.s, n = r.n;
@@ -5009,6 +5170,7 @@ class Server {
       view_key_ = 0;
     }
     const double t_first = r.t_first = now_s();
+    if (il::BesideRead* const b = beside_.of(f.rq.h.req_id)) b->to = t_first;
     if (resume) f.resume_s += t_first - t0;
     else f.t_first = t_first;
     if (ced && !cancelled) S->dec_lo = n - kReplay;
@@ -5076,7 +5238,7 @@ class Server {
   bool keep_end(Reader& r, Cmd* c, const std::vector<int>& snaps) {
     if (r.end >= 0) return false;  // it is
     r.S->end_mark = {};
-    if (!keptend::keeps(r.n, r.last_row, snaps)) return false;
+    if (!keptend::keeps(r.n, r.last_row, snaps, r.sampled == sampled_)) return false;
     r.S->end_mark = kept_.take(r.n, r.f->sp.ablit);
     c->ops[c->n_ops++] = {kStEndKeep, r.S->h, r.S->end_mark.row | r.last_row << 16, r.n};
     return true;
@@ -5727,7 +5889,7 @@ class Server {
   }
   // A run's first step (ms): what a turn change costs the decoders beyond the step it takes (a first step has one row an entry where a full
   // step has four) and the time to a waiter's first token. A running mean of the runs' first steps; the prior is the seeded runs' 70 to 76 ms.
-  double first_ms_ = 75.0;
+  double first_ms_ = 75.0, first_n_ = 4.0;  // and the replies in those runs
   // The clock rule's margin (turns::Margin) and the turn it is waiting to measure: when the rule paused a run it kept the gap it forecast for the
   // request longest without a token (fc_ms_) and that request (fc_req_); that request's first token of the next run gives the gap that happened.
   turns::Margin margin_;
@@ -5735,14 +5897,139 @@ class Server {
   uint64_t fc_req_ = 0;
   // The request in the turns longest without a token (0: none) and its wait, ms
   uint64_t oldest_req(double now, double* wait_ms) const {
-    uint64_t id = 0;
-    double t = now;
-    for (const Flight& f : rot_)
-      if (f.t_tok > 0 && !f.parked && f.t_tok < t) t = f.t_tok, id = f.rq.h.req_id;
-    *wait_ms = 1e3 * (now - t);
-    return id;
+    const turns::Oldest o = turns::oldest(rot_, now, [](const Flight& f) { return turns::Seat{f.t_tok, il::decodes(f.parked, f.rq.wait.waits()), f.rq.h.req_id}; });
+    *wait_ms = o.ms;
+    return o.id;
   }
-  void first_measured(double ms) { first_ms_ = 0.7 * first_ms_ + 0.3 * ms; }
+  // One that waits for memory or a line and can have it now, by
+  // run()'s questions; 0: none
+  uint64_t waiter_ready() {
+    const Flight* const w = reclaim::goes_on(
+        rot_, ext_last_, pf_room_waits(),
+        [&](const Flight& f) {
+          const Session* const it = find_at(f.rq.h.session_id, f.fac);
+          return reclaim::Waiter{!il::decodes(f.parked, f.rq.wait.waits()) && f.rq.wait.kind != fe::kWaitWindow, f.parked, it && it->slot >= 0 && fits(it->slot, need_now(f)), f.t_parked};
+        },
+        [&](const Flight& f, bool live) {
+          const uint64_t sid = f.rq.h.session_id;
+          const int need = need_now(f);
+          return live ? mem_ok(find_at(sid, f.fac)->slot, need, {}, sid, bkf(f), nullptr, ask_of(f.rq)) : pick_slot({}, need, sid, bkf(f), ask_of(f.rq)) >= 0;
+        });
+    return w ? w->rq.h.req_id : 0;
+  }
+  // Whether one in the turns waits for memory or a line
+  bool waits_beside() const {
+    return std::any_of(rot_.begin(), rot_.end(), [](const Flight& f) { return !il::decodes(f.parked, f.rq.wait.waits()); });
+  }
+  void first_measured(double ms, int n) { first_ms_ = 0.7 * first_ms_ + 0.3 * ms, first_n_ = 0.7 * first_n_ + 0.3 * n; }
+  bool kept_run_ = false;  // the run started from kept rows or behind a draft pass
+  uint64_t kept_starts_ = 0;  // runs so far that started from kept rows
+  // runstart::first_step of n replies
+  template <class FlightAt, class End>
+  runstart::First first_step(int n, FlightAt flight, End end, double silent = -1) const {  // silent: first_drafts'
+    return runstart::first_step(
+        n, step_most(n), [&](int k) { return kept_rows(flight(k), end(k), n); }, step_price(n), first_ms_, silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms);
+  }
+  int step_most(int n) const { return n > 1 ? std::min(step_rows_cap(m_, n), dspark::Draft::accept_room(n)) : runstart::kAlone; }
+  // A step of n replies: ms by its rows
+  auto step_price(int n) const {
+    std::array<float, model::ops::kPriceBodies> p;
+    if (n < 2 || !prices_.fill(n, p.data())) std::copy_n(prices_.set, p.size(), p.begin());
+    return [p, n, this](int r) -> double { return n > 1 ? p[model::ops::spec_body(r)] : o_.spec_row_ms[r - 1]; };
+  }
+  // Since the oldest last token of n replies
+  template <class FlightAt>
+  double silent_ms(int n, FlightAt flight) const {
+    double oldest = 0;
+    for (int k = 0; k < n; ++k)
+      if (const double t = flight(k).t_tok; t > 0) oldest = oldest > 0 ? std::min(oldest, t) : t;
+    return oldest > 0 ? 1e3 * (now_s() - oldest) : 0.0;
+  }
+  static int kept_rows(const Flight& f, int end, int n) {
+    return runstart::rows_of(f.kept, (int)(f.rq.prompt.size() + f.out.size()) - 1, f.out.back(), end, n > 1 ? runstart::kMost : runstart::kAlone);
+  }
+  // The next run's.
+  runstart::First next_first() const {
+    std::vector<const Flight*> v;
+    for (const Flight& f : rot_)
+      if (il::decodes(f.parked, f.rq.wait.waits())) v.push_back(&f);
+    const int n = (int)v.size();
+    if (!runstart::may_start(0, true) || !o_.spec || !m_.spec() || n < 1 || n > model::ops::kMaxSess || turns::step_groups(n, m_.spec_batch_rows()) > 1) return {};
+    return first_step(n, [&](int k) -> const Flight& { return *v[(size_t)k]; }, [&](int k) {
+      const Flight& f = *v[(size_t)k];
+      const int64_t pos = (int64_t)(f.rq.prompt.size() + f.out.size()) - 1;
+      return (int)std::min<int64_t>(cap_of(f.fac), pos + std::min((int)f.rq.h.max_new_tokens - (int)f.out.size(), std::max(1, f.upto - (int)pos)));
+    });
+  }
+  // A run of one as an entry
+  static BatchEntry entry_of(const Cmd& c) {
+    BatchEntry x;
+    x.slot = c.slot, x.pos0 = c.pos0, x.token = c.tokens[0], x.max_new = c.max_new, x.limit = c.limit, x.sp = c.sp;
+    x.spec_tok = c.spec_tok, x.spec_ms = c.spec_ms;
+    return x;
+  }
+  // One draft pass for the replies of `run` without rows: the
+  // silence it was made for, ms; -1: none
+  double first_drafts(Flight* fl, const std::vector<BatchEntry>& e, const Cmd& run) {
+    if (burst_ms_ > 0) return -1;  // the window beside a prompt
+    const int n = (int)e.size();
+    std::vector<int> who;
+    int others = 0;
+    double tok = 0;
+    for (int k = 0; k < n; ++k) {
+      const int end = (int)std::min<int64_t>(e[k].limit, (int64_t)e[k].pos0 + e[k].max_new);
+      if (runstart::fresh(fl[k].kept, e[k].pos0, end)) {
+        who.push_back(k);
+        continue;
+      }
+      const int r = kept_rows(fl[k], end, n);
+      if (!r) return -1;
+      others += r, tok += fl[k].spec_tok;
+    }
+    const int m = (int)who.size();
+    if (m < 1 || m_.spec_batch_entries() < 2) return -1;
+    const double pass = runstart::pass_ms(m), silent = silent_ms(n, [&](int k) -> const Flight& { return fl[k]; }) + pass;
+    const double wait = oldest_wait_ms(now_s()) + pass, bound = rot_.empty() ? 0.0 : (double)o_.wait_bound_ms;  // those that wait for a turn
+    const auto price = step_price(n);
+    const int most = runstart::grown(others + m, step_most(n), [&](int r) {
+      return runstart::fits(n, r, price, first_ms_, silent, il_.gap_ms) && runstart::fits(n, r, price, first_ms_, wait, bound);
+    });
+    if (most <= others + m) return -1;
+    Cmd c = run;
+    c.op = kCmdDrafts, c.n = m, c.rows = most - others, c.pos0 = others, c.spec_tok = tok, c.flags = 0;
+    std::vector<BatchEntry> x;
+    for (const int k : who) x.push_back(e[k]), x.back().limit = std::min(e[k].limit, e[k].pos0 + (n > 1 ? runstart::kMost : runstart::kAlone));
+    const double t0 = now_s();
+    issue(c);
+    bcast_payload(ring_, x.data(), x.size() * sizeof(BatchEntry), 0);
+    mirror_note(pm_, x);
+    const std::vector<runstart::Kept> got = run_drafts(m_, c, x, wd_);
+    kept_run_ = true;
+    const double took = now_s() - t0;
+    int rows = 0;
+    for (int j = 0; j < m; ++j) fl[who[j]].kept = got[j], rows += got[j].rows;
+    for (int k = 0; k < n; ++k) fl[k].dec_s += took;
+    if (g_log_detail) std::printf("serve: first drafts for %d of %d replies: %d rows in %.1f ms\n", m, n, rows, 1e3 * took);
+    return silent;
+  }
+  // The run starts from kept rows, every request's or none
+  runstart::First start_from_kept(std::vector<Flight>& fl, std::vector<BatchEntry>& e, Cmd& c) {
+    const double silent = first_drafts(fl.data(), e, c);
+    const auto end = [&](int k) { return (int)std::min<int64_t>(e[k].limit, (int64_t)e[k].pos0 + e[k].max_new); };
+    const int n = (int)fl.size();
+    const runstart::First s = first_step(n, [&](int k) -> const Flight& { return fl[(size_t)k]; }, end, silent);
+    for (int k = 0; k < n && s.rows; ++k) {
+      e[k].rows = kept_rows(fl[k], end(k), n);
+      std::copy(fl[k].kept.tok + 1, fl[k].kept.tok + e[k].rows, e[k].drafts);
+      fl[k].kept_runs += e[k].rows > 1;
+    }
+    if (s.rows) c.flags |= kBatchKept, kept_run_ = true, ++kept_starts_;
+    return s;
+  }
+  // The window's steps; 0: no count
+  int window_count(const runstart::First& s) const {
+    return window_steps_ >= 0 ? window_steps_ : il::window_steps(burst_ms_, first_ms_ + s.more_ms, weave_step_ms_, s.rows > 0);
+  }
   // The time between the last two steps of the run that just ended (ms): the plan's step time (0: none yet)
   turns::StepLog<model::kMaxRows> step_log_;
   double last_step_ms_ = 0;
@@ -5783,20 +6070,21 @@ class Server {
     return n;
   }
   // A token of f went out at t: its longest gap and the time of its last
-  static void note_token(Flight& f, double t) {
+  void note_token(Flight& f, double t) {
+    if (!beside_.v.empty()) beside_.token(f.t_tok, t);
     if (f.t_tok > 0) f.gap_max = std::max(f.gap_max, 1e3 * (t - f.t_tok));
     f.t_tok = t;
   }
-  // The oldest wait of the requests in the turns, ms (the time since the last token of the one longest without)
+  // Its wait alone, ms
   double oldest_wait_ms(double now) const {
-    double t = now;
-    for (const Flight& f : rot_)
-      if (f.t_tok > 0 && !f.parked) t = std::min(t, f.t_tok);  // a flight parked on the SSD by a standstill waits for memory, not for a turn
-    return 1e3 * (now - t);
+    double ms = 0;
+    oldest_req(now, &ms);
+    return ms;
   }
   // The steps of the turn of a run of n sessions, with the requests now in rot_ waiting: 0 when none waits (no turn)
   int turn_steps_now(size_t n, size_t cap, double now) const {
-    const int groups = turns::waiting_groups(rot_, cap, [](const Flight& f) { return f.fac; }, turns::yarn_mix());
+    const int groups = turns::waiting_groups(
+        rot_, cap, [](const Flight& f) { return f.fac; }, turns::yarn_mix(), [](const Flight& f) { return il::decodes(f.parked, f.rq.wait.waits()); });
     return turns::turn_steps(turns::turn_ms((double)o_.wait_bound_ms, groups, first_ms_, oldest_wait_ms(now)), plan_step_ms(n));
   }
   // Before the next arrival's prompt is processed: whether the request longest without a token would pass the bound waiting for it
@@ -5958,6 +6246,7 @@ class Server {
         L->ja = ja;
         L->joining = ja.deferred;
         note_read_allowance(*L);
+        cb_grant_.moved(L->f.rq.h.req_id);
         enqueue_long(std::move(L));
         pass_queued_ = true;  // this run, if it has no window, ends after its first step for it (splitpace::PauseIn::queued_here)
         continue;
@@ -5976,6 +6265,7 @@ class Server {
       }
       keep.insert(f.rq.h.session_id);
       wait_end(f.rq, "it goes on");
+      cb_grant_.moved(f.rq.h.req_id);
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
@@ -6144,12 +6434,18 @@ class Server {
     c.spec_gate = o_.spec_gate;
     std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     c.spec_tok = f.spec_tok, c.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
-    if (o_.spec && window_steps_ > 0) c.turn_steps = window_steps_;
+    kept_run_ = false;
+    runstart::First start;
+    const double silent = c.spec && runstart::on() ? first_drafts(&f, {entry_of(c)}, c) : -1;
+    if (c.spec && runstart::may_start(0, burst_ms_ > 0))
+      start = first_step(1, [&](int) -> const Flight& { return f; }, [&](int) { return (int)std::min<int64_t>(c.limit, (int64_t)pos + c.max_new); }, silent);
+    if (start.rows) c.rows = start.rows, std::copy(f.kept.tok, f.kept.tok + start.rows, c.tokens), kept_run_ = true, ++kept_starts_, ++f.kept_runs;
+    if (o_.spec) c.turn_steps = window_count(start);
     if (o_.spec && !turns) weave_into(c);
     // the room for the bookmarks this run can cross (reclaim::run_reach), not for the whole reply's
     room_for_bookmarks(reclaim::run_snaps(pos, reclaim::run_reach(c.max_new, 0, 1, o_.snap_every), o_.snap_every, dspark::draft_rows() + 2), {h.session_id}, h.session_id, bkf(f));
     const double t_dec = now_s();
-    double t_hook = t_dec;
+    il::StepClock clock{t_dec};
     issue(c);
     std::vector<int32_t> samples;
     bool ctl = false, cancel = false, pause = false;
@@ -6162,6 +6458,7 @@ class Server {
         m_.set_ctl(word |= kCtlPause);
         return ctl = pause = true;
       });
+    in_run_ = true;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
@@ -6184,8 +6481,8 @@ class Server {
       }
     }, [&] {  // once a step: the STATS frame and the reasons that pause a run (step_hook)
       const double tn = now_s();
-      if (weaving_) woven_.step(1e3 * (tn - t_hook));
-      t_hook = tn;
+      const double L = clock.step(f.t_tok, tn);
+      if (weaving_) woven_.step(L);
       if (step_hook(word, ctl)) ctl = pause = true;
     });
     m_.set_wait_hook({});
@@ -6196,12 +6493,14 @@ class Server {
     f.dec_s += now_s() - t_dec;
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
+    f.kept = e.kept;
+    in_run_ = kept_run_ = false;
     {  // the next plan's step time
       double ms = 0;
       int steps = 0;
       for (int r = 0; r < model::copy::kSoloLong; ++r) ms += e.gpu_ms[r], steps += e.gpu_n[r];  // long copy steps do not count
       if (steps > 1) last_step_ms_ = ms / steps, last_step_n_ = 1;
-      if (weaving_ && woven_.k <= e.vsteps) woven_.step(1e3 * (f.t_tok - t_hook));  // the run's last step
+      if (weaving_ && woven_.k <= e.vsteps) woven_.step(clock.step(f.t_tok, f.t_tok));  // the run's last step
       if (e.copy_long.rows) woven_.ms = 0;  // a long copy step does not count
     }
     add(f.de, e);
@@ -6267,14 +6566,6 @@ class Server {
     // DSGB10_NO_AHEAD=1 (test only, a control): no step is queued behind the one running, so every pause meets a loop with nothing queued
     if (drafts && getenv("DSGB10_NO_AHEAD") && atoi(getenv("DSGB10_NO_AHEAD")) > 0) c.ahead = 0;
     if (o_.turn_rule && turns && drafts) c.turn_steps = tsteps;  // every rank stops launching after that many steps
-    if (o_.turn_rule && drafts && window_steps_ > 0) {
-      c.turn_steps = il::run_count(window_steps_, turns ? tsteps : 0);
-      if (c.turn_steps == window_steps_) c.flags |= kBatchWindow;
-    }
-    if (o_.turn_rule && drafts && !turns) {
-      weave_into(c);
-      if (weaving_) c.flags |= kBatchWindow;
-    }
     if (drafts) {
       c.spec = 1;
       c.spec_drafts = o_.spec_drafts;
@@ -6286,6 +6577,17 @@ class Server {
       const int on = c.groups > 1 ? (n + 1) / 2 : n;  // the sessions of a step
       if (prices_.fill(on, c.price) && prices_.news(on)) prices_.print("serve: what a shared step costs, learned (ms by its rows)");
       c.trial_every = prices_.every(on);
+    }
+    kept_run_ = false;
+    runstart::First start;
+    if (drafts && c.groups < 2 && runstart::may_start(c.turn_steps, burst_ms_ > 0)) start = start_from_kept(fl, e, c);
+    if (const int w = o_.turn_rule && drafts ? window_count(start) : 0; w > 0) {
+      c.turn_steps = il::run_count(w, turns ? tsteps : 0);
+      if (c.turn_steps == w) c.flags |= kBatchWindow;
+    }
+    if (o_.turn_rule && drafts && !turns) {
+      weave_into(c);
+      if (weaving_) c.flags |= kBatchWindow;
     }
     {  // the run's bookmarks (one at each multiple of snap_every it can cross before it ends: reclaim::run_reach) need their numbers before the command
       int snaps = 0;
@@ -6312,7 +6614,8 @@ class Server {
     // The turn rule: a step's tokens are stamped with one clock read a step (t_step, cleared by the step hook); a seat that frees while others
     // wait for a turn is refilled (the run is paused, to be formed again with the request longest without a token) when the time left of
     // the turn at the empty seats' loss is worth a run's start (turns::refill_pays)
-    double t_step = 0, t_hook = 0, L_max = 0;
+    double t_step = 0, L_max = 0;
+    il::StepClock clock;
     turns::RunSteps ran((size_t)n);
     int steps_done = 0;
     double worst_gap = 0;     // the longest gap any request had at its first token of this run, ms (and whose)
@@ -6386,9 +6689,10 @@ class Server {
       // run is paused when the request longest without a token in the turns would pass the bound waiting for the step that follows. The
       // step count of the command is only the plan. Every rank follows the pause through the control word, as for an arrival.
       const double tn = now_s();
-      const double L = 1e3 * (tn - (steps_done == 0 ? t_dec : t_hook));
-      if (steps_done == 0) first_measured(L);
-      t_hook = tn, L_max = std::max(L_max, L);
+      if (steps_done == 0) clock.at = t_dec;
+      const double L = clock.step(t_step, tn);
+      if (steps_done == 0 && !(c.flags & kBatchKept)) first_measured(L, n);
+      L_max = std::max(L_max, L);
       if (weaving_) woven_.step(L);
       ran.step(L, (size_t)(n - std::count_if(ended.begin(), ended.end(), [](char x) { return x != 0; })));
       ++steps_done, t_step = 0;
@@ -6412,6 +6716,7 @@ class Server {
         m_.set_ctl(ctl |= kCtlPause);
         return true;
       });
+    in_run_ = true;
     if (drafts) {
       dend = spec_batch_loop(m_, c, e, wd_, cb, &st, step);
       for (int k = 0; k < n; ++k) end[k].sampled = dend[k].sampled, end[k].fed = dend[k].fed, end[k].why = dend[k].why;
@@ -6420,6 +6725,7 @@ class Server {
     }
     m_.set_wait_hook({});
     if (ctl) m_.set_ctl(0);
+    in_run_ = kept_run_ = false;
     const double dt = now_s() - t_dec;
     if (o_.turn_rule && o_.wait_bound_ms > 0 && worst_gap > (double)o_.wait_bound_ms)  // no rule holds a step far longer than all before it (a ride, a watch)
       std::printf("serve: a turn passed the bound by %.0f ms (req %llu, %.0f ms without a token, bound %d ms)\n", worst_gap - o_.wait_bound_ms,
@@ -6442,10 +6748,12 @@ class Server {
       ++f.slices;
       if (drafts) {
         f.spec_tok = dend[k].spec_tok, f.spec_ms = dend[k].spec_ms;
+        f.kept = dend[k].kept;
         add(f.de, dend[k]);
         S[k]->w = std::max(S[k]->w, dend[k].written);
       } else {
         S[k]->w = std::max(S[k]->w, e[k].pos0 + x.fed);
+        f.kept = {};
       }
       if (x.fed > 0) {  // the history: the token it started from, and the samples fed after it
         S[k]->hist.push_back(e[k].token);
@@ -6791,7 +7099,8 @@ class Server {
     if (f.rq.pulling) f.rq.conn->pulls.drop(f.rq.h.req_id);
     enc_mark_.ended(f.rq.h.req_id);
     unit_line(f.rq.h.req_id);
-    if (pend_.req == f.rq.h.req_id) pend_.kind = -1;
+    if (il::BesideRead* const b = beside_.of(f.rq.h.req_id)) b->to = now_s();
+    if (pend_.req == f.rq.h.req_id) silence_.open = false;
   }
 
   // DONE, then the session kept (its snapshots thinned) or freed, and the store held to its budget; the
@@ -6880,9 +7189,9 @@ class Server {
     char gp[48] = "";  // its longest time without a token (the turn rule's bound is held when it stays under it)
     if (f.gap_max > 0) std::snprintf(gp, sizeof gp, "; longest gap %.2f s", f.gap_max / 1e3);
     char sl[128] = "";  // (a request waits a moment in the turns between its first token and its decode)
-    if (f.slices > 1 || f.paused_s >= 0.005 || f.batched)
-      std::snprintf(sl, sizeof sl, "; %d slices, paused %.2f s, resumes %.1f ms, %d tokens in batches", f.slices,
-                    f.paused_s, 1e3 * f.resume_s, f.batched);
+    if (f.slices > 1 || f.paused_s >= 0.005 || f.batched || f.kept_runs)
+      std::snprintf(sl, sizeof sl, "; %d slices, paused %.2f s, resumes %.1f ms, %d tokens in batches, %d runs from kept rows", f.slices,
+                    f.paused_s, 1e3 * f.resume_s, f.batched, f.kept_runs);
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
                 "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s%s\n",
                 (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, how_of(f.pl),
@@ -7663,6 +7972,7 @@ class Server {
   // `pausing`: a pause or cancel is already asked. True when it asked for the pause itself (a reason is kept for pause_note). The control word is read when a step's sample kernel runs,
   // so a bit set here, after the step was queued, is read by the step that is running or the next one.
   bool step_hook(uint64_t& word, bool pausing) {
+    beside_lines();
     const double t = now_s();
     enc_gap_us_ = 0;  // a step ran: the encoder's time between two steps starts again (STATS encode_gap_max_us)
     publish(true, t);
@@ -8229,8 +8539,10 @@ class Server {
   bool piece_fits_ = true;
   bool budget_ran_ = false;
   bool burst_held_ = false;
-  int window_steps_ = 0;
+  int window_steps_ = 0;  // il_pass's; 0: none, -1: window_count
+  uint64_t sampled_ = 0;  // prompt passes that sampled
   il::Cost il_cost_;
+  il::Cost score_cost_ = il::scored_cost();
   double owed_ms_ = 0;         // decode time owed to the decoders for the prompt work done while they waited
   double burst_ms_ = 0;        // the window of the decode run in progress (0: no window)
   double burst_end_ = 0;       // its end, set at the run's first step

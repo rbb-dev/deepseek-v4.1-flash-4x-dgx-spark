@@ -306,6 +306,7 @@ uint64_t Model::Impl::prefill_group(const GroupPrompt* g, int S, int cap) {
 
 uint64_t Model::prefill_group(const GroupPrompt* g, int n) {
   d_->prefill_alloc();
+  if (prefill_paused(0)) die("model: a group beside a paused chunk on its row set");
   return d_->prefill_group(g, n, group_rows_cap());
 }
 

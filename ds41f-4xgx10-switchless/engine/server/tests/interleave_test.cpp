@@ -4,10 +4,12 @@
 // every case passes.
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <string>
 #include <vector>
 
 #include "../interleave.h"
+#include "../reclaim.h"
 #include "../split_pace.h"
 #include "../turns.h"
 #include "../vit_sched.h"
@@ -25,6 +27,93 @@ static void near(double got, double want, const char* what) {
   ++g_n;
   if (std::fabs(got - want) > 1e-6 * std::max(1.0, std::fabs(want))) ++g_bad, std::printf("FAIL: %s: %g, want %g\n", what, got, want);
 }
+
+// Turns of decoders beside waiting requests, over a pool of
+// numbers: the run asks after every step, the forming between
+// two runs takes who can go on
+struct TurnsBeside {
+  struct Reply {
+    uint64_t id = 0;
+    int need = 0;
+    bool parked = false, live = false;
+    double t_parked = 0;
+    bool refused = false;    // the forming refuses it, whatever the pool holds
+    bool in_pieces = false;  // it leaves the turns for the queue's front
+    double on_at = -1;
+  };
+  double step_ms = 40, turn_ms = 6000;
+  double form_ms = 1, refuse_ms = 0;  // between two runs, and a refused begin of the queued one
+  int free = 0, ext = 0;
+  bool reader = false;
+  std::deque<Reply> line;
+  Reply front;  // id 0: nobody queued
+  double front_rests = 0;
+
+  double now = 0;
+  int runs_ended = 0, asks = 0, pool_asked = 0;
+  std::vector<uint64_t> missed;
+  std::vector<Reply> on;
+  splitpace::Ender ender;
+
+  const Reply* ready() {
+    return reclaim::goes_on(line, ext, reader, [](const Reply& r) { return reclaim::Waiter{true, r.parked, r.live, r.t_parked}; },
+                            [&](const Reply& r, bool) { return ++pool_asked, free >= r.need; });
+  }
+  bool ask() {
+    const splitpace::Ender::Answer a = ender.ask(now, [&]() -> uint64_t { return front.id && now >= front_rests && free >= front.need ? front.id : 0; },
+                                                 [&]() -> uint64_t {
+                                                   ++asks;
+                                                   const Reply* const r = ready();
+                                                   return r ? r->id : 0;
+                                                 });
+    for (const uint64_t id : a.missed)
+      if (id) missed.push_back(id);
+    return a.go != 0;
+  }
+  void goes(Reply r) { ender.moved(r.id), free -= r.need, r.on_at = now, on.push_back(r); }
+  void form() {
+    now += form_ms / 1e3;
+    if (front.id && now >= front_rests && free >= front.need) {
+      if (front.refused) now += refuse_ms / 1e3, front_rests = now + 0.05;
+      else goes(front), front = {};
+    }
+    double oldest = 0;
+    for (const Reply& r : line)
+      if (r.parked && (oldest == 0 || r.t_parked < oldest)) oldest = r.t_parked;
+    for (size_t i = 0; i < line.size();) {
+      const Reply r = line[i];
+      const bool can = !r.refused && (!r.parked || r.live || (r.t_parked == oldest && reclaim::park_may_resume(ext, true, reader))) && free >= r.need;
+      if (!can) {
+        ++i;
+        continue;
+      }
+      line.erase(line.begin() + (long)i);
+      if (!r.in_pieces) goes(r);
+      else ender.moved(r.id), front = r;
+    }
+  }
+  // until `end` s; at(now) between two steps changes the pool
+  template <class At>
+  void run(double end, At at) {
+    while (now < end) {
+      form();
+      const double from = now;
+      while (now < end && 1e3 * (now - from) < turn_ms) {
+        now += step_ms / 1e3;
+        at(now);
+        if (ask()) {
+          ++runs_ended;
+          break;
+        }
+      }
+    }
+  }
+  double went(uint64_t id) const {
+    for (const Reply& r : on)
+      if (r.id == id) return r.on_at;
+    return -1;
+  }
+};
 
 // The timeline of one request read beside decoders stepping every step_ms: the scheduler's choice (whole or pieces, the piece
 // sizes, a decode window after each piece) with every unit costing what the fit says. Returns the longest time between two
@@ -222,6 +311,385 @@ static CrossSeq cross_seq(bool arrival, bool resume_waits, bool front_waits = fa
   r.next2 = pass();
   r.run2_steps = begun ? 0 : run(false);  // a later run with no window whose pass queued nothing
   return r;
+}
+
+// ---- a short prompt in parts (-DPICO_SHORT_WHOLE fails) ----
+// The device.
+struct ShortDevice {
+  double step = 60, around = 20, replay = 70, start = 15, inside = 1.1;
+  double wobble = 0;  // steps longer and shorter in turn
+  double layer(int rows) const {  // a line between these
+    static const double at[][2] = {{100, 4.7}, {300, 5.6}, {500, 6.6}, {800, 8.3}, {1200, 9.8}, {2600, 15.9}, {4200, 21.0}, {6000, 25.4}, {8192, 29.0}, {16384, 53.0}};
+    for (int i = 1; i < 10; ++i)
+      if (rows <= at[i][0]) return at[i - 1][1] + (at[i][1] - at[i - 1][1]) * (rows - at[i - 1][0]) / (at[i][0] - at[i - 1][0]);
+    return 53.0 * rows / 16384;
+  }
+  double span(int rows, int from, int to) const {
+    return (from == 0 ? start : 0) + (layer(rows) - start / 20) * std::max(0, std::min(to, 20) - from) + replay / 20 * std::max(0, to - std::max(from, 20));
+  }
+};
+struct Told {
+  double longest = 0, delay = 0;  // of the replies; of the prompt
+  int parts = 0, stood = 0;
+  bool ends = false;
+};
+// The prompt's pass, as serve.cpp plans it.
+Told read_short(il::SliceCost& c, const ShortDevice& d, int rows, double gap = 600, double plan_step = 0, int arrival = 0) {
+  Told t;
+  const double step = plan_step > 0 ? plan_step : d.step, edge = 1.4 * step;
+  il::Part p{rows, 0, 20, 20};
+  const double part = il::part_ms(c.read_ms(rows), step, gap);
+  double work = 0, lost = 0;
+  for (int at = 0, turns = 0;; ++turns) {
+    if (turns > 60) return t;
+    const int cut = il::next_cut(c, p, at, true, il::part_room(part, gap - edge), false), to = cut ? cut : p.total();
+    if (cut && (cut <= at || cut > p.total() - il::kReplayEnd)) return t.stood = cut, t;
+    const double ms = d.span(rows, at, to);
+    il::observe_slice(c, p, at, to, ms);
+    work += ms, ++t.parts, t.longest = std::max(t.longest, ms + d.step + d.around);
+    if (!cut) break;
+    at = to, lost += d.step + d.around;
+    const il::Slices s = il::run_slices(c, p, at, il::part_room(part, gap - edge) / (1 + il::kPartOver));
+    if (s.end <= at) continue;  // a run of one step
+    const int rate = std::min(s.rate, il::weave_rate(c, rows, 10, step, gap));
+    il::Woven w{rate, s.end - at, step};
+    w.step(d.step);
+    const int steps = arrival ? std::min(arrival, il::weave_steps(rate, s.end - at)) : il::weave_steps(rate, s.end - at);
+    int was = at;
+    for (int k = 1; k <= steps; ++k) {
+      const int now = std::min(at + il::weave_layers(rate, k), s.end);
+      const double in = d.span(rows, was, now) * d.inside;
+      work += in, lost += d.step, ++t.parts, w.step(in + d.step * (1 + (k % 2 ? d.wobble : -d.wobble))), t.longest = std::max(t.longest, in + d.step), was = now;
+    }
+    if (s.end <= p.end()) il::observe_woven(c, rows, w);
+    at = was;
+  }
+  t.delay = lost + work - d.span(rows, 0, 40), t.ends = true;
+  return t;
+}
+
+void short_prompts() {
+  const int sizes[] = {60, 150, 300, 800, 1200, 1800, 2600, 3500, 4200, 5500};
+  char what[220];
+  {  // a layer's cost
+    const ShortDevice d;
+    const il::SliceCost c;
+    for (const int rows : sizes) {
+      std::snprintf(what, sizeof what, "red: %d rows: a layer %.1f ms before the first sample, %.1f measured", rows, c.layer(rows), d.layer(rows));
+      check(std::fabs(c.layer(rows) - d.layer(rows)) <= 0.2 * d.layer(rows), what);
+    }
+    bool rising = true;
+    for (int rows = 1; rows < 40000; rows += 7) rising = rising && c.layer(rows + 7) >= c.layer(rows);
+    check(rising && c.layer(1) >= 4.0, "red: it never falls with the rows, and a pass of one row pays for its weights");
+    near(c.layers_ms(8192, 1), 26.5, "from 8,192 rows on by the rows alone");
+  }
+  for (const double step : {52.0, 55.0, 60.0, 75.0, 82.0, 87.0, 92.0, 97.0, 104.0}) {
+    ShortDevice d;
+    d.step = step;
+    int over = 0, late = 0, steps = 0;
+    for (const int rows : sizes) {
+      il::SliceCost c;
+      Told first = read_short(c, d, rows), t = first;
+      for (int i = 0; i < 30; ++i) t = read_short(c, d, rows);
+      std::snprintf(what, sizeof what, "red: %d rows beside steps of %.0f ms: silence %.0f ms (the first %.0f), whole %.0f; first token %.0f ms later, %d parts", rows, step, t.longest, first.longest, d.span(rows, 0, 40) + step + d.around,
+                    t.delay, t.parts);
+      check(first.ends && t.ends && std::max(first.longest, t.longest) <= 300.0 && std::max(first.delay, t.delay) <= (rows <= 4200 ? 300.0 : 370.0), what);
+      over += std::max(first.longest, t.longest) > 250.0, late += t.delay > 2.5 * step + 15, steps += t.parts - 1;
+      if (step >= 55 && step < 90 && rows <= 1800) check(t.parts <= 2, (std::string("red: one step inside is enough: ") + (what + 5)).c_str());
+      std::printf("     %s\n", what + 5);
+    }
+    std::snprintf(what, sizeof what, "red: steps of %.0f ms: %d of 10 sizes silent for more than 250 ms, %d first tokens too late, %d steps inside the ten reads", step, over, late, steps);
+    check((step >= 70 || over <= 1) && late <= 1 && steps <= 19, what);
+  }
+  {  // every size, step, plan error and arrival
+    int n = 0, stuck = 0, over = 0;
+    double worst = 0;
+    il::SliceCost c;
+    for (int rows = 1; rows <= 32768; rows += rows < 9000 ? 97 : 1021)
+      for (const double step : {26.0, 60.0, 110.0, 190.0})
+        for (const double plan : {0.9, 1.0, 1.1})
+          for (const int arrival : {0, 1, 2})
+            for (const double gap : {600.0, 300.0}) {
+              ShortDevice d;
+              d.step = step;
+              const Told t = read_short(c, d, rows, gap, plan * step, arrival);
+              const double one = d.layer(rows) * d.inside + step + d.around + d.start;  // the least
+              ++n, stuck += !t.ends, over += t.longest > std::max(gap, one), worst = gap == 600.0 ? std::max(worst, t.longest) : worst;
+            }
+    std::snprintf(what, sizeof what, "%d reads of 1 to 32,768 rows: %d did not end, %d over the gap, the longest of 600 ms %.0f", n, stuck, over, worst);
+    check(stuck == 0 && over == 0, what);
+  }
+  {  // the parts
+    eq(il::read_parts(183, 60), 2, "red: 300 rows beside steps of 60 ms");
+    eq(il::read_parts(183, 97, 600), 2, "red: but two where that silence would pass half the limit");
+    eq(il::read_parts(183, 97), 1, "steps longer than half the read: at once");
+    eq(il::read_parts(495, 60), 3, "red: 4,200 rows");
+    eq(il::read_parts(495, 0), 1, "nobody decodes: at once");
+    eq(il::read_parts(560, 97), 2, "red: two where the third saves less than its step");
+    eq(il::read_parts(560, 97, 600), 4, "red: but more where a silence would pass half the limit, until that is felt less than the steps");
+    eq(il::read_parts(495, 60, 600), il::read_parts(495, 60), "not where it is under it");
+    eq(il::read_parts(560, 250, 600), il::read_parts(560, 250) + 1, "red: one, too, where that does not bring it there: long steps");
+    eq(il::read_parts(500, 97, 400), 4, "red: a limit no part can halve");
+    eq(il::read_parts(183, 190, 600), 2, "red: a short read beside long steps too");
+    eq(il::read_parts(20, 230, 600), 1, "a few ms of a read stay whole");
+    bool least = true;
+    for (double read = 50; read < 3000; read += 13)
+      for (double step = 20; step < 260; step += 7) {
+        for (const double gap : {0.0, 600.0, 300.0}) {
+          const int k = il::read_parts(read, step, gap);
+          for (int j = 1; j <= 40; ++j) least = least && il::felt_ms(read, step, k, gap) <= il::felt_ms(read, step, j, gap) + 1e-9;
+        }
+      }
+#ifndef PICO_SHORT_WHOLE
+    check(least, "no other number of parts is felt less");
+#endif
+  }
+  {  // the replay in parts
+    const il::SliceCost c;
+    const il::Part p{300, 0, 20, 20}, two{890, 20, 40, 20}, first{16384, 0, 40, 20};
+    eq(p.total(), 40, "the prompt's last pass: the encoder's layers and the replay's");
+    const int cut = il::next_cut(c, p, 18, true, 40.0, false);
+    check(cut > 20 && cut <= 37, "red: a slice goes on into the replay and ends there");
+    eq(il::next_cut(c, p, 30, true, 23.0, false), 35, "red: the replay's layers by their own cost");
+    eq(il::next_cut(c, p, 36, true, 1.0, false), 37, "red: the last cut there is");
+    eq(il::next_cut(c, p, 37, true, 1.0, false), 0, "red: the last three layers are never parted: they fill the draft windows' rows");
+    eq(il::next_cut(c, two, 57, true, 1.0, false), 0, "nor in a chunk of two parts");
+    eq(il::next_cut(c, first, 18, true, 5000.0, false), 20, "a chunk's first part still ends at its own end");
+    for (int from = 1; from < 40; ++from)
+      for (const double part : {20.0, 45.0, 70.0, 130.0}) {
+        const il::Slices s = il::run_slices(c, p, from, part);
+        if (s.end < from || s.end > std::max(from, 37) || s.rate < 1) check(false, "a run's slices stay inside the pass and leave its end");
+        if (s.end > from && il::span_ms(c, p, s.end, 40) > (1 + il::kPartOver) * part && s.end < 37) check(false, "what a run leaves is one part");
+      }
+    for (const int rows : sizes)  // against every other end
+      for (const double step : {60.0, 87.0}) {
+        const il::Part q{rows, 0, 20, 20};
+        const double part = il::part_ms(c.read_ms(rows), step);
+        const int at = il::next_cut(c, q, 0, true, il::part_room(part, 500), false);
+        const il::Slices s = il::run_slices(c, q, at, part);
+        if (!at || s.end == at) continue;
+        const int steps = il::weave_steps(s.rate, s.end - at);
+        const auto longest = [&](int end) {
+          const int most = (end - at + steps - 1) / steps;
+          return std::max(il::kWovenFirst * il::span_ms(c, q, at, std::min(end, at + most)), il::span_ms(c, q, end, 40));
+        };
+        double least = 1e9;
+        for (int end = at + 1; end <= 37; ++end)
+          if (end == 37 || il::span_ms(c, q, end, 40) <= il::part_room(part, 1e9)) least = std::min(least, longest(end));
+        std::snprintf(what, sizeof what, "red: %d rows, steps of %.0f ms: the run ends at layer %d, its longest part or the rest %.0f ms, the least there is %.0f", rows, step, s.end, longest(s.end), least);
+        check(longest(s.end) <= least + 0.01, what);
+      }
+    check(il::run_slices(c, p, 20, 80.0).end == 20, "what is left is one part: the run carries none");
+  }
+  {  // prompts that wait together, against one by one
+    const il::Cost cost;
+    const il::GroupCost gc;
+    const il::SliceCost c;
+    for (const auto& [n, rows] : {std::pair{2, 300}, {4, 300}, {2, 1200}, {8, 150}}) {
+      il::Group g;
+      double apart = -60;
+      for (int i = 0; i < n; ++i) {
+        il::GroupCand x;
+        x.rows = rows, g.add(x), apart += c.read_ms(rows) + 60 * il::read_parts(c.read_ms(rows), 60);
+      }
+      const double one = gc.ms(cost, g.prompts, g.rows, g.last_rows);
+      std::snprintf(what, sizeof what, "red: %d prompts of %d rows: the last one's first token after %.0f ms by one pass, %.0f one after another", n, rows, one, apart);
+      check(apart > 1.5 * one, what);
+      std::printf("     %s\n", what + 5);
+    }
+  }
+  {  // the plan as the step's time moves
+    const ShortDevice d;
+    for (const int rows : sizes) {
+      const il::SliceCost c;
+      const double read = c.read_ms(rows);
+      int changes = 0, was = il::read_parts(read, 52, 600);
+      double jump = 0;
+      bool down = true;
+      for (double step = 52.5; step <= 97; step += 0.5) {
+        const int k = il::read_parts(read, step, 600);
+        if (k != was) ++changes, down = down && k == was - 1, jump = std::max(jump, std::fabs(il::felt_ms(read, step, k, 600) - il::felt_ms(read, step, was, 600)));
+        was = k;
+      }
+      std::snprintf(what, sizeof what, "%d rows, steps of 52 to 97 ms: %d change(s) of the parts, one fewer each, felt %.1f ms apart there", rows, changes, jump);
+      check(changes <= 1 && down && jump <= 2.0, what);
+      std::printf("     %s\n", what);
+      // with uneven steps
+      for (const double step : {55.0, 64.0, 75.0, 90.0}) {
+        il::SliceCost a, b;
+        ShortDevice even, uneven;
+        even.step = uneven.step = step, uneven.wobble = 0.15;
+        const Told x = read_short(a, even, rows, 600, step), y = read_short(b, uneven, rows, 600, step);
+        if (x.parts != y.parts) std::snprintf(what, sizeof what, "%d rows, steps of %.0f ms and 15 %% more or less: %d parts, %d with even ones", rows, step, y.parts, x.parts), check(false, what);
+      }
+    }
+  }
+  {  // tighter limits
+    int longer = 0, fewer = 0, plans = 0, most = 0;
+    std::string first;
+    for (const int rows : {60, 300, 800, 1200, 1800, 2600, 3500, 4200, 5500, 9000, 16000})
+      for (double step = 26; step <= 250; step += 3) {
+        const double read = il::SliceCost{}.read_ms(rows);
+        for (double gap = 595; gap >= 200; gap -= 5) {
+          const int k = il::read_parts(read, step, gap), was = il::read_parts(read, step, gap + 5);
+          ++plans, fewer += k < was, longer += read / k + step > read / was + step + 1e-9;
+          if (k < was && first.empty()) std::snprintf(what, sizeof what, " (%d rows, steps of %.0f ms: %d parts at %.0f ms, %d at %.0f)", rows, step, was, gap + 5, k, gap), first = what;
+          }
+        const int k = il::read_parts(read, step, 600), was = il::read_parts(read, step);
+        if (rows <= 5500) most = std::max(most, k - was);
+      }
+    std::snprintf(what, sizeof what, "red: limits of 600 to 200 ms, %d plans: a tighter one gives fewer parts in %d, a longer silence in %d%s", plans, fewer, longer, first.c_str());
+    check(fewer == 0 && longer == 0, what);
+    std::snprintf(what, sizeof what, "the limit of 600 ms adds %d parts at most to a read of up to 5,500 rows", most);
+    check(most <= 2, what);
+  }
+  {  // a run from kept rows between two parts
+    eq(il::window_steps(60, 64, 60, true), 1, "red: every reply has its drafts in the first step: one is enough");
+    eq(il::window_steps(60, 33, 60, false), 2, "without them two, as ever");
+    eq(il::window_steps(200, 64, 60, true), 4, "a longer window: the steps that fit behind the dearer first one");
+    eq(il::window_steps(0, 64, 60, true), 0, "no window");
+  }
+  {  // a long prompt beside short ones without end
+    for (const double step : {60.0, 87.0})
+      for (const int rows : {300, 1200, 4200})
+        for (const bool cut : {false, true}) {  // cut: an arrival in every run
+          const il::SliceCost c;
+          const double shorts = c.read_ms(rows), long_layer = c.layer(16000), all = 60 * long_layer;  // a prompt of three passes
+          const int parts = il::read_parts(shorts, step, 600);
+          double own = 0, due = 0, others = 0, now = 0, wait = 0, since = 0;
+          int n = 0;
+          while (own < all && n < 4000) {
+            const int who = il::next_read({{rows, 0, false}, {48000, due, false}}, 0);
+            const auto runs = [&](double ms) { own += ms, now += ms, due = il::due_after(due, true, ms); };
+            if (who == 0) {  // a short one
+              wait = std::max(wait, now - since), ++n;
+              others += shorts, now += shorts + (parts - 1) * step, due = il::due_after(due, false, shorts), since = now;
+            } else {
+              runs(2 * long_layer);  // a slice between two runs
+            }
+            now += step;  // the run behind it
+            const int layers = cut ? 0 : il::due_layers(c, 16000, due);
+            if (layers) runs(layers * long_layer), now += step * std::ceil(layers / 4.0);
+          }
+          std::snprintf(what, sizeof what, "red: %d rows without end, steps of %.0f ms%s: a long prompt's %.0f ms of layers are read in %.0f ms, behind %.0f ms of the others'; those wait %.0f ms at most", rows, step,
+                        cut ? ", every run cut short" : "", all, now, others, wait);
+          check(own >= all && others <= 2 * all + 2 * shorts && now <= 7.0 * all, what);
+          check(wait <= il::kDue * shorts + 4 * long_layer + 4 * step, (std::string("red: the short ones' wait is bounded: ") + (what + 5)).c_str());
+          std::printf("     %s\n", what + 5);
+        }
+    eq(il::next_read({{300, 0, false}, {48000, 0, false}}, 0), 0, "the fewest rows left goes first");
+    eq(il::next_read({{300, 0, false}, {48000, 90, false}}, 0), 1, "red: unless another has something due");
+    eq(il::next_read({{300, 0, true}, {48000, 90, false}}, 0), 0, "a pass in parts is not left for it");
+    eq(il::next_read({{300, 0, false}, {48000, 90, false}, {9000, 120, true}}, 0), 2, "red: the most due first");
+    eq(il::next_read({{1, 0, false}, {1, 0, false, true}, {1, 0, false, true}}, 0), 1, "of three with one row each, a kept end goes before the one that is read");
+    eq(il::next_read({{300, 0, true}, {48000, 90, false}, {1, 0, false, true}}, 0), 2, "and before a pass in parts and what is due");
+    eq(il::due_layers(il::SliceCost{}, 16000, 0), 0, "nothing due: no layer");
+    eq(il::due_layers(il::SliceCost{}, 16000, 1), 1, "red: something: one at least");
+  }
+  {  // the log's record of a read (-DPICO_BESIDE_EARLY fails)
+    std::vector<il::BesideRead> said;
+    std::vector<double> last;  // the replies' last tokens
+    il::BesideLog log;
+    const auto token = [&](size_t k, double now) { log.token(last[k], now), last[k] = now; };
+    const auto close = [&] {
+      log.close([&](double to) { return std::any_of(last.begin(), last.end(), [&](double t) { return t > 0 && t < to; }); }, [&](const il::BesideRead& b) { said.push_back(b); });
+    };
+    const auto begin = [&](uint64_t req, double from) { log.v.push_back({req, from, 1200}), said.clear(); };
+    last = {9.95, 9.80};
+    log.v.push_back({7, 10.0, 1200});
+    token(1, 9.95);
+    check(log.v[0].longest_ms == 0, "a silence over before the read is none of it");
+    token(0, 10.20), token(0, 10.20), token(1, 10.20), token(0, 10.26), token(1, 10.26);
+    check(std::fabs(log.v[0].longest_ms - 250.0) < 1e-6, "red: the one it began in counts from the reply's last token");
+    // a read that ends with its first token
+    log.of(7)->to = 10.45, last.push_back(0), close();
+    check(said.empty() && !log.of(7), "red: the request ended with its first token: its line waits for the replies' next step");
+    token(0, 10.58), close();
+    check(said.empty(), "red: for every reply's: one that waits for a seat still holds it open");
+    token(0, 10.64), token(1, 10.96), close();
+    check(said.size() == 1 && std::fabs(said[0].longest_ms - 700.0) < 1e-6 && log.v.empty(), "red: the longest one ended last, behind another's second token");
+    // the same request read again
+    begin(7, 11.0), log.of(7)->parts = 3, log.of(7)->to = 11.2, last = {11.0};
+    log.v.push_back({7, 11.21, 40}), log.of(7)->parts = 1;
+    check(log.v[0].parts == 3 && log.of(7) == &log.v[1], "red: a second read of the same request has its own record");
+    token(0, 11.3), close();
+    check(said.size() == 1 && said[0].parts == 3 && log.v.size() == 1, "red: and the first one's line is its own");
+    // nobody decodes any more
+    log.of(7)->to = 11.5, last = {11.5}, close();
+    check(said.size() == 2 && log.v.empty(), "with no reply left the line comes at once");
+  }
+  {  // learned
+    const ShortDevice d;
+    il::SliceCost c;
+    for (int i = 0; i < 60; ++i) il::observe_slice(c, {2600, 0, 20, 20}, 6, 12, 6 * 30.0);
+    check(std::fabs(c.layer(2600) - 30.0) < 0.5 && c.layer_ms == il::SliceCost{}.layer_ms, "red: a short pass's layer is learned, a long one's left alone");
+    for (int i = 0; i < 60; ++i) il::observe_slice(c, {2600, 0, 20, 20}, 25, 40, 15 * 5.0);
+    check(std::fabs(c.end_ms - 100.0) < 1.0, "red: the replay from the layers a slice had of it");
+    il::SliceCost s;
+    il::observe_slice(s, {2600, 0, 20, 20}, 0, 40, 60000.0);
+    check(s.end_ms == il::SliceCost{}.end_ms && s.few == 1.0, "a read at once tells nothing of its parts");
+    for (int i = 0; i < 3; ++i) il::observe_slice(s, {2600, 0, 20, 20}, 6, 12, 60000.0);
+    check(s.few <= 2.0, "stalls do not turn it");
+    il::SliceCost m;
+    for (int i = 0; i < 300; ++i) il::observe_slice(m, {8000, 0, 20, 20}, 6, 12, 6 * 40.0);
+    check(m.layer(300) < 1.5 * il::SliceCost{}.layer(300), "red: a pass of 8,000 rows does not make one of 300 dear");
+  }
+  {  // the decoders between two reads of one silence
+    check(!il::steps_before_part(true, 10.0, 60.0), "red: a prompt that has just begun goes on at once");
+    check(il::steps_before_part(true, 60.0, 60.0), "one whose begin took a part's time waits for a step");
+    check(!il::steps_before_part(false, 200.0, 60.0), "right after a run it never does");
+  }
+  eq(il::rows_left(2600, 0, 2600, 2600, 0, 30), 1, "a pass in its replay: still one to read");
+}
+
+// A scored prompt beside replies.
+void scored_prompts() {
+  std::printf("a scored prompt beside replies\n");
+  il::Settings st;
+  st.share = 33, st.burst_max_ms = 1500, st.burst_gap = 1;
+  const auto took = [](int rows) { return 40 * (4.2 + 0.0042425 * rows) + 0.07323 * rows + 14; };  // the device's ms
+  check(std::abs(took(4000) - il::scored_cost().piece_ms(4000)) < 1.0, "red: 4,000 tokens in one pass: the plan knows its time");
+  struct Read {
+    double longest = 0, all = 0;
+    int pieces = 0;
+    bool aligned = true;
+  };
+  // spent: ms read before it in the same silence
+  const auto read = [&](il::Cost c, int n, double edge, double spent) {
+    Read r;
+    bool ran = spent > 0;
+    for (int pos = 0; pos < n && r.pieces < 200;) {
+      const il::Unit u = il::burst_unit(st, c, pos, n, false, edge, spent, ran);
+      if (u.rows == 0) {  // the replies' steps
+        r.longest = std::max(r.longest, spent + edge), spent = 0, ran = false;
+        continue;
+      }
+      const double ms = took(u.rows);
+      il::observe_piece(c, u.rows, 0, ms, false);
+      pos += u.rows, spent += ms, r.all += ms, ran = true, ++r.pieces;
+      r.aligned = r.aligned && (pos == n || pos % il::kFine == 0);
+    }
+    r.longest = std::max(r.longest, spent + edge);
+    return r;
+  };
+  for (const int n : {129, 1300, 4000, 8192})
+    for (const double edge : {98.0, 130.0, 180.0, 250.0})
+      for (const double spent : {0.0, 100.0}) {
+        const Read r = read(il::scored_cost(), n, edge, spent);
+        const std::string what = std::to_string(n) + " tokens, the replies' step " + std::to_string((int)edge) + " ms, " + std::to_string((int)spent) + " ms read before it: " +
+                                 std::to_string(r.pieces) + " pieces, the longest silence " + std::to_string((int)r.longest) + " ms";
+        check(r.longest <= st.gap_ms + 0.5 && r.pieces < 200 && r.aligned, ("red: " + what).c_str());
+      }
+  {
+    const Read r = read(il::scored_cost(), 4000, 98.0, 0.0);
+    eq(r.pieces, 4, "red: 4,000 tokens beside four replies: 1,024 at a time");
+    check(read(il::Cost{}, 4000, 98.0, 0.0).longest > 1200, "at another prompt's price: one piece, over a second");
+  }
+  il::Cost text;
+  eq(il::fit_rows(st, text, 480.0, false), 0, "another prompt's piece is never under 1,024 rows");
+  eq(il::fit_rows(st, il::scored_cost(), 250.0, false), 512, "red: a scored one's is a half where 1,024 do not fit");
+  check(!il::read_whole(st, 4000, il::whole_read_ms(il::scored_cost(), 4000, true, false), 98.0) && il::read_whole(st, 4000, il::whole_read_ms(text, 4000, true, false), 98.0),
+        "red: 4,000 scored tokens are not read whole beside replies, 4,000 others are by this rule");
 }
 
 int main() {
@@ -1147,7 +1615,7 @@ int main() {
     }
   }
   {  // a prompt's pass in slices of layers
-    il::SliceCost c;  // 53 ms a layer of 16,384 rows, 130 to start, 100 at the end
+    il::SliceCost c;  // a layer, the start, the end
     near(c.layers_ms(32768, 2), 212.0, "a layer costs by its rows");
     eq(il::slice_cut(c, 32768, 0, false, 450.0), 3, "a pass's first slice: the layers the gap leaves beside its start");
     eq(il::slice_cut(c, 32768, 5, false, 450.0), 9, "a later one: four layers of 106 ms in 450 ms");
@@ -1176,12 +1644,57 @@ int main() {
     eq(il::next_cut(c, small, 20, true, 400.0, false), 0, "the second part is priced by its own rows");
     eq(il::next_cut(c, big, 10, true, 400.0, true), 12, "beside runs with slices: about 110 ms");
     eq(il::next_cut(c, big, 19, true, 400.0, true), 20, "red: and no further than the part's end");
-    eq(il::next_cut(c, small, 20, true, 400.0, true), 39, "the second part: 19 of its cheap layers at once");
+    eq(il::next_cut(c, small, 20, true, 400.0, true), 34, "the second part: 14 of its cheap layers at once, about 110 ms");
     eq(il::next_cut(c, small, 39, true, 400.0, true), 0, "its last layer: to the chunk's end");
     eq(il::weave_end(big, true), 20, "red: a run's slices end at the first part's end");
     eq(il::weave_end(small, true), 39, "the prompt's last layer is left for between runs");
     eq(il::weave_end(small, false), 40, "of a chunk that is not the last none is");
     eq(il::weave_end(one, true), 19, "one part, the prompt's last chunk");
+    {  // the edge of a silence with several reads in it
+      enum { kPiece, kEnd, kWhole };  // a piece that goes on, one that ends it, a whole read
+      const std::pair<const char*, std::vector<int>> cases[] = {{"two pieces", {kPiece, kPiece}}, {"two short prompts", {kEnd, kEnd}}, {"one short prompt", {kEnd}}, {"a piece, then an admission", {kPiece, kWhole}}, {"an admission, then a piece", {kWhole, kPiece}}};
+      for (const auto& [name, reads] : cases) {
+        il::Edge e;
+        il::Silence q;
+        double t = 1.0, sil = 0, in_reads = 0;
+        int learned = 0;
+        q.token(t, true, true, &sil, &in_reads);
+        for (int i = 0; i < 40; ++i) {
+          const double tok = t;
+          const auto token = [&](bool run) {
+            if (q.token(t, run, true, &sil, &in_reads)) e.observe(sil, in_reads), ++learned;
+          };
+          t += 0.005;
+          for (const int r : reads) {
+            if (r == kWhole) q.begin(t);
+            t += 0.200;
+            if (r != kWhole) q.read(t, 200.0, tok);
+            if (r != kPiece) t += 0.0005, token(false);
+          }
+          t += 0.075, token(true);
+        }
+        char what[160];
+        std::snprintf(what, sizeof what, "red: %s in one silence: the run's edge %.0f ms, 80 without the reads", name, e.value(60.0, 75.0, true));
+        check(learned == 40 && e.value(60.0, 75.0, true) >= 78.0 && e.value(60.0, 75.0, true) <= 83.0, what);
+      }
+      {  // after an idle spell: a newcomer, then a short prompt
+        il::Edge e;
+        il::Silence q;
+        double sil = 0, in_reads = 0;
+        q.token(1.0, true, true, &sil, &in_reads);
+        q.token(601.0, false, true, &sil, &in_reads);
+        q.read(601.2, 199.0, 601.0);
+        check(q.token(601.28, true, true, &sil, &in_reads) && std::fabs(sil - 280.0) < 1.0 && std::fabs(in_reads - 199.0) < 2.0, "red: a silence begins with the token of the oldest that waits, not before an idle spell");
+        q.read(700.0, 100.0, 0.0);
+        check(!q.token(700.1, true, true, &sil, &in_reads), "red: with nobody waiting there is no silence to learn from");
+      }
+      il::Silence q;
+      double sil = 0, in_reads = 0;
+      q.token(5.0, true, true, &sil, &in_reads), q.begin(5.01);
+      check(std::fabs(q.spent_ms(5.26) - 250.0) < 1e-6, "the time since an admission counts against the next piece");
+      q.token(5.3, true, true, &sil, &in_reads);
+      check(q.spent_ms(5.4) == 0.0, "and is forgotten with the run's first token");
+    }
     {  // a layer's cost learned from the silence before a step (fails with -DPICO_WOVEN_V1)
       const auto run_of = [](il::SliceCost& c, int rows, int span, int steps, double layer, double own, double first, double plan, double dear = 0) {  // dear: the layers before a run's third step
         il::Woven o{il::weave_rate(c, rows, 10, plan, 600.0), span, plan};
@@ -1217,7 +1730,7 @@ int main() {
         std::snprintf(what, sizeof what, "red: the dearest step of a run counts: silence %.0f ms (learned %.1f)", worst, d.woven_ms);
         check(worst <= 600.0 && d.woven_ms >= 0.9 * 65.0 - 6.5, what);
         il::Woven o{1024 * 5, 20, 45.0, true}, open{1024 * 5, 20, 45.0};
-        for (const double s : {60.0, 545.0, 545.0, 1045.0, 45.0}) o.step(s), open.step(s);
+        for (const double s : {60.0, 545.0, 545.0, 545.0, 1045.0}) o.step(s), open.step(s);
         check(std::fabs(o.ms - 100.0) < 0.1 && open.ms > 150.0, "red: the wait for a part's end is not a layer's time");
         il::SliceCost told;
         told.woven_ms = told.layer_ms;
@@ -1250,6 +1763,79 @@ int main() {
         }
         check(silence(75.0, 1) > 480.0 && silence(75.0, 1) <= 600.0, "red: sixteen replies: the gap is used");
         check(2 * silence(75.0, 2) <= 600.0, "two groups of replies wait for each other's step and slice");
+      }
+      {  // the launch waits while more than 7 layers are queued
+        const auto layer_ms = [](int rows) { return 2.9 + 2.905e-3 * rows; };
+        struct Seen {
+          double worst = 0, first = 0;  // the longest silence; the first step as the run counts it
+        };
+        const auto run = [&](il::SliceCost& c, int rows, int span, double step, double plan) {
+          const int rate = il::weave_rate(c, rows, 10, plan, 600.0), steps = il::weave_steps(rate, span) + 1;
+          il::Woven o{rate, span, plan};
+          il::StepClock clock;
+          Seen r;
+          double read = 1e-3 * step;
+          for (int k = 0; k < steps; ++k) {
+            const auto at = [&](int j) { return std::min(il::weave_layers(rate, j), span); };
+            const int next = k + 1 < steps ? at(k + 1) - at(k) : 0;
+            const double ms = clock.step(read, read + 1e-3 * std::max(0, next - 7) * layer_ms(rows));
+            o.step(ms);
+            if (k == 0) r.first = ms;
+            const double silence = next * layer_ms(rows) + step;
+            if (k + 1 < steps) r.worst = std::max(r.worst, silence), read += 1e-3 * silence;
+          }
+          il::observe_woven(c, rows, o);
+          return r;
+        };
+        for (const int rows : {8300, 11725, 13249, 15342}) {
+          il::SliceCost m;
+          Seen worst;
+          for (int i = 0; i < 40; ++i) {
+            const Seen r = run(m, rows, 17, 75.0, i % 2 ? 90.0 : 75.0);
+            if (i >= 12) worst.worst = std::max(worst.worst, r.worst), worst.first = std::max(worst.first, r.first);
+          }
+          char what[200];
+          std::snprintf(what, sizeof what, "red: %d rows beside replies: silence %.0f ms, within the gap (a layer %.0f ms, learned %.0f)", rows, worst.worst, layer_ms(rows), m.woven_ms * rows / 16384);
+          check(worst.worst <= 600.0, what);
+          std::snprintf(what, sizeof what, "red: %d rows: the run's first step %.0f ms, without the wait for the launch behind it", rows, worst.first);
+          check(worst.first <= 76.0, what);
+        }
+        {  // small prompts, all in one silence, then a larger one
+          il::SliceCost m;
+          double worst = 0;
+          for (int i = 0; i < 36; ++i) {
+            const Seen r = run(m, i % 6 < 5 ? 8300 + 100 * (i % 6) : 15342, 17, 75.0, 75.0);
+            if (i % 6 == 5) worst = std::max(worst, r.worst);
+          }
+          char what[200];
+          std::snprintf(what, sizeof what, "red: a prompt of 15,342 rows behind five of 8,500: silence %.0f ms", worst);
+          check(worst <= 600.0, what);
+        }
+        {  // a prompt's last layers, few before one step
+          for (const int rows : {8500, 11725, 13249, 15342}) {
+            il::SliceCost m;
+            for (int i = 0; i < 60; ++i) run(m, rows, 17, i % 2 ? 80.0 : 92.0, 60.0);
+            const double learned = m.woven_ms * rows / 16384;
+            char what[200];
+            std::snprintf(what, sizeof what, "red: %d rows, steps 20 to 32 ms over the plan: a layer %.1f ms, learned %.1f", rows, layer_ms(rows), learned);
+            check(learned <= 1.15 * layer_ms(rows) && learned >= layer_ms(rows), what);
+          }
+        }
+        {  // prompts of all sizes in turn
+          il::SliceCost m;
+          int n = 0, over = 0;
+          double worst = 0;
+          uint32_t x = 1;
+          const auto pick = [&](int lo, int hi) { return x = x * 1664525u + 1013904223u, lo + (int)((x >> 8) % (uint32_t)(hi - lo + 1)); };
+          for (int i = 0; i < 4000; ++i) {
+            const int rows = pick(0, 3) ? pick(8192, 16384) : pick(16385, 32768), step = pick(45, 110);
+            const Seen r = run(m, rows, 17, step, step + pick(-15, 15));
+            if (i >= 12) ++n, over += r.worst > 600.0, worst = std::max(worst, r.worst);
+          }
+          char what[200];
+          std::snprintf(what, sizeof what, "red: prompts of 8K to 32K rows in turn: %d of %d over the gap, the longest %.0f ms", over, n, worst);
+          check(over == 0, what);
+        }
       }
       il::SliceCost w;
       for (int i = 0; i < 40; ++i) run_of(w, 32768, 19, 4, 150.0, 45.0, 60.0, 45.0);
@@ -1301,11 +1887,13 @@ int main() {
       }
     check(il::weave_rate(cw, 8192, 10, 20.0, 600.0) > 1024 * 6, "where the gap has room the share decides");
     il::SliceCost l = c;
-    for (int i = 0; i < 40; ++i) il::observe_slice(l, 32768, 5, 2, false, false, 180.0);
+    for (int i = 0; i < 40; ++i) il::observe_slice(l, {32768}, 5, 7, 180.0);
     check(std::fabs(l.layer_ms - 45.0) < 0.1, "the layer's cost is learned from the slices");
-    il::observe_slice(l, 32768, 5, 2, false, false, 60000.0);
+    il::observe_slice(l, {32768}, 5, 7, 60000.0);
     check(l.layer_ms < 45.0 * 1.6, "one stall does not turn it");
   }
+  short_prompts();
+  scored_prompts();
   {  // short prompts read together (fails with -DPICO_NO_GROUP)
     const il::Cost c;
     const il::GroupCost gc;
@@ -1318,6 +1906,19 @@ int main() {
       return g.prompts;
     };
     auto many = [](int n, int rows) { return std::vector<il::GroupCand>((size_t)n, il::GroupCand{rows}); };
+    {  // seven replies wait while the next prompts are read together
+      const auto price = [](int n) { return 21.0 + 3.0 * n; };  // a step of n replies, a row each
+      const double edge = 88.0;                                 // learned from runs of seven
+      double worst = 0;
+      for (int rows = 60; rows <= 400; ++rows) {
+        const double room = 600.0 - edge - il::longer_first(price(14), price(7));
+        const int k = take(many(7, rows), room);
+        worst = std::max(worst, gc.ms(c, k, k * rows, 128 * k > k * rows ? k * rows : 128 * k) + edge + price(7 + k) - price(7));
+      }
+      char what[160];
+      std::snprintf(what, sizeof what, "red: up to seven more replies in the next run: silence %.0f ms, within the gap", worst);
+      check(worst <= 600.0, what);
+    }
     eq(take(many(1, 150), inf), 1, "red: a prompt alone is a group of one: it starts at once");
     eq(take(many(8, 150), inf), 8, "red: eight prompts of 150 rows that wait are read by one pass");
     eq(take(many(20, 100), inf), 16, "red: at most 16 prompts, a sampling step's");
@@ -1359,13 +1960,126 @@ int main() {
     for (const int k : {2, 4, 8})
       check(gc.ms(c, k, 150 * k, 128 * k) < k * (c.piece_ms(150) + c.last_extra_ms()), "a group's pass takes less than its prompts one by one");
     il::GroupCost l = gc;
-    for (int i = 0; i < 40; ++i) l.observe(c, 8, 1200, 1024, 500.0);
+    for (int i = 0; i < 40; ++i) l.observe(c, 8, 1200, 1024, 500.0, true);
     check(std::fabs(l.ms(c, 8, 1200, 1024) - 500.0) < 1.0, "the cost is learned from the groups read");
     l = gc;
-    l.observe(c, 8, 1200, 1024, 60000.0);
+    l.observe(c, 8, 1200, 1024, 60000.0, true);
     check(l.k < 1.5, "one stall does not turn it");
+    {
+      const auto two = [&](const il::GroupCost& p) {  // short prompts beside replies
+        il::Group g;
+        for (int i = 0; i < 2; ++i)
+          if (il::group_takes(g, il::GroupCand{300}, c, p, 500.0, 16, 2400)) g.add(il::GroupCand{300});
+        return g.prompts;
+      };
+      eq(two(l), 2, "and two prompts still go together");
+      for (int i = 0; i < 12; ++i) l.observe(c, 8, 1200, 1024, gc.ms(c, 8, 1200, 1024), true);
+      check(std::fabs(l.k / gc.k - 1) < 0.03, "after good passes it is back");
+    }
+    {  // eighteen prompts at the same moment, read in waves
+      struct Seen {
+        double cost_k, replay, before, edge, first, second, rest, step, seen;
+      };
+      constexpr double kRow = 3.33;
+      for (const Seen& x : {Seen{.918, 84.0, 36.2, 68.8, 473.0, 488.0, 16.6, 67.2, 608}, Seen{.717, 133.4, 37.4, 71.8, 480.1, 493.8, 15.3, 68.5, 615}}) {
+        il::Cost cost;
+        cost.k = x.cost_k, cost.replay_ms = x.replay;
+        const auto read = [&](bool rule, int* waves, int few = 0) {  // the longest silence; behind `few` passes of short follow-ups
+          il::GroupCost p;
+          for (int i = 0; i < few; ++i) p.observe(cost, 2, 4, 4, 60.0, false);
+          double longest = 0;
+          int at = 0;
+          for (*waves = 0; at < 18; ++*waves) {
+            il::Group g;
+            while (at + g.prompts < 18 && (*waves || g.prompts < 7)) {
+              const il::GroupCand y{300 + 3 * (at + g.prompts)};
+              const double room = *waves ? 600 - (x.edge + kRow * (at + g.prompts + 1 - 14)) - x.before : INFINITY;
+              if (!il::group_takes(g, y, cost, p, room, 16, 2400)) break;
+              g.add(y);
+            }
+            const double base = il::GroupCost::base_ms(cost, p.each_ms, g.prompts, g.rows, g.last_rows);
+            const double pass = base * (*waves ? x.second / il::GroupCost::base_ms(cost, p.each_ms, 7, 2310, 896) : x.first / il::GroupCost::base_ms(cost, p.each_ms, 7, 2163, 896));
+            const double rest = x.rest * g.prompts / 7;
+            if (*waves) longest = std::max(longest, x.before + pass + rest + x.step + kRow * (at + g.prompts - 14));
+            if (rule) p.observe(cost, g.prompts, g.rows, g.last_rows, pass + rest, true);
+            else p.k = 0.8 * p.k + 0.2 * pass / base;
+            at += g.prompts;
+          }
+          return longest;
+        };
+        int waves0 = 0, waves = 0;
+        const double was = read(false, &waves0), now = read(true, &waves);
+        char b[200];
+        std::snprintf(b, sizeof b, "eighteen prompts at once: the longest silence %.0f ms in %d passes; by the passes alone and their mean %.0f ms in %d", now, waves, was, waves0);
+        check(std::fabs(was - x.seen) < 1.0 && waves0 == 3, (std::string(b) + ": as in the engine").c_str());
+        check(now <= 600.0 && waves == 3, ("red: " + std::string(b)).c_str());
+        check(read(true, &waves, 5) == now && waves == 3, "red: passes without a replay before it change nothing");
+      }
+    }
     std::printf("     a group's estimated ms: 2 x 150 rows %.0f, 4: %.0f, 8: %.0f, 16: %.0f; 4 x 30: %.0f, 16: %.0f\n", gc.ms(c, 2, 300, 256), gc.ms(c, 4, 600, 512),
                 gc.ms(c, 8, 1200, 1024), gc.ms(c, 16, 2400, 2048), gc.ms(c, 4, 120, 120), gc.ms(c, 16, 480, 480));
+  }
+  // those that wait for memory or a line beside a run
+  {
+    char m[200];
+    const auto free_at = [](TurnsBeside& s, double when, int n) { return [&s, when, n](double now) { if (now >= when && s.free < n && s.on.empty()) s.free = n; }; };
+    {
+      TurnsBeside s;
+      s.line = {{7, 4}};
+      s.run(12, free_at(s, 1.0, 4));
+      std::snprintf(m, sizeof m, "red: memory comes free at 1.0 s of a turn of 6 s: the reply that waits for it goes on at %.2f s [within 0.1]", s.went(7));
+      check(s.went(7) >= 1.0 && s.went(7) <= 1.1 && s.runs_ended == 1 && s.missed.empty(), m);
+    }
+    {
+      TurnsBeside s;
+      s.step_ms = 5, s.refuse_ms = 8, s.free = 8;
+      s.front = {1, 4, false, false, 0, true}, s.line = {{2, 4, false, false, 0, true}};
+      s.run(10, [](double) {});
+      std::snprintf(m, sizeof m, "red (one grant for both): a queued one and a waiting one, both refused at every forming: %d runs ended in 10 s, %zu misses [at most 10 each a second apart]", s.runs_ended, s.missed.size());
+      check(s.runs_ended <= 20 && std::count(s.missed.begin(), s.missed.end(), 1u) >= 8 && std::count(s.missed.begin(), s.missed.end(), 2u) >= 8, m);
+    }
+    {
+      TurnsBeside s;
+      s.free = 2;
+      s.line = {{2, 2, false, false, 0, true}}, s.front = {1, 4};
+      double freed = 0;
+      s.run(12, [&](double now) { if (!s.missed.empty() && !freed) freed = now, s.free = 4; });
+      std::snprintf(m, sizeof m, "red (one rest for both): a waiting one missed at %.2f s, the queued one can begin then: it does at %.2f s [within 0.2]", freed, s.went(1));
+      check(freed > 0 && s.went(1) >= freed && s.went(1) <= freed + 0.2, m);
+    }
+    {
+      TurnsBeside s;
+      for (int i = 0; i < 20; ++i) s.line.push_back({(uint64_t)(100 + i), 4, true, false, 50.0 - i});
+      s.run(2.9, [](double) {});
+      std::snprintf(m, sizeof m, "red (every parked one is asked): 20 parked, the pool asked %d times in %d asks", s.pool_asked, s.asks);
+      check(s.asks > 20 && s.pool_asked == s.asks, m);
+      s.free = 4;
+      s.run(4, [](double) {});
+      check(s.on.size() == 1 && s.on[0].id == 119 && s.missed.empty(), "the one parked longest goes on first, with no run ended for another");
+      s.ext = 1, s.free = 4, s.pool_asked = 0;
+      s.run(5, [](double) {});
+      s.ext = 0, s.reader = true;
+      s.run(6, [](double) {});
+      check(s.on.size() == 1 && s.pool_asked == 0, "a holder that waits to grow, or a read that waits for room, comes before the parked: the pool is not asked for them");
+      s.reader = false;
+      s.line.push_back({200, 4, true, true, 60.0});
+      s.free = 4, s.ext = 1;
+      s.run(7, [](double) {});
+      check(s.went(200) > 0 && s.on.size() == 2, "one parked that still holds its line goes on beside them");
+    }
+    {
+      TurnsBeside s;
+      s.line = {{7, 4, false, false, 0, false, true}};
+      s.run(3, [&](double now) { if (now >= 1.0 && s.on.empty() && !s.front.id) s.free = 4; });
+      check(s.went(7) > 0 && s.missed.empty(), "one that goes on by a read in pieces: no miss when the queue asks for it");
+      splitpace::Ender e;
+      const auto none = []() -> uint64_t { return 0; };
+      const auto seven = []() -> uint64_t { return 7; };
+      check(e.ask(1.0, none, seven).go == 7 && !e.ask(1.02, none, seven).go, "asked at most every 50 ms");
+      e.moved(7);
+      check(e.ask(1.1, none, seven).go == 7 && e.ask(1.2, none, seven).missed[1] == 7 && !e.ask(1.9, none, seven).go && e.ask(2.3, none, seven).go == 7,
+            "it went on and waits anew: a new grant; not having moved: a miss, then a rest of 1 s");
+    }
   }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;

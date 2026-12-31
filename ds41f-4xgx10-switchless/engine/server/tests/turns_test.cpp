@@ -297,6 +297,28 @@ int main() {
     check(!turns::clock_end_due(1450, 2000, 143, 75, 0) && turns::clock_end_due(1450, 2000, 143, 75, 50),
           "clock: a margin of 50 ms ends the turn 50 ms earlier (RED: the rule had no margin; 14 and 46 ms over were measured)");
     check(!turns::clock_end_due(9999, 0, 143, 75, 0), "clock, bound 0: never");
+    {  // eight replies and others in turns: a run's steps
+      const auto groups = [](const std::vector<turns::Seat>& line) {
+        return turns::waiting_groups(line, 32, [](const turns::Seat&) { return 16; }, true, [](const turns::Seat& s) { return s.decodes; });
+      };
+      const auto run = [&](const std::vector<turns::Seat>& line) {
+        const auto at = [](const turns::Seat& s) { return s; };
+        const double step = 82, first = 75, t0 = 100;
+        const int plan = turns::turn_steps(turns::turn_ms(2000, groups(line), first, turns::oldest(line, t0, at).ms), step);
+        int n = 1;
+        while (n < plan && !turns::clock_end_due(turns::oldest(line, t0 + 1e-3 * step * n, at).ms, 2000, step, first, 0)) ++n;
+        return n;
+      };
+      const turns::Seat memory{97, false, 7}, parked{90, false, 8}, turn{99, true, 9};
+      const int alone = run({turns::Seat{99.99, true, 1}});
+      check(alone > 15, "a run beside one that has just had its turn is long");
+      check(run({memory}) >= alone, "red: one that has waited 3 s for memory leaves the others their run");
+      check(run(std::vector<turns::Seat>(200, memory)) >= alone, "red: nor do two hundred of them");
+      check(groups({memory}) == 1 && groups({}) == 0 && groups(std::vector<turns::Seat>(33, turn)) == 2, "one group at least while anyone waits, so that a turn ends");
+      check(run({memory, parked, turn}) == run({turn}) && run({turn}) < alone && run({turn}) > 1, "red: and one that waits for its turn still gets it");
+      const auto at = [](const turns::Seat& s) { return s; };
+      check(turns::oldest(std::vector<turns::Seat>{memory, turn}, 100, at).id == 9 && turns::oldest(std::vector<turns::Seat>{memory}, 100, at).id == 0, "red: the forecast is for one that can be served");
+    }
     {
       turns::Margin m;
       check(m.get(120) == 120, "margin: one step (the run's longest) until 8 turns are measured");

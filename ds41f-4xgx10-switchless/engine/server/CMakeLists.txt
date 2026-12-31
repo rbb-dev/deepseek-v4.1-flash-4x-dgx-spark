@@ -31,6 +31,9 @@ add_executable(hc_form_test ../kernels/tests/hc_form_test.cpp)
 # model/halves.h: which pieces run as two halves (host only)
 add_executable(halves_test ../model/tests/halves_test.cpp)
 
+# run_start.h: a run's first rows and their gap (host only)
+add_executable(run_start_test tests/run_start_test.cpp)
+
 # ctl_word.h: rank 0's 64-bit control word, an entry's cancel bit at 32 + k, the low half as it was (host only)
 add_executable(ctl_word_test tests/ctl_word_test.cpp)
 

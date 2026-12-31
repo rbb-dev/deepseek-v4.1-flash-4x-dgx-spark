@@ -22,6 +22,8 @@ from serve_test import CANCEL, DONE, REASONS, TOKENS, Engine, load_npy_i32  # no
 
 S0 = 0x736c696300000000  # 'slic'
 
+PROMPT_LP = 0x8D
+
 
 class Mux(Engine):
     """Several requests at once on one connection: frames go to their request's record."""
@@ -55,6 +57,9 @@ class Mux(Engine):
                 if fl & 1:
                     rec['lp'] += struct.unpack('<%df' % n, p[16 + 4 * n:16 + 8 * n])
                 rec['t_tok'] += [time.time()] * n
+            elif t == PROMPT_LP:
+                r, at, n = struct.unpack('<QII', p[:16])
+                self.recs[r].setdefault('prompt_lp', []).append((at, n, p[16:]))
             elif t == DONE:
                 (r, reason, pt, cached, comp, q_us, p_us, d_us, el, _) = struct.unpack('<QIIIIQQQII', p[:56])
                 self.recs[r]['done'] = dict(reason=REASONS[reason], prompt=pt, cached=cached, completion=comp,

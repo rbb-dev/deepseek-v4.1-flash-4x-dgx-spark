@@ -95,6 +95,8 @@ Index::~Index() {
 
 void Index::set_tokens(int unit, int pos0, int n, const int32_t* tokens, cudaStream_t s, bool whole) {
   if (unit < 0 || unit >= (int)plan_.size()) return;
+  // a new request: its long copies start again (run_reset)
+  CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(dev_) + offsetof(Dev, run) + (size_t)unit * sizeof(Run), 0, sizeof(Run), s));
   const int cap = plan_[unit].cap;
   const SetPlan p = set_plan(pos0, n, cap, whole);  // whole: the kernels of a set of [0, pos0 + n), the tail alone copied
   if (p.count <= 0) return;

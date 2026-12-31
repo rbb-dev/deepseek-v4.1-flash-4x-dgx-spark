@@ -89,6 +89,26 @@ inline bool park_may_resume(int ext_waiters, bool pool_holds, bool reader_waits 
   return ext_waiters == 0 && !reader_waits && pool_holds;
 #endif
 }
+// For goes_on: `waits` for memory or a line, `live` holds one
+struct Waiter {
+  bool waits = false, parked = false, live = false;
+  double t_parked = 0;
+};
+// The first in the line that can go on, null: none. holds asks
+// the pool; of the parked only the oldest is asked
+template <class Line, class At, class Holds>
+auto goes_on(const Line& line, int ext_waiters, bool reader_waits, At at, Holds holds) -> decltype(&*line.begin()) {
+  double oldest = 0;
+  for (const auto& f : line)
+    if (const Waiter w = at(f); w.parked && (oldest == 0 || w.t_parked < oldest)) oldest = w.t_parked;
+  for (const auto& f : line) {
+    const Waiter w = at(f);
+    if (!w.waits) continue;
+    if (w.parked && !w.live && !(w.t_parked == oldest && park_may_resume(ext_waiters, true, reader_waits))) continue;
+    if (holds(f, w.live)) return &f;
+  }
+  return nullptr;
+}
 // Whether the standstill that has held for `held_s` parks a request now: it has held 2 s and none was parked in the last 2 s. (PICO_OLD_RULES: never.)
 inline bool ext_end_due(double held_s, double since_last_end_s) {
 #ifdef PICO_OLD_RULES

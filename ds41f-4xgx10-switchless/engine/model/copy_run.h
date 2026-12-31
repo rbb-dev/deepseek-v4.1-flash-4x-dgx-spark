@@ -118,7 +118,7 @@ CPY_HD inline int run_plan(const Run& r, const Unit& u, int P, int room, int xb,
   while (c < n && held(u, r.cur + c) && valid_token(tok_at(u, r.cur + c))) ++c;
   n = copy_fit(c, xb);
   if (n <= kMaxDrafts) return 0;
-  for (int j = 0; j < n; ++j) out[j] = tok_at(u, r.cur + j);
+  for (int j = 0; out && j < n; ++j) out[j] = tok_at(u, r.cur + j);
   return n;
 }
 
@@ -136,6 +136,16 @@ CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int ste
   run_find(r, u, P);
   r.pos = P;
   return run_plan(r, u, P, room, xb, out);
+}
+
+// Whether a long step follows a verify step for certain: it
+// takes no draft. False where only new tokens decide it
+CPY_HD inline bool long_follows(Run r, const Unit& u, int pos0, int step_rows, int count, const int32_t* rows, int32_t bonus, int P, int room, int cap,
+                                int enter, int xb) {
+  if (r.cur < pos0 + count + 1 - u.cap) return false;  // the ring drops it when the tokens are written
+  run_walk(r, u, pos0, rows, count, bonus);
+  run_ladder(r, step_rows, count, cap, enter, kSoloLong);
+  return run_plan(r, u, P, room, xb, nullptr) > 0;
 }
 
 // ---- a copying session in a shared step ----

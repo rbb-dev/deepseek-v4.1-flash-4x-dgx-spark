@@ -81,12 +81,14 @@ class Engine:
         return t, self.recv_exact(size)
 
     def submit(self, session, prompt, max_new=32, base=0, temp=0.0, top_p=1.0, top_k=0, seed=None, keep=True,
-               n_top=None, stop=(1,), prefix=None, ablit=False):
+               n_top=None, stop=(1,), prefix=None, ablit=False, more=0):
         """prefix=(epoch, n_prefix): the prompt is only the suffix (kFlagPrefix); the engine builds the rest from its history.
-        ablit: the runtime abliteration on this request's rows (kFlagAblit; the engine needs --ablit); a number names its slot."""
+        ablit: the runtime abliteration on this request's rows (kFlagAblit; the engine needs --ablit); a number names its slot.
+        more: further flags (frontend_protocol.h)"""
         rid = self.next_id
         self.next_id += 1
         flags = (F_KEEP if keep else 0) | (F_SEED if seed is not None else 0) | (F_LOGPROBS if n_top is not None else 0)
+        flags |= more
         if prefix is not None:
             flags |= F_PREFIX
         if ablit:

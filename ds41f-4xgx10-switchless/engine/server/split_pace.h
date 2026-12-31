@@ -287,7 +287,13 @@ inline bool pause_for_others(const PauseIn& o) {
 }
 // the decoders' owed time after a decode run of `ran_ms`. A run the interleaver gave a window pays the debt (as always); a run the loop started with no long
 // request queued pays it too (the decoders were served in kind), never below 0. PICO_OLD_RULES: only a run with a window.
-inline double owed_left(double owed_ms, double ran_ms, bool window) {
+// planned_ms: the step planned between two parts of a prompt
+inline double owed_left(double owed_ms, double ran_ms, bool window, double planned_ms = 0) {
+#ifndef PICO_PART_DEBT  // test only
+  if (planned_ms > ran_ms) ran_ms = planned_ms;
+#else
+  (void)planned_ms;
+#endif
 #ifdef PICO_OLD_RULES
   if (!window) return owed_ms;
 #else
@@ -355,6 +361,40 @@ struct Grant {
 #else
     if (id == who) id = 0;
 #endif
+  }
+};
+// Who a run is ended for: the queue's front or one in turns
+struct Ender {
+  struct Side {
+    Grant grant;
+    double miss_until = 0;
+  };
+  struct Answer {
+    uint64_t go = 0;  // 0: nobody
+    uint64_t missed[2] = {0, 0};
+  };
+  Side side[2];
+  double last = 0;
+  // front() and turn(): the request that can go on now, 0: none
+  template <class Front, class Turn>
+  Answer ask(double now, Front&& front, Turn&& turn) {
+    Answer a;
+    if (!ask_due(now, last, 0)) return a;
+    last = now;
+    const auto one = [&](int k, auto&& who) {
+      Side& s = side[k];
+      if (now < s.miss_until) return;
+      const uint64_t id = who();
+      if (!id) return;
+      if (s.grant.miss(id)) s.grant.give(0), s.miss_until = now + 1.0, a.missed[k] = id;
+      else s.grant.give(id), a.go = id;
+    };
+    one(0, front);
+    if (!a.go) one(1, turn);
+    return a;
+  }
+  void moved(uint64_t id) {
+    for (Side& s : side) s.grant.moved(id);
   }
 };
 

@@ -652,7 +652,7 @@ int main() {
   }
   {  // the "no piece keeps the gap" line is wired
     const std::string sv = read("server/serve.cpp");
-    check(sv.find("il::gap_state(piece_fits_, sr, il_cost_, sz)") != std::string::npos && sv.find("serve: no piece of a long prompt keeps the gap") != std::string::npos &&
+    check(sv.find("il::gap_state(piece_fits_, sr, cost, sz)") != std::string::npos && sv.find("serve: no piece of a long prompt keeps the gap") != std::string::npos &&
               sv.find("serve: a long prompt's pieces keep the gap again") != std::string::npos,
           "the server logs when no piece keeps the gap, and when pieces keep it again");
   }
@@ -665,14 +665,15 @@ int main() {
           "with it on, the burst rule's whole reads of queued brief readers are off");
     check(sv.find("if (il::read_whole(il_, rows, whole_ms(f, rows, resume), edge + sp)) return true;") != std::string::npos,
           "an arrival is read whole only when it fits what this gap has left");
-    check(sv.find("const il::Unit u = il::burst_unit(sr, il_cost_, r.pos, r.n, r.ced, be, sp, budget_ran_);") != std::string::npos &&
+    check(sv.find("const il::Unit u = il::burst_unit(sr, cost, r.pos, r.n, r.ced, be, sp, budget_ran_);") != std::string::npos &&
               sv.find("owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));") != std::string::npos,
           "a brief reader's unit is the gap's budget, and the decoders run (the edge) when nothing more fits");
-    check(sv.find("resend::save_moves_end(info.end_pos, E, fork_restores_end, mid && mid->r.S == &x)") != std::string::npos &&
-              sv.find("choose(*src, src->slot >= 0 && !(mid && mid->r.S == src), p, n, other, kept_end(*src, f, resume, p) >= 0)") != std::string::npos,
+    check(sv.find("resend::save_moves_end(info.end_pos, E, fork_restores_end, pass_paused(&x))") != std::string::npos &&
+              sv.find("choose(*src, src->slot >= 0 && !pass_paused(src), p, n, other, kept_end(*src, f, resume, p) >= 0)") != std::string::npos,
           "a conversation whose pass is paused gives no end bookmark, and the choice of a fork's read counts on none");
-    const size_t pick = sv.find("Long& Q = burst_reader("), held = sv.find("Long& P = held ? *held : Q;");
-    check(pick != std::string::npos && held != std::string::npos && held > pick && held < pick + 600,
+    const size_t pick = sv.find("Long& Q = due_reader(burst_reader("), held = sv.find("Long& P = taken() && !reads_nothing(Q) ? *paused_read() : Q;");
+    const size_t same = sv.find("const Long* const p = paused_on(Q.r.rows_set); return p && p != &Q;");
+    check(pick != std::string::npos && held != std::string::npos && held > pick && held < pick + 1000 && same > pick && same < held,
           "the next brief reader is the one with the fewest rows left (il::burst_pick), behind a paused pass on the same buffers");
     check(sv.find("else if (!il::decode_now(il_.burst_gap, true, true, 1e3 * (now_s() - f.t_tok), (double)o_.wait_bound_ms)) {") != std::string::npos,
           "value 2: a run holds a burst's members until the burst is read or their wait reaches the bound");
@@ -680,8 +681,8 @@ int main() {
   {  // the gap's budget's fixes
     const std::string sv = read("server/serve.cpp");
     check(sv.find("return il::spent_since_ms(now_s(), decoders_runnable());") != std::string::npos, "the time spent counts from the sessions that can run (il::spent_since_ms)");
-    check(sv.find("if (il::decoders_first(il_.burst_gap, budget, budget_ran_, sp)) {") != std::string::npos, "a unit outside the budget after the budget's units waits for the decoders' run");
-    check(sv.find("if (L.joining && !rot_.empty() && il_.burst_gap) {") != std::string::npos && sv.find("if (il::decoders_first(il_.burst_gap, false, budget_ran_, sp)) {") != std::string::npos,
+    check(sv.find("il::steps_before_part(budget_ran_, sp, r.part_ms) : il::decoders_first(il_.burst_gap, budget, budget_ran_, sp)) {") != std::string::npos, "a unit outside the budget after the budget's units waits for the decoders' run");
+    check(sv.find("if (joins && !rot_.empty() && il_.burst_gap) {") != std::string::npos && sv.find("if (il::decoders_first(il_.burst_gap, false, budget_ran_, sp)) {") != std::string::npos,
           "a join's unit after the budget's units waits for the decoders' run too");
     size_t began = 0;
     for (size_t at = sv.find("burst_began("); at != std::string::npos; at = sv.find("burst_began(", at + 1)) ++began;
@@ -692,7 +693,7 @@ int main() {
               sv.find("const int k = budget_on ? il::burst_pick(v) : 0;") != std::string::npos &&
               sv.find("if (const int b = il::burst_pick(v); b >= 0) k = at[(size_t)b];") != std::string::npos,
           "with the budget the front, the second and the third reader begin by fewest rows");
-    check(sv.find("il::gap_state(piece_fits_, sr, il_cost_, sz)") != std::string::npos, "the gap line keeps its state with a margin (il::gap_state)");
+    check(sv.find("il::gap_state(piece_fits_, sr, cost, sz)") != std::string::npos, "the gap line keeps its state with a margin (il::gap_state)");
     check(sv.find("!il::control_taken(name, e)") != std::string::npos && sv.find("is not a value it takes") != std::string::npos,
           "a control set to a value it does not take is named at the start");
   }
@@ -705,7 +706,7 @@ int main() {
     for (size_t at = sv.find("edge_.value("); at != std::string::npos; at = sv.find("edge_.value(", at + 1)) ++direct;
     check(direct == 1 && sv.find("return edge_.value(step_ms, first_ms_, il_.edge_measured);") != std::string::npos,
           "every charge of the edge goes through edge_ms (the measured form with bit 1)");
-    check(sv.find("il::edge_silence_ms(il_.edge_measured, now, pend_.pre, pend_.oldest)") != std::string::npos,
+    check(sv.find("silence_.token(now_s(), in_run_, il_.edge_measured, &sil, &reads)") != std::string::npos,
           "the edge's silence is measured against the oldest last token with bit 1");
     check(sv.find("window_steps_ = il_.window_counted && o_.turn_rule") != std::string::npos && sv.find("c.flags |= kBatchWindow;") != std::string::npos,
           "bit 2: the window's count goes into the run's command, flagged as the window's");
@@ -715,7 +716,7 @@ int main() {
     size_t sml = 0;
     for (size_t at = cm.find("turns::solo_may_launch(launched, c.turn_steps, paused)"); at != std::string::npos; at = cm.find("turns::solo_may_launch(launched, c.turn_steps, paused)", at + 1)) ++sml;
     check(sml == 4 && cm.find("turns::solo_feeds_last(by_count)") != std::string::npos &&
-              sv.find("if (o_.spec && window_steps_ > 0) c.turn_steps = window_steps_;") != std::string::npos &&
+              sv.find("if (o_.spec) c.turn_steps = window_count(start);") != std::string::npos &&
               sv.find(": pause || e.why == kEndPause") != std::string::npos,
           "a lone run's window is counted (spec_loop: its launches and its end; decode_one: the count and the end as a pause)");
     // a pause of a lone run waits for what is launched and keeps every token of it: cut inside a long copy step it went on over a carry later rows had overwritten
@@ -729,7 +730,7 @@ int main() {
           "decode_one: an arrival and a tenant's change pause with kCtlPause, a cancel ends with bit 0");
     check(sv.find("serve: req %llu run of one: %d steps of %d counted, %s") != std::string::npos, "a counted lone run says its steps after it (detail log)");
     check(sv.find("return il::short_turn_whole(budget_ran_, sp) && il::read_whole_now(") != std::string::npos &&
-              sv.find("il::burst_unit(sr, il_cost_, r.pos, r.n, r.ced, be, sp, budget_ran_)") != std::string::npos,
+              sv.find("il::burst_unit(sr, cost, r.pos, r.n, r.ced, be, sp, budget_ran_)") != std::string::npos,
           "the budget's floor piece and a short turn's whole read ask whether a budgeted unit ran (not the time spent)");
     check(sv.find("if (b == Begin::Began && beside) budget_ran_ = true;") != std::string::npos &&
               sv.find("if (s.decoders && il_.burst_gap) budget_ran_ = true;") == std::string::npos,

@@ -303,6 +303,33 @@ int main() {
     check(near(owed_left(152, 100, false), 52), "red: a run with no window of 100 ms leaves 52");
     check(near(owed_left(300, 100, true), 200), "a run with a window pays as before (both rule sets)");
     check(near(owed_left(10, 500, true), 0) && near(owed_left(0, 50, false), 0), "never under 0");
+    {  // one step between two parts, however short
+      const double step = 59, edge = 75;
+      il::Settings st;
+      auto after = [&](double other_ms, double ran) {  // another read's turn of so many ms beside the part
+        il::State p;
+        p.decoders = true, p.reader = true;
+        double upto = 0;
+        if (other_ms > 0) il::credit(p.owed_ms, upto, il::reader_window_ms(st, other_ms, false, edge, step), 0);
+        il::credit(p.owed_ms, upto, il::reader_window_ms(st, 97, true, edge, step), 0);
+        check(il::next(p) == il::Next::Decode, "the replies' step behind a part");
+        p.owed_ms = owed_left(p.owed_ms, ran, true, step);
+        return p;
+      };
+      for (const double ran : {47.0, 52.0, 58.9, 59.0, 80.0}) {
+        const std::string name = "a step of " + std::to_string((int)ran) + " ms where 59 were planned: the next part follows";
+        check(il::next(after(0, ran)) == il::Next::Piece, ((ran < step ? "red: " : "control: ") + name).c_str());
+      }
+      for (const int share : {10, 30, 50})
+        for (const double other : {200.0, 600.0, 1500.0}) {
+          st.share = share;
+          const il::State p = after(other, 52);
+          const std::string name = std::to_string((int)other) + " ms of another read at a share of " + std::to_string(share);
+          check(p.owed_ms >= il::reader_window_ms(st, other, false, edge, step) - 1e-9, ("red: what it owes stays: " + name).c_str());
+          check(il::next(p) == il::Next::Decode, ("red: the replies' turn goes on: " + name).c_str());
+        }
+      check(near(owed_left(152, 100, true, 0), 52), "any other window pays by its time");
+    }
     il::State s;
     s.decoders = true, s.reader = true, s.owed_ms = owed_left(152, 2833, false);
     check(il::next(s) == il::Next::Piece, "red (control: Decode): the debt settled by a long run, the reader reads the next piece");

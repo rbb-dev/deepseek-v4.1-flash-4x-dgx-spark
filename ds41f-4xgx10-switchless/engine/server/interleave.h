@@ -40,6 +40,7 @@ struct Cost {
   double img_row_ms = 0.006;
   // A CED prompt's last piece also runs the replay and the head; learned from pieces read beside decoders.
   double replay_ms = 89.0;
+  bool halves = false;  // pieces under kAlign
   double piece_ms(int rows, int img_rows = 0) const { return k * (fixed_ms + per_row_ms * rows) + img_row_ms * img_rows; }
   double last_extra_ms() const {
 #ifdef PICO_OLD_RULES
@@ -50,6 +51,14 @@ struct Cost {
   }
   double last_ms(int rows, int img_rows = 0) const { return piece_ms(rows, img_rows) + last_extra_ms(); }
 };
+// A pass that scores its prompt.
+inline Cost scored_cost() {
+  Cost c;
+#ifndef PICO_SCORE_PLAIN  // test only
+  c.fixed_ms = 182.0, c.per_row_ms = 0.243, c.replay_ms = 0, c.halves = true;
+#endif
+  return c;
+}
 
 // The edge of a decode run, measured: a run that is paused ends with a step whose tokens are not emitted, and the next run's first
 // tokens come after a one-row step, so the decoders are silent for a unit's own time plus the edge (about 1.4 steps more than the one
@@ -103,15 +112,59 @@ inline double edge_silence_ms(bool measured, double first_after_s, double last_a
 #endif
   return 1e3 * (first_after_s - (measured && oldest_s > 0 ? std::min(last_any_s, oldest_s) : last_any_s));
 }
-// The decoders' window in steps: the first step plus the steps that fit, at least two; 0 without a window.
-inline int window_steps(double window_ms, double first_ms, double step_ms) {
+// The decoders' silence between two runs, and the reads in it
+struct Silence {
+  double tok = 0;           // s, the last token of a run
+  double from = 0, to = 0;  // the reads since: first start, last end; 0: none
+  double oldest = 0;        // the oldest token of those that wait
+  bool open = false;        // a read to learn the edge from
+  void begin(double t) {
+    if (from <= 0) from = t;
+  }
+  // A read of unit_ms ends now; oldest_tok 0: nobody waits
+  void read(double now, double unit_ms, double oldest_tok) {
+#ifdef PICO_LAST_UNIT  // test only
+    from = 0;
+#endif
+    begin(now - 1e-3 * unit_ms), to = now, oldest = oldest_tok, open = oldest_tok > 0;
+  }
+  double spent_ms(double now) const { return from > 0 ? 1e3 * (now - from) : 0.0; }
+  // A token of a run, or a prompt's first. True: a silence to
+  // learn from ends, its length and the reads' time in it
+  bool token(double now, bool run, bool measured, double* silence_ms, double* reads_ms) {
+#ifdef PICO_LAST_UNIT
+    run = true;
+#endif
+    if (!run) {
+      if (from > 0) to = now;
+      return false;
+    }
+    const bool learn = open;
+    if (learn) *silence_ms = edge_silence_ms(measured, now, std::max(tok, oldest), oldest), *reads_ms = 1e3 * (to - std::max(from, oldest));
+    *this = {};
+    tok = now;
+    return learn;
+  }
+};
+// What a run's first step takes longer with more replies
+inline double longer_first(double price, double learned) {
+#ifdef PICO_FIRST_ALIKE  // test only
+  return 0.0;
+#endif
+  return std::max(0.0, price - learned);
+}
+// The decoders' window in steps; 0: none.
+inline int window_steps(double window_ms, double first_ms, double step_ms, bool kept = false) {
+#ifdef PICO_WINDOW_PLAIN  // test only
+  kept = false;
+#endif
 #ifdef PICO_EDGE_V1
-  (void)window_ms, (void)first_ms, (void)step_ms;
+  (void)window_ms, (void)first_ms, (void)step_ms, (void)kept;
   return 0;
 #endif
   if (window_ms <= 0) return 0;
   const int more = step_ms > 0 ? (int)std::ceil(std::max(0.0, window_ms - first_ms) / step_ms) : 1;
-  return std::max(2, 1 + more);
+  return std::max(kept ? 1 : 2, 1 + more);
 }
 inline int run_steps(double window_ms, double first_ms, double step_ms, bool counted) {
 #ifdef PICO_EDGE_V1
@@ -143,6 +196,9 @@ inline int fit_rows(const Settings& st, const Cost& c, double step_ms, bool fine
   if (fit >= kAlign) return std::max(kAlign, std::min(fit / kAlign * kAlign, st.prefill_rows / kAlign * kAlign));
 #ifndef PICO_OLD_RULES
   if (fine && fit >= kFine) return std::min(fit / kFine * kFine, st.prefill_rows);
+  if (c.halves)
+    for (int r = kAlign / 2; r >= kFine; r /= 2)
+      if (fit >= r) return std::min(r, st.prefill_rows);
 #else
   (void)fine;
 #endif
@@ -153,7 +209,7 @@ inline int piece_rows(const Settings& st, const Cost& c, double step_ms, bool de
   if (!decoders) return st.prefill_rows;
   if (st.rows > 0) return std::max(kAlign, std::min(st.rows / kAlign * kAlign, st.prefill_rows));
   const int f = fit_rows(st, c, step_ms, false);
-  return f > 0 ? f : kAlign;
+  return f > 0 ? f : c.halves ? kFine : kAlign;
 }
 // Whether a piece keeps the gap at this edge.
 inline bool piece_fits(const Settings& st, const Cost& c, double step_ms) { return fit_rows(st, c, step_ms, false) > 0; }
@@ -746,14 +802,30 @@ inline int adjust_piece(int R, int pos, int n, bool ced, int prefill_rows, int l
 // Beside decoders a pass keeps its full size and pauses between encoder layers, where a piece of few rows would keep the gap by reading slowly. The idea and
 // the rule (as many layers as the gap leaves, planned again at every resume) are ds41-fast's (include/ds41_prefill_slice.hpp, MIT).
 constexpr int kSliceLayers = 20;     // the encoder's
-constexpr int kSliceMinRows = 8192;  // fewer rows left: pieces of few rows
+constexpr int kReplayLayers = 20;    // the replay's
+constexpr int kReplayEnd = 3;        // behind the last cut
+constexpr int kSliceMinRows = 8192;  // a large pass
+constexpr int kFewRows = 5120;       // a small one
 constexpr double kSliceMs = 110.0;   // a slice between two runs, when the runs carry slices themselves
+constexpr double kWovenFirst = 1.25;  // the first few_woven
 struct SliceCost {
   double layer_ms = 53.0;  // one encoder layer of 16,384 rows
   double start_ms = 130.0; // a pass's first slice beyond its layers: the embedding and the first Engram rows
-  double end_ms = 100.0;   // a prompt's last slice beyond its layers: the replay, the head
+  double end_ms = 70.0;    // the replay and the head
   double woven_ms = 0;     // as layer_ms, inside the decoders' run
-  double layers_ms(int rows, int layers) const { return layer_ms * layers * rows / 16384.0; }
+  // small passes
+  double fixed_ms = 4.2, row_ms = 0.004;
+  double few = 1.0, few_woven = kWovenFirst, few_start_ms = 15.0;
+  double layer(int rows, bool woven = false) const {
+    const double big = woven ? (woven_ms > 0 ? woven_ms : kWovenFirst * layer_ms) : layer_ms;
+    if (rows >= kSliceMinRows) return big * rows / 16384.0;
+    const double line = few * (woven ? few_woven : 1.0) * (fixed_ms + row_ms * std::min(rows, kFewRows));
+    const double past = std::max(0, rows - kFewRows) / (double)(kSliceMinRows - kFewRows);
+    return line + past * (big * kSliceMinRows / 16384.0 - line);
+  }
+  double layers_ms(int rows, int layers) const { return layer(rows) * layers; }
+  double start(int rows) const { return rows < kSliceMinRows ? few_start_ms : start_ms; }
+  double read_ms(int rows) const { return start(rows) + layers_ms(rows, kSliceLayers) + end_ms; }
 };
 // The layer the slice that starts at layer `from` pauses before; 0: it runs to the pass's end.
 // `layers`: the pass's (Model::prefill_layers).
@@ -767,10 +839,9 @@ inline int slice_cut(const SliceCost& c, int rows, int from, bool last, double r
 // (100 - share) / share steps, or one layer if that is longer, and fits the gap together with the step behind it.
 // groups: the groups of replies that take the steps in turn. shut: il::Woven::shut.
 constexpr double kWeaveFill = 0.93;  // of the gap; the rest is margin
-constexpr double kWovenFirst = 1.25;  // a layer inside a run against one outside, until measured
 inline int weave_rate(const SliceCost& c, int rows, int share, double step_ms, double gap_ms, int groups = 1, bool shut = false) {
   const int sh = std::clamp(share, 1, 99);
-  const double one = std::max(1.0, (c.woven_ms > 0 ? c.woven_ms : kWovenFirst * c.layer_ms) * rows / 16384.0);
+  const double one = std::max(1.0, c.layer(rows, true));
   double layers = std::max(1.0, step_ms) * (100.0 - sh) / sh / one;
 #ifdef PICO_WEAVE_EDGE  // test only
   const double room = gap_ms - 2.5 * step_ms * std::max(1, groups);
@@ -785,16 +856,30 @@ inline int weave_layers(int rate, int steps) { return (int)((int64_t)rate * step
 inline int weave_steps(int rate, int layers) { return (int)((1024 * (int64_t)layers + rate - 1) / rate); }
 // The layers of a slice between two runs: about `ms`, at least one.
 inline int slice_layers(const SliceCost& c, int rows, double ms) { return std::clamp((int)std::lround(ms / std::max(1.0, c.layers_ms(rows, 1))), 1, kSliceLayers - 1); }
+constexpr double kPartOver = 0.15;  // of a part
 // The part in progress of a chunk that pauses.
 struct Part {
   int rows = 0;            // its rows
   int base = 0;            // the layers of the part before it
-  int all = kSliceLayers;  // the layers of the whole chunk
+  int all = kSliceLayers;  // the chunk's encoder layers
+  int replay = 0;          // its replay's
   int end() const { return base + kSliceLayers; }
+  int total() const { return all + replay; }
 };
+// Layers [from, to), the replay's too.
+inline double span_ms(const SliceCost& c, const Part& p, int from, int to) {
+  return c.layers_ms(p.rows, std::max(0, std::min(to, p.end()) - from)) + c.end_ms * std::max(0, to - std::max(from, p.end())) / kReplayLayers;
+}
 // The layer the next slice pauses before; 0: the chunk's end. short_one: a slice of about kSliceMs.
 inline int next_cut(const SliceCost& c, const Part& p, int from, bool last, double room_ms, bool short_one) {
   const int end = p.end() < p.all ? p.end() : 0;
+  if (p.replay > 0 && !end) {
+    const double start = from == 0 ? c.start(p.rows) : 0.0;
+    if (start + span_ms(c, p, from, p.total()) <= room_ms) return 0;
+    int to = from + 1;
+    while (to < p.total() - kReplayEnd && start + span_ms(c, p, from, to + 1) <= room_ms / (1.0 + kPartOver)) ++to;
+    return to <= p.total() - kReplayEnd ? to : 0;
+  }
   int cut = slice_cut(c, p.rows, from, last && !end, room_ms, p.end());
   if (!cut) cut = end;
   if (short_one && (cut > 0 || from > 0)) {
@@ -805,13 +890,88 @@ inline int next_cut(const SliceCost& c, const Part& p, int from, bool last, doub
 }
 // The layer a run's slices end at.
 inline int weave_end(const Part& p, bool last) { return std::min(p.end(), p.all - (last ? 1 : 0)); }
-// Learns from a slice of `layers` layers that took ms.
-inline void observe_slice(SliceCost& c, int rows, int from, int layers, bool end, bool last, double ms) {
-  if (rows <= 0 || layers <= 0) return;
+
+// ---- a prompt's last pass in parts ----
+constexpr double kPlanOver = 0.34;  // of a silence
+// The replies' silence and the prompt's wait, in k parts.
+inline double felt_ms(double read_ms, double step_ms, int k, double gap_ms = 0) {
+  const double part = read_ms / k, over = gap_ms > 0 ? std::max(0.0, (1.0 + kPlanOver) * part + step_ms - 0.5 * gap_ms) : 0.0;
+  return part + (k - 1) * step_ms + 2.0 * over;
+}
+// The parts of a read.
+inline int read_parts(double read_ms, double step_ms, double gap_ms = 0) {
+  int k = 1;
+#ifdef PICO_SHORT_WHOLE  // test only
+  (void)read_ms, (void)step_ms, (void)gap_ms;
+#else
+  if (step_ms > 0)
+    while (k < kSliceLayers + kReplayLayers && felt_ms(read_ms, step_ms, k + 1, gap_ms) < felt_ms(read_ms, step_ms, k, gap_ms)) ++k;
+#endif
+  return k;
+}
+inline double part_ms(double read_ms, double step_ms, double gap_ms = 0) { return read_ms / read_parts(read_ms, step_ms, gap_ms); }
+// The next part's room.
+inline double part_room(double part_ms, double room_ms) { return std::min(room_ms, (1.0 + kPartOver) * part_ms); }
+// A run's slices: last layer, layers a step in 1/1024.
+struct Slices {
+  int end = 0, rate = 1024 * kSliceLayers;
+};
+inline Slices run_slices(const SliceCost& c, const Part& p, int from, double part_ms) {
+  Slices s{from};
+  const int most = p.total() - kReplayEnd;
+  const int steps = (int)std::ceil(span_ms(c, p, from, p.total()) / std::max(1.0, part_ms) - kPartOver) - 1;
+  if (steps < 1 || from >= most) return s;
+  const double inside = c.layer(p.rows, true) / std::max(0.1, c.layer(p.rows));
+  double least = 0;
+  for (int end = from + 1; end <= most; ++end) {  // the shortest longest part
+    const double rest = span_ms(c, p, end, p.total());
+    if (end < most && rest > (1.0 + kPartOver) * part_ms) continue;
+    const double longest = std::max(inside * span_ms(c, p, from, std::min(end, from + (end - from + steps - 1) / steps)), rest);
+    if (s.end == from || longest < least) least = longest, s.end = end;
+  }
+  s.rate = (1024 * (s.end - from) + steps - 1) / steps;
+  return s;
+}
+// ---- the prompts' turns ----
+constexpr double kDue = 0.5;  // owed per ms of a shorter prompt's pass
+struct Reading {
+  int rows_left = 0;
+  double due_ms = 0;
+  bool in_parts = false;  // its last pass is paused
+  bool kept = false;      // a kept end: no row to read
+};
+// Who goes on: a kept end; else first (the fewest rows left) or who is due.
+inline int next_read(const std::vector<Reading>& v, int first) {
+  for (int i = 0; i < (int)v.size(); ++i)
+    if (v[(size_t)i].kept) return i;
+  int who = first;
+#ifndef PICO_NO_DUE  // test only
+  if (first < 0 || v[(size_t)first].in_parts) return first;
+  for (int i = 0; i < (int)v.size(); ++i)
+    if (i != first && v[(size_t)i].due_ms > (who == first ? 0.0 : v[(size_t)who].due_ms)) who = i;
+#endif
+  return who;
+}
+inline double due_after(double due_ms, bool own, double ms) { return own ? std::max(0.0, due_ms - ms) : due_ms + kDue * ms; }
+// The layers due.
+inline int due_layers(const SliceCost& c, int rows, double due_ms) { return due_ms > 0 ? (int)std::ceil(due_ms / std::max(1.0, c.layer(rows, true))) : 0; }
+
+// Whether a decode step comes before the next part.
+inline bool steps_before_part(bool budget_ran, double spent_ms, double part_ms) { return budget_ran && spent_ms > 0.5 * part_ms; }
+
+// Learns from the slice [from, to).
+inline void observe_slice(SliceCost& c, const Part& p, int from, int to, double ms) {
+  if (p.rows <= 0 || to <= from) return;
   auto blend = [](double& v, double x, double lo, double hi) { v = std::clamp(0.8 * v + 0.2 * std::clamp(x, lo, 3.0 * v + 10.0), lo, hi); };
-  if (from == 0) return blend(c.start_ms, ms - c.layers_ms(rows, layers), 0.0, 1000.0);
-  if (end && last) return blend(c.end_ms, ms - c.layers_ms(rows, layers), 0.0, 1000.0);
-  blend(c.layer_ms, ms / layers * 16384.0 / rows, 5.0, 400.0);
+  const int replay = std::max(0, to - std::max(from, p.end())), layers = to - from - replay;
+  const bool short_one = p.rows < kSliceMinRows;
+  if (replay > 0) {
+    if (from > 0 && 2 * replay > kReplayLayers) blend(c.end_ms, (ms - c.layers_ms(p.rows, layers)) * kReplayLayers / replay, 0.0, 1000.0);
+    return;
+  }
+  if (from == 0) return blend(short_one ? c.few_start_ms : c.start_ms, ms - c.layers_ms(p.rows, layers), 0.0, 1000.0);
+  if (!short_one) return blend(c.layer_ms, ms / layers * 16384.0 / p.rows, 5.0, 400.0);
+  if (p.rows <= kFewRows) c.few = std::clamp(c.few * (0.8 + 0.2 * std::min(2.0, ms / c.layers_ms(p.rows, layers))), 0.3, 4.0);
 }
 
 // The silence before each step of a run that carries slices: it tells what a layer costs.
@@ -832,13 +992,66 @@ struct Woven {
     all += silence_ms, layers += l;
     if (layers) ms = (all - k * step_ms - 0.5 * step_ms) / layers;
 #else
-    if (l > 0 && !(shut && weave_layers(rate, k - 1) < span && weave_layers(rate, k) >= span)) ms = std::max(ms, (silence_ms - step_ms) / l);
+    const bool few = 2 * l < std::min(weave_layers(rate, 1), span);  // the step's own error would weigh on few layers
+    if (l > 0 && !few && !(shut && weave_layers(rate, k - 2) < span && weave_layers(rate, k - 1) >= span)) ms = std::max(ms, (silence_ms - step_ms) / l);
 #endif
+  }
+};
+// A prompt's read beside replies, for the log.
+struct BesideRead {
+  uint64_t req = 0;
+  double from = 0;        // s: its begin
+  int rows = 0;
+  double to = 0;          // s: its first token; 0: none yet
+  double longest_ms = 0;  // a reply's silence
+  int parts = 0, windows = 0, kept = 0;  // slices, runs between them, runs from kept rows
+};
+struct BesideLog {
+  std::vector<BesideRead> v;
+  // The open record.
+  BesideRead* of(uint64_t req) {
+    for (BesideRead& b : v)
+      if (b.req == req && b.to <= 0) return &b;
+    return nullptr;
+  }
+  // A reply's token, and its last before.
+  void token(double last, double now) {
+    for (BesideRead& b : v)
+      if (now > last && last > 0 && now > b.from && !(b.to > 0 && last >= b.to)) b.longest_ms = std::max(b.longest_ms, 1e3 * (now - last));
+  }
+  // Says and drops the records no reply holds open.
+  template <class Open, class Say>
+  void close(Open open, Say say) {
+    std::erase_if(v, [&](const BesideRead& b) {
+#ifdef PICO_BESIDE_EARLY  // test only
+      if (b.to <= 0) return false;
+#else
+      if (b.to <= 0 || open(b.to)) return false;
+#endif
+      return say(b), true;
+    });
+  }
+};
+// The time between two steps' tokens, not to the launch's end:
+// that waits while the device's queue is full
+struct StepClock {
+  double at = 0;  // s, the last step's tokens
+  double step(double read_s, double now_s) {  // read_s: this step's; none: now
+#ifdef PICO_LAUNCH_CLOCK  // test only
+    read_s = now_s;
+#endif
+    const double t = read_s > at ? read_s : now_s, ms = 1e3 * (t - at);
+    at = t;
+    return ms;
   }
 };
 // Learns a layer's cost: up by half at most, down by a fifth.
 inline void observe_woven(SliceCost& c, int rows, const Woven& w) {
-  if (rows < kSliceMinRows || w.ms <= 0) return;
+  if (rows <= 0 || w.ms <= 0) return;
+  if (rows < kSliceMinRows) {
+    c.few_woven += 0.2 * (std::clamp(w.ms / c.layer(rows), 1.0, 1.5) - c.few_woven);
+    return;
+  }
 #ifdef PICO_WOVEN_V1
   const double was = c.layer_ms;
 #else
@@ -1035,8 +1248,12 @@ struct GroupCost {
     return c.piece_ms(rows) + c.replay_ms + c.k * c.per_row_ms * std::max(0, last_rows - kReplay) + each_ms * (prompts - 1);
   }
   double ms(const Cost& c, int prompts, int rows, int last_rows) const { return k * base_ms(c, each_ms, prompts, rows, last_rows); }
-  void observe(const Cost& c, int prompts, int rows, int last_rows, double ms) {
-    k = 0.8 * k + 0.2 * std::clamp(ms / base_ms(c, each_ms, prompts, rows, last_rows), 0.3, 3.0);
+  static constexpr double kRise = 1.25;  // a pass's, at most
+  // ms: the pass and what follows it, until its replies can go on. k rises at once and falls slowly. replay: the pass had one, as base_ms has.
+  void observe(const Cost& c, int prompts, int rows, int last_rows, double ms, bool replay) {
+    if (!replay) return;
+    const double x = std::clamp(ms / base_ms(c, each_ms, prompts, rows, last_rows), 0.3, 3.0);
+    k = x > k ? std::min(x, kRise * k) : 0.8 * k + 0.2 * x;
   }
 };
 // A prompt that could join a group.
@@ -1104,7 +1321,7 @@ inline Next next(const State& s) {
 // The rows a reader has still to compute; a paused chunk counts by its layers.
 inline int rows_left(int n, int pos, int chunk, int part, int base, int layer) {
   if (chunk <= 0) return n - pos;
-  return n - pos - (base > 0 ? chunk - part : 0) - (int)((int64_t)part * (layer - base) / kSliceLayers);
+  return std::max(1, n - pos - (base > 0 ? chunk - part : 0) - (int)((int64_t)part * std::min(layer - base, kSliceLayers) / kSliceLayers));
 }
 // Of two long prompts being read the one with fewer rows left goes first (both first tokens come sooner than in turns); the front one when they are level.
 inline bool second_first(int second_left, int front_left) { return second_left < front_left; }

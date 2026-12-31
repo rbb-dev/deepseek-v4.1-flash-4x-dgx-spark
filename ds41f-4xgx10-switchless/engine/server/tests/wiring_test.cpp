@@ -430,14 +430,69 @@ int main() {
     check(has(serve, "il::second_first(rows_left(push_->r), rows_left(L.r))"), "W15 serve.cpp: the second reader and the front one");
     check(has(serve, "v.push_back({rows_left(x->r), x->arrival") && has(serve, "y->begun ? rows_left(y->r) : y->rows"), "W15 serve.cpp: the readers of a burst");
     check(has(serve, "there = std::max(there, rows_left(q->r))"), "W15 serve.cpp: the set a reader begins on");
-    check(has(serve, "p && &p->r != &r) {\n      if (turns::whole_on_standing(r.rows_set, true)) r.rows_set = 0, r.cap = m_.prefill_rows_cap(0);"), "W15 serve.cpp: a whole read leaves the set of a paused pass");
+    check(has(serve, "p && &p->r != &r) {\n      if (turns::whole_on_standing(r.rows_set, paused_on(1) != nullptr)) r.rows_set = 0, r.cap = m_.prefill_rows_cap(0);"), "W15 serve.cpp: a whole read leaves the set of a paused pass");
     check(has(serve, "bool brief = true, first = true;") && has(serve, "first = push_ && q != pfq_.front();"), "W15 serve.cpp: who goes before the paused pass");
-    check(has(serve, "il::next_cut(slice_cost_, from > 0 ? paused_part() : il::Part{R}, from,"), "W15 serve.cpp: a slice by the part in progress");
-    check(has(serve, "spent_ms() + slice_cost_.start_ms + il::kSliceMs + sz <= st.gap_ms) {"), "W15 serve.cpp: a pass begun behind the end of another fits the gap too");
+    check(has(serve, "il::next_cut(slice_cost_, from > 0 ? paused_part(r) : new_part(R, ends), from, ends,"), "W15 serve.cpp: a slice by the part in progress");
+    check(has(serve, "spent_ms() + slice_cost_.start_ms + il::kSliceMs + edge <= st.gap_ms) {"), "W15 serve.cpp: a pass begun behind the end of another fits the gap too");
     check(has(serve, "weave_to_ = il::weave_end(part, r.pos + r.mid_rows >= r.n)") && has(serve, "weave_step_ms_ = step_ms();") && has(serve, "il::weave_rate(slice_cost_, part.rows, st.share, weave_step_ms_,") && has(serve, "m_.spec_batch_rows()) : 1, weave_shut_);"), "W15 serve.cpp: a run's slices by the part in progress");
-    check(has(serve, "if (weaving_) il::observe_woven(slice_cost_, part.rows, woven_);") && has(serve, "weaving_ = true, woven_ = {weave_rate_, weave_to_ - weave_from_, weave_step_ms_, weave_shut_};"), "W15 serve.cpp: a layer's cost from the runs' silences");
-    check(has(serve, "if (weaving_) woven_.step(1e3 * (tn - t_hook));\n      t_hook = tn;") && has(serve, "if (weaving_) woven_.step(L);\n      ran.step(L,"), "W15 serve.cpp: every step of one reply's run and of a shared one tells its silence");
-    check(has(serve, "if (weaving_ && woven_.k <= e.vsteps) woven_.step(1e3 * (f.t_tok - t_hook));") && has(serve, "weave_shut_ = weave_to_ == part.end() && part.end() < part.all;"), "W15 serve.cpp: the last step of a run counts");
+    check(has(serve, "if (weaving_ && weave_to_ <= part.end()) il::observe_woven(slice_cost_, part.rows, woven_);") && has(serve, "weaving_ = true, woven_ = {weave_rate_, weave_to_ - weave_from_, weave_step_ms_, weave_shut_};"), "W15 serve.cpp: a layer's cost from the runs' silences");
+    check(has(serve, "const double L = clock.step(f.t_tok, tn);\n      if (weaving_) woven_.step(L);") && has(serve, "if (weaving_) woven_.step(L);\n      ran.step(L,"), "W15 serve.cpp: every step of one reply's run and of a shared one tells its silence");
+    check(has(serve, "silence_.read(now_s(), unit_ms, oldest);") && has(serve, "if (silence_.token(now_s(), in_run_, il_.edge_measured, &sil, &reads)) {") && has(serve, "if (!kept_run_) edge_.observe(sil, reads);") && has(serve, "void admit(Request&& rq, bool front = false) {\n    if (!rot_.empty()) silence_.begin(now_s());"), "W15 serve.cpp: the edge leaves out every read of its silence");
+    check(has(serve, "in_run_ = true;\n    const DecodeEnd e = decode_loop(") && has(serve, "in_run_ = true;\n    if (drafts) {\n      dend = spec_batch_loop(") && has(serve, "if (dec && !budget) sz += std::min(silence_.spent_ms(t0), spent_ms());"), "W15 serve.cpp: only a run's token ends a silence, and a piece is sized for what is left of it");
+    check(has(serve, "std::max(run_edge_ms(f), edge_of(decoders_now() + more)), spent_ms());") && has(serve, "il::longer_first(t[model::ops::spec_body(of((double)n))], t[model::ops::spec_body(of(first_n_))])") && has(serve, "first_measured(L, n);"), "W15 serve.cpp: more replies in the next run make its first step longer");
+    check(has(serve, "il::StepClock clock{t_dec};") && has(serve, "if (steps_done == 0) clock.at = t_dec;\n      const double L = clock.step(t_step, tn);"), "W15 serve.cpp: a silence ends when the tokens are read, not after the next launch");
+    check(has(serve, "if (weaving_ && woven_.k <= e.vsteps) woven_.step(clock.step(f.t_tok, f.t_tok));") && has(serve, "weave_shut_ = weave_to_ == part.end() && part.end() < part.all;"), "W15 serve.cpp: the last step of a run counts");
+  }
+  {  // W22: a prompt's last pass in parts
+    const std::string serve = read("server/serve.cpp"), cu = read("model/prefill.cu"), group = read("model/prefill_group.cu"), cmd = read("server/cmd.cpp");
+    const std::string whole = member(serve, "  bool whole_now(Flight& f"), rest = member(serve, "  bool whole_rest(Reader& r) {"), may = member(serve, "  bool last_pauses(const Flight& f"), ends = member(serve, "  void read_ends(Long& P, bool member) {");
+    check(has(whole, "f.whole_set = set >= 0 ? set : rows_set_of((f.rq.h.flags & fe::kFlagPromptLp) != 0, rows);\n    if (turns::whole_on_standing(f.whole_set, paused_on(1) != nullptr)) f.whole_set = 0;\n    if (goes_in_parts(f, rows, resume) || paused_on(f.whole_set)) return false;"),
+          "W22 serve.cpp: such a prompt is not read whole, nor is any whose row set has a paused pass");
+    check(has(serve, "r.rows_set = r.whole && f.whole_set >= 0 && m_.prefill_rows_cap(f.whole_set) > 0 ? f.whole_set : rows_set_of(every, n - q, &r);") && !has(serve, "set_of(rows)"),
+          "W22 serve.cpp: a read at once takes the row set it was judged for");
+    check(has(serve, "const auto taken = [&] { const Long* const p = paused_on(Q.r.rows_set); return p && p != &Q; };\n        if (turns::leaves_second_set(Q.r.rows_set == 1 && taken() && !paused_on(0),") &&
+              has(serve, "Long& P = taken() && !reads_nothing(Q) ? *paused_read() : Q;"),
+          "W22 serve.cpp: no other pass on the row set of a paused one");
+    check(has(serve, "if (q->begun && q->r.mid_rows > 0 && (!first || rows_left(q->r) < rows_left(first->r))) first = q.get();"), "W22 serve.cpp: of two paused passes the shorter one goes on");
+    check(has(serve, "fork_restores_end, pass_paused(&x))") && has(serve, "src->slot >= 0 && !pass_paused(src)"), "W22 serve.cpp: no bookmark from a conversation whose pass is paused, on either set");
+    check(has(rest, "if (turns::whole_on_standing(r.rows_set, paused_on(1) != nullptr))") && has(rest, "Long* const first = paused_on(r.rows_set);") && has(rest, "if (first) pf_piece(first->r, 0, 0);") && has(rest, "if (first && first->r.pos >= first->r.n) read_ends(*first, false);") &&
+              rest.find("read_ends(*first, false);") < rest.find("while (r.pos < r.n) {"),
+          "W22 serve.cpp: a read that cannot wait finishes the paused pass on its set and ends that read, before any pass of its own");
+    check(has(serve, "keptend::keeps(r.n, r.last_row, snaps, r.sampled == sampled_)") && has(serve, "r.last_row = 0, r.sampled = ++sampled_;") && has(serve, "r.sampled = sampled_ + (k == 0), sampled_ = r.sampled;"),
+          "W22 serve.cpp: a prompt's end is kept from the last sampling pass only");
+    check(has(serve, "return groups_on() && il_.on && !paused_on(0) && il::group_takes("), "W22 serve.cpp: no group on the row set of a paused pass");
+    check(has(serve, "Long& Q = due_reader(burst_reader(") && has(serve, "if (shorter_waits(*p)) weave_to_ = std::min(weave_to_, weave_from_ + il::due_layers(slice_cost_, part.rows, r.due_ms));") &&
+              has(serve, "        if (ok) pass_ran(r, ms);\n") && has(serve, "if (weaving_run) pass_ran(r, il::span_ms(slice_cost_, part, r.mid_from, at > 0 ? at : weave_to_));") && has(rest, "pass_ran(r, 1e3 * (now_s() - t0));") &&
+              has(serve, "      pass_ran(g[0]->r, ms);\n"),
+          "W25 serve.cpp: a long prompt's pass has layers due for every short one's before it, and gets them");
+    check(has(region(serve, "          if (e == 1) {", "            break;\n          }"), "            pass_ran(r, ms);\n"), "W25 serve.cpp: an image encoded ahead of its read counts for it");
+    check(has(serve, "one_pass(r) && r.n - r.q < q->r.n - q->r.q") && has(serve, "q->r.rows_set != p.r.rows_set && one_pass(q->r)"), "W25 serve.cpp: between two long prompts the one with fewer rows left goes first as ever");
+    check(has(serve, "[&](const auto& q) { return q.get() == p; }) && p->r.mid_rows > 0) {"), "W22 serve.cpp: a read that ended inside the run is not touched behind it");
+    check(has(serve, "if (weave_rate_ < 1 || !m_.prefill_paused(weave_set_)) return;"), "W22 serve.cpp: a run planned before such a read carries nothing");
+    check(has(may, "!image_read(f, rows, resume)") && has(may, "(resume || !(f.rq.h.flags & fe::kFlagPromptLp))") && has(may, "!(resume ? rows <= o_.small_rows : stepped((int)f.rq.prompt.size(), rows))") && has(may, "slices_on()"),
+          "W22 serve.cpp: not images, a scored prompt or one a decode step reads");
+    check(has(serve, "parts ? il::part_room(r.part_ms, st.gap_ms - sz) : st.gap_ms - sz, wove_ && !parts);") && has(serve, "std::min(r.part_ms, st.gap_ms - edge_ms(weave_step_ms_))"), "W22 serve.cpp: a part never passes the gap");
+    check(has(serve, "sliced && r.part_ms > 0 ? il::steps_before_part(budget_ran_, sp, r.part_ms) : il::decoders_first(") && has(serve, "if (dec && parts) budget_ran_ = true;"), "W22 serve.cpp: a prompt that has just begun reads at once, one behind another's part after a step");
+    check(has(serve, "const bool planned = window_steps_ > 0;") && has(serve, "owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t0), true, planned && dec_end_ != ran ? weave_step_ms_ : 0.0);") &&
+              has(read("server/split_pace.h"), "if (planned_ms > ran_ms) ran_ms = planned_ms;"),
+          "W22 serve.cpp: that run pays the step it was planned as");
+    check(has(serve, "weave_to_ = in.end;\n            if (window_steps_ != 0) window_steps_ = 1;") && has(serve, "weave_rate_ = std::min(weave_rate_, in.rate);"), "W22 serve.cpp: the run between two parts");
+    check(has(serve, "if (drafts && c.groups < 2 && runstart::may_start(c.turn_steps, burst_ms_ > 0)) start = start_from_kept(fl, e, c);") && has(serve, "if (c.spec && runstart::may_start(0, burst_ms_ > 0))\n      start = first_step(1,"),
+          "W23 serve.cpp: the replies' window beside a prompt starts from the rows they kept");
+    check(has(serve, "window_steps_ >= 0 ? window_steps_ : il::window_steps(burst_ms_, first_ms_ + s.more_ms, weave_step_ms_, s.rows > 0);") && has(serve, "if (o_.spec) c.turn_steps = window_count(start);") &&
+              has(serve, "if (const int w = o_.turn_rule && drafts ? window_count(start) : 0; w > 0) {") && has(serve, "if (dec && sliced) sz += next_first().more_ms;"), "W23 serve.cpp: and is planned with that step's price, as the part before it is");
+    check(has(serve, "return runstart::first_step(\n") && serve.find("runstart::first_step(") == serve.rfind("runstart::first_step(") && !has(serve, "runstart::in_gap(") && !has(serve, "runstart::sum_of("), "W23 serve.cpp: the plan and the run have one decision");
+    check(has(serve, "(sliced ? !r.mid_rows : budget || !dec) && r.pos + R >= r.n)"), "W22 serve.cpp: prompts that wait together are still read by one pass");
+    check(has(ends, "if (pf_end(P.r)) {") && has(ends, "drop_long(&P);") && has(serve, "if (!ok || r.pos >= r.n) read_ends(P, budget);"), "W22 serve.cpp: a read's end");
+    check(has(serve, "il::observe_slice(slice_cost_, paused_part(r), from, paused ? r.mid_from : paused_part(r).total(), ms);"), "W22 serve.cpp: every slice teaches its part's cost");
+    const std::string replay = region(cu, "void Model::Impl::ced_replay(", "// ---- the prompt's log-probabilities"), pass = region(cu, "uint64_t Model::Impl::prefill(int a, int M,", "// A prompt's last row through the head");
+    check(has(replay, "for (int L = 20; L < kLayers; ++L) {\n    if (L <= kSpecLayer0) pause_at(L);") && has(pass, "for (int L = 0; L < (two ? 0 : ced ? 20 : kLayers); ++L) {\n    if (L <= kSpecLayer0) pause_at(L);"),
+          "W22 prefill.cu: the replay and a pass of every layer pause too, never where the draft windows' rows are made");
+    check(has(pass, "ced_replay(a + M, at_end);\n      next_slot();"), "W22 prefill.cu: the sample's slot is the one after the steps that ran in the replay");
+    check(has(cu, "if (prefill_paused(rows_set)) die(") && has(cu, "if (rows_set < 0 || rows_set > 1 || prefill_paused(rows_set)) die(") && has(group, "if (prefill_paused(0)) die("), "W22 model: no pass on the row set of a paused one");
+    check(has(read("model/prefill.h"), "  } slice[2];\n  Slice& own_slice() { return slice[rs == &rows ? 0 : 1]; }") && has(cu, "Prefill::Slice& s = p.own_slice();\n  if (s.cut <= 0 || s.cut != s.base + L) return;"), "W22 model: a paused pass a row set");
+    check(has(cmd, "const int slot = m.slot(), end = m.prefill_layers(c.weave_set) + m.prefill_replay(c.weave_set);"), "W22 cmd.cpp: the pass's end is behind the replay");
+  }
   {  // W32: two passes' second halves in one read
     const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp"), two = read("model/prefill_two.cu"), cu = read("kernels/prefill.cu"), band = read("kernels/down_band.cuh");
     check(has(serve, "(model::Model::prefill_apart_asked() ? kPfApart : 0) |") && has(cmd, "if (!(c.flags & kPfResume)) m.prefill_apart((c.flags & kPfApart) != 0),") &&
@@ -455,6 +510,26 @@ int main() {
           "W32: every band once, the last one a pass at a time");
     check(has(band, "if ((int)row >= QA) to = out2 +") && has(two, "dsk::prefill_comb_blocks(), B.rs->mid);"), "W32: each pass gets its own rows back");
   }
+  {  // W26: a scored prompt's price
+    const std::string serve = read("server/serve.cpp"), whole = member(serve, "  double whole_ms(const Flight& f, int rows, bool resume = false) const {"), now = member(serve, "  bool whole_now(Flight& f, int rows, bool resume = false, int set = -1) {");
+    check(has(serve, "return (f.rq.h.flags & fe::kFlagPromptLp) != 0; }") && has(serve, "return scored(f) ? score_cost_ : il_cost_; }") && has(serve, "il::Cost score_cost_ = il::scored_cost();"), "W26 serve.cpp: which price a prompt has");
+    check(has(whole, "il::whole_read_ms(cost_of(f), rows,") && !has(whole, "il_cost_") && has(now, "il::read_whole_now(il_, cost_of(f), rows,") && !has(now, "il_cost_"), "W26 serve.cpp: whether it is read whole");
+    const std::string piece = region(serve, "        const il::Cost& cost = cost_of(P.f);\n", "        const int img_in = img_rows_in(P.f, r.pos, R);");
+    check(has(piece, "il::burst_unit(sr, cost, r.pos") && has(piece, "il::piece_rows_img(sr, cost, sz, dec, img_of)") && !has(piece, "il_cost_"), "W26 serve.cpp: how many rows a piece has");
+    check(has(serve, "r.end < 0 && r.score == scored(P.f)) il::observe_piece(r.score ? score_cost_ : il_cost_, R,"), "W26 serve.cpp: a piece teaches its own price only");
+  }
+  {  // W24: the log's record of a read
+    const std::string serve = read("server/serve.cpp"), lines = member(serve, "  void beside_lines() {"), note = member(serve, "  void note_token(Flight& f, double t) {"), piece = member(serve, "  bool pf_piece(Reader& r, int R, int next_rows, int cut = 0) {"),
+                      hook = member(serve, "  bool step_hook(uint64_t& word, bool pausing) {"), loop = member(serve, "  void loop() {"), ends = member(serve, "  void end_images(Flight& f) {");
+    check(has(serve, "il::part_ms(slice_cost_.read_ms(left), step_ms(), il_.gap_ms)") && has(serve, "il::read_parts(slice_cost_.read_ms(rows), step_ms(), il_.gap_ms) > 1"), "W22 serve.cpp: the parts know the limit");
+    check(has(note, "if (!beside_.v.empty()) beside_.token(f.t_tok, t);\n    if (f.t_tok > 0)"), "W24 serve.cpp: a silence is told from the reply's token before, and costs nothing with no record open");
+    check(has(serve, "if (!r.whole && !rot_.empty()) beside_.v.push_back({h.req_id, t0, n - q});") && has(serve, "if (il::BesideRead* const b = beside_.of(f.rq.h.req_id)) b->to = t_first;"), "W24 serve.cpp: from the read's begin to its first token");
+    check(has(lines, "il::decodes(f.parked, f.rq.wait.waits()) && f.t_tok > 0 && f.t_tok < to;") && has(hook, "beside_lines();") && has(loop, "beside_lines();"), "W24 serve.cpp: the line waits for the replies that still have a silence of it open, in the turns too");
+    check(has(ends, "if (il::BesideRead* const b = beside_.of(f.rq.h.req_id)) b->to = now_s();"), "W24 serve.cpp: no record is left of a read that never gave a token");
+    size_t parts = 0;
+    for (size_t at = piece.find("part_read(h.req_id);"); at != std::string::npos; at = piece.find("part_read(h.req_id);", at + 1)) ++parts;
+    check(parts == 3 && has(serve, "for (const Long* x : g) part_read(x->f.rq.h.req_id);"), "W24 serve.cpp: every command of a read is a part, a group's too");
+    check(has(serve, "++b->windows, b->kept += kept_starts_ != kept;") && has(serve, "if (s.rows) c.flags |= kBatchKept, kept_run_ = true, ++kept_starts_;") && has(serve, "kept_run_ = true, ++kept_starts_, ++f.kept_runs;"), "W24 serve.cpp: the windows, and those from kept drafts");
   }
   {  // W19: a large step's stream stays in the L2
     const std::string m = read("model/model.cu");
@@ -474,6 +549,12 @@ int main() {
     check(has(c, "  emit_kernel<<<") && has(region(c, "emit_kernel(const float* kv", "\n}\n"), "  pdl_done();"), "W29 compressor.cu: the entries' writer");
     check(has(c, "  carry_kernel<<<") && has(region(c, "void carry_kernel(", "\n}\n"), "  pdl_done();"), "W29 compressor.cu: the carry");
   }
+  {  // W21: the index scan's choice reaches all that follows it
+    const std::string m = read("model/model.cu");
+    check(has(m, "attn::ScanChoice choice{scan_whole, top, ps, R, pos_d, ik0.slot};") && has(m, "rank, kRanks, &choice);"), "W21 model.cu: the scan chooses over the step's rows");
+    check(has(m, "comm::allgather_multi_unless(ch, seg, L == 20 ? 4 : 2, scan_whole, st);"), "W21 model.cu: the gather");
+    check(has(m, "true, st, kRanks, scan_whole);"), "W21 model.cu: the merge");
+  }
   {  // W28: each projection asks the rule as itself
     const std::string m = read("model/model.cu");
     check(has(m, "exact::use_form(ce, exact::fp8_form(wide_rs_mode(), exact::kRsEngram, R));\n    dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, ce, st);"), "W28 model.cu: the Engram's");
@@ -482,12 +563,6 @@ int main() {
     check(has(m, "exact::use_form(cb, exact::fp8_form(wide_rs_mode(), exact::kRsWob, R));\n    dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);"), "W28 model.cu: wo_b");
     check(has(m, "cq.rs = rs_few() < 2 ? 0 : idx_src(L) ? 16 : 8;\n      dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);"), "W28 model.cu: wq_b up to 16 rows");
     check(has(m, "} else if ((R == 1 || R > dsk::kLowRows) && unfused16()) {") && has(m, "y, yq, ys, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));\n    dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);"), "W28 model.cu: wq_a + wkv at one row and at 9 to 16, the norm's order the fused kernel's");
-  }
-  {  // W21: the index scan's choice reaches all that follows it
-    const std::string m = read("model/model.cu");
-    check(has(m, "attn::ScanChoice choice{scan_whole, top, ps, R, pos_d, ik0.slot};") && has(m, "rank, kRanks, &choice);"), "W21 model.cu: the scan chooses over the step's rows");
-    check(has(m, "comm::allgather_multi_unless(ch, seg, L == 20 ? 4 : 2, scan_whole, st);"), "W21 model.cu: the gather");
-    check(has(m, "true, st, kRanks, scan_whole);"), "W21 model.cu: the merge");
   }
   {  // W17: the start's sieve counts the memory the GPU can have at once
     const std::string m = read("server/main.cpp");
@@ -517,8 +592,12 @@ int main() {
     check(has(now, "ready_.push_front(std::move(f.rq));\n      g.open = false;"), "W13 serve.cpp: a request that may not join comes first after the group");
     check(has(serve, "il::group_takes(g, c, il_cost_, group_cost_, group_room(f, g.prompts + 1), model::Model::kGroupMax, m_.group_rows_cap());"),
           "W13 serve.cpp: a group keeps the gap and the model's limits (il::group_takes)");
-    check(has(serve, "return il::room_ms(il_, std::max(run_edge_ms(f), edge_ms(plan_step_ms(decoders_now() + more))), spent_ms());"),
+    check(has(serve, "return il::room_ms(il_, std::max(run_edge_ms(f), edge_of(decoders_now() + more)), spent_ms());"),
           "W13 serve.cpp: a group's room");
+    const std::string group = region(serve, "  void read_group(std::vector<Long*>& g", "\n  }\n");
+    const size_t rest = group.find("if (on[k]) on[k] = pf_rest(g[k]->r);"), learn = group.find("const double taught = all_on ? 1e3 * (now_s() - t0) : ms;");
+    check(rest != std::string::npos && learn != std::string::npos && rest < learn && group.find("group_cost_.observe(il_cost_, sum.prompts, sum.rows, sum.last_rows, taught, replay);", learn) == group.rfind("group_cost_.observe("), "W13 serve.cpp: a group's price is learned once its replies can go on");
+    check(has(group, "const bool replay = std::any_of(p.begin(), p.end(), [](const model::GroupPrompt& x) { return x.ced; });"), "W13 serve.cpp: from a pass with a replay only");
     check(has(serve, "group_queued(g, sum, {});\n            if (g.size() > 1) {\n              read_group(g, sum, true);\n              break;"), "W13 serve.cpp: the queue's brief readers go together");
     check(has(cmd, "m.wait(run_group(m, c, g));\n      m.drain();"), "W13 cmd.cpp: every rank runs the group's pass");
   }
@@ -531,8 +610,72 @@ int main() {
     check(has(begin, "S->hist.assign(prompt.begin(), prompt.begin() + at);") && has(serve, "if (r.end < 0) S->hist.append("), "W18: the history is what the store holds from the begin on");
     check(has(begin, "src ? kept_end(*src, f, resume, p) : -1") && has(count, "kept_end(*src, f, resume, p) >= 0"), "W18: the count of rows and the begin ask by the same rule");
     check(has(ask, "restartplan::read_upto("), "W18: the read-back reaches either plan");
-    check(has(serve, "if (!sliced && ok && r.pos > before && r.end < 0) il::observe_piece("), "W18: a kept end teaches no piece cost");
+    check(has(serve, "if (!sliced && ok && r.pos > before && r.end < 0 && r.score == scored(P.f)) il::observe_piece("), "W18: a kept end teaches no piece cost");
     check(has(rest, "keep_end(r, &c, m_.state_info(S->h).snaps)"), "W18: an end is kept with its snapshot only");
+    const std::string now = member(serve, "  void read_now(Flight&& f, int rows) {"), queued = member(serve, "  void group_queued(std::vector<Long*>& g"), due = member(serve, "  Long& due_reader(Long& first) const {");
+    const auto order = [](const std::string& s, const std::string& a, const std::string& b) { return s.find(a) != std::string::npos && s.find(b, s.find(a)) != std::string::npos; };
+    check(order(now, "const Begin b = pf_begin(x->f, false, g.sessions, x->r);", "if (b == Begin::Began && gather_ && x->r.end >= 0) return answer_kept(*x);") && order(now, "return answer_kept(*x);", "(in ? g.x : g.other).push_back(std::move(x));"),
+          "W18: a kept end that meets a pass in the making is answered before it");
+    check(order(queued, "const Begin b = pf_begin(q.f, false, sessions, q.r);", "        if (q.r.end >= 0) {\n          answer_kept(q);\n          drop_long(&q);\n          continue;\n        }\n") && order(queued, "answer_kept(q);", "sum.add(now), g.push_back(&q);"),
+          "W18: and one of the queue");
+    check(has(serve, "    pf_piece(x.r, 1, x.r.cap);\n    if (pf_end(x.r)) decodes_now(std::move(x.f));\n"), "W18: it decodes from there, and no paused pass is read for it");
+    check(has(due, "q->r.mid_rows > 0 && q->r.part_ms > 0, reads_nothing(*q)});") && !has(due, "return first;\n    std::vector") && has(serve, "return x.begun && x.r.end >= 0 && !x.ahead;"), "W18: among the begun readers a kept end goes first");
+    check(has(serve, "s.arrivals = !join_active() && !return_holds() && !answers && ("), "W18: nothing is admitted before it");
+    check(has(serve, "s.reader = L.begun || answers || il::join_reads(") && has(serve, "const bool joins = L.joining && !answers;\n        if (joins && ") && has(serve, "        if (joins) {"), "W18: no conversation's return is joined before it");
+    check(has(now, "const bool kept = gather_ && rows == 1 && starts_kept(f);\n    if (!kept && !group_takes(g.sum, c, f)) {") && has(now, "((!kept && now.rows == c.rows) || group_takes(g.sum, now, x->f))"), "W18: a pass that would not take the prompt holds no kept end");
+    check(has(queued, "const bool kept = !q.begun && q.rows == 1 && starts_kept(q.f);") && has(queued, "if (kept ? group_cost_.ms(il_cost_, sum.prompts, sum.rows, sum.last_rows) > group_room(q.f, sum.prompts) : !group_takes(") && has(queued, "if ((kept || now.rows != v_rows) && !group_takes(sum, now, q.f)) {"), "W18: nor one of the queue, where the gap still has room");
+    check(has(serve, "return kept_end(*src, f, false, p) >= 0 && choose(*src, src->slot >= 0 && !pass_paused(src), p, n, !own, true).end;"), "W18: asked by the begin's own rules");
+    check(has(serve, "            others = 1e3 * (now_s() - t0);\n") && has(serve, "const double ms = 1e3 * (now_s() - t0) - others;") && has(serve, "reader_window_ms(st, ms + others, "), "W18: what is answered before a piece is not in the piece's time");
+  }
+  // W27: a run's first drafts (run_start.h)
+  {
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp"), spec = read("model/spec.cu");
+    const std::string one = member(serve, "  uint32_t decode_one(Flight& f"), ask = member(serve, "  double first_drafts(Flight* fl"),
+                      start = member(serve, "  runstart::First start_from_kept(std::vector<Flight>& fl");
+    const auto before = [](const std::string& s, const std::string& a, const std::string& b) {
+      const size_t x = s.find(a), y = s.find(b);
+      return x != std::string::npos && y != std::string::npos && x < y && s.find(a, x + 1) == std::string::npos;
+    };
+    check(before(one, "first_drafts(&f, {entry_of(c)}, c)", "start = first_step(1,"), "W27: a run of one gets drafts before it takes kept rows");
+    check(before(start, "first_drafts(fl.data(), e, c)", "= first_step(n,"), "W27: a shared run too");
+    check(has(ask, "if (burst_ms_ > 0) return -1;"), "W27: no pass in the window beside a prompt in pieces");
+    check(has(ask, "if (!r) return -1;"), "W27: no pass for a run that starts with one row each");
+    check(has(ask, "silent = silent_ms(n, [&](int k) -> const Flight& { return fl[k]; }) + pass;") && has(ask, "runstart::fits(n, r, price, first_ms_, silent, il_.gap_ms) &&") && has(ask, "price = step_price(n);") &&
+              has(serve, "step_price(n), first_ms_, silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms);") && has(ask, "runstart::grown(others + m, step_most(n),"),
+          "W27: the pass asks by the rule the run starts by, its own time in the silence");
+    check(has(ask, "if (most <= others + m) return -1;") && has(ask, "c.rows = most - others,"), "W27: no pass without room for a draft, and the others keep their rows");
+    check(has(ask, "wait = oldest_wait_ms(now_s()) + pass, bound = rot_.empty() ? 0.0 : (double)o_.wait_bound_ms;") && has(ask, "runstart::fits(n, r, price, first_ms_, wait, bound);"), "W27: those that wait for a turn count");
+    // W28: a reply that waits for memory or a line
+    const std::string who = member(serve, "  uint64_t oldest_req(double now, double* wait_ms) const {"), wants = member(serve, "  bool pause_wanted(bool batch, bool ends) {");
+    check(has(who, "turns::oldest(rot_, now, [](const Flight& f) { return turns::Seat{f.t_tok, il::decodes(f.parked, f.rq.wait.waits()), f.rq.h.req_id}; });") &&
+              has(serve, "double oldest_wait_ms(double now) const {\n    double ms = 0;\n    oldest_req(now, &ms);\n    return ms;\n  }"),
+          "W28: a turn's length, its clock, the burst rule and the draft pass count the same waiting replies");
+    check(has(member(serve, "  int turn_steps_now(size_t n, size_t cap, double now) const {"), "turns::yarn_mix(), [](const Flight& f) { return il::decodes(f.parked, f.rq.wait.waits()); });"), "W28: nor do they make groups of their own");
+    check(has(wants, "if (o.pf && o.pf_busy) return false;\n    if (ends && waits_beside()) return true;") && has(serve, "std::any_of(rot_.begin(), rot_.end(), [](const Flight& f) { return !il::decodes(f.parked, f.rq.wait.waits()); });"),
+          "W28: a reply's end brings one that waits for memory or a line back");
+    const std::string begins = member(serve, "  bool can_begin_ask() {"), can = member(serve, "  uint64_t waiter_ready() {");
+    check(has(wants, "if (!o.wait && !(pf_waits_ && !pf_reading()) && !waits_beside()) return false;") && has(begins, "cb_grant_.ask(t, [&] { return front_ready(t); }, [&] { return waiter_ready(); });") && has(begins, "return a.go != 0;"),
+          "W28: one whose memory came free with no reply's end is asked at the same pace as a queued one");
+    check(has(can, "live ? mem_ok(find_at(sid, f.fac)->slot, need, {}, sid, bkf(f), nullptr, ask_of(f.rq)) : pick_slot({}, need, sid, bkf(f), ask_of(f.rq)) >= 0") &&
+              has(can, "reclaim::goes_on(\n        rot_, ext_last_, pf_room_waits(),") &&
+              has(can, "!il::decodes(f.parked, f.rq.wait.waits()) && f.rq.wait.kind != fe::kWaitWindow, f.parked, it && it->slot >= 0 && fits(it->slot, need_now(f)), f.t_parked"),
+          "W28: by the questions a run's forming asks");
+    check(has(serve, "      wait_end(f.rq, \"it goes on\");\n      cb_grant_.moved(f.rq.h.req_id);\n      fl.push_back(std::move(f));") && has(serve, "        cb_grant_.moved(L->f.rq.h.req_id);\n        enqueue_long(std::move(L));\n        pass_queued_ = true;"),
+          "W28: a run ended for it is spent when it goes on, a read in pieces too");
+    check(has(ask, "\n    return silent;") && has(start, "const double silent = first_drafts(fl.data(), e, c);") && has(start, "end, silent);") &&
+              has(one, "const double silent = c.spec && runstart::on() ? first_drafts(&f, {entry_of(c)}, c) : -1;") && has(one, "pos + c.max_new); }, silent);"),
+          "W27: behind a pass the run starts by the pass's own silence");
+    check(has(ask, "c.pos0 = others, c.spec_tok = tok,") && has(cmd, "b.with_rows = c.pos0, b.with_tok = (float)c.spec_tok;"), "W27: the gate hears of the others in the step");
+    check(has(ask, "bcast_payload(ring_, x.data(), x.size() * sizeof(BatchEntry), 0);\n    mirror_note(pm_, x);") && has(ask, "run_drafts(m_, c, x, wd_)") &&
+              has(region(cmd, "} else if (c.op == kCmdDrafts) {", "} else if (c.op == kCmdPromptEnd)"), "mirror_note(mirrors, e);\n      run_drafts(m, c, e, wd);"),
+          "W27: every rank runs the same pass for the same replies");
+    check(has(ask, "fl[who[j]].kept = got[j]") && has(cmd, "kept[k].take(o.next_spos0[k], o.next_srows[k], o.next_stok[k], e[k].pos0, e[k].token, runstart::kMost);"), "W27: what the gate chose is kept as a run's");
+    check(has(ask, "kept_run_ = true;") && has(serve, "if (!kept_run_) edge_.observe(sil, reads);"), "W27: the edge of a run does not learn from one behind a pass");
+    const std::string pass = region(spec, "uint64_t Model::Impl::launch_drafts(", "\n}\n");
+    check(has(pass, "spec_fill_batch(in, ops::kSpecGiven, b);"), "W27 spec.cu: a given step to the learners, its proposal is scored by the step that verifies it");
+    check(has(pass, "idx[k] = k, anchor[k] = pos - 1;") && has(pass, "s.count = 1, s.pos0 = pos - 1, s.bonus = b.token[k];"), "W27 spec.cu: drafts from the token behind the anchor");
+    check(has(pass, "spec_gate_entries(nullptr, b.with_rows, b.with_tok);") && has(spec, "spec_gate_entries(sp.depth);"), "W27 spec.cu: the rule of three, five or seven drafts learns from whole steps only");
+    check(has(pass, "ops::step_in(in_h, in_ctr, fb, in_d, st);") && has(pass, "n_steps = n + 1;"), "W27 spec.cu: the pass counts as a step on the host and on the device");
   }
   {  // W30: the fetches behind the last layer, each waited for
     const std::string spec = read("model/spec.cu"), mod = read("model/model.cu"), draft = read("dspark/dspark.cu");
@@ -550,6 +693,7 @@ int main() {
     const std::string gate = region(spec, "void Model::Impl::spec_gate_entries(", "\n}\n"), head = region(mod, "void Model::Impl::cert_head(", "\n}\n"), pass = region(draft, "void Draft::draft_batch(", "\n}\n"),
                       wide = region(draft, "void Draft::draft_batch_wide(", "\n}\n"), one = region(draft, "void Draft::draft(", "\n}\n");
     const auto order = [](const std::string& s, const std::string& a, const std::string& b) { return s.find(a) != std::string::npos && s.find(b, s.find(a)) != std::string::npos; };
+    check(order(gate, "  next_fetch();\n", "k_spec_publish_batch<<<") && order(gate, "k_spec_publish_batch<<<", "\n  tail_join();"), "W30: the shared steps' choice of rows");
     const std::string early = "accept_fetch(kAcceptUs, {f.state, 1, 1});\n", late = "    accept_fetch(kSampleUs, R <= kAcceptRows ? dsk::L2pfWhen{f.state, 0, 0} : dsk::L2pfWhen{});";
     check(order(head, "cert4_scan(", "    if (R <= kAcceptRows) " + early) && order(head, early, "comm::argmax_rows("), "W30: the drafter's first projection behind the head's scan, in a step the certificate serves");
     check(order(head, "gemv_bf16x_norm_masked(", late) && head.find(late) < head.find("    return;\n"), "W30: behind the whole head in any other");

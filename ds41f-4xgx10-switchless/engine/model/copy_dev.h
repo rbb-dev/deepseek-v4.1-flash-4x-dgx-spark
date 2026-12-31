@@ -37,7 +37,7 @@ struct Args {
 namespace test {
 void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr = nullptr);
 void gate_batch(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride, const float* surv0, int surv_stride,
-                ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr = nullptr);
+                ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr = nullptr, int with_rows = 0, float with_tok = 0);
 }  // namespace test
 
 class Index {

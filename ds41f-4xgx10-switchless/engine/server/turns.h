@@ -83,16 +83,46 @@ void insert_by_gap(Line& line, Item&& f, KeyOf key_of) {
   line.insert(it, std::forward<Item>(f));
 }
 
+// Who of a line is longest without a token, and its wait in
+// ms; at(f): a Seat
+struct Seat {
+  double t_tok;  // s; 0: none yet
+  bool decodes;  // il::decodes
+  uint64_t id;
+};
+struct Oldest {
+  uint64_t id = 0;
+  double ms = 0;
+};
+template <class Line, class At>
+Oldest oldest(const Line& line, double now, At at) {
+  Oldest o;
+  double t = now;
+  for (const auto& f : line)
+    if (const Seat s = at(f); s.t_tok > 0 && s.decodes && s.t_tok < t) t = s.t_tok, o.id = s.id;
+  o.ms = 1e3 * (now - t);
+  return o;
+}
+
 // The groups the waiting requests make for the turns: the requests in sets of `cap` (a run's size). With mix, one line of
 // every factor; without, per YaRN factor (a run's rows then share one factor, so each factor waiting is at least one group).
-template <class Line, class FacOf>
-int waiting_groups(const Line& waiting, size_t cap, FacOf fac_of, bool mix = false) {
+// Only those a turn can serve make groups; one at least while
+// anyone waits
+struct Anyone {
+  template <class F>
+  bool operator()(const F&) const {
+    return true;
+  }
+};
+template <class Line, class FacOf, class Served = Anyone>
+int waiting_groups(const Line& waiting, size_t cap, FacOf fac_of, bool mix = false, Served served = {}) {
   if (cap == 0) return 0;
   std::map<int, size_t> n;
-  for (const auto& f : waiting) ++n[mix ? 0 : fac_of(f)];
+  for (const auto& f : waiting)
+    if (served(f)) ++n[mix ? 0 : fac_of(f)];
   int g = 0;
   for (const auto& kv : n) g += (int)((kv.second + cap - 1) / cap);
-  return g;
+  return std::max(g, waiting.empty() ? 0 : 1);
 }
 
 // The length of a turn in ms. G the bound, groups the number of sets of requests waiting for a turn beside the one that runs

@@ -128,6 +128,14 @@ struct SpecBatch {
   int budget = 0;     // night T2/T4: > 0: the next step's rows across the entries, at most (StepIn::rbudget)
   float price[ops::kPriceBodies] = {};  // the bodies' learned prices (StepIn::price); [0] 0: none
   int nudge = 0;                        // StepIn::nudge
+  int with_rows = 0;                    // launch_drafts: rows and tokens of the step's other sessions
+  float with_tok = 0;
+};
+
+// Entry k's rows of the next verify step (spec_set_next)
+struct SpecNext {
+  int32_t rows = 1, pos0 = 0;
+  int32_t tok[ops::kSessTok] = {};
 };
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
@@ -503,6 +511,12 @@ class Model {
   void spec_set_prices(float* wcost) const;  // [4]: the set prices of a shared step (StepIn::wcost)
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
+  // No step in flight: the rows the next launch_verify_batch (n
+  // entries) or launch_verify (n 1) takes
+  void spec_set_next(int n, const SpecNext* next);
+  // No step in flight: a draft pass and its gate alone, entry
+  // k's token[k] at pos0[k]; only next_s* of SampleOut are set
+  uint64_t launch_drafts(const SpecBatch& b);
   std::array<unsigned, 3> spec_batch_mismatches() const;  // and how many of them are drafts, and the passes compared
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
@@ -630,16 +644,16 @@ class Model {
   void prompt_end_keep(int i, int k, int end);
   void prompt_end_take(int i, int end);
   uint64_t prompt_end_sample(int end, const Sampling& sp);
-  // The same chunk in slices of layers: it pauses before encoder layer `cut` (1 to 19; 0: it runs to its end) and returns ~0; prefill_paused() is then
-  // that layer. prefill_resume goes on, to the next cut or the end, with the chunk's slot in use again. Between them decode steps may run.
+  // Pauses before layer `cut` (0: none); ~0: paused.
   uint64_t prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut);
-  uint64_t prefill_resume(int cut);
-  int prefill_paused() const;
-  // The layers of the chunk in slices: 20, or 40 when its rows had to go as two passes one after the other (known once it has begun)
-  int prefill_layers() const;
+  uint64_t prefill_resume(int cut, int rows_set);
+  int prefill_paused(int rows_set) const;
+  // its encoder layers: 20, or 40 as two passes
+  int prefill_layers(int rows_set) const;
+  int prefill_replay(int rows_set) const;  // its replay's: 20 or 0
   // The part of a paused chunk in progress: its rows, and the layers of the part before it.
-  int prefill_part_rows() const;
-  int prefill_part_base() const;
+  int prefill_part_rows(int rows_set) const;
+  int prefill_part_base(int rows_set) const;
   // `f` is called about every 0.5 ms while wait() waits for a step, until it returns true; {}: nothing is called.
   void set_wait_hook(std::function<bool()> f);
   // The last prefill chunk's GPU time in ms by part (waits for the chunk): the encoder (layers 0-19; every

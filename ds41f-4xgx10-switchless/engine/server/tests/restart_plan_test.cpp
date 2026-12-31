@@ -154,6 +154,7 @@ int main() {
     check(!end(e, i, true, 4299, 4300).end, "a snapshot of the encoder half only: read as before");
     const std::vector<int> at{1024, 4300};
     check(keptend::keeps(4300, 0, at) && keptend::keeps(4300, 7, at) && keptend::keeps(128, 0, {128}), "a prompt's end is kept: its row and its snapshot are there");
+    check(!keptend::keeps(4300, 0, at, false), "red: nor one whose row a later pass has written over");
     check(!keptend::keeps(4300, -1, at) && !keptend::keeps(4299, 0, at) && !keptend::keeps(127, 0, {127}), "no row, no snapshot, a short prompt: nothing kept");
     {  // the read-back before the plan reaches what either plan reads
       const Info b{4400, 4400, {4096, 4300}};

@@ -30,6 +30,8 @@ struct Spec {
   uint16_t* mhd = nullptr;       // stack4 (DSGB10_MH_DUMP; development builds): pinned [kOutSlots][kMaxSessRows][15360], the steps' rows of mh
 #endif
   std::unique_ptr<copy::Index> copy;  // copy drafting's histories and tables (copy.h; null unless DSGB10_COPY / _DUMP)
+  ops::SpecState* next_h = nullptr;  // host [kMaxSess]: spec_set_next's
+  int32_t* pass_h = nullptr;         // host: launch_drafts' entries, anchors, units
   ops::SpecState* ss = nullptr;  // device [kMaxSess]: [0] the one-session step's; a batch step's entry k's is [k]
   // a spec step per context bucket: spec_in, a switch over the row count (body R - 1: R rows), then the
   // sampling with the verdicts, accept, draft and spec_next

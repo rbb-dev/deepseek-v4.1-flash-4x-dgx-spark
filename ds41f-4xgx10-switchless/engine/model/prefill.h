@@ -175,18 +175,20 @@ struct Prefill {
     bool refused = false;      // it does not fit
   } pair;
   cudaEvent_t ev_two[2][4] = {};
-  // A chunk paused between two encoder layers (Model::prefill_slice): the call itself stands on a stack of its own, its rows in the set's buffers
+  // a chunk in slices, one a row set
   struct Slice {
     Coroutine co;
     int cut = 0;        // the chunk in progress pauses before this layer (0: it runs to its end)
     int layer = 0;      // paused before this layer (0: not paused)
     int base = 0;       // the layers of the chunk's parts before the one in progress (a chunk that had to be read as two passes, one after the other, has 40)
     int layers = kEncoderLayers;  // the chunk's
+    int replay = 0;     // its replay's
     int rows = 0;       // rows of the part in progress
     bool inside = false;          // the call in progress is the chunk's (else: another chunk's, while it is paused)
     bool was = false;             // it paused
     uint64_t n = ~0ull; // what the call returned
-  } slice;
+  } slice[2];
+  Slice& own_slice() { return slice[rs == &rows ? 0 : 1]; }  // the pass in progress
   bool split_ok = false;  // the part times (ev_pf) are the last chunk's alone: not those of one that paused, which hold what ran meanwhile
   struct Loan {
     std::thread th;

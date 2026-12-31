@@ -28,7 +28,12 @@ class Table {
   int row(const Mark& m, int n) const { return m.n == n && m.row >= 0 && owner_[m.row] == m.serial ? m.row : -1; }
 };
 
-// Whether a prompt's end can be kept: its row is there, and its snapshot.
-inline bool keeps(int n, int row, const std::vector<int>& snaps) { return n >= 128 && row >= 0 && std::find(snaps.begin(), snaps.end(), n) != snaps.end(); }
+// Whether a prompt's end can be kept; latest: no pass since
+inline bool keeps(int n, int row, const std::vector<int>& snaps, bool latest = true) {
+#ifdef PICO_KEPT_ANY  // test only
+  latest = true;
+#endif
+  return latest && n >= 128 && row >= 0 && std::find(snaps.begin(), snaps.end(), n) != snaps.end();
+}
 
 }  // namespace keptend

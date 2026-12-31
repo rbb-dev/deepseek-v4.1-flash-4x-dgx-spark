@@ -8,6 +8,8 @@
 //  2. The batch kernel (k_spec_gate_batch_all) with entries that join and leave the step (sess_on changing), each over its own stream:
 //     the same bit-for-bit equality, and a word of 0 for every entry that did not run, every step.
 //  3. The attach reset: a conversation's counts are cleared by a new handle and kept by the same one.
+//  5. A draft pass beside other sessions (with_rows): the trim
+//     against every choice, and a control.
 //  4. Cost: both kernels with and without the learner, 2,000 launches each in a graph, per-launch microseconds (a measurement, no pass bar).
 // Settings it needs: none (the kernel's mode bits are passed in the step's input, as the engine passes copy::mode()); a GPU not in use by
 // a benchmark when the timing is read.
@@ -24,6 +26,7 @@
 
 #include "model/spec_batch.h"
 #include "common/check.h"
+#include "dspark/dspark.h"
 #include "model/copy_dev.h"
 
 using namespace model;
@@ -500,6 +503,69 @@ void run_trust(cudaStream_t st, bool batch) {
   check(std::fabs(h->c[1][0].b - .42f) > .01f, "trust: something was learned", batch);
 }
 
+// 5. with_rows against every choice; the control: without them
+void run_join(cudaStream_t st) {
+  ops::StepIn* din;
+  ops::SpecState* dss;
+  int* dtok;
+  float* dsurv;
+  ops::SampleOut* outs;
+  CUDA_CHECK(cudaMalloc(&din, sizeof *din));
+  CUDA_CHECK(cudaMalloc(&dss, ops::kMaxSess * sizeof *dss));
+  CUDA_CHECK(cudaMalloc(&dtok, ops::kMaxSess * 8 * 4));
+  CUDA_CHECK(cudaMalloc(&dsurv, ops::kMaxSess * 8 * 4));
+  CUDA_CHECK(cudaHostAlloc(&outs, ops::kOutSlots * sizeof *outs, 0));
+  CUDA_CHECK(cudaMemset(dtok, 0, ops::kMaxSess * 8 * 4));
+  const float wcost[4] = {15.5f, 3.33f, 57.f, 1.1f}, none[4] = {};
+  constexpr int K = ops::kBatchDrafts;
+  int best_n = 0, blind = 0, runs = 0;
+  for (int i = 0; i < 600; ++i) {
+    const int S = 1 + i % 3, others = (int)(rnd() % 60);
+    const float tok = .7f * (float)others;
+    ops::StepIn in{};
+    std::vector<ops::SpecState> ss(ops::kMaxSess);
+    std::vector<float> sv(ops::kMaxSess * 8, 0.f);
+    for (int k = 0; k < S; ++k) {
+      ss[k].pos0 = 99, ss[k].count = 1, ss[k].bonus = 5;
+      in.tokens[k] = 9, in.pos[k] = 99, in.sess[k] = k, in.sess_on[k] = 1, in.sess_slot[k] = in.slot[k] = k;
+      in.scap[k] = K, in.spos_end[k] = 1 << 20, in.sthresh[k] = 0.f;
+      float s = 1.f;
+      for (int j = 0; j < K; ++j) sv[8 * k + j] = s *= .4f + .0059f * (float)(rnd() % 100);
+    }
+    in.rows = in.nsess = S, in.step = (uint32_t)i, in.spec = ops::kSpecGiven, in.sbatch = 1, in.force = -1, in.gate = ops::kGateThresh;
+    in.max_drafts = K, in.pos_end = 1 << 20, in.rbudget = i % 2 ? 120 : 16;
+    std::copy(wcost, wcost + 4, in.wcost);
+    const int room = std::min(in.rbudget, dspark::Draft::accept_room(S));
+    float top = 0.f;
+    std::vector<int> want(S), n(S);
+    for (int c = 0, all = (int)std::pow(K + 1, S); c < all; ++c) {
+      int R = S;
+      float e = tok + (float)S;
+      for (int k = 0, v = c; k < S; ++k, v /= K + 1) {
+        n[k] = v % (K + 1), R += n[k];
+        for (int j = 0; j < n[k]; ++j) e += sv[8 * k + j];
+      }
+      if (const float r = e / ops::wide_step_price(wcost, none, S, others + R); R <= room && r > top) top = r, want = n;
+    }
+    for (const bool told : {true, false}) {
+      put_in(din, in);
+      CUDA_CHECK(cudaMemcpy(dss, ss.data(), S * sizeof(ops::SpecState), cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(dsurv, sv.data(), sv.size() * 4, cudaMemcpyHostToDevice));
+      test::gate_batch(din, dss, dtok, 8, dsurv, 8, outs, Args{}, st, nullptr, told ? others : 0, told ? tok : 0.f);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      const ops::SampleOut& o = outs[in.step % ops::kOutSlots];
+      bool same = true;
+      for (int k = 0; k < S; ++k) same = same && o.next_srows[k] == 1 + want[k];
+      if (!others) continue;
+      if (told) ++runs, best_n += same;
+      else blind += same;
+    }
+  }
+  std::printf("a pass beside others: the best choice in %d of %d, without their rows in %d\n", best_n, runs, blind);
+  check(runs > 500 && best_n == runs, "join: the trim weighs the step the drafts join");
+  check(blind < runs / 2, "join: the control without the others' rows chooses differently");
+}
+
 int main() {
   cudaStream_t st;
   CUDA_CHECK(cudaStreamCreate(&st));
@@ -515,6 +581,7 @@ int main() {
   }
   run_attach(st);
   run_trust(st, true), run_trust(st, false);
+  run_join(st);
   time_kernels(st);
   std::printf("copy_gate_test: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;

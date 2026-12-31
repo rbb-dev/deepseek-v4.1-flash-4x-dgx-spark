@@ -287,10 +287,22 @@ __global__ void k_mh_dump(const uint16_t* mh, const ops::StepIn* in, uint16_t* b
 // least L drafts (the text is being predicted well), else the model's own rows. With copy rows on (long steps' cursor kept) the
 // block does not run while a cursor is live at the bonus (copy::block_runs, copy_run.h): the cursor as the step before left it,
 // walked over this step's tokens as k_spec_next will walk it. A match that only k_spec_next finds afterwards is not seen here.
+// Before a long copy step neither draft pass runs (a value
+// outside the switch).
 __global__ void k_spec_dyn(const ops::StepIn* in, const ops::SpecState* ss, copy::Args cp, cudaGraphConditionalHandle h, int L) {
   if (threadIdx.x != 0) return;
   const int accepted = ss->count - 1;
   bool run = accepted >= L;
+  if (accepted > 0 && in->spec == ops::kSpecVerify && in->force < 0 && cp.dev && (in->copy & copy::kRows)) {
+    const int uidx = min(max(in->slot[0], 0), copy::kMaxUnitsCopy - 1), ltop = copy::long_top(in->copy), P = ss->pos0 + ss->count;
+    const copy::Unit& u = cp.dev->unit[uidx];
+    if (u.cap > 0 && ltop > 0 &&
+        copy::long_follows(cp.dev->run[uidx], u, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus, P, in->pos_end - 1 - P, ltop, copy::long_enter(in->copy),
+                           copy::exact_mask(ltop == 3 ? 128 : ltop == 2 ? 64 : 32))) {
+      cudaGraphSetConditional(h, 2u);
+      return;
+    }
+  }
   if (run && cp.dev && (in->copy & copy::kRows)) {
     const int uidx = min(max(in->slot[0], 0), copy::kMaxUnitsCopy - 1);
     const copy::Unit& u = cp.dev->unit[uidx];
@@ -560,13 +572,34 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
 //
 // GateOpt (every field off by default). trim16 (DSGB10_BATCH_TRIM; tc0 / tc1 = DSGB10_BATCH_TRIM_COST): the tokens-per-ms
 // trim below also for steps within kDecodeRows rows. cal (DSGB10_BATCH_CAL=a1,b1 .. a5,b5): each depth's chance goes
-// through sigmoid(a * logit + b).
+// through sigmoid(a * logit + b). with_rows, with_tok: of the
+// step's sessions that are not here.
 struct GateOpt {
   int trim16;
   float tc0, tc1;
   int has_cal;
   float cal[2 * ops::kBatchDrafts];
+  int with_rows;
+  float with_tok;
 };
+// The batch gate's options from the environment
+const GateOpt& gate_opt() {
+  static const GateOpt opt = [] {
+    GateOpt o{};
+    const BatchTrim& bt = batch_trim();
+    o.tc0 = bt.tc0, o.tc1 = bt.tc1;
+    o.trim16 = bt.trim16;
+    if (const char* e = getenv("DSGB10_BATCH_CAL"); e && *e) {
+      float* c = o.cal;
+      if (std::sscanf(e, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f", c, c + 1, c + 2, c + 3, c + 4, c + 5, c + 6, c + 7, c + 8,
+                      c + 9) != 2 * ops::kBatchDrafts)
+        die("spec: DSGB10_BATCH_CAL=%s: not %d numbers (a1,b1,..,a5,b5)", e, 2 * ops::kBatchDrafts);
+      o.has_cal = 1;
+    }
+    return o;
+  }();
+  return opt;
+}
 __device__ inline float gate_logit(float p) {
   p = fminf(fmaxf(p, 1e-6f), 1.f - 1e-6f);
   return logf(p / (1.f - p));
@@ -752,17 +785,18 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     // model, by the bucket's rows). It trims the lowest-survival last drafts one at a time (drafts below wsmin go
     // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
     // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
-    const bool narrow = opt.trim16 && in->rbudget <= kDecodeRows;
+    const bool join = opt.with_rows > 0;
+    const bool narrow = opt.trim16 && in->rbudget <= kDecodeRows && !join;
     // With trim16 2 the search goes on below 16 rows too (the two lines of prices meet there): the best size of a step that could have been wide is often a narrow one.
-    const int floor_rows = narrow || opt.trim16 > 1 ? 0 : kDecodeRows;
-    if ((in->rbudget > kDecodeRows && rows > kDecodeRows) || narrow) {
+    const int floor_rows = narrow || join || opt.trim16 > 1 ? 0 : kDecodeRows;
+    if ((in->rbudget > kDecodeRows && rows > kDecodeRows) || narrow || join) {
       int nses = 0;  // the entries on: a body past 96 rows is priced by them (DSGB10_WIDE_PRICE)
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q) nses += sn[q] >= 0;
       auto cost = [&](int R) {
-        if (narrow || (!(in->price[0] > 0.f) && opt.trim16 > 1 && R <= kDecodeRows)) return opt.tc0 + opt.tc1 * R;
-        return ops::wide_step_price(in->wcost, in->wbig, nses, R, in->price);
+        if (narrow || (!join && !(in->price[0] > 0.f) && opt.trim16 > 1 && R <= kDecodeRows)) return opt.tc0 + opt.tc1 * R;
+        return ops::wide_step_price(in->wcost, in->wbig, nses, opt.with_rows + R, in->price);
       };
-      float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
+      float etok = opt.with_tok;  // expected: each entry's bonus and its kept drafts' survival
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
         if (sn[q] >= 0) {
           etok += 1.f;
@@ -1148,6 +1182,7 @@ Spec::~Spec() {
   cudaFree(pf_mh);
   cudaFree(pf_acc);
   cudaFreeHost(pf_acc_h);
+  cudaFreeHost(pass_h);
 }
 
 }  // namespace detail
@@ -1388,6 +1423,8 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     sp.mhd = halloc<uint16_t>((size_t)ops::kOutSlots * kMaxSessRows * dspark::kMainK);
 #endif
   sp.ss = dalloc<ops::SpecState>(ops::kMaxSess);  // [0] the one-session step's; B3's entries' [k]
+  sp.next_h = halloc<ops::SpecState>(ops::kMaxSess);
+  sp.pass_h = halloc<int32_t>((size_t)ops::kMaxSess * (2 + ops::kBatchDrafts));
   sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: every line served, up to 32
   // DSGB10_DRAFT_SHORT=A,B: the time of drafts 4 and 5 of a pass over n entries, A + B n ms (measured); 0: never three.
   // DSGB10_DRAFT_LONG=A,B[,N]: that of drafts 6 and 7, for passes over up to N entries; 0: never seven
@@ -1909,18 +1946,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
         sp.draft->use_factor(sf);
         sp.draft->accept_all(sp.mh, aa, st);
       }
-      // wide64: DSGB10_DRAFT1=T: T or more entries draft in one pass (Draft::draft_batch_wide), not passes of 3
-      const int per = draft1_min() > 0 && S >= draft1_min() ? S : dspark::kBatchEnts;
-      for (int c0 = 0; c0 < S; c0 += per) {
-        dspark::Draft::BatchPass bp{};
-        bp.ent = sp.bent + c0;
-        bp.n = std::min(per, S - c0);
-        bp.tok = &sp.ss[0].bonus;
-        bp.tok_stride = (int)(sizeof(ops::SpecState) / sizeof(int32_t));
-        bp.nd = nd;
-        bp.slot = sp.pstab + (size_t)c0 * bp.nd;
-        sp.draft->draft_batch(bp, st);
-      }
+      spec_draft_entries(S, nd);
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
       size_t kn = 0;
       CUDA_CHECK(cudaGraphGetNodes(body, nullptr, &kn));
@@ -1958,32 +1984,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   sp.bnodes = nodes;
   // the gates, one kernel over the entries on, then the publication
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-  static_assert(ops::kMaxSess <= 32, "k_spec_gate_batch_all: a thread per entry");
-  // the batch gate's options (every one off by default; GateOpt): the survival it reads (the MLP's with
-  // DSGB10_BATCH_CF=1), the correction, the trim of steps within kDecodeRows rows
-  static const GateOpt gopt = [&] {
-    GateOpt o{};
-    const BatchTrim& bt = batch_trim();
-    o.tc0 = bt.tc0, o.tc1 = bt.tc1;
-    o.trim16 = bt.trim16;
-    if (const char* e = getenv("DSGB10_BATCH_CAL"); e && *e) {
-      float* c = o.cal;
-      if (std::sscanf(e, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f", c, c + 1, c + 2, c + 3, c + 4, c + 5, c + 6, c + 7, c + 8,
-                      c + 9) != 2 * ops::kBatchDrafts)
-        die("spec: DSGB10_BATCH_CAL=%s: not %d numbers (a1,b1,..,a5,b5)", e, 2 * ops::kBatchDrafts);
-      o.has_cal = 1;
-    }
-    return o;
-  }();
-  GateOpt go = gopt;
-  const bool use_cf = sp.draft->cf_batch() && getenv("DSGB10_BATCH_CF") && atoi(getenv("DSGB10_BATCH_CF")) > 0;
-  const float* const bsurv = use_cf ? sp.draft->batch_cf_survival(0) : sp.draft->batch_survival(0);
-  const copy::Args bargs{sp.copy ? sp.copy->dev() : nullptr, sp.row0};
-  if (sp.numbers) k_spec_pattern<<<sp.bents, kPatThreads, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, bsurv, 16, bargs, sp.depth, sp.numbers, sp.guess);
-  k_spec_gate_batch_all<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, bsurv, 16, out_h, go, bargs, sp.depth, sp.dt,
-                                          sp.trust_shared ? sp.trust : nullptr, sp.numbers ? sp.guess : nullptr, sp.learned);
-  k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
-  CUDA_CHECK(cudaGetLastError());
+  spec_gate_entries(sp.depth);
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   const cudaError_t ie = cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority);
@@ -2018,6 +2019,42 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
                 "MiB of device memory\n", ctx, sp.bents, nodes, (double)(clock() - t0) / CLOCKS_PER_SEC,
                 ((double)free0 - (double)free1) / 1048576.0);
   return e;
+}
+
+// The draft passes over bent's first S entries, nd drafts each
+void Model::Impl::spec_draft_entries(int S, int nd) {
+  Spec& sp = *spec;
+  next_weights();
+  // DSGB10_DRAFT1=T: T or more entries draft in one pass
+  const int per = draft1_min() > 0 && S >= draft1_min() ? S : dspark::kBatchEnts;
+  for (int c0 = 0; c0 < S; c0 += per) {
+    dspark::Draft::BatchPass bp{};
+    bp.ent = sp.bent + c0;
+    bp.n = std::min(per, S - c0);
+    bp.tok = &sp.ss[0].bonus;
+    bp.tok_stride = (int)(sizeof(ops::SpecState) / sizeof(int32_t));
+    bp.nd = nd;
+    bp.slot = sp.pstab + (size_t)c0 * bp.nd;
+    sp.draft->draft_batch(bp, st);
+  }
+}
+
+// Record drafts, the gate over the entries, the publication
+void Model::Impl::spec_gate_entries(ops::DraftDepth* dd, int with_rows, float with_tok) {
+  Spec& sp = *spec;
+  static_assert(ops::kMaxSess <= 32, "k_spec_gate_batch_all: a thread per entry");
+  GateOpt go = gate_opt();
+  go.with_rows = with_rows, go.with_tok = with_tok;
+  const bool use_cf = sp.draft->cf_batch() && getenv("DSGB10_BATCH_CF") && atoi(getenv("DSGB10_BATCH_CF")) > 0;
+  const float* const bsurv = use_cf ? sp.draft->batch_cf_survival(0) : sp.draft->batch_survival(0);
+  const copy::Args bargs{sp.copy ? sp.copy->dev() : nullptr, sp.row0};
+  next_fetch();
+  if (sp.numbers) k_spec_pattern<<<sp.bents, kPatThreads, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, bsurv, 16, bargs, dd, sp.numbers, sp.guess);
+  k_spec_gate_batch_all<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, bsurv, 16, out_h, go, bargs, dd, sp.dt,
+                                          sp.trust_shared ? sp.trust : nullptr, sp.numbers ? sp.guess : nullptr, sp.learned);
+  k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
+  CUDA_CHECK(cudaGetLastError());
+  tail_join();
 }
 
 // The step graphs of every context now (serve's startup): the device memory a graph takes (its conditional
@@ -2159,6 +2196,22 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
   return n;
 }
 
+// The next verify step's rows from the host (run_start.h)
+void Model::Impl::spec_set_next(int n, const SpecNext* next) {
+  if (!spec) die("model: spec_set_next without bind_spec");
+  if (n < 1 || n > spec->bents) die("model: the next rows of %d entries (at most %d)", n, spec->bents);
+  if (n_steps) wait_done(n_steps - 1);
+  for (int k = 0; k < n; ++k) {
+    const SpecNext& x = next[k];
+    if (x.rows < 1 || x.rows > ops::kSessTok || x.pos0 < 0) die("model: entry %d: %d next rows at %d", k, x.rows, x.pos0);
+    ops::SpecState s{};
+    s.next_rows = x.rows, s.next_pos0 = x.pos0;
+    std::copy(x.tok, x.tok + x.rows, s.next_tok);
+    spec->next_h[k] = s;
+  }
+  CUDA_CHECK(cudaMemcpyAsync(spec->ss, spec->next_h, (size_t)n * sizeof(ops::SpecState), cudaMemcpyHostToDevice, st));
+}
+
 // ---- B3: batch spec steps ----------------------------------------------------------------------------
 
 void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b) {
@@ -2296,6 +2349,53 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   return n;
 }
 
+// A draft pass and its gate without a step, from the last row
+// before pos0
+uint64_t Model::Impl::launch_drafts(const SpecBatch& b) {
+  const int S = spec_batch_check(b, true);
+  if (S != b.n) die("model: a draft pass of %d entries, %d on", b.n, S);
+  if (late.on) die("model: a step waits for its tokens");
+  Spec& sp = *spec;
+  const uint64_t n = n_steps;
+  if (n) wait_done(n - 1);  // the staging, the output slot
+  ops::StepIn& in = in_h[n % ops::kInSlots];
+  int32_t *const idx = sp.pass_h, *const anchor = idx + ops::kMaxSess, *const units = anchor + ops::kMaxSess;
+  for (int r = 0; r < kMaxRows; ++r) {
+    const int k = std::min(r, S - 1), pos = b.pos0[k], u = unit_of[b.slot[k]];
+    const TokWin& h = hist_of(u);
+    if (pos < 1 || (store && h.end() < pos)) die("model: a draft pass at %d, tokens held to %d", pos, h.end());
+    const int32_t t = h.end() < pos ? -1 : h.at(pos - 1);
+    in.tokens[r] = t < 0 ? 129264 : t;  // an image position, or no history
+    in.pos[r] = pos - 1, in.slot[r] = u, in.sess[r] = k;
+    if (r >= S) continue;
+    ops::SpecState s{};
+    s.count = 1, s.pos0 = pos - 1, s.bonus = b.token[k];
+    sp.next_h[k] = s;
+    idx[k] = k, anchor[k] = pos - 1;
+    std::fill_n(units + k * ops::kBatchDrafts, ops::kBatchDrafts, u);
+  }
+  for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, S - 1)]);
+  in.rows = in.nsess = S;
+  in.step = (uint32_t)n;
+  spec_fill_batch(in, ops::kSpecGiven, b);
+  step_rope(in, [&](int r) { return slot_fac[b.slot[std::min(r, S - 1)]]; });
+  const int slot = (int)(n % ops::kOutSlots);
+  out_h[slot].whole = 0;
+  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+  const auto up = [&](void* to, const void* from, size_t bytes) { CUDA_CHECK(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, st)); };
+  up(sp.ss, sp.next_h, (size_t)S * sizeof(ops::SpecState));
+  up(sp.row0, idx, (size_t)S * 4), up(sp.bent, idx, (size_t)S * 4);
+  up(sp.draft->batch_start(), anchor, (size_t)S * 4);
+  up(sp.pstab, units, (size_t)S * ops::kBatchDrafts * 4);
+  ops::step_in(in_h, in_ctr, fb, in_d, st);
+  sp.draft->use_factor(sf);
+  spec_draft_entries(S, ops::kBatchDrafts);
+  spec_gate_entries(nullptr, b.with_rows, b.with_tok);
+  CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  n_steps = n + 1;
+  return n;
+}
+
 // ---- Model ------------------------------------------------------------------------------------------
 #ifdef DSGB10_DEV
 const uint16_t* Model::mh_dump(uint64_t n) const {
@@ -2314,6 +2414,8 @@ std::array<unsigned, 3> Model::spec_batch_mismatches() const {
 }
 uint64_t Model::launch_spec_batch(const SpecBatch& b) { return d_->launch_spec_batch(b); }
 uint64_t Model::launch_verify_batch(const SpecBatch& b) { return d_->launch_verify_batch(b); }
+void Model::spec_set_next(int n, const SpecNext* next) { d_->spec_set_next(n, next); }
+uint64_t Model::launch_drafts(const SpecBatch& b) { return d_->launch_drafts(b); }
 void Model::spec_graphs() { d_->spec_graphs(); }
 float Model::gpu_ms(uint64_t n) const {
   if (n >= d_->n_steps || n + ops::kOutSlots < d_->n_steps) die("model: gpu_ms of step %llu", (unsigned long long)n);
@@ -2352,8 +2454,9 @@ void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, cons
   detail::k_spec_next<<<1, 32, 0, s>>>(in, ss, drafts, surv, outs, nullptr, cp, tr);
 }
 void gate_batch(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride, const float* surv0, int surv_stride,
-                ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr) {
+                ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr, int with_rows, float with_tok) {
   detail::GateOpt opt{};
+  opt.with_rows = with_rows, opt.with_tok = with_tok;
   detail::k_spec_gate_batch_all<<<1, 32, 0, s>>>(in, ss, tok0, tok_stride, surv0, surv_stride, outs, opt, cp, nullptr, ops::DepthTimes{}, tr);
 }
 }  // namespace copy::test

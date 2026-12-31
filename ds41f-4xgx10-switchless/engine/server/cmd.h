@@ -23,6 +23,7 @@
 #include "server/mem_watch.h"
 #include "server/state_ops.h"
 #include "server/pmirror.h"
+#include "server/run_start.h"
 
 namespace srv {
 
@@ -116,14 +117,17 @@ enum : int32_t {
   kCmdDigest = 31,
   // the first token of a prompt that ends at pos0, from its kept end
   kCmdPromptEnd = 32,
+  // run_drafts: n BatchEntry's follow as a payload; rows: most
+  // together; pos0, spec_tok: the other replies' rows and tokens
+  kCmdDrafts = 33,
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfWatch: after queuing the chunk every rank runs the memory watch's reading and
 // joins its one host all-gather while the device computes (run_prefill; rank 0 asks for it when the period has passed: mem_watch.h chunk_ride_due).
-// kPfResume: the paused chunk goes on (nothing of it but `cut`, `next`, `rows_set` and its positions is read).
+// kPfResume: the chunk paused on `rows_set` goes on.
 enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfWatch = 4, kPfResume = 8, kPfScore = 16, kPfApart = 32, kPfFrom = 64 };  // kPfFrom: times 0 to 127, Model::prefill_from's rows / 64
 struct Cmd {
   int32_t op = kCmdStop;
-  int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position
+  int32_t rows = 0, pos0 = 0;  // kCmdDecode: pos0 the first position, rows the first step's
   uint32_t flags = 0;
   // >= 0: the session slot (Model::use_slot) this command and the ones after it act on, from its state
   // operations on; -1: the one before
@@ -131,7 +135,7 @@ struct Cmd {
   // the store's handles of the sessions live in the slots (0: none): pinned like the command's own, so
   // that no allocation evicts the stored part of a session whose working state a slot holds
   int32_t live[model::kMaxSlots] = {};
-  int32_t tokens[model::kMaxRows] = {};  // kCmdDecode: tokens[0] is the first step's
+  int32_t tokens[model::kMaxRows] = {};  // kCmdDecode: the first step's token, the kept drafts behind
   model::Sampling sp{};
   int32_t max_new = 0;  // kCmdDecode: tokens to sample (the loop may compute one more position)
   int32_t limit = 0;    // kCmdDecode: positions below this may be computed
@@ -140,7 +144,7 @@ struct Cmd {
   int32_t ahead = 1;       // kCmdDecode: queue the next step before the current one ends (0: diagnostics)
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
-  int32_t cut = 0;         // kCmdPrefill: pause before this encoder layer (Model::prefill_slice; 0: the pass runs to its end)
+  int32_t cut = 0;         // kCmdPrefill: pause before this layer (0: none)
   // kCmdPrefill: the set of row-sized buffers the chunk and its look-ahead run on: 0 the standing set (--prefill-rows), 1 the
   // set lent by the pool (--prefill-rows-max). One value for a request's every piece, the same on every rank.
   int32_t rows_set = 0;
@@ -182,10 +186,8 @@ struct Cmd {
   // kCmdSpecBatch: what a step of each body costs, as rank 0 learned it from the steps before this run (step_prices.h); [0] 0: none, the set prices
   float price[model::ops::kPriceBodies] = {};
   int32_t trial_every = 0;  // kCmdSpecBatch: of so many steps two run one body off the gate's pick, one smaller, one larger (step_prices.h); 0: none
-  // kCmdDecode with drafts, kCmdSpecBatch: a long prompt's paused pass (slot weave_slot) goes on inside the run. Before the run's step number k the pass is
-  // brought k x weave_rate / 1024 layers past where the run found it, weave_to at most (20: its end), queued ahead of the step. The count of steps decides, so
-  // every rank queues the same layers before the same step. weave_rate 0: none.
-  int32_t weave_slot = -1, weave_rate = 0, weave_to = 0;
+  // a run's slices of a paused pass; rate: 1/1024 layers a step
+  int32_t weave_slot = -1, weave_rate = 0, weave_to = 0, weave_set = 0;
   // kCmdTokens under copy drafting with DSGB10_COPY_DELTA (pmirror.h; all 0: the tokens as ever). mir_gen: the number of this set
   // of the slot's tokens, which every rank records with the slot. mir_base != 0: the payload is the prompt's tail from pos0,
   // meant for mirrors that hold set mir_base's tokens below pos0: every rank first says whether its record of the slot agrees
@@ -266,6 +268,7 @@ struct DecodeEnd {
   int32_t last = 0;    // the token the last of them fed
   uint32_t why = kEndStop;
   bool paused = false;  // a step of a lone run with drafts read the pause word
+  runstart::Kept kept;  // the rows its last step chose for the next run
   int written = 0;     // positions [fed, written) past them were written too (the queued step, rejected
                        // drafts; the draft module's windows hold its block keys up to 5 past the anchor)
   // DSpark: verify steps, the drafts they verified and accepted, and how many verified 0..5
@@ -344,6 +347,8 @@ struct BatchEntry {
   int32_t stop[kMaxStop] = {};
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
+  int32_t rows = 1;                  // with kBatchKept: its rows of the run's first step
+  int32_t drafts[runstart::kMost - 1] = {};
 };
 constexpr uint32_t kCtlPause = 1u << 31;
 // The ride (every rank, at the same point of the command stream): one host all-gather of each rank's reading of its image stream (the
@@ -362,7 +367,9 @@ void split_ride_run(model::Model& m, const RideReq& mine);
 // queued runs and counts (its tokens are the entries'); without it a pause ends the entries at once and the queued step's tokens are dropped
 // kBatchWindow (kCmdSpecBatch, with turn_steps): the count is the decoders' window between a reader's units;
 // the entries it ends end as paused (kEndPause)
-enum : uint32_t { kBatchSolo = 1, kBatchKeep = 2, kBatchWindow = 4 };
+// kBatchKept (kCmdSpecBatch, one group): the first step
+// verifies the entries' kept rows; else one row of each
+enum : uint32_t { kBatchSolo = 1, kBatchKeep = 2, kBatchWindow = 4, kBatchKept = 8 };
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;      // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now
@@ -409,6 +416,10 @@ struct SpecBatchStats {
 // The learner at a start: the set prices' shape; DSGB10_STEP_LEARN=0: off (rank 0's alone: prices and trials travel in the command).
 // Tests: DSGB10_STEP_PRICES (StepPrices::load), DSGB10_STEP_TRIAL (every so many steps two trials), DSGB10_STEP_LOG=1 (every step printed)
 void step_prices_start(StepPrices& p, const model::Model& m);
+// kCmdDrafts on this rank: entry k's rows (run_start.h)
+std::vector<runstart::Kept> run_drafts(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd);
+// The most rows of a step of S entries
+int step_rows_cap(const model::Model& m, int S);
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, const OnStep& step = {});
 

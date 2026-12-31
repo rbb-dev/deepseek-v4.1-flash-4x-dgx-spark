@@ -123,6 +123,7 @@ struct SplitRideState {
   uint64_t rides = 0, longest_ns = 0;
 };
 SplitRideState g_ride;
+static_assert(runstart::kMost <= model::ops::kSessTok && runstart::kAlone <= model::kMaxSessRows, "the kept rows fit a step");
 static_assert(ridewire::kLive == model::kMaxSlots && ridewire::kRanks == comm::kRanks, "the ride's wire is as wide as the engine's slot list and ring");
 using RideWire = ridewire::Wire;
 constexpr int kRideRoomProbe = 64;
@@ -455,7 +456,7 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   if (c.flags & kPfScore) m.score_next();
   if (!(c.flags & kPfResume)) m.prefill_apart((c.flags & kPfApart) != 0), m.prefill_from((int)(c.flags / kPfFrom & 127) * 64);
-  const uint64_t n = (c.flags & kPfResume) ? m.prefill_resume(c.cut)
+  const uint64_t n = (c.flags & kPfResume) ? m.prefill_resume(c.cut, c.rows_set)
                                            : m.prefill_slice(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
                                                              c.sp.ablit, c.rows_set, c.cut);
   if (c.next > 0 && !(c.flags & kPfResume)) m.prefill_lookup(c.pos0 + c.rows, c.next, c.rows_set);  // a piece's first command asked for it
@@ -514,23 +515,24 @@ float SpecRate::thresh(const Cmd& c) const {
 
 namespace {
 
-// A run's slices of a long prompt's paused pass (Cmd::weave_*).
+// A run's slices of a prompt's paused pass (Cmd::weave_*).
 struct Weave {
   model::Model& m;
   const Cmd& c;
   const int from;
-  Weave(model::Model& model, const Cmd& cmd) : m(model), c(cmd), from(cmd.weave_rate > 0 ? model.prefill_paused() : 0) {
+  Weave(model::Model& model, const Cmd& cmd) : m(model), c(cmd), from(cmd.weave_rate > 0 ? model.prefill_paused(cmd.weave_set) : 0) {
     if (cmd.weave_rate > 0 && from < 1) die("cmd: a run weaves a pass that is not paused");
   }
   void before(int launched) {  // before the launch of the run's step number `launched`
-    const int at = from > 0 ? m.prefill_paused() : 0;
+    const int at = from > 0 ? m.prefill_paused(c.weave_set) : 0;
     if (at < 1) return;  // none, or it ended in this run
     const int to = std::min(from + il::weave_layers(c.weave_rate, launched), (int)c.weave_to);
     if (to <= at) return;
-    const int slot = m.slot();
+    const int slot = m.slot(), end = m.prefill_layers(c.weave_set) + m.prefill_replay(c.weave_set);
     m.use_slot(c.weave_slot);
-    m.prefill_resume(to >= m.prefill_layers() ? 0 : to);
+    m.prefill_resume(to >= end ? 0 : to, c.weave_set);
     m.use_slot(slot);
+    if (to < end && m.prefill_paused(c.weave_set) != to) die("cmd: a run's slice to layer %d of %d ended at %d", to, end, m.prefill_paused(c.weave_set));
   }
 };
 
@@ -579,8 +581,9 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   auto verify_next = [&](int bound, int n) { weave.before(n), verify(bound); };
   std::vector<int32_t> toks{c.tokens[0]};  // tok_0, tok_1, ...: positions pos0, pos0 + 1, ...
   int next_snap = c.snap_every > 0 ? (c.pos0 / c.snap_every + 1) * c.snap_every : INT32_MAX;
+  const int rows0 = std::max(1, c.rows);  // over 1: the last run's rows, verified by the first step
   cfg.thresh = gate_of();
-  e.gate(cfg.thresh);
+  if (rows0 == 1) e.gate(cfg.thresh);
 #ifdef DSGB10_DEV  // development builds only (engine/model/CMakeLists.txt DSGB10_DEV): upstream's step log and hidden-state dump
   static FILE* const slog = [] {
     const char* v = getenv("DSGB10_STEP_LOG");
@@ -600,12 +603,25 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   std::vector<int32_t> slog_in{c.tokens[0]};
   if (slog) std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.3f,\"n_top\":%d}\n", c.pos0, c.max_new, c.sp.temperature, c.sp.n_top);
 #endif
-  const uint64_t first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
-  int launched = 1, prev_rows = 1;
+  uint64_t first;
+  if (rows0 > 1) {
+    model::SpecNext x;
+    if (rows0 > model::ops::kSessTok) die("decode: a run starts from %d rows", rows0);
+    x.rows = rows0, x.pos0 = c.pos0;
+    std::copy(c.tokens, c.tokens + rows0, x.tok);
+    m.spec_set_next(1, &x);
+    first = verify(c.pos0 + rows0 - 1);
+    m.engram_late(c.pos0, rows0, c.tokens);
+  } else {
+    first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
+  }
+  int launched = 1, prev_rows = rows0;
   // c.turn_steps (the decoders' window as a count): no step is launched past it (turns::solo_may_launch)
   const bool counted = c.turn_steps > 0;
   bool paused = false;  // a step read the pause: what is launched runs to its end and every token of it counts
-  if (c.ahead && c.pos0 + 1 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused)) verify_next(c.pos0 + 1 + kR, launched), ++launched;
+  if (c.ahead && c.pos0 + rows0 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused) &&
+      (rows0 == 1 || turns::solo_ahead_keeps_window(c.pos0, rows0, kR, next_snap)))
+    verify_next(c.pos0 + rows0 + kR, launched), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
@@ -660,7 +676,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (g_log_detail) g_t_late.push_back(now_s());
     if (model::copy::mode() & model::copy::kAdapt) e.copy_obs(o.copy_obs[0], o.copy_chance);
     e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + kBlock));
-    if (i > 0) {
+    if (i > 0 || rows0 > 1) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       e.copy_long.add(o.step_rows, o.rows);
       if (o.step_rows > model::copy::kStepRows && o.step_rows < model::copy::kSoloLong)
@@ -724,6 +740,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 #endif
       e.fed = kv_end - c.pos0;
       e.last = toks[e.fed - 1];
+      if (by_count) e.kept.take(o.next_pos0, o.next_rows, o.next_tok, H, toks.back(), runstart::kAlone);
       return e;
     }
     if (i + 1 == launched && turns::solo_may_launch(launched, c.turn_steps, paused)) {
@@ -986,6 +1003,12 @@ void step_prices_start(StepPrices& p, const model::Model& m) {
   if (const char* e = getenv("DSGB10_STEP_LOG"); e && *e) p.log = std::atoi(e) != 0;
   if (const char* e = getenv("DSGB10_STEP_PRICES"); !p.load(e)) die("DSGB10_STEP_PRICES=%s: sessions:rows=ms,rows=ms/sessions:..", e);
 }
+// With DSGB10_WIDE steps of DSGB10_WIDE_S entries or more (6)
+// may reach those rows; fewer keep the 16-row steps
+int step_rows_cap(const model::Model& m, int S) {
+  static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
+  return S >= wide_s ? m.spec_batch_rows() : model::kDecodeRows;
+}
 // kCmdSpecBatch (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, const OnStep& step) {
@@ -1017,6 +1040,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     int32_t tok[model::ops::kSessTok] = {};
   };
   std::vector<Next> nx(n);
+  const bool kept = (c.flags & kBatchKept) != 0;  // the first step is a verify step, as those after it
+  if (kept && c.groups > 1) die("spec batch: kept rows with %d groups", c.groups);
   std::vector<int> pin, live_h;
   for (const int32_t h : c.live)
     if (h > 0) live_h.push_back(h);
@@ -1030,6 +1055,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     feed[k] = std::min(pos_end[k], x.limit - 1);
     toks[k].push_back(x.token);
     nx[k].pos0 = x.pos0, nx[k].tok[0] = x.token;
+    if (kept) nx[k].rows = x.rows, std::copy(x.drafts, x.drafts + x.rows - 1, nx[k].tok + 1);
     next_snap[k] = x.snap_every > 0 ? (x.pos0 / x.snap_every + 1) * x.snap_every : INT32_MAX;
     if (x.handle >= 0) pin.push_back(x.handle);
     if (x.max_new < 1 || x.pos0 >= x.limit) live[k] = 0, d.why = x.max_new < 1 ? kEndLength : kEndContext;
@@ -1118,10 +1144,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // DSGB10_BUDGET=1: every entry may draft up to the rows left after one per entry, and the
     // device's gate keeps the step within kMaxRows by survival across the entries (lossless)
     static const bool budget = getenv("DSGB10_BUDGET") && atoi(getenv("DSGB10_BUDGET")) > 0;
-    // With DSGB10_WIDE (the model's spec_batch_rows() > 16), steps of at least DSGB10_WIDE_S entries (6) may
-    // reach those rows; fewer entries keep the 16-row steps
-    static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
-    const int rows_cap = S >= wide_s ? m.spec_batch_rows() : model::kDecodeRows;
+    const int rows_cap = step_rows_cap(m, S);
     const int most = m.batch_drafts(S);
     const int cap = !S ? 0 : budget ? std::min({most, c.spec_drafts, rows_cap - S})
                                     : std::min({most, c.spec_drafts, (rows_cap - S) / S});
@@ -1150,7 +1173,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     b.pos_bound = std::min(bound, lim - 1);
     b.per_entry_bound = true;
-    if (!given) weave.before(launched_n);
+    if (!given && launched_n > 0) weave.before(launched_n);
     s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);
@@ -1170,7 +1193,18 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   bool any_live = false;
   for (int k = 0; k < n; ++k) any_live |= live[k] != 0;
   if (any_live) {
-    launch(true, false);
+    if (kept) {
+      std::vector<model::SpecNext> x(n);
+      for (int k = 0; k < n; ++k) {
+        x[k].rows = nx[k].rows, x[k].pos0 = nx[k].pos0;
+        std::copy(nx[k].tok, nx[k].tok + nx[k].rows, x[k].tok);
+      }
+      m.spec_set_next(n, x.data());
+      launch(false, false);
+      late_rows(q.back());
+    } else {
+      launch(true, false);
+    }
     if (c.ahead && fits() && may_launch()) launch(false, true);
   }
   uint64_t prev_id = 0;
@@ -1220,7 +1254,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         continue;
       }
       if (model::copy::mode() & model::copy::kAdapt) d.copy_obs(o.copy_obs[k], o.copy_chance);
-      if (i > 0) {
+      if (i > 0 || kept) {
         ++d.vsteps, d.verified += sr - 1, d.accepted += er - 1;
         ++d.rows_hist[std::min(sr - 1, kD)];
       }
@@ -1306,10 +1340,35 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   }
   for (int k = 0; k < n; ++k)
     if (live[k]) die("spec batch: entry %d is still live at the end of the run", k);
+  for (int k = 0; k < n; ++k)
+    if (end[k].why == kEndPause || end[k].why == kEndTurn) end[k].kept.take(nx[k].pos0, nx[k].rows, nx[k].tok, H[k], toks[k].back(), runstart::kMost);
   m.use_slot(slot0);
   if (prices && stats.steps > 1) learn(m.gpu_ms(prev_id));  // the run's last step
   if (st) *st = stats;
   return end;
+}
+
+std::vector<runstart::Kept> run_drafts(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd) {
+  model::SpecBatch b;
+  b.n = (int)e.size(), b.budget = c.rows, b.with_rows = c.pos0, b.with_tok = (float)c.spec_tok;
+  b.cfg.max_drafts = std::clamp(c.spec_drafts, 0, dspark::draft_rows());
+  b.cfg.gate = c.spec_gate;
+  std::copy(c.spec_row_ms, c.spec_row_ms + model::ops::kDrafts + 1, b.cfg.step_ms);
+  std::copy(c.price, c.price + model::ops::kPriceBodies, b.price);
+  for (int k = 0; k < b.n; ++k) {
+    const BatchEntry& x = e[k];
+    b.on[k] = 1, b.slot[k] = x.slot, b.token[k] = x.token, b.pos0[k] = x.pos0, b.sp[k] = x.sp;
+    b.cap[k] = std::min(b.cfg.max_drafts, model::ops::kBatchDrafts);
+    b.pos_end[k] = (int)std::min<int64_t>(x.limit, (int64_t)x.pos0 + x.max_new);
+    b.cfg.pos_end = std::max(b.cfg.pos_end, b.pos_end[k]);
+    b.thresh[k] = SpecRate{x.spec_tok, x.spec_ms}.thresh(c);
+  }
+  wd.started = now_s();
+  const model::SampleOut& o = m.wait(m.launch_drafts(b));
+  wd.started = 0;
+  std::vector<runstart::Kept> kept(b.n);
+  for (int k = 0; k < b.n; ++k) kept[k].take(o.next_spos0[k], o.next_srows[k], o.next_stok[k], e[k].pos0, e[k].token, runstart::kMost);
+  return kept;
 }
 
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
@@ -1431,6 +1490,12 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       wd.started = now_s();
       m.wait(run_rows(m, c));
       wd.started = 0;
+    } else if (c.op == kCmdDrafts) {
+      if (c.n < 1 || c.n > model::ops::kMaxSess) die("cmd: a draft pass of %d replies", c.n);
+      std::vector<BatchEntry> e((size_t)c.n);
+      bcast_payload(ring, e.data(), e.size() * sizeof(BatchEntry), rank);
+      mirror_note(mirrors, e);
+      run_drafts(m, c, e, wd);
     } else if (c.op == kCmdPromptEnd) {
       wd.started = now_s();
       m.wait(m.prompt_end_sample(c.pos0, c.sp));

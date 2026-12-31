@@ -47,6 +47,9 @@
 #include "model/vmm.h"
 
 namespace model {
+namespace ops {
+struct DraftDepth;  // spec_batch.h
+}
 namespace detail {
 
 using bf16 = __nv_bfloat16;
@@ -902,6 +905,10 @@ struct Model::Impl {
   int spec_batch_check(const SpecBatch& b, bool given);
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
+  void spec_set_next(int n, const SpecNext* next);
+  uint64_t launch_drafts(const SpecBatch& b);
+  void spec_draft_entries(int S, int nd);
+  void spec_gate_entries(ops::DraftDepth* dd, int with_rows = 0, float with_tok = 0);
   void engram_late_rows(int R, const int32_t* tok, const int32_t* pos, const int32_t* slot);
 };
 

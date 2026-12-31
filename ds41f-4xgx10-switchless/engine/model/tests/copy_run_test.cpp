@@ -92,6 +92,7 @@ struct Result {
 // The reply: positions P0 .. P0 + L - 1 hold text[0 .. L) with `edits` (position -> other token). The model's sample of row r
 // (position P + r) is truth(P + r + 1). rows: the DSGB10_COPY_ROWS value (8 = long steps off). ring: the mirror's cap (0: room for
 // the whole history, as before the ring); a smaller one holds the history's last `ring` positions.
+int sure_n = 0, sure_wrong = 0, long_n = 0;  // long_follows against the step that came
 Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& edits, int rows, int enter, const Rules& rl,
              bool present_rule, int ring = 0, int shared = 0) {  // shared: 1 every step a shared one, 2 every other one
   const int P0 = (int)text.size();
@@ -117,8 +118,10 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
   bool verify = false;
   int32_t drafts[kMaxLong + 1];
   while (true) {
-    append_step(s.u, pos0, count, rowtok, bonus);
     const int P = pos0 + count;
+    const bool plain = !present_rule && !shared && !rl.no_walk && !rl.no_fails;
+    const bool sure = plain && verify && long_follows(run, s.u, pos0, step_rows, count, rowtok, bonus, P, P0 + L + 100 - 1 - P, cap, enter, xb);
+    append_step(s.u, pos0, count, rowtok, bonus);
     ++R.steps;
     R.out_tokens += count;
     if (P - P0 >= L - (rows > 64 ? 134 : 70)) break;
@@ -147,6 +150,7 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
     }
     if (n > R.max_drafts) R.max_drafts = n;
     const bool is_long = n > kMaxDrafts;
+    if (plain) long_n += is_long, sure_n += sure && is_long, sure_wrong += sure && !is_long;
     const int rws = 1 + n;
     if (!(rws <= 8 || (shared && rws <= 16) || (rws >= 29 && rws <= 32 && rows >= 32) || (rws >= 57 && rws <= 64 && rows >= 64) || (rws >= 113 && rws <= 128 && rows >= 128))) ++R.bad_rows;
     if (is_long) ++R.long_steps;
@@ -680,6 +684,47 @@ int main() {
   r1_past_cap();
   p1_count();
   p1_line();
+  for (const int above : {0, 4, 8, 12, 16}) {  // a full ring, the cursor just above its oldest position
+    const int cap = 256, len = 1000, count = 8, pos0 = len - 1, P = pos0 + count;
+    Sim s(cap);
+    const auto tok = [](int q) { return (int32_t)(100 + q % 193); };
+    for (int q = len - cap; q < len; ++q) s.tok[q % cap] = tok(q);
+    s.u.len = len;
+    Run r{};
+    r.cur = len - cap + above, r.pos = pos0, r.len = 200, r.idx = 1;
+    int32_t rows[9], out[kMaxLong + 1];
+    for (int j = 0; j <= count; ++j) rows[j] = tok(r.cur + j - 1);
+    const bool sure = long_follows(r, s.u, pos0, count, count, rows, rows[count], P, 1000, cap_idx(64), 16, exact_mask(64));
+    append_step(s.u, pos0, count, rows, rows[count]);
+    const int n = run_step(r, s.u, true, pos0, count, count, rows, rows[count], P, 1000, cap_idx(64), 16, exact_mask(64), out);
+    say(!sure || n > kMaxDrafts, "red: a cursor the ring drops at this step promises no long one");
+    say(sure == (n > kMaxDrafts), "and one it keeps does");
+  }
+  {  // Model::launch_drafts: a given step of a prompt's last token
+    std::vector<int32_t> t;
+    for (int i = 0; i < 40; ++i) t.push_back(500 + i);
+    for (int i = 0; i < 30; ++i) t.push_back(900 + i);
+    for (int i = 0; i < 20; ++i) t.push_back(500 + i);
+    const int n = (int)t.size(), first = 520;  // inside the passage
+    Sim a(256), b(256);
+    const auto set = [&](Sim& s, int to) { std::copy(t.begin(), t.begin() + to, s.tok.begin()), s.u.len = to, index_range(s.u, 0, to - 1); };
+    set(a, n), set(b, n - 1);
+    append_step(a.u, n - 1, 1, &t[n - 1], first), append_step(b.u, n - 1, 1, &t[n - 1], first);
+    say(a.u.len == n + 1 && a.u.len == b.u.len && a.u.base == b.u.base && a.tok == b.tok && a.tab == b.tab, "the mirror is as after a step that read the last token");
+    Pend pd{};
+    int32_t out[kMaxDrafts];
+    Match m;
+    const int got = propose(a.u, n, nullptr, 0, kMaxDrafts, kOrder, out, &m);
+    say(got == kMaxDrafts && out[0] == 521 && out[got - 1] == 520 + got, "the first token's copies");
+    pd.pos = n, pd.n = pd.m = (int8_t)got, pd.bucket = (int8_t)m.bucket, pd.whole = 1;
+    std::copy(out, out + got, pd.tok);
+    say(outcome(pd, false, -1, n - 1, 1, first).bucket < 0 && outcome(pd, false, -1, n, 1, 521).bucket < 0, "neither the pass nor a run that starts with one row scores them");
+    const Taken k = outcome(pd, true, -1, n, 1 + got, 521 + got);
+    say(k.bucket == m.bucket && k.landed == got, "the step that verifies them does");
+  }
+  say(sure_wrong == 0, "long_follows: a step it is sure of is a long one, its draft pass is not needed");
+  say(long_n > 100 && 10 * sure_n >= 9 * long_n, "red: and it is sure of nine in ten");
+  std::printf("long steps %d, known before the draft pass %d\n", long_n, sure_n);
   std::printf("copy_run_test: %d checks, %d failed, %d controls rejected\n", checks, fails, controls);
   return fails ? 1 : 0;
 }

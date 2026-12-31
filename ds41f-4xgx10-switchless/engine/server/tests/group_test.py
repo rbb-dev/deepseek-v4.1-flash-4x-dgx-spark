@@ -22,8 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from slice_test import TOKENS, Mux, ttft  # noqa: E402
 from serve_test import load_npy_i32  # noqa: E402
 
-S0 = 0x67726f7500000000  # 'grou'
+S0 = 0x67726f7500000000 + (int(time.time()) % 100000) * 1000  # 'grou', new ids in every run
 TOGETHER_S = 0.09  # first tokens of one pass come within this
+KEPT_US = 20000  # a kept prompt end runs no row: start to first token
 # Where a prompt sent again restarts: server/resend.h
 LENS = [150, 300, 149, 30, 380, 142, 151, 28, 256, 153, 127, 128, 147, 12, 150, 95]
 
@@ -97,10 +98,24 @@ def again(e, rids, refs, what, one_by_one=None, ahead=None):
     got = [e.go(e.recs[r]['name'], e.recs[r]['prompt'], session=e.recs[r]['session'], **kw(r)) for r in rids]
     e.pump(lambda: e.finished(r0, *got))
     compare(e, got, refs, '%s, sent again all at once' % what)
+    check(any(all_kept(e.recs[r]) for r in got), 'CONTROL: a prompt sent again is answered from its kept end')
     one_pass(e, got, one_by_one)
 
 
+def all_kept(rec):
+    """Whether the prompt was answered from its kept end: every token but the last counts as cached. A restart is even, so of an odd length one row may have run"""
+    n, d = len(rec['prompt']), rec['done']
+    return n >= 128 and d['cached'] == n - 1 and (n % 2 == 0 or d['prefill_us'] < KEPT_US)
+
+
 def one_pass(e, rids, one_by_one):
+    kept = [r for r in rids if all_kept(e.recs[r])]
+    rids = [r for r in rids if r not in kept]
+    if kept:
+        ms = [e.recs[r]['done']['prefill_us'] / 1e3 for r in kept]
+        check(1e3 * max(ms) < KEPT_US, '%d with a kept end: each at once (%s ms)' % (len(kept), ' '.join('%.1f' % x for x in ms)))
+    if len(rids) < 2:
+        return print('  %d read: none to come together with' % len(rids))
     s = spread(e, rids)
     if one_by_one:
         check(s > TOGETHER_S, 'read one after another: the first tokens %.0f ms apart' % (1e3 * s))
@@ -138,6 +153,7 @@ def main():
     print('1. each alone: cold twice, then from the cache')
     refs = [e.alone(n, **k) for n, k in P]
     cold = [e.alone(n, **k) for n, k in P]
+    check(not any(r['done']['cached'] for r in refs + cold), 'CONTROL: the store holds none of these sessions yet')
     check(all(equal(x, y) for x, y in zip(refs, cold)), 'a prompt read cold twice gives the same reply twice')
     warm = [e.alone(n, base=r['session'], **k) for (n, k), r in zip(P, refs)]
     check(all(equal(x, y) for x, y in zip(refs, warm)), 'and from the cache the same once more')
