@@ -9,10 +9,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
+
+#include "lease.h"
 
 namespace memlimit {
 
 constexpr uint64_t kPage = 4096;
+constexpr uint64_t kPastRange = 1ull << 49;  // over any range
+constexpr double kRangesS = 60.0;  // between two looks at the helper's ranges
 constexpr double kTimeoutS = 2.0;  // every call: a hung dockerd fails it, never holds the engine
 
 // The request lines (exactly these: the helper refuses anything else)
@@ -54,7 +59,7 @@ inline Read parse_read(const std::string& line) {
 
 // Each Spark's worker limit: its idle line and tenant 2's bytes on that rank, less rank 0's front-and-engine slice S (rank 0 only),
 // rounded up to the page
-inline uint64_t page_up(uint64_t b) { return (b + kPage - 1) / kPage * kPage; }
+inline uint64_t page_up(uint64_t b) { return lease::pages(b); }
 inline uint64_t worker_limit(uint64_t idle, uint64_t tenant_bytes, uint64_t s_slice, bool node1) {
   const uint64_t t = node1 ? (tenant_bytes > s_slice ? tenant_bytes - s_slice : 0) : tenant_bytes;
   return page_up(idle + t);
@@ -74,34 +79,30 @@ inline uint64_t range_max(const std::string& answer) {
   return std::strtoull(answer.c_str() + c + 1, nullptr, 10);
 }
 
-// Rank 0's tenant-2 bytes T split between its front-and-engine slice S (the leases' F + E, dsfront and rank 0) and its worker (W), and
-// what of T a grant may count on there (cover). fe_want: the open and waiting leases' F + E; fe_held: the granted ones'; held_all: every
-// granted byte (F + E + W); fe_largest: one lease's largest F + E.
-// S is the HELD F + E, and one largest F + E of headroom only while an ask waits for F + E and only out of what T holds beyond the held
-// leases, so the worker part never falls under the held W (counting the waiting asks' F + E, which hold nothing, would leave rank 0's
-// worker at its idle line under a granted W while T is short of its goal). The cover counts S only as far as it is held (a grant's F + E
-// is counted against the worker part too: conservative), so a grant the cover allows fits both parts
+// Rank 0's tenant-2 bytes T: its front-and-engine slice S (the
+// leases' F + E) and its worker (W).
+// fe_want: the open and waiting leases' F + E; fe_held: the
+// granted ones'; held_all: every granted byte; fe_largest: one
+// lease's largest F + E.
+// S is all of fe_want where T holds want_all; else fe_held
+// and, while an ask waits, up to one fe_largest of the rest
 struct Fe {
-  uint64_t want = 0, held = 0, held_all = 0, largest = 0;  // node1_split's fe_want, fe_held, held_all, fe_largest (rank 0's book)
+  uint64_t want = 0, held = 0, held_all = 0, largest = 0, want_all = ~0ull;  // node1_split's
 };
 struct Node1Split {
-  uint64_t s = 0, worker = 0, cover = 0;
+  uint64_t s = 0, worker = 0;
 };
-inline Node1Split node1_split(uint64_t tenant, uint64_t fe_want, uint64_t fe_held, uint64_t held_all, uint64_t fe_largest) {
+inline Node1Split node1_split(uint64_t tenant, uint64_t fe_want, uint64_t fe_held, uint64_t held_all, uint64_t fe_largest, uint64_t want_all = ~0ull) {
   Node1Split r;
   const uint64_t spare = tenant > held_all ? tenant - held_all : 0;
-  r.s = fe_held + (fe_want > fe_held ? std::min(fe_largest, spare) : 0);
-  r.worker = tenant > r.s ? tenant - r.s : 0;
-  r.cover = r.worker + std::min(r.s, fe_held);
+  const bool every = want_all < tenant && tenant - want_all >= kPage;
+  const uint64_t w = page_up(held_all - fe_held), most = tenant > w ? tenant - w : 0;
+  r.s = std::min(most, page_up(every ? fe_want : fe_held + (fe_want > fe_held ? std::min(fe_largest, spare) : 0)));
+  r.worker = tenant - r.s;
   return r;
 }
 
-// The bytes of tenant 2 a rank's worker limit covers: its limit over the idle line, and on rank 0 the slice S its front holds (0
-// elsewhere), whatever the worker's limit (with T <= S rank 0's worker sits at its idle line and S is all the coverage)
-inline uint64_t applied_tenant_of(uint64_t lim, uint64_t idle, uint64_t s) { return (lim > idle ? lim - idle : 0) + s; }
-// whether rank 0's S counts as covered now without a front limit set: no front base (none to set), or the helper limits no front here
-// (its config on rank 0's Spark has none); with a managed front only once its limit was set
-inline bool s_counts(bool node1, uint64_t front_base, bool front_unmanaged) { return node1 && (front_base == 0 || front_unmanaged); }
+inline uint64_t over(uint64_t limit, uint64_t idle) { return limit > idle ? limit - idle : 0; }
 // tenant 2's want: the leases' asks, and while the helper limits rank 0's Spark one largest F + E more, so its worker gets T - S >= its W
 inline uint64_t tenant_want(uint64_t asks, uint64_t largest_fe, bool limited) { return asks + (limited ? largest_fe : 0); }
 // Tenant 2's goal and the borrowers' limits' target, MiB, from what it holds
@@ -124,10 +125,10 @@ constexpr double kDownS = 5.0;
 // While a helper is reported down and asks wait, the limits are gathered again (kCmdLimits) at most this often, not on every pass
 constexpr double kDownRereadS = 0.2;
 inline bool down_reread_due(bool down, bool asks_wait, double now, double last) { return down && asks_wait && now - last >= kDownRereadS; }
-// The next gather of the limits (kCmdLimits): an ask that waits only for the
-// read-back of a raise is read again kCoverRereadS on, else once a second;
-// each gather in a row that still lags doubles the wait, up to the second.
+// The next gather of the limits; `reads`: lagging ones in a
+// row
 constexpr double kCoverRereadS = 0.05;
+constexpr int kLowerReads = 10;  // a lower's read-backs, kCoverRereadS apart
 inline double limits_next_at(double now, bool cover_waits, int reads) {
   if (!cover_waits) return now + 1.0;
   double d = kCoverRereadS;
@@ -141,10 +142,12 @@ inline bool down(double since_read_s, double since_raise_refused_s, bool raise_r
 constexpr uint64_t kDown = ~0ull - 1;        // applied_tenant's answer while down after a refused raise (no rank answers more: ~0 is "no helper")
 constexpr uint64_t kDownSilent = ~0ull - 2;  // ... while down because the helper answered no read for kDownS
 inline bool is_down(uint64_t applied) { return applied == kDown || applied == kDownSilent; }
-// A rank's answer to a gather of the limits, in bytes of tenant 2: what a grant may count on, and what the limit in force still holds (a
-// shrink of tenant 2 waits for it). Both ~0 without a helper, both kDown or kDownSilent while it is down.
+// A rank's answer to a gather: the W and the F + E covered,
+// the most its limits may stand at. ~0: not limited here; w
+// kDown or kDownSilent while the helper is down
 struct Applied {
-  uint64_t cover = ~0ull, hold = ~0ull;
+  uint64_t w = ~0ull, fe = ~0ull, hold = ~0ull;
+  uint64_t w_top = ~0ull, fe_top = ~0ull;  // of the helper's ranges
 };
 // The server's view of the helpers across its gathers of the limits: when they went down, and whether they are down now. A reading of
 // kDownSilent says the helper went silent kDownS before it; one of kDown, at that reading.
@@ -161,6 +164,80 @@ struct DownClock {
     }
     if (since != 0 && ++ups >= kUpSettle) since = 0, ups = 0;  // a flapping helper keeps its down time until it stays up
   }
+};
+// Rank 0's view of the limits. `held`: tenant 2's bytes less a
+// give-back in flight; `fits(room)`: the first waiting ask's
+struct Pace {
+  double next_at = 0;
+  uint64_t w = ~0ull, fe = ~0ull;    // covered on every rank
+  uint64_t hold = 0;                 // the most any rank's limits may stand at
+  bool down = false;                 // a rank's helper is
+  int down_rank = -1;
+  double down_since = 0;
+  uint64_t w_top = ~0ull, fe_top = ~0ull;
+  lease::Room lendable(uint64_t held) const { return {held, w, fe, w_top, fe_top}; }
+  lease::Room bytes(uint64_t held) const { return {held, ~0ull, ~0ull, w_top, fe_top}; }  // ... were the limits there
+  // An ask waits only for the limits, and none was sent for it
+  template <class F>
+  bool raise_due(uint64_t held, F fits) const {
+    return !down && reads_ == 0 && fits(bytes(held)) && !fits(lendable(held));
+  }
+  // An ask waits only for a gather that is due.
+  template <class F>
+  bool ask_due(double now, uint64_t held, F fits) const {
+    return (now >= next_at || raise_due(held, fits)) && fits(bytes(held));
+  }
+  // The next gather is due. `at_work`: a lease is open or tenant
+  // 2 holds bytes; `size`: the limits' target, MiB
+  template <class F>
+  bool due(double now, bool at_work, bool asks_wait, int64_t size, uint64_t held, F fits) {
+    if (size < target_.first) next_at = std::min(next_at, now);
+    if (down_reread_due(down, asks_wait, now, reread_at_)) next_at = reread_at_ = now;
+    if (raise_due(held, fits)) next_at = std::min(next_at, now);
+    return at_work && now >= next_at;
+  }
+  // When a lower is next sent or read back.
+  double lower_at(bool at_work, int64_t size) const {
+    if (!at_work) return 1e18;
+    if (size < target_.first) return 0;
+    return hold > (uint64_t)target_.first << 20 ? next_at : 1e18;
+  }
+  // The ranks' answers. True: the helpers went down or came up
+  template <class F>
+  bool answer(const Applied* all, int n, double now, std::pair<int64_t, uint64_t> target, uint64_t held, F fits) {
+    const bool was = down;
+    bool silent = false;
+    w = fe = w_top = fe_top = ~0ull, hold = 0, down_rank = -1;
+    for (int r = 0; r < n; ++r) {
+      w_top = std::min(w_top, all[r].w_top), fe_top = std::min(fe_top, all[r].fe_top);
+      if (is_down(all[r].w)) {
+        if (down_rank < 0) down_rank = r;
+        silent = silent || all[r].w == kDownSilent;
+        continue;
+      }
+      if (all[r].hold != ~0ull) hold = std::max(hold, all[r].hold);
+      w = std::min(w, all[r].w), fe = std::min(fe, all[r].fe);
+    }
+    down = down_rank >= 0;
+    if (down) w = fe = 0;
+    clock_.reading(down, silent, now);
+    down_since = clock_.since;
+    const bool lags = !down && fits(bytes(held)) && !fits(lendable(held));
+    const bool high = hold > (uint64_t)target.first << 20;
+    if (!lags || target != target_) reads_ = 0;
+    if (!high || target != target_) lowers_ = 0;
+    target_ = target;
+    next_at = std::min(limits_next_at(now, lags, reads_), limits_next_at(now, high, std::max(0, lowers_ - kLowerReads)));
+    reads_ += lags, lowers_ += high;
+    return down != was;
+  }
+  int reads() const { return reads_; }
+
+ private:
+  int reads_ = 0, lowers_ = 0;  // gathers in a row for one target: lagged; still high
+  std::pair<int64_t, uint64_t> target_{-1, 0};
+  DownClock clock_;
+  double reread_at_ = 0;
 };
 // The worker's idle line the engine assumes: the line pico-media.service starts the container at and the helper floors at
 constexpr int kMediaIdleMibDefault = 128;

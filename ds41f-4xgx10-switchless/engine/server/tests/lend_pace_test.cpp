@@ -5,6 +5,7 @@
 #include <string>
 
 #include "../lend_pace.h"
+#include "../memlimit.h"
 #include "model/store_geom.h"
 
 namespace {
@@ -99,6 +100,37 @@ int main() {
     check(std::string(lendpace::why_text(Why::Setting)) == "a setting" && std::string(lendpace::why_text(Why::Change)) == "a tenant's change" &&
               std::string(lendpace::why_text(Why::Begin)) == "a tenant's change" && std::string(lendpace::why_text(Why::Settle)) == "groups owed",
           "the words of the log line");
+  }
+  {  // a change between two steps ends no run (lend_ride.h)
+    using lendpace::Why;
+    lendpace::State s;
+    s.begin_wanted = true, s.rides = true;
+    check(!lendpace::pause_due(s) && lendpace::ride_due(s), "a begin that rides: asked for, no pause");
+    s = {}, s.change_active = true, s.now = 1.0, s.poll_at = 1.1, s.rides = true;
+    check(!lendpace::pause_due(s) && !lendpace::ride_due(s), "a poll that is not due: neither");
+    s.now = 1.1;
+    check(!lendpace::pause_due(s) && lendpace::ride_due(s), "a due poll rides");
+    s.ride_asked = true;
+    check(!lendpace::pause_due(s) && !lendpace::ride_due(s), "asked for and not read yet: neither asked again nor a pause");
+    s.ride_asked = false, s.rides = false;
+    check(lendpace::pause_why(s) == Why::Change && !lendpace::ride_due(s), "a due poll that does not ride pauses as before");
+    s = {}, s.answer_waits = true;
+    check(lendpace::pause_why(s) == Why::Change && !lendpace::ride_due(s), "an answer that waits for the loop pauses");
+    s = {}, s.begin_wanted = true, s.rides = true, s.lease_due = true;
+    check(lendpace::pause_why(s) == Why::Lease && !lendpace::ride_due(s), "a run that ends for a lease takes the change along: no ride");
+    s.lease_due = false, s.config_waiting = true;
+    check(lendpace::pause_why(s) == Why::Setting && !lendpace::ride_due(s), "and one that ends for a setting");
+    s = {}, s.limits_due = true;
+    check(!lendpace::pause_due(s) && lendpace::ride_due(s), "a gather of the limits that rides: asked for, no pause");
+    s.ride_asked = true;
+    check(!lendpace::ride_due(s), "once");
+    s = {}, s.limits_due = true, s.admission_due = true;
+    check(lendpace::pause_why(s) == Why::Admission && !lendpace::ride_due(s) && std::string(lendpace::why_text(Why::Admission)) == "an image request's admission",
+          "an admission ends the run, and the loop gathers");
+    s.lease_due = true;
+    check(lendpace::pause_why(s) == Why::Admission, "it is named before a lease");
+    s = {}, s.change_active = true, s.now = 1.1, s.poll_at = 1.1, s.limits_due = true;
+    check(lendpace::pause_why(s) == Why::Change && !lendpace::ride_due(s), "a due poll that does not ride pauses, whatever the limits ask");
   }
   {
     // the expert re-route asked for is applied between two commands, while requests run too (the run paused for its CONFIG)
@@ -243,6 +275,40 @@ int main() {
     check(lendpace::idle_ms(far, 10, 250) == 250, "an ask whose time has passed waits for room, not for the clock: the loop does not turn without a pause");
     far.limits_at = 9.9;
     check(lendpace::idle_ms(far, 10, 250) == 1, "red: a gather overdue goes at the next pass: 1 ms [250]");
+    // an idle engine whose last lease ended: the loop's sleeps
+    // until the limits are down
+    const auto down = [](double helper, double until, int* passes) {
+      memlimit::Pace p;
+      const auto none = [](const lease::Room&) { return false; };
+      const uint64_t lent = 2ull << 20;
+      const auto answer = [&](double t, int64_t size, uint64_t hold) {
+        memlimit::Applied a;
+        a.hold = hold;
+        p.answer(&a, 1, t, {size, 0}, lent, none);
+      };
+      answer(0, 2, lent);
+      double t = 0.5, asked = 0;
+      for (*passes = 0; t < until; ++*passes) {
+        if (p.due(t, true, false, 0, lent, none)) {
+          if (!asked) asked = t;
+          answer(t, 0, t - asked >= helper ? 0 : lent);
+          if (p.hold == 0) break;
+        }
+        lendpace::IdleDue d;
+        d.limits_at = p.next_at, d.lower_at = p.lower_at(true, 0);
+        t += 1e-3 * lendpace::idle_ms(d, t, 250);
+      }
+      return t - 0.5;
+    };
+    int passes = 0;
+    const double s = down(0.03, 100, &passes);
+    std::printf("     an idle engine's limits are down %.0f ms after the last lease, %d passes\n", 1e3 * s, passes);
+    check(s < 0.06, "red: an idle engine lowers the limits at once and reads them back 50 ms on [500]");
+    down(1e9, 60.5, &passes);
+    check(passes < 280, "one that never comes: the loop sleeps as before");
+    memlimit::Pace p;
+    p.hold = 5ull << 20;
+    check(p.lower_at(false, 0) == 1e18 && p.lower_at(true, 0) == 1e18, "nothing lent, or no target sent: nothing to wait for");
   }
   std::printf("%s\n", fails ? "lend_pace_test FAILED" : "lend_pace_test passed");
   return fails ? 1 : 0;

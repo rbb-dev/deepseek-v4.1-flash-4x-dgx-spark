@@ -211,7 +211,7 @@ inline fe::Staged staged_without_leases(const fe::Stage& x) {
   return a;
 }
 // The kReconciled frame for a connection of version `ver` (empty below kVersionLease): ReconcileHead, then the open leases' req_ids
-inline std::vector<char> reconciled_frame(uint32_t ver, const std::vector<uint64_t>& ids) {
+[[gnu::noinline]] inline std::vector<char> reconciled_frame(uint32_t ver, const std::vector<uint64_t>& ids) {
   if (!has_lease(ver)) return {};
   const fe::ReconcileHead rh{(uint32_t)ids.size(), 0};
   const size_t body = sizeof rh + ids.size() * sizeof(uint64_t);

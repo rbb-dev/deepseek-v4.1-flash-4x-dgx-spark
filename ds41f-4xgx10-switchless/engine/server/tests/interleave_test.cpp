@@ -1764,6 +1764,18 @@ int main() {
         check(silence(75.0, 1) > 480.0 && silence(75.0, 1) <= 600.0, "red: sixteen replies: the gap is used");
         check(2 * silence(75.0, 2) <= 600.0, "two groups of replies wait for each other's step and slice");
       }
+      {  // a step whose time holds more than the step
+        il::StepClock c;
+        c.at = 1.0;
+        const double a = c.step(1.030, 1.031);
+        c.skip = true;
+        const double b = c.step(1.160, 1.161), d = c.step(1.192, 1.193);
+#ifndef PICO_LAUNCH_CLOCK
+        check(std::fabs(a - 30.0) < 1e-6 && std::fabs(b - 30.0) < 1e-6 && std::fabs(d - 32.0) < 1e-6, "a skipped step is told as the one before it, the next from its own start");
+#else
+        (void)a, (void)b, (void)d;
+#endif
+      }
       {  // the launch waits while more than 7 layers are queued
         const auto layer_ms = [](int rows) { return 2.9 + 2.905e-3 * rows; };
         struct Seen {

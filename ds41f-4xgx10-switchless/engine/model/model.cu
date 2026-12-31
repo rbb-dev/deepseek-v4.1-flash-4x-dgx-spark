@@ -2243,6 +2243,7 @@ uint64_t Model::launch(int R, int pos0, const int32_t* tokens, const Sampling& s
 void Model::engram_late(int pos0, int R, const int32_t* tokens) { d_->engram_late(pos0, R, tokens); }
 uint64_t Model::launch_batch(const Batch& b) { return d_->launch_batch(b); }
 void Model::engram_late_batch(const int32_t* tokens) { d_->engram_late_batch(tokens); }
+bool Model::step_waits() const { return d_->late.on; }
 void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot) {
   d_->engram_late_rows(R, tokens, pos, slot);
 }

@@ -16,10 +16,26 @@ namespace lease {
 struct Size {
   uint64_t f = 0, e = 0, w = 0;
   uint64_t sum() const { return f + e + w; }
+  uint64_t paged() const;  // F + E and W each in whole pages
   // over `max` with no wrap: each part first, then their sum (each at most max <= 2^63, so the sum does not wrap)
   bool over(uint64_t max) const { return f > max || e > max || w > max || f + e > max || f + e + w > max; }
   bool zero() const { return f == 0 && e == 0 && w == 0; }
   bool covers(const Size& o) const { return f >= o.f && e >= o.e && w >= o.w; }
+};
+
+// A limit is set in whole pages.
+inline uint64_t pages(uint64_t b) { return (b + 4095) / 4096 * 4096; }
+inline uint64_t Size::paged() const { return pages(f + e) + pages(w); }
+
+// What the leases may hold together: all of it, W, F + E.
+struct Room {
+  uint64_t all = 0, w = ~0ull, fe = ~0ull;
+  uint64_t w_top = ~0ull, fe_top = ~0ull;  // of the helper's ranges
+  Room(uint64_t bytes) : all(bytes) {}
+  Room(uint64_t bytes, uint64_t w_bytes, uint64_t fe_bytes, uint64_t w_most = ~0ull, uint64_t fe_most = ~0ull)
+      : all(bytes), w(w_bytes), fe(fe_bytes), w_top(w_most), fe_top(fe_most) {}
+  bool holds(const Size& s, uint64_t kept = 0) const { return s.paged() + kept <= all && s.w <= w && s.f + s.e <= fe && ever(s); }
+  bool ever(const Size& s) const { return s.w <= w_top && s.f + s.e <= fe_top; }
 };
 
 // What a kStage is answered with: kStaged granted (now), nothing yet (a kWait kWaitLease while it waits), kStaged refused (over the
@@ -111,30 +127,55 @@ class Book {
     const uint64_t g = o->granted.sum();
     return top > g ? top - g : 0;
   }
-  // tenant 2 holds `lent` bytes: the waiting asks granted in the order they began to wait while they fit, a younger one beside the room
-  // kept for the oldest (kept_room); the ids granted
-  std::vector<uint64_t> grant(uint64_t lent) {
+  // The oldest lease that may still grow.
+  const Lease* growing() const {
+    const Lease* o = nullptr;
+    for (const auto& [id, l] : open_)
+      if (!l.submitted && !(l.final_size && l.granted.covers(l.asked)) && (!o || l.born < o->born)) o = &l;
+    return o;
+  }
+  // Whether the oldest growing lease still reaches its largest
+  // size with `then` held
+  bool leaves_way(const Lease& l, const Size& then, const Room& r) const {
+    const Lease* o = growing();
+    if (!o || o == &l) return true;
+    const uint64_t fe = o->final_size ? o->asked.f + o->asked.e : std::min(max_, r.fe_top), w = o->final_size ? o->asked.w : std::min(max_, r.w_top);
+    const uint64_t has = o->granted.f + o->granted.e;
+    return then.f + then.e + (fe > has ? fe - has : 0) <= r.fe_top && then.w + (w > o->granted.w ? w - o->granted.w : 0) <= r.w_top;
+  }
+  // The book with its first `n` waiting asks granted
+  Book next(Room tops, size_t n = ~size_t(0)) const {
+    Book b = *this;
+    tops.all = tops.w = tops.fe = ~0ull;
+    b.grant(tops, n);
+    for (auto& kv : b.open_)
+      if (kv.second.order) kv.second.asked = kv.second.granted, kv.second.order = 0;
+    return b;
+  }
+  // The waiting asks granted in their order while they fit, `n`
+  // at most; their ids
+  std::vector<uint64_t> grant(const Room& lent, size_t n = ~size_t(0)) {
     std::vector<std::pair<uint64_t, uint64_t>> wait;  // (order, id)
     for (const auto& [id, l] : open_)
       if (l.order) wait.emplace_back(l.order, id);
     std::sort(wait.begin(), wait.end());
     std::vector<uint64_t> got;
-    uint64_t held = held_bytes();
+    Size held = held_size();
     for (const auto& [ord, id] : wait) {
       Lease& l = open_[id];
       const Size to{std::max(l.granted.f, l.asked.f), std::max(l.granted.e, l.asked.e), std::max(l.granted.w, l.asked.w)};
-      const uint64_t more = to.sum() - l.granted.sum();
+      const Size then{held.f + to.f - l.granted.f, held.e + to.e - l.granted.e, held.w + to.w - l.granted.w};
       uint64_t oldest = 0;
       const uint64_t room = kept_room(&oldest);
-      if (held + more + (oldest == id ? 0 : room) > lent) break;  // in order: a later, smaller ask does not pass it
-      held += more, l.granted = to, l.order = 0;
+      if (got.size() == n || !lent.holds(then, oldest == id ? 0 : room) || !leaves_way(l, then, lent)) break;  // in order: a later, smaller ask does not pass it
+      held = then, l.granted = to, l.order = 0;
       got.push_back(id);
     }
     return got;
   }
   // whether grant(lent) would grant an ask now: the first waiting one (in the order asks began to wait) fits beside what is held and the
   // room kept for the oldest
-  bool grantable(uint64_t lent) const {
+  bool grantable(const Room& lent) const {
     const Lease* first = nullptr;
     uint64_t first_id = 0;
     for (const auto& kv : open_)
@@ -143,7 +184,8 @@ class Book {
     const Size to{std::max(first->granted.f, first->asked.f), std::max(first->granted.e, first->asked.e), std::max(first->granted.w, first->asked.w)};
     uint64_t oldest = 0;
     const uint64_t room = kept_room(&oldest);
-    return held_bytes() + (to.sum() - first->granted.sum()) + (oldest == first_id ? 0 : room) <= lent;
+    const Size held = held_size(), was = first->granted, then{held.f + to.f - was.f, held.e + to.e - was.e, held.w + to.w - was.w};
+    return lent.holds(then, oldest == first_id ? 0 : room) && leaves_way(*first, then, lent);
   }
   void close(uint64_t id) { open_.erase(id); }
   // The bytes granted to leases that wait for nothing and whose SUBMIT has not come.
@@ -159,10 +201,11 @@ class Book {
       if (kv.second.order && (!id || kv.second.order < ord)) id = kv.first, ord = kv.second.order;
     return id;
   }
-  uint64_t held_bytes() const {
-    uint64_t b = 0;
-    for (const auto& kv : open_) b += kv.second.granted.sum();
-    return b;
+  uint64_t held_bytes() const { return held_size().sum(); }
+  Size held_size() const {
+    Size s;
+    for (const auto& kv : open_) s.f += kv.second.granted.f, s.e += kv.second.granted.e, s.w += kv.second.granted.w;
+    return s;
   }
   // what tenant 2 must hold: each open lease's grant or its waiting ask, the larger part by part
   uint64_t want_bytes() const {
@@ -171,22 +214,6 @@ class Book {
       const Lease& l = kv.second;
       b += std::max(l.granted.f, l.asked.f) + std::max(l.granted.e, l.asked.e) + std::max(l.granted.w, l.asked.w);
     }
-    return b;
-  }
-  // what tenant 2 must hold for the leases held and the FIRST waiting ask only (in grant order): its goal once the sum is refused for want
-  // of room, so the asks are granted one at a time
-  uint64_t want_first_bytes() const {
-    uint64_t b = 0, first_order = 0;
-    const Lease* first = nullptr;
-    for (const auto& kv : open_) {
-      const Lease& l = kv.second;
-      if (!l.order) {
-        b += std::max(l.granted.f, l.asked.f) + std::max(l.granted.e, l.asked.e) + std::max(l.granted.w, l.asked.w);
-      } else if (!first || l.order < first_order) {
-        first = &l, first_order = l.order;
-      }
-    }
-    if (first) b += std::max(first->granted.f, first->asked.f) + std::max(first->granted.e, first->asked.e) + std::max(first->granted.w, first->asked.w);
     return b;
   }
   // What tenant 2 should hold beyond the asks: 0, never for growth that may not come.

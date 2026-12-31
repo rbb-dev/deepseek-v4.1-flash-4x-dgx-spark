@@ -547,6 +547,14 @@ int main() {
     f.d.queue.window = false;
     check(f.d.begin(lend::kTenantEngram, f.eng, 4 * kGroupBytes) == tenant::kPending, "it begins when the window command is over");
   }
+  {  // groups that stay with a tenant while a change is in flight
+    Fixture f;
+    check(f.finish(1, f.eng, f.d.begin(lend::kTenantEngram, f.eng, 6 * kGroupBytes)) == tenant::kDone && f.d.staying(lend::kTenantEngram) == 6, "six groups held, none under way: six stay");
+    check(f.d.begin(lend::kTenantEngram, f.eng, 8 * kGroupBytes) == tenant::kPending && f.d.staying(lend::kTenantEngram) == 6, "a grow under way counts for nothing yet");
+    f.finish(1, f.eng, tenant::kPending);
+    check(f.d.begin(lend::kTenantEngram, f.eng, 2 * kGroupBytes) == tenant::kPending && f.tn.groups_of(lend::kTenantEngram) == 8 && f.d.staying(lend::kTenantEngram) == 2, "a give-back under way: only what it leaves stays");
+    check(f.d.staying(15) == 0 && f.finish(1, f.eng, tenant::kPending) == tenant::kDone && f.d.staying(lend::kTenantEngram) == 2, "and so when it has landed");
+  }
 
   // ---- a run that never ends ----
   // A batch of long replies is one decoding run for minutes. The fake run loop below has no end of its own: it asks lendpace

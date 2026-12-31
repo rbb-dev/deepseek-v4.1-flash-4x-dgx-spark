@@ -988,6 +988,10 @@ Model::StoreChunks Model::state_chunks() const {  // the chunk pool: numbers in 
 void Model::state_pin(const std::vector<int>& h, const std::vector<int>& live, const std::vector<int>& last) {
   d_->core->pin(h, live, last);
 }
+Model::StorePins Model::state_pins() const {
+  const auto& s = d_->core->store_of();
+  return {s.pinned, s.live, s.last};
+}
 void Model::slot_unreserve(int s) { d_->slot_unreserve(s); }
 
 // Numbers `snaps` window bookmarks take (a bookmark is snap_bytes in 2 MiB numbers).

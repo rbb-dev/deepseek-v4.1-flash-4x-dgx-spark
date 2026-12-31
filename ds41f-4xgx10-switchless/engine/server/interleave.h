@@ -1036,13 +1036,17 @@ struct BesideLog {
 // that waits while the device's queue is full
 struct StepClock {
   double at = 0;  // s, the last step's tokens
+  double last = 0;
+  bool skip = false;  // the next step's time is not its own
   double step(double read_s, double now_s) {  // read_s: this step's; none: now
 #ifdef PICO_LAUNCH_CLOCK  // test only
     read_s = now_s;
 #endif
     const double t = read_s > at ? read_s : now_s, ms = 1e3 * (t - at);
     at = t;
-    return ms;
+    if (!skip) last = ms;
+    skip = false;
+    return last;
   }
 };
 // Learns a layer's cost: up by half at most, down by a fifth.

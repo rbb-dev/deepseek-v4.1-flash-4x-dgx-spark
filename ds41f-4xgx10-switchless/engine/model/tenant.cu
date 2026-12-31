@@ -400,6 +400,12 @@ size_t Model::lend_room_numbers() const { return d_->lend_room_whole(); }
 bool Model::tenant_active() const { return d_->drv.active(); }
 bool Model::window_may_run() const { return d_->drv.queue.window_may_run(); }
 int Model::tenant_change_id() const { return d_->drv.active() ? d_->drv.change().id : -1; }
+void Model::lend_readings(uint64_t* numbers, uint64_t* free, uint64_t* lent, uint64_t* owed, uint64_t* change) const {
+  const Impl& I = *d_;
+  *numbers = I.calloc ? I.calloc->numbers() : 0, *free = I.calloc ? I.calloc->free() : 0;
+  *lent = (uint64_t)I.lent.groups, *owed = (uint64_t)I.lent.owed;
+  *change = I.drv.active() ? (uint64_t)I.drv.change().phase << 32 | (uint32_t)I.drv.change().id : 0;
+}
 int Model::tenant_victim() const { return d_->tenants.next_victim(); }
 bool Model::tenant_table_ok() const { return d_->tenants.consistent(d_->lent); }
 bool Model::tenant_other_enabled() const {
@@ -515,6 +521,7 @@ int Model::engram_groups_for_mib(int64_t mib) const {
 
 int64_t Model::pool_free_numbers() const { return d_->calloc ? (int64_t)d_->calloc->free() : 0; }
 int Model::tenant_group_count(int id) const { return d_->tenants.groups_of(id); }
+int Model::tenant_staying(int id) const { return d_->drv.staying(id); }
 void Model::tenant_mark_idle(int id, bool idle) {
   if (lend::Tenant* t = d_->tenants.find(id)) t->idle = idle;
 }

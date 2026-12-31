@@ -344,8 +344,11 @@ class Model {
   int tenant_lend(int tenant, int phase, int64_t mib);
   size_t lend_room_numbers() const;
   bool tenant_active() const;     // a change is in flight
+  // What the ranks compare before a change inside a run.
+  void lend_readings(uint64_t* numbers, uint64_t* free, uint64_t* lent, uint64_t* owed, uint64_t* change) const;
   bool window_may_run() const;    // no window command and no settle of owed groups while a tenant's change is in flight (lend::StoreQueue)
   int tenant_group_count(int id) const;  // the groups tenant `id` holds (settled)
+  int tenant_staying(int id) const;      // ... less a give-back in flight
   int tenant_change_id() const;   // the tenant it is for (-1: none)
   int tenant_victim() const;      // the tenant to ask for one group when the reclaim's first tiers are spent (-1: none)
   bool tenant_table_ok() const;   // sum(groups) + sum(pending) + owed = the groups out of the pool
@@ -521,6 +524,7 @@ class Model {
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
+  bool step_waits() const;  // a launched step waits for its engram_late()
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
   uint64_t whole_rows() const;  // the rows, of every step waited for, that needed the whole vocabulary (SampleOut::whole)
@@ -712,6 +716,10 @@ class Model {
   // an idle or paused line is not named, so it is cache); last: the command's own conversation and its fork base, evicted
   // after every other session but not protected.
   void state_pin(const std::vector<int>& h, const std::vector<int>& live = {}, const std::vector<int>& last = {});
+  struct StorePins {
+    std::vector<int> used, live, last;  // state_pin's
+  };
+  StorePins state_pins() const;
   // Numbers `snaps` window bookmarks would take; numbers a copy on write at pos would take (see state.cu): the server makes
   // room for them before the command.
   int state_bookmark_numbers(int snaps) const;

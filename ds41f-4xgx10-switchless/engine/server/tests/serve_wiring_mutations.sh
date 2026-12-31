@@ -1,12 +1,13 @@
 #!/bin/bash
 # Each mutation puts a wiring defect into a copy of the
-# tree: wiring_test must fail on it, and pass on the tree.
+# tree: one of the tests must fail on it, all pass on the tree
 # Command: serve_wiring_mutations.sh [engine dir] (exit 0: the
 # tree passes, every defect caught); needs g++, python3 TMPDIR holds the copy. JUDGES="wiring_test
-# preload_test": the tests that must fail (any); default wiring_test.
+# preload_test": the tests that must fail (any); default
+# wiring_test memlimit_test lend_ride_test interleave_test.
 set -u
 E=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
-exec python3 - "$E" "${JUDGES:-wiring_test}" <<'PY'
+exec python3 - "$E" "${JUDGES:-wiring_test memlimit_test lend_ride_test interleave_test}" <<'PY'
 import os, queue, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -16,12 +17,20 @@ WORKERS = min(6, os.cpu_count() or 1)
 failed = 0
 
 
+def flags(tree, test):
+    """Before the include path and behind the sources: lend_ride_test runs cmd.cpp's loops with stand-ins for the CUDA headers"""
+    if test != 'lend_ride_test':
+        return [], []
+    return ['-I%s/server/tests/loop_stub' % tree], ['-no-pie', '-Wl,--unresolved-symbols=ignore-all']
+
+
 def build(tree, out, test):
     """The test's program, reading `tree`'s sources when it runs. Returns (the program, the error)"""
     exe, src = os.path.join(out, test), os.path.join(tree, 'server', 'tests', test + '.cpp')
     if not os.path.exists(src):
         return None, 'no ' + test + '.cpp'
-    c = subprocess.run(['g++', '-std=c++20', '-O1', '-I' + tree, '-DENGINE_SRC="%s"' % tree, src, '-o', exe, '-lpthread'], capture_output=True, text=True)
+    first, last = flags(tree, test)
+    c = subprocess.run(['g++', '-std=c++20', '-O1', *first, '-I' + tree, '-DENGINE_SRC="%s"' % tree, src, '-o', exe, '-lpthread', *last], capture_output=True, text=True)
     return (None, 'build: ' + (c.stderr.strip().splitlines() or ['?'])[0][:120]) if c.returncode else (exe, '')
 
 
@@ -30,8 +39,9 @@ def run(exe):
     return r.returncode, next((l for l in r.stdout.splitlines() if l.startswith('FAIL')), '')[5:95]
 
 
-# a test that includes a header of the engine is built again for a defect in a header; one that only reads the sources is built once a copy
-includes = {j: bool(re.search(r'^#include "', open(os.path.join(E, 'server', 'tests', j + '.cpp')).read(), re.M)) for j in JUDGES}
+# a test that includes engine files is built again for each
+# defect there; one that reads the sources only once a copy
+includes = {j: re.findall(r'^#include "(.*)"', open(os.path.join(E, 'server', 'tests', j + '.cpp')).read(), re.M) for j in JUDGES}
 for j in JUDGES:
     exe, why = build(E, T, j)
     rc, why = run(exe) if exe else (None, why)
@@ -96,6 +106,7 @@ MUTS = [
     ("a whole read takes the set a pass is paused in", 'server/serve.cpp', 'turns::whole_on_standing(r.rows_set, paused_on(1) != nullptr)', 'turns::whole_on_standing(r.rows_set, false)'),
     ("a paused chunk counts as unread", 'server/serve.cpp', 'il::second_first(rows_left(push_->r), rows_left(L.r))', 'il::second_first(push_->r.n - push_->r.pos, L.r.n - L.r.pos)'),
     ("the third reader waits for the paused pass", 'server/serve.cpp', 'first = push_ && q != pfq_.front();', 'first = false;'),
+    ("a pass is begun behind the end of another whatever was waited", 'server/serve.cpp', ' && spent_ms() + slice_cost_.start_ms + il::kSliceMs + edge <= st.gap_ms) {', ') {'),
     ("a slice priced by the whole chunk", 'server/serve.cpp', 'from > 0 ? paused_part(r) : new_part(R, ends), from,', 'new_part(R, ends), from,'),
     ("a run's slices go past the part's end", 'server/serve.cpp', 'weave_to_ = il::weave_end(part, r.pos + r.mid_rows >= r.n)', 'weave_to_ = m_.prefill_layers()'),
     ("a shared run does not tell its silences", 'server/serve.cpp', '      if (weaving_) woven_.step(L);\n      ran.step(L,', '      ran.step(L,'),
@@ -117,6 +128,9 @@ MUTS = [
     ("the experts' end lets go of the stream", 'model/model.cu', 'next_pm, x, yraw, dumps ? sub : nullptr, st, keep);', 'next_pm, x, yraw, dumps ? sub : nullptr, st);'),
     ("the experts' bulk end lets go of the stream", 'model/model.cu', 'next_pm, x, yraw, sub, ymoe, st, keep);', 'next_pm, x, yraw, sub, ymoe, st);'),
     ("a run's first step costs the same with any number of replies", 'server/serve.cpp', 'edge_of(decoders_now() + more)', 'edge_ms(plan_step_ms(decoders_now() + more))'),
+    ("the lease notes wait for the run's end", 'server/serve.cpp', '    const bool asks = lease_notes() && !ride_.limits();\n', '    const bool asks = false;\n'),
+    ("each lease note ends the run", 'server/serve.cpp', 'lease_notes() && !ride_.limits();', 'lease_notes();'),
+    ("an ask the notes leave waiting waits for the run's end", 'server/serve.cpp', '    return !waited && table_.book().waiting() > 0;', '    return false;'),
     ("a shared run's silences end after the next launch", 'server/serve.cpp', 'clock.step(t_step, tn)', 'clock.step(tn, tn)'),
     ("the silences of a run of one end after the next launch", 'server/serve.cpp', 'clock.step(f.t_tok, tn)', 'clock.step(tn, tn)'),
     ("the last step of a run of one tells nothing", 'server/serve.cpp', '      if (weaving_ && woven_.k <= e.vsteps) woven_.step(', '      if (false) woven_.step('),
@@ -199,6 +213,61 @@ MUTS = [
     ("the line comes only between two runs", 'server/serve.cpp', '  bool step_hook(uint64_t& word, bool pausing) {\n    beside_lines();\n', '  bool step_hook(uint64_t& word, bool pausing) {\n'),
     ("a group's read has no parts", 'server/serve.cpp', '      for (const Long* x : g) part_read(x->f.rq.h.req_id);\n', ''),
     ("every window counts as one from kept drafts", 'server/serve.cpp', 'b->kept += kept_starts_ != kept;', '++b->kept;'),
+    # W20: a change of the pool's memory for images inside a run
+    ("a change rides while a join is under way", 'server/lend_ride.h', 'if (!n.takes || n.joining || !model::lend', 'if (!n.takes || !model::lend'),
+    ("the work areas' give-back rides whatever the encoder does", 'server/lend_ride.h', 'return n.grow ? n.covered : n.tenant != model::lend::kTenantWork || !n.encoding;', 'return n.grow ? n.covered : true;'),
+    ("a ride that found nothing ends the run's rides", 'server/lend_ride.h', 'if (rides && !named) takes = false;', 'if (!rides || !named) takes = false;'),
+    ("a ride that cannot name its requests is asked for at every step", 'server/lend_ride.h', '    if (rides && !named) takes = false;\n', ''),
+    ("a change that lands inside a run leaves the reclaim's clock", 'server/serve.cpp', 'ride_.grow, now_s());\n    reclaim_clock();\n', 'ride_.grow, now_s());\n'),
+    ("one reply's run never carries a change", 'server/cmd.cpp', '    ride_lend(lend_seen, o.ctl, m, wd);\n    if (i + 1 == launched', '    if (i + 1 == launched'),
+    ("a shared run's change behind its last step", 'server/cmd.cpp', '    if (!q.empty() || (any && may_launch())) ride_lend(', '    ride_lend('),
+    ("a shared run's change behind the turn's launches", 'server/cmd.cpp', '    if (c.ahead && q.size() == 1 && fits() && may_launch()) launch(false, true);\n    if (g_log_detail)', '    if (c.ahead && q.size() == 1 && fits() && may_launch()) launch(false, true);\n    ride_lend(lend_seen, o.ctl, m, wd);\n    if (g_log_detail)'),
+    ("a change beside a step that waits for its lookups", 'server/cmd.cpp', '  if (m.step_waits()) die("lend ride: rank %d: a launched step waits for its tokens", m.rank());\n', ''),
+    ("the ranks do not compare what they hold", 'server/cmd.cpp', '  if (const std::string bad = lendride::differs(all, comm::kRanks); !bad.empty()) die("lend ride: rank %d: %s", m.rank(), bad.c_str());\n', ''),
+    ("the run's pins are gone after a change", 'server/cmd.cpp', "  m.state_pin(run.used, run.live, run.last);  // the run's own\n", ''),
+    ("no step is ever told to wait", 'model/model.cu', 'bool Model::step_waits() const { return d_->late.on; }', 'bool Model::step_waits() const { return false; }'),
+    ("a change is asked for again at every step", 'server/serve.cpp', 'if (ride_due_) ride_.asked = true, m_.set_ctl(word ^= kCtlLend);', 'if (ride_due_) m_.set_ctl(word ^= kCtlLend);'),
+    ("a grow rides without the run's bookmarks' room", 'server/serve.cpp', ' * model::lend::kGroupNums + m_.state_bookmark_numbers(run_marks_), {}, 0, 0);', ' * model::lend::kGroupNums, {}, 0, 0);'),
+    ("the work areas go back while the encoder works", 'server/serve.cpp', 'n.encoding = m_.vision_busy();', 'n.encoding = false;'),
+    ("a change rides beside a join", 'server/serve.cpp', 'n.joining = join_active()', 'n.joining = false'),
+    ("a busy answer is settled inside the run", 'server/serve.cpp', 'if (ride_.end(c.tenant, st, now_s())) lend_answer(', 'ride_.end(c.tenant, st, now_s()), lend_answer('),
+    ("an answer left to the loop is lost", 'server/serve.cpp', '      return lend_answer(a.tenant, a.status, a.grow, t);\n', '      (void)a;\n'),
+    ("a run that carries a prompt's layers takes changes", 'server/serve.cpp', 'ride_.run(drafts, weaving_);', 'ride_.run(drafts, false);'),
+    ("what a change evicted stays in the server's list", 'server/serve.cpp', '    ride_over();\n    pass_queued_ = false;', '    pass_queued_ = false;'),
+    ("the step behind a change teaches its time", 'server/serve.cpp', '      const double L = clock.step(t_step, tn);\n      if (std::exchange(ride_.rode, false)) clock.skip = true;\n', '      const double L = clock.step(t_step, tn);\n'),
+    # W20: the borrowers' limits inside a run
+    ("a gather's answer covers what one rank's limit covers", 'server/memlimit.h', 'w = std::min(w, all[r].w), fe = std::min(fe, all[r].fe);', 'w = all[r].w, fe = std::min(fe, all[r].fe);'),
+    ("a give-back does not wait for the limit still in force", 'server/memlimit.h', 'if (all[r].hold != ~0ull) hold = std::max(hold, all[r].hold);', 'hold = 0;'),
+    ("a down helper still covers", 'server/memlimit.h', '    if (down) w = fe = 0;\n', ''),
+    ("a down helper's limit holds groups back", 'server/memlimit.h', '      if (is_down(all[r].w)) {\n', '      if (all[r].hold != ~0ull) hold = std::max(hold, all[r].hold);\n      if (is_down(all[r].w)) {\n'),
+    ("the tops of the helper's ranges do not count", 'server/lease.h', '&& s.f + s.e <= fe && ever(s);', '&& s.f + s.e <= fe;'),
+    ("... and do not reach the leases", 'server/memlimit.h', 'return {held, w, fe, w_top, fe_top};', 'return {held, w, fe};'),
+    ("a grant counts bytes where the limits are whole pages", 'server/lease.h', 'return s.paged() + kept <= all', 'return s.sum() + kept <= all'),
+    ("the front-end's part takes a page of the workers'", 'server/memlimit.h', 'r.s = std::min(most, page_up(', 'r.s = std::min(tenant, page_up('),
+    ("leases that hold a part block one another", 'server/lease.h', '    if (!o || o == &l) return true;\n', '    if (o || !o) return true;\n'),
+    ("an ask over the tops waits for ever", 'server/lease_table.h', '      if (!lent.ever(book_.find(id)->asked)) lease_end(id, Why::OverTop);\n', '      (void)id;\n'),
+    ("tenant 2 grows for asks the tops keep waiting", 'server/serve.cpp', 'const lease::Book next = lease_next(media_one_ ? 1 : ~size_t(0));\n    const uint64_t want_g', 'const lease::Book& next = table_.book();\n    const uint64_t want_g'),
+    ("the leases' W has no line of its own", 'server/lease.h', '&& s.w <= w && s.f + s.e <= fe && ever(s);', '&& s.f + s.e <= fe && ever(s);'),
+    ("the front-end's line does not count", 'server/lease.h', '&& s.w <= w && s.f + s.e <= fe && ever(s);', '&& s.w <= w && ever(s);'),
+    ("the front-end's line has room for one ask at a time", 'server/memlimit.h', 'const bool every = want_all < tenant && tenant - want_all >= kPage;', 'const bool every = false;'),
+    ("an idle engine's lower waits for the loop's tick", 'server/serve.cpp', '    if (g_limiter && o_.leases) d.lower_at = limits_.lower_at(', '    if (false) d.lower_at = limits_.lower_at('),
+    ("a refused front line is waited for", 'server/memlimit_client.h', 'raise_refused_ = raise_refused_ || last == Line::RaiseRefused, ', ''),
+    ("a lower waits for the next second", 'server/memlimit.h', '    if (size < target_.first) next_at = std::min(next_at, now);\n', ''),
+    ("a lower is not read back", 'server/memlimit.h', 'limits_next_at(now, high, std::max(0, lowers_ - kLowerReads))', 'now + 1.0'),
+    ("a lower that does not come is read back 20 times a second", 'server/memlimit.h', 'reads_ += lags, lowers_ += high;', 'reads_ += lags;'),
+    ("an ask with no room for the work areas waits for the run's end", 'server/serve.cpp', 'return ask_new_ && (short_media_ || short_work_)', 'return ask_new_ && short_media_'),
+    ("a raise waits for the next second", 'server/memlimit.h', '    if (raise_due(held, fits)) next_at = std::min(next_at, now);\n', ''),
+    ("a grant counts the groups a give-back is about to take", 'model/tenant.h', 'return ch_.phase == 2 && ch_.id == id ? std::min(g, ch_.target_groups) : g;', 'return g;'),
+    ("... in the server", 'server/serve.cpp', 'm_.tenant_staying(model::lend::kTenantMedia) * m_.group_bytes(); }', 'm_.tenant_group_count(model::lend::kTenantMedia) * m_.group_bytes(); }'),
+    ("a gather inside a run is not asked for", 'server/lend_pace.h', '(s.limits_due || (s.rides && change_due(s)))', '(s.rides && change_due(s))'),
+    ("the limits do not ride", 'server/lend_ride.h', '    return drafts;\n', '    return false;\n'),
+    ("the ranks take the gather for a change", 'server/cmd.cpp', '  if (c.op == kCmdLimits) {\n    memlimit::Applied each', '  if (false) {\n    memlimit::Applied each'),
+    ("a gather inside a run grants on the last one's answer", 'server/serve.cpp', '    limits_answer(ride_.at, all);\n    lease_settle(ride_.at);\n', '    lease_settle(ride_.at);\n    limits_answer(ride_.at, all);\n'),
+    ("the gather's target is older than the leases' news", 'server/serve.cpp', '      lease_book(t);\n      limits_ask(t, c, fe);\n      return', '      limits_ask(t, c, fe);\n      lease_book(t);\n      return'),
+    ("an ask with no room waits for the run's end", 'server/serve.cpp', 'st.lease_due = !st.change_active && ask_short();', 'st.lease_due = false;'),
+    ("an ask that the loop has not looked at is forgotten", 'server/serve.cpp', 'if (id < 0 || !(short_media_ || short_work_)) ask_new_ = false;', 'ask_new_ = false;'),
+    ("an ask is granted only when a note comes", 'server/serve.cpp', '    if (table_.book().waiting() > 0) lease_grant();\n', ''),
+    ("the engine asks the helper itself", 'server/memlimit_client.h', '    std::lock_guard<std::mutex> l(mu_);\n    Applied a;\n', '    (void)call(read_line());\n    std::lock_guard<std::mutex> l(mu_);\n    Applied a;\n'),
     # W17: the start's sieve
     ("the sieve counts the page cache as free", 'server/main.cpp', 'std::min({dev_free, meminfo("MemFree"), mem_available()})', 'mem_available()'),
     ("the sieve is never given back", 'server/main.cpp', '    spare.keep(0);\n', ''),
@@ -272,9 +341,9 @@ MUTS = [
     ("the row set's use is not recorded (came_free never fires)", 'server/serve.cpp', '    loan_used_ = loan_used_ || r.rows_set == 1;\n', ''),
     ("a fork asked again loses its base", 'server/serve.cpp', 'rq.h.base_session_id = imgroom::base_after(answer, base_was, rq.h.base_session_id);', ''),
     ("the limits' raise goes out with a stale target", 'server/serve.cpp',
-     'lease_goals(t);  // the target counts the groups tenant 2 holds now: one sent from before its grow would raise nothing', ''),
-    ("the read-back back-off never counts its reads (the 20 Hz pauses)", 'server/serve.cpp', '        if (lags) ++cover_reads_;\n', ''),
-    ("the read-back back-off is not asked", 'server/serve.cpp', 'limits_at_ = memlimit::limits_next_at(t, lags, cover_reads_);', 'limits_at_ = t + 1.0;'),
+     'lease_goals(t);  // the target counts the groups tenant 2 holds now', ''),
+    ("the read-back back-off never counts its reads (20 Hz)", 'server/memlimit.h', 'reads_ += lags, ', ''),
+    ("the read-back back-off is not asked", 'server/memlimit.h', 'std::min(limits_next_at(now, lags, reads_), ', 'std::min(now + 1.0, '),
     ("the loop sleeps 250 ms again whatever the store's steps", 'server/serve.cpp', 'rot_.empty() ? idle_ms(250) : 0', 'rot_.empty() ? 250 : 0'),
     ("the idle wait sleeps 50 ms again", 'server/serve.cpp', 'io_.pop(e, idle_ms(50))', 'io_.pop(e, 50)'),
     ("the gap's budget ignores the last copy", 'server/serve.cpp', '    if (h <= 0) gap_units_ = splitpace::gap_units(budget0, (int)units, ns / 1e6);\n', ''),
@@ -391,7 +460,7 @@ def judge(mut):
             return False, 'FAIL %s: the text to change occurs %d times in %s (the mutation is out of date)' % (name, s.count(old), f)
         open(path, 'w').write(s.replace(old, new, 1))
         for j in JUDGES:
-            rebuilt = f.endswith('.h') and includes[j]
+            rebuilt = includes[j] and (f.endswith('.h') or '../' + os.path.basename(f) in includes[j])
             exe, why = build(tree, out, j) if rebuilt else (exes[j], '')
             if exe is None:
                 return False, 'FAIL %s: %s' % (name, why)

@@ -22,6 +22,8 @@
 #include <cstring>
 #include <string>
 
+#include "ctl_word.h"
+
 namespace memwatch {
 
 constexpr double kEveryS = 10;               // the watch's period
@@ -103,9 +105,9 @@ inline bool defer_to_chunk(bool reading, double now, double last) {
 #endif
 }
 
-// The part of a control word's low half that ends a single session's response as a cancel: any bit. (Bits 29 and 30 were the imager's and the
-// watch's toggles while they rode the runs; nothing sets them now. The batch loops test their own bits: an entry's and the pause.)
-inline uint32_t ends_reply(uint32_t ctl) { return ctl; }
+// The low bits of a control word that end a single session's
+// response: any but ctlw::kLend
+inline uint32_t ends_reply(uint32_t ctl) { return ctl & ~ctlw::kLend; }
 
 // MemAvailable from /proc/meminfo's text (a missing line: 0)
 inline uint64_t parse_mem_available(const char* meminfo) {

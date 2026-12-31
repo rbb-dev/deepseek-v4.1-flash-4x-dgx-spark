@@ -89,6 +89,8 @@ pub const RECONCILE_EVERY: std::time::Duration = std::time::Duration::from_secs(
 
 /// An ask's answers (lease.rs maps each to its end and its HTTP status).
 pub const STAGE_REFUSED: &str = "the engine could not lend this request's image memory";
+/// Over the range of the memory-limit helper: 413.
+pub const STAGE_OVER_RANGE: &str = "this request's images need more memory than this server may lend one request (the range of its memory-limit helper)";
 pub const STAGE_CLOSED: &str = "the request's image memory was let go";
 pub const STAGE_GONE: &str = "the engine's connection ended while the request waited for its image memory";
 pub const STAGE_NOT_CONNECTED: &str = "engine not connected";
@@ -456,6 +458,7 @@ impl EngineClient {
         match tokio::time::timeout(STAGE_WAIT_MAX, rx).await {
             Ok(Ok(g)) if g.state == STAGED_GRANTED => Ok(g),
             Ok(Ok(g)) if g.state == STAGED_REFUSED && g.flags & crate::protocol::STAGED_REFUSED_UNAVAILABLE != 0 => Err(STAGE_REFUSED.into()),
+            Ok(Ok(g)) if g.state == STAGED_REFUSED && g.flags & crate::protocol::STAGED_REFUSED_RANGE != 0 => Err(STAGE_OVER_RANGE.into()),
             Ok(Ok(g)) if g.state == STAGED_REFUSED => {
                 let max = self.caps().map_or(0, |c| c.lease_max_bytes);
                 Err(format!("at most {} MiB of image memory per request (the engine's largest lease)", max >> 20))
@@ -1118,6 +1121,13 @@ mod claim_test {
         let big = e.reserve_req_id();
         let r = tokio::time::timeout(Duration::from_secs(2), e.stage(Stage { req_id: big, f: crate::mock::MOCK_LEASE_MAX + 1, e: 0, w: 0, flags: 0 })).await.expect("answered");
         assert!(r.is_err(), "past the largest lease: refused");
+        let over = e.reserve_req_id();
+        let r = tokio::time::timeout(Duration::from_secs(2), e.stage(Stage { req_id: over, f: crate::mock::MOCK_OVER_RANGE, e: 0, w: 0, flags: 0 })).await.expect("answered");
+        let why = r.expect_err("over the helper's range: refused");
+        assert!(why.contains("memory-limit helper") && !why.contains("largest lease"), "{why}");
+        assert!(crate::vision::is_too_large(&why) && crate::vision::is_request_error(&why), "413: {why}");
+        let l = crate::lease::Lease::open(&e, crate::mock::MOCK_OVER_RANGE).await;
+        assert_eq!(l.err(), Some(why));
     }
 
     /// Asks made at once on one lease (the PLAN tasks of a request run together) lose nothing: each F growth adds to

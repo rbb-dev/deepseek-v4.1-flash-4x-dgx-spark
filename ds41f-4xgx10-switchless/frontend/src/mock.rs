@@ -92,6 +92,8 @@ pub const MOCK_LEASES: (u64, u64) = (MOCK_LEASE_MAX, MOCK_LEASE_MAX);
 pub const MOCK_FORGET: u64 = 777;
 /// A lease asked with this F is granted 500 ms late (a grant on its way while the front-end ends the lease).
 pub const MOCK_SLOW_GRANT: u64 = 778;
+/// An F the mock refuses as over the helper's range.
+pub const MOCK_OVER_RANGE: u64 = 779;
 
 /// The image rows the mock says it takes in its CAPS (the engine's default --max-image-rows: 600 images of 1,024 rows).
 pub const MOCK_MAX_IMAGE_ROWS: u64 = 614_400;
@@ -379,6 +381,8 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
                 let (state, flags) = if total == 0 {
                     leases.lock().unwrap().remove(&st.req_id);
                     (STAGED_CLOSED, 0)
+                } else if st.f == MOCK_OVER_RANGE {
+                    (STAGED_REFUSED, crate::protocol::STAGED_REFUSED_RANGE)
                 } else if total > cfg.lease_max.0 || total > cfg.lease_max.1 {
                     leases.lock().unwrap().remove(&st.req_id);
                     (STAGED_REFUSED, if total > cfg.lease_max.0 { 0 } else { crate::protocol::STAGED_REFUSED_UNAVAILABLE })

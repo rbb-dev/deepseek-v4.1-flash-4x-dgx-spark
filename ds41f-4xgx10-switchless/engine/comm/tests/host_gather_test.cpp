@@ -94,14 +94,14 @@ int main() {
   }
   {  // every site has an id of its own; two ranks in different sites (the same size, the worst case) die naming both sites
     bool distinct = true, named = true;
-    const uint32_t ids[] = {comm::kCallFrame, comm::kCallPayload, comm::kCallAgree, comm::kCallRide, comm::kCallWatch, comm::kCallMain0, comm::kCallMain0 + 5,
+    const uint32_t ids[] = {comm::kCallFrame, comm::kCallPayload, comm::kCallAgree, comm::kCallRide, comm::kCallWatch, comm::kCallLendRide, comm::kCallMain0, comm::kCallMain0 + 5,
                             comm::kCallDiskRoom, comm::kCallUnspill, comm::kCallJoin, comm::kCallScan, comm::kCallTenant0,
                             comm::kCallTenant0 + 2, comm::kCallVit, comm::kCallWindowMin, comm::kCallWindowMax};
     for (size_t i = 0; i < sizeof ids / sizeof *ids; ++i) {
       named = named && std::string(comm::host_call_name(ids[i])) != "other";
       for (size_t j = i + 1; j < sizeof ids / sizeof *ids; ++j) distinct = distinct && ids[i] != ids[j];
     }
-    check(distinct && named, "the 17 sites' ids are distinct and each has a name");
+    check(distinct && named, "the 18 sites' ids are distinct and each has a name");
     const uint32_t call[4] = {comm::kCallUnspill, comm::kCallJoin, comm::kCallJoin, comm::kCallJoin};
     const size_t n[4] = {16, 16, 16, 16};
     const std::vector<Out> o = run(call, n, true);

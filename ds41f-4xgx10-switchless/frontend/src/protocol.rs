@@ -78,6 +78,8 @@ pub const STAGED_MAY_READ_AGAIN: u32 = 1;
 /// STAGED's flag with `STAGED_REFUSED`: the engine could not lend it now (the media workers' limits could not
 /// be set): 503; without it the lease was past the largest: 413/400. A refusal is terminal: the lease ended on the engine's side.
 pub const STAGED_REFUSED_UNAVAILABLE: u32 = 2;
+/// ... over the range of the memory-limit helper: 413.
+pub const STAGED_REFUSED_RANGE: u32 = 4;
 /// Front-end to rank 0 (version 9): the leases the front-end holds open on this connection, every 5 s, an empty list too
 /// (u32 n, u32 0, n x u64 req_id); the engine ends every lease of the connection not in the list.
 pub const T_RECONCILE: u16 = 0x09;

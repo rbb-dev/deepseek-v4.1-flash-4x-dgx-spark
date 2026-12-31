@@ -129,6 +129,50 @@ using RideWire = ridewire::Wire;
 constexpr int kRideRoomProbe = 64;
 }  // namespace
 
+namespace {
+RideCalls g_lend_ride;
+static_assert(lendride::kLive == model::kMaxSlots && lendride::kRanks == comm::kRanks, "the change's wire is as wide as the engine's slot list and ring");
+
+// One command inside a run, on every rank.
+void lend_ride_run(model::Model& m) {
+  if (m.step_waits()) die("lend ride: rank %d: a launched step waits for its tokens", m.rank());
+  Cmd c{};
+  memlimit::Fe fe;
+  lendride::Wire mine, all[comm::kRanks];
+  mine.rank = m.rank();
+  m.lend_readings(&mine.numbers, &mine.free, &mine.lent, &mine.owed, &mine.change);
+  if (m.rank() == 0 && g_lend_ride.ask && g_lend_ride.ask(c, fe)) {
+    mine.op = c.op, mine.tenant = c.tenant, mine.phase = c.rows, mine.mib = c.pos0;
+    std::copy(c.live, c.live + model::kMaxSlots, mine.live);
+  }
+  if (!g_ride.ring) die("lend ride: rank %d has no ring", m.rank());
+  g_ride.ring->allgather_host(&mine, all, sizeof mine, comm::kCallLendRide);
+  if (const std::string bad = lendride::differs(all, comm::kRanks); !bad.empty()) die("lend ride: rank %d: %s", m.rank(), bad.c_str());
+  if (!all[0].op) return;
+  c.op = all[0].op, c.tenant = all[0].tenant, c.rows = all[0].phase, c.pos0 = all[0].mib;
+  if (c.op == kCmdLimits) {
+    memlimit::Applied each[comm::kRanks];
+    run_limits(*g_ride.ring, c, fe, each);
+    if (m.rank() == 0) g_lend_ride.gathered(each);
+    return;
+  }
+  if (c.op != kCmdLend) die("lend ride: rank %d: command %d does not ride", m.rank(), c.op);
+  std::copy(all[0].live, all[0].live + model::kMaxSlots, c.live);
+  const model::Model::StorePins run = m.state_pins();
+  const int st = run_lend(m, c);
+  m.state_pin(run.used, run.live, run.last);  // the run's own
+  if (m.rank() == 0) g_lend_ride.lent(c, st);
+}
+
+void ride_lend(lendride::Seen& seen, uint32_t ctl, model::Model& m, Watchdog& wd) {
+  if (!seen.due(ctl, kCtlPause)) return;
+  wd.started = now_s();
+  lend_ride_run(m);
+  wd.started = 0;
+}
+}  // namespace
+
+void lend_ride_set(RideCalls calls) { g_lend_ride = std::move(calls); }
 void split_ride_init(comm::Ring* ring) { g_ride.ring = ring; }
 void split_ride_set(const RideReq& r) { g_ride.req = r; }
 uint64_t split_ride_count() { return g_ride.rides; }
@@ -240,7 +284,6 @@ void apply_state(model::Model& m, const StateOp& o) {
   }
 }
 
-namespace {
 // DSGB10_STORE_CHECK=1: every rank prints a digest of the replicated store state after a window or state command; the
 // four ranks' logs must show the same value on the same line (a rank-local input to a replicated decision shows as a split).
 bool store_check() {
@@ -250,6 +293,7 @@ bool store_check() {
   }();
   return on;
 }
+namespace {
 }  // namespace
 
 void apply_ops(model::Model& m, const Cmd& c) {
@@ -619,6 +663,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   // c.turn_steps (the decoders' window as a count): no step is launched past it (turns::solo_may_launch)
   const bool counted = c.turn_steps > 0;
   bool paused = false;  // a step read the pause: what is launched runs to its end and every token of it counts
+  lendride::Seen lend_seen;
   if (c.ahead && c.pos0 + rows0 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused) &&
       (rows0 == 1 || turns::solo_ahead_keeps_window(c.pos0, rows0, kR, next_snap)))
     verify_next(c.pos0 + rows0 + kR, launched), ++launched;
@@ -743,6 +788,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       if (by_count) e.kept.take(o.next_pos0, o.next_rows, o.next_tok, H, toks.back(), runstart::kAlone);
       return e;
     }
+    ride_lend(lend_seen, o.ctl, m, wd);
     if (i + 1 == launched && turns::solo_may_launch(launched, c.turn_steps, paused)) {
       verify_next(o.next_pos0 + o.next_rows - 1, launched), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
@@ -1207,6 +1253,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     if (c.ahead && fits() && may_launch()) launch(false, true);
   }
+  lendride::Seen lend_seen;
   uint64_t prev_id = 0;
   int prev_R = 0, prev_S = 0, prev_emitted = 0;
   StepPrices* const prices = st ? st->prices : nullptr;
@@ -1318,6 +1365,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     bool any = false;
     for (int k = 0; k < n; ++k) any |= on_now(k);
+    if (!q.empty() || (any && may_launch())) ride_lend(lend_seen, o.ctl, m, wd);
     if (q.empty() && any && may_launch()) {  // not queued ahead: the rows are known now, its lookups go at once
       launch(false, false);
       late_rows(q.back());

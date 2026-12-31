@@ -173,12 +173,16 @@ int main() {
           "W6 the row set's use is recorded where a prompt takes it, and came_free reads it");
     check(has(serve, "const uint64_t base_was = rq.h.base_session_id;") && has(serve, "rq.h.base_session_id = imgroom::base_after(answer, base_was, rq.h.base_session_id);"),
           "W6 a fork asked again keeps its base (imgroom::base_after)");
-    const std::string raise = region(serve, "if (g_limiter && (table_.open() > 0 || have > 0) && t >= limits_at_) {", "Cmd c{};");
+    const std::string raise = region(serve, "  void limits_ask(double t, Cmd& c, memlimit::Fe& fe) {", "c.pos0 = (int32_t)media_limit_mib_;");
+    check(has(member(serve, "  void lease_goals(double t) {"), "lease_next(media_one_ ? 1 : ~size_t(0))") && has(serve, "return table_.book().next(limits_.lendable(0), n);"),
+          "W6 tenant 2's goal is for the asks the tops let be granted (Book::next in lease_test)");
     check(has(raise, "lease_goals(t);"), "W6 the limits' raise recomputes the goals before it reads the target (lease_goals(t) first)");
-    check(has(serve, "if (!lags || target != cover_target_) cover_reads_ = 0;") && has(serve, "limits_at_ = memlimit::limits_next_at(t, lags, cover_reads_);") &&
-              has(serve, "if (lags) ++cover_reads_;"),
-          "W6 the read-back's back-off: the count resets with a new target, grows while the cover lags, and sets the next read (limits_next_at)");
+    check(has(serve, "return g_limiter && limits_.due(t, table_.open() > 0 || held > 0, table_.book().waiting() > 0, media_limit_mib_, held, ask_fits());") &&
+              has(serve, "if (!limits_.answer(all, 4, t, limits_target_, media_held(), ask_fits())) return;") && has(serve, "limits_target_ = {media_limit_mib_, next.fe_held()};") &&
+              has(serve, "fe = memlimit::Fe{next.fe_held(), bk.fe_held(), bk.held_bytes(), next.fe_largest(), next.held_bytes()};"),
+          "W6 when the limits are gathered and what their answers say is memlimit::Pace's (behaviour in memlimit_test), for the target sent");
     const std::string idle = member(serve, "  int idle_ms(int most) {");
+    check(has(idle, "if (g_limiter && o_.leases) d.lower_at = limits_.lower_at(table_.open() > 0 || media_held() > 0, media_limit_mib_);"), "W6 the loop's sleeps end for the limits' lower");
     check(has(idle, "lendpace::idle_ms(d, now_s(), most)") && has(serve, "rot_.empty() ? idle_ms(250) : 0") && has(serve, "io_.pop(e, idle_ms(50))"),
           "W6 the loop's two sleeps (250 ms, 50 ms at most) follow the store's steps (lendpace::idle_ms)");
     const std::string rest = member(serve, "  void rest_copy(int h) {");
@@ -440,6 +444,7 @@ int main() {
     check(has(serve, "silence_.read(now_s(), unit_ms, oldest);") && has(serve, "if (silence_.token(now_s(), in_run_, il_.edge_measured, &sil, &reads)) {") && has(serve, "if (!kept_run_) edge_.observe(sil, reads);") && has(serve, "void admit(Request&& rq, bool front = false) {\n    if (!rot_.empty()) silence_.begin(now_s());"), "W15 serve.cpp: the edge leaves out every read of its silence");
     check(has(serve, "in_run_ = true;\n    const DecodeEnd e = decode_loop(") && has(serve, "in_run_ = true;\n    if (drafts) {\n      dend = spec_batch_loop(") && has(serve, "if (dec && !budget) sz += std::min(silence_.spent_ms(t0), spent_ms());"), "W15 serve.cpp: only a run's token ends a silence, and a piece is sized for what is left of it");
     check(has(serve, "std::max(run_edge_ms(f), edge_of(decoders_now() + more)), spent_ms());") && has(serve, "il::longer_first(t[model::ops::spec_body(of((double)n))], t[model::ops::spec_body(of(first_n_))])") && has(serve, "first_measured(L, n);"), "W15 serve.cpp: more replies in the next run make its first step longer");
+    check(has(serve, "publish(true, t);\n    const bool asks = lease_notes() && !ride_.limits();\n    if (pausing) return false;") && has(serve, "if (!asks && !lend_pause_due(t, &why)) {") && has(serve, "return !waited && table_.book().waiting() > 0;"), "W15 serve.cpp: the lease notes of an image request are taken between two steps, an ask they leave waiting ends the run");
     check(has(serve, "il::StepClock clock{t_dec};") && has(serve, "if (steps_done == 0) clock.at = t_dec;\n      const double L = clock.step(t_step, tn);"), "W15 serve.cpp: a silence ends when the tokens are read, not after the next launch");
     check(has(serve, "if (weaving_ && woven_.k <= e.vsteps) woven_.step(clock.step(f.t_tok, f.t_tok));") && has(serve, "weave_shut_ = weave_to_ == part.end() && part.end() < part.all;"), "W15 serve.cpp: the last step of a run counts");
   }
@@ -626,6 +631,52 @@ int main() {
     check(has(queued, "const bool kept = !q.begun && q.rows == 1 && starts_kept(q.f);") && has(queued, "if (kept ? group_cost_.ms(il_cost_, sum.prompts, sum.rows, sum.last_rows) > group_room(q.f, sum.prompts) : !group_takes(") && has(queued, "if ((kept || now.rows != v_rows) && !group_takes(sum, now, q.f)) {"), "W18: nor one of the queue, where the gap still has room");
     check(has(serve, "return kept_end(*src, f, false, p) >= 0 && choose(*src, src->slot >= 0 && !pass_paused(src), p, n, !own, true).end;"), "W18: asked by the begin's own rules");
     check(has(serve, "            others = 1e3 * (now_s() - t0);\n") && has(serve, "const double ms = 1e3 * (now_s() - t0) - others;") && has(serve, "reader_window_ms(st, ms + others, "), "W18: what is answered before a piece is not in the piece's time");
+  }
+  // W20: a memory change inside a run (lend_ride.h)
+  {
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp");
+    const std::string one = region(cmd, "DecodeEnd spec_loop(", "\n}\n"), shared = region(cmd, "std::vector<DecodeEnd> spec_batch_loop(", "\n}\n"), ride = region(cmd, "void lend_ride_run(", "\n}\n");
+    const auto before = [](const std::string& s, const std::string& a, const std::string& b) {
+      const size_t x = s.find(a), y = s.find(b);
+      return x != std::string::npos && y != std::string::npos && x < y && s.find(a, x + 1) == std::string::npos;
+    };
+    const auto once = [](const std::string& s, const std::string& a) { return s.find(a) != std::string::npos && s.find(a) == s.rfind(a); };
+    check(once(one, "ride_lend(") && once(shared, "ride_lend("), "W20 cmd.cpp: each loop has one place for the change");
+    check(before(one, "ride_lend(lend_seen, o.ctl, m, wd);", "if (i + 1 == launched && turns::solo_may_launch(launched, c.turn_steps, paused)) {\n      verify_next("), "W20 cmd.cpp: one reply's run: the change before the turn's launches");
+    check(before(shared, "if (!q.empty() || (any && may_launch())) ride_lend(lend_seen, o.ctl, m, wd);", "if (q.empty() && any && may_launch()) {"), "W20 cmd.cpp: a shared run: the change before the turn's launches, and none behind the last step");
+    check(before(ride, "if (m.step_waits()) die(", "allgather_host(") && before(ride, "lendride::differs(all, comm::kRanks); !bad.empty()) die(", "run_lend(m, c)") && before(ride, "run_lend(m, c)", "m.state_pin(run.used, run.live, run.last);"),
+          "W20 cmd.cpp: no launched step waits for this thread, the ranks hold the same before anything changes, the run's pins come back");
+    check(has(read("model/model.cu"), "bool Model::step_waits() const { return d_->late.on; }"), "W20 model.cu: a step that waits for its lookups");
+    const std::string pause = member(serve, "  bool lend_pause_due("), hook = member(serve, "  bool step_hook("), rides = member(serve, "  bool lend_rides(int id) const {"), ask = member(serve, "  bool ride_ask(Cmd& c, memlimit::Fe& fe) {"),
+                      done = member(serve, "  void ride_done("), over = member(serve, "  void ride_over() {"), tick = member(serve, "  void lend_tick() {");
+    check(has(pause, "st.ride_asked = ride_.asked, st.answer_waits = ride_.waits();") && has(pause, "ride_due_ = lendpace::ride_due(st);") && has(hook, "if (ride_due_) ride_.asked = true, m_.set_ctl(word ^= kCtlLend);"),
+          "W20 serve.cpp: a change that rides is asked for with the bit, once, and ends no run");
+    check(has(rides, "n.covered = spare_covers((int64_t)m_.tenant_step_groups(id, image_goal_mib(id)) * model::lend::kGroupNums + m_.state_bookmark_numbers(run_marks_), {}, 0, 0);") && has(rides, "n.encoding = m_.vision_busy();") &&
+              has(rides, "n.joining = join_active()") && has(rides, "return lendride::rides(n);"), "W20 serve.cpp: a grow rides when its numbers and the run's bookmarks are there without a command");
+    check(has(serve, "auto short_by = [&](int64_t w) { return !spare_covers(w, keep, sid, base); };"), "W20 serve.cpp: give_back and the ride count the room by one rule");
+    check(has(ask, "const bool rides = lend_rides(id), named = rides && name_live(c, reclaim::names_flights(true));") && has(ask, "return ride_.begin(rides, named, t);") && has(ask, "if (ride_.grow) ask_peak_.note("), "W20 serve.cpp: the command is judged again where it runs, names every request in flight and counts as an ask");
+    check(has(done, "if (ride_.end(c.tenant, st, now_s())) lend_answer(") && has(tick, "return lend_answer(a.tenant, a.status, a.grow, t);"), "W20 serve.cpp: an answer that needs commands waits for the loop");
+    check(has(done, "    reclaim_clock();") && has(tick, "    reclaim_clock();"), "W20 serve.cpp: the reclaim's clock follows a change that lands inside a run too");
+    // the borrowers' limits: one set of rules in both places
+    const std::string lease = member(serve, "  void lease_tick() {"), notes = member(serve, "  bool lease_notes() {"), stages = member(serve, "  void lease_stages() {"), settle = member(serve, "  void lease_settle(double t) {"),
+                      gathered = member(serve, "  void ride_gathered(const memlimit::Applied* all) {"), client = read("server/memlimit_client.h");
+    check(has(lease, "    lease_book(t);\n    if (limits_due(t)) {") && before(lease, "limits_ask(t, c, fe);", "if (issue(c)) run_limits(ring_, c, fe, all), limits_answer(t, all);") && before(lease, "limits_answer(t, all);", "    lease_settle(t);"),
+          "W20 serve.cpp: a pass takes the leases' news, gathers the limits, then grants");
+    check(has(ask, "if (o_.leases && ride_.limits() && limits_due(t)) {\n      lease_book(t);\n      limits_ask(t, c, fe);\n      return ride_.begin(true, true, t);") && has(gathered, "limits_answer(ride_.at, all);\n    lease_settle(ride_.at);"),
+          "W20 serve.cpp: a gather inside a run does the same in the same order");
+    check(before(settle, "if (limits_.down) table_.unavailable(t, limits_.down_since);", "lease_grant();") && before(settle, "lease_grant();", "lease_goals(t);"), "W20 serve.cpp: a down helper refuses what waits on it, then the grants, then the goals");
+    check(has(pause, "if (ride_.limits()) {\n      st.limits_due = limits_due(t);\n      st.lease_due = !st.change_active && ask_short();\n    } else {\n      st.lease_due = lease_due_now();") && has(pause, "st.admission_due = admission_due();"),
+          "W20 serve.cpp: where the gather rides, only an admission or an ask with no room ends the run for a lease");
+    check(has(notes, "if (table_.book().waiting() > 0) lease_grant();") && has(stages, "ask_new_ = ask_new_ || (!waited && table_.book().waiting() > 0);") && has(tick, "if (id < 0 || !(short_media_ || short_work_)) ask_new_ = false;") && has(serve, "return ask_new_ && (short_media_ || short_work_) && !join_active();"),
+          "W20 serve.cpp: an ask that waits is granted at any step it fits, and one that came is looked at by the loop once when it has no room");
+    check(has(serve, "uint64_t media_held() const { return (uint64_t)m_.tenant_staying(model::lend::kTenantMedia) * m_.group_bytes(); }") && !has(serve, "tenant_group_count(model::lend::kTenantMedia) * "),
+          "W20 serve.cpp: grants, limits and goals count the groups that stay with tenant 2");
+    check(!has(region(client, "  void want(", "\n  }\n"), "call(") && !has(region(client, "  Applied applied_tenant() const {", "\n  }\n"), "call(") && has(region(cmd, "void run_limits(", "\n}\n"), "mine = g_limiter->applied_tenant();"),
+          "W20 the engine's side of a gather never calls the helper");
+    check(has(ride, "if (c.op == kCmdLimits) {\n    memlimit::Applied each[comm::kRanks];\n    run_limits(*g_ride.ring, c, fe, each);") && has(ride, "if (c.op != kCmdLend) die("), "W20 cmd.cpp: a ride carries a change's command or the limits' gather, nothing else");
+    check(has(over, "forget_evicted();") && has(serve, "else decode_batch(fl, turns, tsteps, why);\n    ride_over();"), "W20 serve.cpp: what a ride evicted is forgotten when the run is over");
+    check(has(serve, "ride_.run(c.spec != 0, weaving_);\n    in_run_ = true;") && has(serve, "ride_.run(drafts, weaving_);\n    in_run_ = true;"), "W20 serve.cpp: runs with drafts take rides, those that carry a prompt's layers none");
+    check(serve.find("if (std::exchange(ride_.rode, false)) clock.skip = true;") != serve.rfind("if (std::exchange(ride_.rode, false)) clock.skip = true;"), "W20 serve.cpp: the step behind a change teaches no step time, in a run of one reply and of many");
   }
   // W27: a run's first drafts (run_start.h)
   {

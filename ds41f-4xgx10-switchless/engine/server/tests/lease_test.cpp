@@ -191,6 +191,77 @@ int main() {
     g.grant(68 * MiB);
     check(!g.grantable(1000 * MiB), "every ask granted: nothing to grant");
   }
+  {  // a grant fits three lines: T, W and F + E
+    lease::Book g(1434 * MiB);
+    g.stage(1, {30 * MiB, 10 * MiB, 20 * MiB}, true);
+    check(!g.grantable({100 * MiB, 19 * MiB, 40 * MiB}) && !g.grantable({100 * MiB, 20 * MiB, 39 * MiB}) && !g.grantable({59 * MiB, 20 * MiB, 40 * MiB}) && g.grantable({60 * MiB, 20 * MiB, 40 * MiB}),
+          "red: an ask short of any one of them waits");
+    check(g.grant({100 * MiB, 19 * MiB, 81 * MiB}).empty() && g.held_bytes() == 0 && g.grant({100 * MiB, 60 * MiB, 40 * MiB}).size() == 1, "red: and is granted once it fits all");
+    g.stage(2, {5 * MiB, 0, 40 * MiB}, true);
+    check(!g.grantable({200 * MiB, 60 * MiB, 40 * MiB}), "red: what the first holds counts on each line of its own");
+    g.stage(1, {0, 0, 0}, false);
+    check(!g.grantable({200 * MiB, 39 * MiB, 40 * MiB}) && g.grantable({200 * MiB, 40 * MiB, 40 * MiB}), "red: the first one's F + E, gone, give the next no W");
+  }
+  {  // a limit is set in whole pages
+    lease::Book g(1434 * MiB);
+    g.stage(1, {MiB + 1, 0, MiB - 1}, true);
+    check(!g.grantable(2 * MiB) && g.grantable(2 * MiB + 4096), "red: an ask whose parts share a page waits for one more");
+  }
+  {  // the tops: the oldest growing lease always has its way
+    const uint64_t any = ~0ull;
+    lease::Book g(100 * MiB);
+    for (uint64_t id = 1; id <= 5; ++id) g.stage(id, {60 * MiB, 0, 10 * MiB}, true);
+    const lease::Room tops(any, any, any, any, 200 * MiB);
+    check(g.next(tops).held_bytes() == 3 * 70 * MiB && g.next(tops).waiting() == 0, "red: as many asks as the top holds, in order, are what the memory is for");
+    check(g.grant(tops) == std::vector<uint64_t>({1, 2, 3}) && !g.grantable(tops), "red: and are granted, the others wait");
+    g.close(2);
+    check(g.grant(tops) == std::vector<uint64_t>({4}), "red: the next one follows as one ends");
+    lease::Book b(100 * MiB);
+    b.stage(1, {40 * MiB, 0, 0}, false), b.grant(tops), b.stage(2, {90 * MiB, 0, 0}, false), b.stage(3, {60 * MiB, 0, 0}, false);
+    check(b.grant(tops) == std::vector<uint64_t>({2}), "red: a younger ask waits where the oldest lease could no longer reach the largest one's size");
+    b.stage(1, {50 * MiB, 0, 0}, true);
+    check(b.grant(tops) == std::vector<uint64_t>({1}), "... that one never");
+    b.submitted(1), b.close(1);
+    check(b.grant(tops) == std::vector<uint64_t>({3}), "... and is granted once that one has ended");
+  }
+  {  // any number of growing leases under any tops: every one ends
+    uint64_t x = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&](uint64_t m) { x ^= x << 13, x ^= x >> 7, x ^= x << 17; return m ? x % m : 0; };
+    int stuck = 0, over = 0;
+    for (int c = 0; c < 400; ++c) {
+      const uint64_t most = 100, fe_top = most + rnd(200), w_top = most + rnd(200);
+      const lease::Room tops(~0ull, ~0ull, ~0ull, w_top, fe_top);
+      lease::Book b(most);
+      const int n = 2 + (int)rnd(30);
+      struct L { int stage = 0, runs = 0; lease::Size s; };
+      std::vector<L> l((size_t)n);
+      int open = n;
+      for (int t = 0; t < 4000 && open; ++t) {
+        for (int i = 0; i < n; ++i) {
+          L& a = l[(size_t)i];
+          const uint64_t id = (uint64_t)i + 1;
+          if (a.stage < 0 || rnd(3)) continue;
+          const lease::Lease* at = b.find(id);
+          if (at && at->order) continue;  // it waits for an answer
+          if (a.stage == 3) {
+            b.submitted(id);
+            if (++a.runs > 5) b.close(id), a.stage = -1, --open;
+            continue;
+          }
+          const uint64_t room = most - a.s.sum();
+          a.s.f += rnd(room + 1) / (a.stage == 2 ? 1 : 2) + (a.s.zero() ? 1 : 0), a.s.f = std::min(a.s.f, most);
+          a.s.w += rnd(most - a.s.sum() + 1);
+          b.stage(id, a.s, ++a.stage == 3);
+        }
+        b.grant(tops);
+        const lease::Size h = b.held_size();
+        over += h.f + h.e > fe_top || h.w > w_top;
+      }
+      stuck += open > 0;
+    }
+    std::printf("400 crowds of growing leases under random tops: %d stuck, %d over a top\n", stuck, over);
+    check(stuck == 0 && over == 0, "red: under random tops every one of many growing leases ends");
+  }
   {  // an engine without --leases still speaks protocol 9 (Caps' lease fields 0); a front-end that stages anyway is
      // answered at once, never left waiting: a growing ask granted as asked, a close closed (the reader answers it; nothing is queued)
     const fe::Stage grow{7, 4 * MiB, 10 * MiB, 0, (uint32_t)fe::kStageFinal, 0}, shut{7, 0, 0, 0, 0, 0};
@@ -223,11 +294,16 @@ int main() {
     w.stage(2, {700 * MiB, 10 * MiB, 0}, true);  // first waiting
     w.stage(3, {700 * MiB, 10 * MiB, 0}, true);  // second waiting
     check(w.want_bytes() == (14 + 710 + 710) * MiB, "the sum: everything held and asked (1434 MiB)");
-    check(w.want_first_bytes() == (14 + 710) * MiB, "the first ask's goal: the held leases and the first waiting ask (724 MiB)");
+    check(w.next(0, 1).held_bytes() == (14 + 710) * MiB && w.next(0).held_bytes() == w.want_bytes(), "the first ask's goal: the held leases and the first waiting ask (724 MiB)");
     w.grant(724 * MiB);
-    check(w.want_first_bytes() == (14 + 710 + 710) * MiB, "once it is granted, the next waiting ask is the first");
+    check(w.next(0, 1).held_bytes() == (14 + 710 + 710) * MiB, "once it is granted, the next waiting ask is the first");
     lease::Book none(1434 * MiB);
-    check(none.want_first_bytes() == 0, "an empty book: 0");
+    check(none.next(0, 1).held_bytes() == 0, "an empty book: 0");
+    w.stage(4, {300 * MiB, 0, 0}, false), w.grant({~0ull});
+    w.stage(5, {200 * MiB, 0, 0}, false), w.stage(4, {900 * MiB, 0, 0}, true);
+    check(w.next(0, 1).held_bytes() == (14 + 710 + 710 + 900) * MiB, "a waiting lease's own part counts once it is granted the rest");
+    w.stage(6, {50 * MiB, 0, 0}, false), w.grant({~0ull}), w.stage(6, {60 * MiB, 0, 0}, false), w.stage(5, {250 * MiB, 0, 0}, false);
+    check(w.next(0, 1).held_bytes() == (14 + 710 + 710 + 900 + 250 + 50) * MiB, "red: the first ask's goal holds what later ones hold already");
   }
   {
     lease::Book k(100 * MiB);

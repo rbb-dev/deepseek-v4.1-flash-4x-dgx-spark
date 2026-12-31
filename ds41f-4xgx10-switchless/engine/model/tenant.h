@@ -23,6 +23,7 @@
 //   fault(Step)                           a test build's injected failure of this rank at this step
 //   agree_min(v, Step) agree_all(ok, Step) agree_any(bad, Step)   the ranks' agreement, every rank answering alike
 #pragma once
+#include <algorithm>
 #include <cstdint>
 
 #include "model/lend.h"
@@ -91,6 +92,11 @@ class Driver {
   lend::StoreQueue queue;
   const Change& change() const { return ch_; }
   bool active() const { return ch_.phase != 0; }
+  // Its groups, less a give-back in flight.
+  int staying(int id) const {
+    const int g = tn_.groups_of(id);
+    return ch_.phase == 2 && ch_.id == id ? std::min(g, ch_.target_groups) : g;
+  }
   Counts& counts(int id) { return counts_[id & (lend::kTenantMax - 1)]; }
   const Counts& counts(int id) const { return counts_[id & (lend::kTenantMax - 1)]; }
   // The room (groups the tenant may hold) every rank agreed on at tenant `id`'s last begin.

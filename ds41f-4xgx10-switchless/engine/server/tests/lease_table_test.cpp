@@ -182,6 +182,13 @@ int main() {
     for (const lease::Effect& e : t.take_effects())
       if (e.kind == lease::Effect::kFrame && e.terminal && e.st.state == fe::kStagedRefused && lease::http_of(e.st) == 413) refused = true;
     check(refused && !t.has(1, 7) && t.book().held_bytes() == 0, "an over-max growth refuses (413) and ends the lease");
+    t.stage(1, 8, {60 * MiB, 10 * MiB, 0}, true, 2);
+    t.grant({200 * MiB, 200 * MiB, 0, 200 * MiB, 50 * MiB});
+    uint32_t flags = 0;
+    int http = 0;
+    for (const lease::Effect& e : t.take_effects())
+      if (e.kind == lease::Effect::kFrame && e.terminal) flags = e.st.flags, http = lease::http_of(e.st);
+    check(http == 413 && flags == lease::kRefusedRange && !t.has(1, 8), "red: one over the helper's range: 413, with a flag of its own");
     check(t.admit(1, 7, true, kWindow, true) == lease::Admit::NoLease, "its SUBMIT then finds no lease and ends at once");
   }
   {
@@ -502,6 +509,20 @@ int main() {
         std::string why;
         check(!t.any_may_encode() && !t.any_wants_areas() && t.consistent(&why), tag + "its end leaves nothing behind: " + why);
       }
+  }
+  {  // the notes of eight images, between two steps of a run
+    lease::Table t(kMax);
+    int asked = 0, left = 0;
+    for (uint64_t i = 1; i <= 8; ++i) {
+      const lease::Size s{4 * i * MiB, 10 * MiB, 0};
+      asked += t.stage_due(1, 7, s);
+      t.stage(1, 7, s, i == 8, 0);
+      t.grant(200 * MiB);
+      left += t.book().grantable(200 * MiB) || t.book().waiting() > 0;
+    }
+    check(asked == 8 && left == 0, "red: each note would end the run; taken and granted between its steps none does");
+    t.stage(1, 9, {64 * MiB, 10 * MiB, 0}, true, 0), t.grant(60 * MiB);
+    check(t.book().waiting() == 1 && !t.book().grantable(60 * MiB) && t.book().grantable(200 * MiB), "one that needs more memory waits for the loop");
   }
   std::printf("lease_table_test: %d checks, %d failed\n", checks, fails);
   std::printf("lease_table_test: %s\n", fails ? "FAIL" : "PASS");

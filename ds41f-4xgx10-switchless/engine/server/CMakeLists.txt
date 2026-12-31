@@ -193,6 +193,14 @@ target_include_directories(pull_test PRIVATE ${CMAKE_SOURCE_DIR})
 # ride_wire.h: the imager's ride on the wire: one decision on four ranks, readings that must be equal (host only)
 add_executable(ride_wire_test tests/ride_wire_test.cpp)
 
+# lend_ride.h: a memory change inside a decoding run:
+# cmd.cpp's loops on four processes over a stand-in device
+# (host only)
+add_executable(lend_ride_test tests/lend_ride_test.cpp)
+target_include_directories(lend_ride_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/loop_stub ${CMAKE_SOURCE_DIR})
+target_link_options(lend_ride_test PRIVATE -no-pie "LINKER:--unresolved-symbols=ignore-all")
+target_link_libraries(lend_ride_test PRIVATE Threads::Threads)
+
 # win_snaps.h: which window snapshots a session keeps, its fork point (host only)
 add_executable(win_snaps_test tests/win_snaps_test.cpp)
 

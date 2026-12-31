@@ -20,7 +20,9 @@
 #include "model/copy.h"
 #include "model/copy_run.h"
 #include "model/model.h"
+#include "server/lend_ride.h"
 #include "server/mem_watch.h"
+#include "server/memlimit.h"
 #include "server/state_ops.h"
 #include "server/pmirror.h"
 #include "server/run_start.h"
@@ -235,6 +237,7 @@ model::Ctl to_ctl(const Cmd& c);
 int run_window(model::Model& m, const Cmd& c);
 // kCmdLend on this rank: Model::engram_lend's status (the same on every rank), once the command's state operations were applied.
 int run_lend(model::Model& m, const Cmd& c);
+bool store_check();  // DSGB10_STORE_CHECK=1
 // kCmdVit on this rank: Model::vision_run's status (the same on every rank). Rank 0 passes the image's pixels, the others null.
 int run_vit(model::Model& m, const Cmd& c, const uint8_t* pixels);
 // kCmdVitUnit on this rank (the payload already received): Model::vision_unit's status; *bad the first image whose vote failed.
@@ -310,7 +313,7 @@ struct DecodeEnd {
   }
 };
 using OnSample = std::function<void(int i, const model::SampleOut& o, int row)>;  // tok_{i+1} is o.row[row]
-// OnStep: once a step, at the end of the loop's turn, after the next step was queued and the ride (a watch or split flip) done: rank 0's own
+// OnStep: once a step, after the next one was queued: rank 0's
 // bookkeeping for the run (the server's step_hook) goes here, beside the device's work, not in the token callback that runs for every row. Not
 // called on the loop's return paths. Every loop below takes one as its last argument; the other ranks pass none.
 using OnStep = std::function<void()>;
@@ -330,7 +333,8 @@ struct SpecRate {
 // before a step ends, with its tokens left to the device, and a session that ends keeps its row in the
 // step already queued, which only adds the KV of its last sampled token.
 // Rank 0's control word (64 bits, ctl_word.h): bit 32 + k ends entry k (its place in this run, below kMaxSess = 32, never its slot: slots
-// go to 64) after the step that reads it (a cancel); the low half keeps the controls: bit 31 is kCtlPause (bits 29 and 30, once the rides' toggles, are free);
+// go to 64) after the step that reads it (a cancel); low half:
+// bit 31 is kCtlPause (bit 30 is kCtlLend);
 // kCtlPause ends every session there that its stop ids and max_new do not end (kEndPause), and with
 // kBatchSolo the last session decoding pauses too (for the speculative loop). A paused session's row in
 // the queued step is sampled too, within max_new: its tok_sampled, not fed yet, is the next to feed, at
@@ -351,6 +355,15 @@ struct BatchEntry {
   int32_t drafts[runstart::kMost - 1] = {};
 };
 constexpr uint32_t kCtlPause = 1u << 31;
+// kCmdLend, kCmdLimits inside a run (lend_ride.h); rank 0's
+// `ask` fills the command or says there is none
+constexpr uint32_t kCtlLend = lendride::kBit;
+struct RideCalls {
+  std::function<bool(Cmd&, memlimit::Fe&)> ask;
+  std::function<void(const Cmd&, int)> lent;
+  std::function<void(const memlimit::Applied*)> gathered;
+};
+void lend_ride_set(RideCalls calls);
 // The ride (every rank, at the same point of the command stream): one host all-gather of each rank's reading of its image stream (the
 // highest command whose work has ended: no wait) and of the pieces its staging takes now; then, on every rank alike, settle up to the
 // smallest reading and queue the images rank 0 asked for, at most as many pieces as the smallest staging room. `live`: from rank 0.
@@ -434,8 +447,6 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank);
 }  // namespace srv
 namespace memlimit {
 class Limiter;
-struct Applied;
-struct Fe;
 }
 namespace srv {
 extern memlimit::Limiter* g_limiter;

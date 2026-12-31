@@ -306,7 +306,7 @@ int main() {
     const size_t g_at = pd.find("lease_goals("), b_at = pd.find("lend_begin_id(");
     check(!pd.empty() && g_at != std::string::npos && b_at != std::string::npos && g_at < b_at,
           "a decoding run's pause check sets the leases' goals by the clock before it asks whether a change is wanted");
-    check(lt.find("lease_goals(") != std::string::npos, "the loop's lease_tick sets them the same way");
+    check(lt.find("lease_settle(t);") != std::string::npos && body_of(sv, "  void lease_settle(double t) {").find("lease_goals(t);") != std::string::npos, "the loop's lease_tick sets them the same way");
     // ... and an image request waiting for its lease's grant or its admission pauses the run the same way (st.lease_due)
     check(pd.find("st.lease_due = ") != std::string::npos, "a decoding run's pause check asks whether an image request's lease is due (grant or admission)");
     auto writes = [](const std::string& src, const std::string& what) {
@@ -385,21 +385,21 @@ int main() {
     const std::string adm = ad == std::string::npos ? "" : sv.substr(ad, 2200);
     check(adm.find("lease_stages()") != std::string::npos && adm.find("no image memory lease") != std::string::npos,
           "admission takes the kStages read before the SUBMIT, then ends a pixel request with no lease (DONE error)");
-    const std::string ld = body_of(sv, "  bool lease_due_now() {");
-    check(ld.find("!id ||") != std::string::npos, "a waiting request whose lease went is due (the run pauses, the loop ends it)");
-    check(body_of(sv, "  void lease_tick() {").find("lease_stages();") != std::string::npos, "lease_tick takes the kStages through lease_stages too");
+    const std::string ld = body_of(sv, "  bool admission_due() {");
+    check(ld.find("!id ||") != std::string::npos && body_of(sv, "  bool lease_due_now() {").find("return admission_due();") != std::string::npos, "a waiting request whose lease went is due (the run pauses, the loop ends it)");
+    check(body_of(sv, "  void lease_tick() {").find("lease_book(t);") != std::string::npos && body_of(sv, "  void lease_book(double t) {").find("lease_stages();") != std::string::npos, "lease_tick takes the kStages through lease_stages too");
   }
   {  // a refused grow of tenant 2 (no room for the sum) turns its goal to the first waiting ask
     const std::string sv = read("server/serve.cpp");
     const std::string lg2 = body_of(sv, "  void lease_goals(double t) {");
-    check(lg2.find("media_one_ ? table_.book().want_first_bytes() : table_.book().want_bytes()") != std::string::npos,
+    check(lg2.find("lease_next(media_one_ ? 1 : ~size_t(0))") != std::string::npos,
           "lease_goals steers tenant 2 to the first waiting ask while the sum is refused");
     const std::string is2 = member_of(sv, "  void image_short(bool media, bool groups, double t) {");
     check(is2.find("media_one_ = true") != std::string::npos, "image_short: tenant 2's grow refused for room -> one ask at a time (imgroom FirstAlone)");
   }
   {
     const std::string sv = read("server/serve.cpp");
-    const std::string lt = member_of(sv, "  void lend_tick() {");
+    const std::string lt = member_of(sv, "  void lend_answer(int id, int st, bool image_grow, double t) {");
     const std::string rc = member_of(sv, "  void room_changed() {");
     check(rc.find("media_next_ = 0") != std::string::npos && rc.find("work_next_ = 0") != std::string::npos, "room_changed asks image staging and the work areas again");
     const size_t done = lt.find("if (st == M::kLendDone || st == M::kLendFailed) {");
@@ -415,12 +415,12 @@ int main() {
     const std::string sv = read("server/serve.cpp"), cl = read("server/memlimit_client.h"), mn = read("server/main.cpp");
     const std::string lg3 = body_of(sv, "  void lease_goals(double t) {");
     check(lg3.find("memlimit::tenant_want(") != std::string::npos, "lease_goals: tenant 2's want through memlimit::tenant_want (rank 0's headroom)");
-    const std::string lt3 = body_of(sv, "  void lease_tick() {");
-    check(lt3.find("limiter_down_") != std::string::npos && lt3.find("media_goal_mib_") != std::string::npos,
-          "lease_tick: a down helper refuses the waiting asks; the limits' target follows tenant 2's goal, not the bare want");
-    check(body_of(sv, "  bool lease_due_now() {").find("limits_at_") != std::string::npos, "lease_due_now: an ask waiting on a raised limit pauses once its read-back is due");
-    check(cl.find("applied_tenant_of(") != std::string::npos && cl.find("s_counts(") != std::string::npos && cl.find("down(") != std::string::npos,
-          "the limiter's coverage, its S and its down state through memlimit.h's rules");
+    const std::string lt3 = body_of(sv, "  void lease_settle(double t) {");
+    check(lt3.find("limits_.down") != std::string::npos && lg3.find("media_goal_mib_ = steer.goal_mib, media_limit_mib_ = steer.limit_mib;") != std::string::npos,
+          "lease_settle: a down helper refuses the waiting asks; the limits' target follows tenant 2's goal, not the bare want");
+    check(body_of(sv, "  bool lease_due_now() {").find("limits_.ask_due(") != std::string::npos, "lease_due_now: an ask waiting on a raised limit pauses once its read-back is due");
+    check(cl.find("node1_split(") != std::string::npos && cl.find("over(") != std::string::npos && cl.find("down(") != std::string::npos,
+          "the limiter's split, what its limits give and its down state through memlimit.h's rules");
     check(mn.find("int media_idle_mib = memlimit::kMediaIdleMibDefault;") != std::string::npos, "--media-idle-mib's default from memlimit.h");
   }
   {  // no early give-back at the read's end at all: a lease's F, E and W and the work areas are held to the request's DONE (its
@@ -578,7 +578,7 @@ int main() {
   }
   {
     const std::string lg = member_of(read("server/serve.cpp"), "  void lease_goals(double t) {");
-    check(lg.find("want_bytes() + ") != std::string::npos && lg.find("reserve_want()") != std::string::npos,
+    check(lg.find("next.held_size().paged() + ") != std::string::npos && lg.find("reserve_want()") != std::string::npos,
           "tenant 2's goal is the asks (lease_goals; reserve_want, 0 under the rule)");
   }
   {  // the media worker's memory with leases: its line outside the store is its idle line on every rank (rank 0 and ranks 1-3); what a

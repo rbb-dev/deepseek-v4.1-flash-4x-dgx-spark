@@ -5,12 +5,13 @@
 //   - a change is wanted and the server would begin it now (the same test lend_tick uses: not backed off, not waiting out a busy answer),
 //   - a change is in flight and its next poll is due,
 //   - a settle of owed groups is due (otherwise owed groups wait for the run's end).
-// The memory watch is not a reason: it is read between runs, on a prompt's chunk or while idle (mem_watch.h).
-// A pause is what a new request already causes: the flights go on at once, no decode step computes anything differently, except after a setting
-// that changes what a step computes (the expert re-route), which is applied in that pause, between two commands (setting_now).
-// STATS is published from the run loops at its 0.5 s limit, and at once when a change lands or fails: so a long response does not freeze it.
-// A pause costs every decoder a whole step, so a run that ends on one of these names it in the log (pause_why). The server's step hook asks once a step,
-// after the next step is queued (cmd.h OnStep), and publishes STATS there at its limit.
+// A change for images may ride between two steps instead
+// (lend_ride.h). The memory watch is no reason: it is read
+// between runs. A pause is what a new request causes too; only
+// a setting that changes a step's work applies in it
+// (setting_now). STATS goes out from the run loops at its
+// limit and when a change lands or fails. The log names why a
+// run ended (pause_why); the step hook asks once a step.
 // PICO_OLD_RULES builds the run that pauses for the watch as well (and publishes only at the loop's top).
 #pragma once
 
@@ -28,22 +29,33 @@ struct State {
   bool begin_wanted = false;    // the server would begin a change now
   bool settle_due = false;      // groups are owed, the settle's interval has passed and a window command may run
   bool watch_due = false;       // the memory watch's period has passed (a reason only under PICO_OLD_RULES)
-  bool lease_due = false;       // an image request's lease can be granted, or the request admitted (--leases): the loop does both
+  bool lease_due = false;       // an image request's lease needs the loop (--leases)
+  bool admission_due = false;   // an image request may be admitted
+  bool limits_due = false;      // a gather of the limits is due and rides
   double now = 0, poll_at = 0;  // the time, and when the next poll of a change in flight is due
+  bool rides = false;           // the change's next command rides
+  bool ride_asked = false;      // a ride no step has read yet
+  bool answer_waits = false;    // a ride's answer is for the loop
 };
 
 // Which of the terms is true, the first in this order: a setting (the CONFIG waiting), a tenant's change in flight whose poll is due, a change the server
-// would begin, an image request's lease (a grant, or its admission), a settle of owed groups. None when no term is: under PICO_OLD_RULES a pause for the watch alone has no reason of ours to name.
-enum class Why { None, Setting, Change, Begin, Settle, Lease };
+// would begin, an image request's admission, its lease, a
+// settle of owed groups. None: no term is
+enum class Why { None, Setting, Change, Begin, Settle, Lease, Admission };
 
+inline bool change_due(const State& s) { return s.change_active ? s.now >= s.poll_at : s.begin_wanted; }
 inline Why pause_why(const State& s) {
   if (s.config_waiting) return Why::Setting;
-  if (s.change_active && s.now >= s.poll_at) return Why::Change;
-  if (!s.change_active && s.begin_wanted) return Why::Begin;
+  if (s.answer_waits) return Why::Change;
+  if (change_due(s) && !s.rides && !s.ride_asked) return s.change_active ? Why::Change : Why::Begin;
+  if (s.admission_due) return Why::Admission;
   if (s.lease_due) return Why::Lease;
   if (s.settle_due) return Why::Settle;
   return Why::None;
 }
+
+// Whether rank 0 asks for a ride after this step.
+inline bool ride_due(const State& s) { return !s.ride_asked && (s.limits_due || (s.rides && change_due(s))) && pause_why(s) == Why::None; }
 
 // The words of the line a run that ended on it prints (serve: the run was paused for ...): a begin and a poll are both a tenant's change.
 inline const char* why_text(Why w) {
@@ -53,6 +65,7 @@ inline const char* why_text(Why w) {
     case Why::Begin: return "a tenant's change";
     case Why::Settle: return "groups owed";
     case Why::Lease: return "an image request's lease";
+    case Why::Admission: return "an image request's admission";
     case Why::None: break;
   }
   return "";
@@ -209,11 +222,13 @@ struct IdleDue {
   bool asks = false;
   double limits_at = 0;   // the limits' next gather
   double media_at = 0, work_at = 0;
+  double lower_at = 1e18;  // the limits' next lower (memlimit::Pace)
 };
 inline int idle_ms(const IdleDue& d, double now, int most) {
   if (d.again) return 0;
   double at = now + most / 1e3;
   if (d.changing) at = std::min(at, d.poll_at);
+  at = std::min(at, d.lower_at);
   if (d.asks) {
     at = std::min(at, d.limits_at);
     if (d.media_at > now) at = std::min(at, d.media_at);

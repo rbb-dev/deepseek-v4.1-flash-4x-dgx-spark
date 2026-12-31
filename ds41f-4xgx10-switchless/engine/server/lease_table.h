@@ -24,10 +24,12 @@ namespace lease {
 
 // Why a lease ended: its terminal frame, and for a refusal the front-end's HTTP status (413 over the largest lease, 503 unavailable)
 // (NoMemory: the store has no memory for it and nothing in flight will free it: 503)
-enum class Why { Closed, RequestEnded, OverMax, Unavailable, NoRequest, FrontGone, Dead, NoMemory };
-inline bool refusal(Why w) { return w == Why::OverMax || w == Why::Unavailable || w == Why::NoMemory; }
+// (OverTop: over the helper's ranges: 413)
+enum class Why { Closed, RequestEnded, OverMax, Unavailable, NoRequest, FrontGone, Dead, NoMemory, OverTop };
+inline bool refusal(Why w) { return w == Why::OverMax || w == Why::OverTop || w == Why::Unavailable || w == Why::NoMemory; }
 // kStagedRefused's flags: unavailable (the memory cannot be lent now: 503) or not (over the largest lease: 413)
 constexpr uint32_t kRefusedUnavailable = 2;
+constexpr uint32_t kRefusedRange = 4;  // over the helper's ranges: 413
 inline int http_of(const fe::Staged& s) {
   if (s.state != fe::kStagedRefused) return 0;
   return (s.flags & kRefusedUnavailable) ? 503 : 413;
@@ -163,8 +165,11 @@ class Table {
     for (const auto& kv : live_) ids.push_back(kv.first);
     for (const uint64_t id : ids) lease_end(id, Why::Closed);
   }
-  // Tenant 2 lends `lent` bytes: the waiting asks granted in order (the oldest lease first) while they fit
-  void grant(uint64_t lent) {
+  // The waiting asks granted, the oldest lease first, while they
+  // fit; one that never can is refused
+  void grant(const Room& lent) {
+    for (const uint64_t id : book_.waiting_ids())
+      if (!lent.ever(book_.find(id)->asked)) lease_end(id, Why::OverTop);
     for (const uint64_t id : book_.grant(lent)) say_granted(id);
   }
   // The borrowers' limits cannot be set (the helper is down): every waiting ask is refused, unavailable (503)
@@ -350,7 +355,7 @@ class Table {
       fe::Staged x{};
       x.req_id = en.req;
       x.state = refusal(why) ? fe::kStagedRefused : fe::kStagedClosed;
-      x.flags = why == Why::Unavailable || why == Why::NoMemory ? kRefusedUnavailable : 0;
+      x.flags = why == Why::Unavailable || why == Why::NoMemory ? kRefusedUnavailable : why == Why::OverTop ? kRefusedRange : 0;
       push_frame(id, en.conn, en.req, x, true, why);
     }
     const auto k = std::make_pair(en.conn, en.req);

@@ -1,5 +1,6 @@
 // server/memlimit.h: the helper's lines, its read answer, the limits each borrower gets from
 // tenant 2's bytes, and the lower rule (never under what the worker's cgroup holds). Host only.
+#include <array>
 #include <cstdio>
 
 #include "../memlimit.h"
@@ -47,13 +48,7 @@ int main() {
         "a lower never goes under the cgroup's anon + shmem");
   check(memlimit::node1_split(1000 * MiB, 50 * MiB, 30 * MiB, 200 * MiB, 20 * MiB).s == 50 * MiB,
         "S: the held leases' F + E and, while an ask waits for F + E, one largest of headroom (node1_split)");
-  // rank 0's coverage adds its applied S whatever the worker's limit (with T <= S it would else be 0), and S counts as applied when the
-  // front is not limited by the helper (no front base, or the helper's config on rank 0's Spark has no front)
-  check(memlimit::applied_tenant_of(128 * MiB, 128 * MiB, 300 * MiB) == 300 * MiB, "rank 0, the worker at its idle line (T <= S): coverage is S");
-  check(memlimit::applied_tenant_of(1152 * MiB, 128 * MiB, 100 * MiB) == 1124 * MiB, "rank 0: worker over idle plus S");
-  check(memlimit::applied_tenant_of(100 * MiB, 128 * MiB, 0) == 0, "a worker under its idle line covers nothing");
-  check(memlimit::s_counts(true, 0, false) && memlimit::s_counts(true, 840 * MiB, true) && !memlimit::s_counts(true, 840 * MiB, false),
-        "S counts with no front base, or with the front unmanaged by the helper; with a managed front only once set");
+  check(memlimit::over(1152 * MiB, 128 * MiB) == 1024 * MiB && memlimit::over(100 * MiB, 128 * MiB) == 0, "a limit gives what stands over its idle line, one under it nothing");
   // tenant 2 holds rank 0's headroom too: T covers the leases' F + E + W and one largest F + E (rank 0's worker gets T - S >= W)
   check(memlimit::tenant_want(1000 * MiB, 300 * MiB, true) == 1300 * MiB && memlimit::tenant_want(1000 * MiB, 300 * MiB, false) == 1000 * MiB,
         "tenant 2's want: the asks, plus one largest F + E while the helper limits rank 0's Spark");
@@ -75,23 +70,50 @@ int main() {
      // goal the worker would sit at its idle line under a granted W (its pixel call over its lease)
     const memlimit::Node1Split a = memlimit::node1_split(114 * MiB, 724 * MiB, 14 * MiB, 114 * MiB, 710 * MiB);  // A held (14 F+E, 100 W), B waits (710 F+E)
     check(a.worker >= 100 * MiB, "rank 0, T = what is held (114 MiB) while a 710 MiB ask waits: the worker part covers the held W (100 MiB)");
-    check(a.cover <= 114 * MiB, "... and no new grant counts on it (cover at most what is held)");
+    check(a.s >= 14 * MiB && a.s + a.worker == 114 * MiB, "... S the held F + E, and both make T");
     const memlimit::Node1Split b = memlimit::node1_split(1534 * MiB, 724 * MiB, 14 * MiB, 114 * MiB, 710 * MiB);  // T at its goal: asks + one largest
-    check(b.cover >= 824 * MiB && b.s >= 724 * MiB && b.worker >= 100 * MiB, "T at its goal: the waiting ask is covered, S holds its F + E, the worker its W");
-    // every grant the cover allows fits both parts: the worker the held W and the grant's W, S the held F + E and the grant's
+    check(b.s >= 724 * MiB && b.worker >= 100 * MiB, "T at its goal: the waiting ask is covered, S holds its F + E, the worker its W");
+    // what is held keeps its lines; at its goal a waiting ask fits
     uint64_t x = 88172645463325252ull;
     auto rnd = [&](uint64_t m) { x ^= x << 13, x ^= x >> 7, x ^= x << 17; return m ? x % m : 0; };
     int bad = 0;
     for (int i = 0; i < 20000; ++i) {
       const uint64_t largest = (1 + rnd(1434)) * MiB, hfe = rnd(1434) * MiB, hw = rnd(1434) * MiB, wfe = rnd(1 + largest / MiB) * MiB;
-      const uint64_t xfe = wfe, xw = rnd(1434) * MiB, t = rnd(6000) * MiB;
+      const uint64_t xw = rnd(1434) * MiB, goal = memlimit::tenant_want(hfe + hw + wfe + xw, largest, true), t = i % 2 ? goal : hfe + hw + rnd(6000) * MiB;
       const memlimit::Node1Split s = memlimit::node1_split(t, hfe + wfe, hfe, hfe + hw, largest);
-      if (hfe + hw + xfe + xw <= s.cover && !(s.worker >= hw + xw && s.s >= hfe + xfe) && bad++ == 0)
-        std::printf("  first: T %llu held F+E %llu W %llu, the grant F+E %llu W %llu: S %llu worker %llu cover %llu\n", (unsigned long long)(t / MiB),
-                    (unsigned long long)(hfe / MiB), (unsigned long long)(hw / MiB), (unsigned long long)(xfe / MiB), (unsigned long long)(xw / MiB),
-                    (unsigned long long)(s.s / MiB), (unsigned long long)(s.worker / MiB), (unsigned long long)(s.cover / MiB));
+      const bool holds = s.s + s.worker == t && s.s >= hfe && s.worker >= hw, fits = s.s >= hfe + wfe && s.worker >= hw + xw;
+      if ((!holds || (t >= goal && !fits)) && bad++ == 0)
+        std::printf("  first: T %llu held F+E %llu W %llu, the ask F+E %llu W %llu: S %llu worker %llu\n", (unsigned long long)(t / MiB),
+                    (unsigned long long)(hfe / MiB), (unsigned long long)(hw / MiB), (unsigned long long)(wfe / MiB), (unsigned long long)(xw / MiB),
+                    (unsigned long long)(s.s / MiB), (unsigned long long)(s.worker / MiB));
     }
-    check(bad == 0, "20,000 random splits: a grant the cover allows fits the worker part (W) and S (F + E) both");
+    check(bad == 0, "20,000 random splits: S and the worker's part make T, what is held keeps both its lines, and a T at its goal fits the ask that waits in both");
+  }
+  {  // several asks: one move of the two lines covers them all
+    uint64_t x = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&](uint64_t m) { x ^= x << 13, x ^= x >> 7, x ^= x << 17; return m ? x % m : 0; };
+    int bad = 0;
+    for (int i = 0; i < 20000; ++i) {
+      uint64_t fe[2] = {0, 0}, w[2] = {0, 0}, largest = 0;  // held, waiting
+      for (int k = 0, n = 1 + (int)rnd(8); k < n; ++k) {
+        const uint64_t f = 1 + rnd(400 * MiB), v = rnd(400 * MiB), at = rnd(2);
+        fe[at] += f, w[at] += v, largest = std::max(largest, f);
+      }
+      const uint64_t all = fe[0] + fe[1] + w[0] + w[1], held = memlimit::page_up(fe[0]) + memlimit::page_up(w[0]);
+      const uint64_t t = i % 2 ? memlimit::page_up(memlimit::tenant_want(all, largest, true) + memlimit::kPage) : held + memlimit::page_up(rnd(3) ? rnd(all) : 0);
+      const memlimit::Node1Split s = memlimit::node1_split(t, fe[0] + fe[1], fe[0], fe[0] + w[0], largest, all);
+      if (s.s + s.worker != t || s.s < fe[0] || s.worker < w[0] || (i % 2 && (s.s < fe[0] + fe[1] || s.worker < w[0] + w[1]))) ++bad;
+    }
+    check(bad == 0, "red: 20,000 random books: both lines cover every ask that waits once tenant 2 holds them all, and what is held always");
+  }
+  {  // what a grant lets be held in T has both its lines
+    int bad = 0;
+    for (uint64_t k = 1; k < 4000; ++k) {
+      const uint64_t fe = k * 7919, w = k * 104729, t = memlimit::page_up(fe + w) + (k % 2) * memlimit::kPage;
+      const memlimit::Node1Split s = memlimit::node1_split(t, fe, fe, fe + w, fe, fe + w);
+      bad += lease::Room(t).holds({fe, 0, w}) && (s.s < fe || s.worker < w);
+    }
+    check(bad == 0, "red: what fits tenant 2's bytes fits rank 0's two lines");
   }
   {  // tenant 2 gives its groups back once nothing is lent: the limits come down to what it should hold, the goal follows what they cover
     uint64_t have = 178 * MiB, hold = 178 * MiB;  // one group held after the last lease ended, every rank's limit still covering it
@@ -110,6 +132,45 @@ int main() {
   check(memlimit::down_reread_due(true, true, 10.0, 9.7) && !memlimit::down_reread_due(true, true, 10.0, 9.9),
         "a down helper with asks waiting: the limits gathered again at most every 0.2 s, not every pass");
   check(!memlimit::down_reread_due(false, true, 10.0, 0) && !memlimit::down_reread_due(true, false, 10.0, 0), "and only while down with asks waiting");
+  {  // the limits across their gathers (Pace)
+    using memlimit::Applied;
+    const auto fits = [](const lease::Room& r) { return r.all >= 100 && r.w >= 70 && r.fe >= 30; };
+    const auto none = [](const lease::Room&) { return false; };
+    const auto is = [](const lease::Room& r, uint64_t all, uint64_t w, uint64_t fe) { return r.all == all && r.w == w && r.fe == fe; };
+    // rank 0, two that say more, one with no helper
+    const auto all = [](uint64_t w, uint64_t fe, uint64_t hold) { return std::array<Applied, 4>{Applied{w, fe, hold}, Applied{w + 7, ~0ull, hold}, Applied{w, ~0ull, hold + 9}, Applied{}}; };
+    memlimit::Pace p;
+    check(is(p.lendable(150), 150, ~0ull, ~0ull), "no gather yet, or no helper: every byte held may be lent");
+    check(p.due(0, true, false, 150, 150, none) && !p.due(0, false, false, 0, 0, none), "at work the first gather is due at once; with no lease and no bytes none is");
+    p.next_at = 11;
+    check(!p.answer(all(0, 0, 40).data(), 4, 10, {150, 0}, 150, fits) && p.w == 0 && p.fe == 0 && p.hold == 49 && p.next_at == 10.05 && p.reads() == 1, "the raise is sent: nothing covered yet, read back 50 ms on");
+    check(!p.raise_due(150, fits) && !p.due(10.04, true, true, 150, 150, fits) && p.due(10.05, true, true, 150, 150, fits), "no second raise, the read-back at its time");
+    p.answer(all(150, 0, 40).data(), 4, 10.05, {150, 0}, 150, fits);
+    check(p.next_at == 10.15, "the front's line still short: twice as long");
+    p.answer(all(120, 30, 150).data(), 4, 10.15, {150, 0}, 150, fits);
+    check(is(p.lendable(150), 150, 120, 30) && fits(p.lendable(150)) && p.next_at == 11.15 && p.reads() == 0, "covered: the ask may be granted, the next gather in a second");
+    check(!p.due(10.5, true, false, 150, 150, none) && p.due(10.5, true, false, 0, 150, none) && p.next_at == 10.5, "a lease ends: the lower goes out at once");
+    p.answer(all(0, 0, 150ull << 20).data(), 4, 10.5, {0, 0}, 150, none);
+    check(p.w == 0 && p.hold == (150ull << 20) + 9 && p.next_at == 10.55, "a lower is sent: it covers nothing, the old limits still count, read back 50 ms on");
+    int reads = 1;
+    double t = 10.55;
+    for (; t < 20; t = p.next_at) p.answer(all(0, 0, 150ull << 20).data(), 4, t, {0, 0}, 150, none), ++reads;
+    const std::string back = "one that does not come (the worker holds its memory): read back ever less often, once a second in the end (" + std::to_string(reads) + " in 9.5 s)";
+    check(reads > 12 && reads < 26 && p.next_at - t < 1.01, back.c_str());
+    p.answer(all(0, 0, 0).data(), 4, 11.15, {0, 0}, 150, none);
+    check(p.next_at == 12.15, "made: the next gather in a second");
+    check(p.raise_due(150, fits) && p.due(11.2, true, true, 0, 150, fits) && p.next_at == 11.2, "an ask that comes now sends its raise at once");
+    check(!p.raise_due(80, fits) && !p.ask_due(12, 80, fits) && p.ask_due(12, 150, fits), "one that needs more groups waits for them, not for the limits");
+    std::array<Applied, 4> bad = all(150, 150, 150);
+    bad[2] = Applied{memlimit::kDown, ~0ull, 400};
+    check(p.answer(bad.data(), 4, 20, {150, 0}, 150, fits) && p.down && p.down_rank == 2 && is(p.lendable(150), 150, 0, 0) && p.down_since == 20, "a refused raise: down, by the rank that says so");
+    check(p.hold == 150, "red: what that rank's limit was left at holds no group back");
+    bad[0].fe_top = 90, bad[3].w_top = 70;
+    p.answer(bad.data(), 4, 20, {150, 0}, 150, fits);
+    check(p.lendable(150).fe_top == 90 && p.lendable(150).w_top == 70 && p.bytes(150).fe_top == 90 && !p.bytes(150).ever({0, 0, 71}), "red: the lowest top of any rank's ranges counts");
+    check(!p.due(20.1, true, false, 150, 150, fits) && p.due(20.2, true, true, 150, 150, fits) && !p.answer(bad.data(), 4, 20.2, {150, 0}, 150, fits), "down with an ask waiting: read again every 0.2 s");
+    check(p.answer(all(150, 150, 150).data(), 4, 20.4, {150, 0}, 150, fits) && !p.down && is(p.lendable(150), 150, 150, 150), "up again");
+  }
   {  // the helpers' down time: a silent helper went down kDownS before the reading that says so; a refused raise, at that reading
     memlimit::DownClock a, b;
     a.reading(true, true, 10.0);

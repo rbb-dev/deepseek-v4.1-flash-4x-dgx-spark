@@ -94,7 +94,7 @@ pub fn pad8(n: usize) -> usize {
 /// images a request, the sides) are 400 invalid_request_error wherever they are found (DeepSeek names no other status for them).
 pub fn is_too_large(e: &str) -> bool {
     // a request over the engine's largest lease is "Request Too Large" too (DeepSeek's 413; the engine says 413 for it)
-    (e.contains("exceeds limit of") && e.contains("pixels")) || e.starts_with("at most ") && (e.contains("MiB of image pixels") || e.contains("MiB of image memory"))
+    (e.contains("exceeds limit of") && e.contains("pixels")) || e.starts_with("at most ") && (e.contains("MiB of image pixels") || e.contains("MiB of image memory")) || e == crate::engine::STAGE_OVER_RANGE
 }
 
 /// The bytes of one image row held in memory (bf16 x IMAGE_DIM).
@@ -313,7 +313,7 @@ pub(crate) async fn exchange(addr: &str, body: &Value, timeout: Duration, max_da
 
 /// Whether an error of `encode_pixels` is the request's fault (answered 400) rather than the encoder's (503).
 pub fn is_request_error(e: &str) -> bool {
-    e.starts_with("cannot read") || e.starts_with("at most ")
+    e.starts_with("cannot read") || e.starts_with("at most ") || e == crate::engine::STAGE_OVER_RANGE
 }
 
 fn too_many_rows(max_rows: usize, total: usize) -> String {

@@ -17,7 +17,7 @@ namespace comm {
 // Every host all-gather site has an id of its own, so that two ranks in different sites die naming both sites and never read each other's bytes.
 // 0 is a call in no site of this list (its size is still compared).
 enum HostCall : uint32_t {
-  kCallOther = 0, kCallFrame = 1, kCallPayload = 2, kCallAgree = 3, kCallRide = 4, kCallWatch = 5,
+  kCallOther = 0, kCallFrame = 1, kCallPayload = 2, kCallAgree = 3, kCallRide = 4, kCallWatch = 5, kCallLendRide = 6,
   kCallMain0 = 10,  // main.cpp's start-up calls: 10 + the order they are made in
   kCallDiskRoom = 22, kCallUnspill = 23, kCallJoin = 24, kCallScan = 25, kCallRecoverCount = 26, kCallRecoverEntries = 27, kCallRecoverMasks = 28, kCallRecoverResults = 29,  // the store's agreements (store_core.cpp)
   kCallTenant0 = 30,  // tenant.cu: 30 and 31 the two tenant minimums, 32 the lend's vote
@@ -33,6 +33,7 @@ inline const char* host_call_name(uint32_t id) {
     case kCallAgree: return "agree";
     case kCallRide: return "ride";
     case kCallWatch: return "watch";
+    case kCallLendRide: return "a change inside a run";
     case kCallCopyAgree: return "copy drafting settings";
     case kCallGSampleAgree: return "Gumbel sampler settings";
     case kCallRowAttnAgree: return "prompt attention settings";

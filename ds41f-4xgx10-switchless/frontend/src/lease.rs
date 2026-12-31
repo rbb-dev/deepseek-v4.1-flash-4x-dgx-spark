@@ -148,12 +148,12 @@ impl Lease {
 
     /// An ask's answer: Ok, or the lease ended by it (refused, the connection gone, no answer) and the request's error.
     fn answer(&self, got: Result<crate::protocol::Staged, String>) -> Result<(), String> {
-        use crate::engine::{STAGE_CLOSED, STAGE_GONE, STAGE_NOT_CONNECTED, STAGE_REFUSED, STAGE_TIMED_OUT};
+        use crate::engine::{STAGE_CLOSED, STAGE_GONE, STAGE_NOT_CONNECTED, STAGE_OVER_RANGE, STAGE_REFUSED, STAGE_TIMED_OUT};
         let e = match got {
             Ok(_) => return Ok(()),
             Err(e) => e,
         };
-        let why = if e == STAGE_REFUSED || e.starts_with("at most ") {
+        let why = if e == STAGE_REFUSED || e == STAGE_OVER_RANGE || e.starts_with("at most ") {
             End::Refused
         } else if e == STAGE_CLOSED {
             End::EngineClosed
