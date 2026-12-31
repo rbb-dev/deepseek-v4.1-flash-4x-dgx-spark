@@ -71,4 +71,20 @@ int sweep_queues(W& wait, H& held, R& ready, IsCancelled is_cancelled, OnDrop on
   return n;
 }
 
+
+// The cancels a run has looked at. A run ends for a new one
+// of a request outside it: left().
+struct Looked {
+  uint64_t n = 0;
+  template <class F>
+  bool ends_run(uint64_t now, F left) {
+#ifdef PICO_CANCEL_LATE  // test only
+    return false;
+#endif
+    if (now == n) return false;
+    n = now;
+    return left();
+  }
+};
+
 }  // namespace cancel

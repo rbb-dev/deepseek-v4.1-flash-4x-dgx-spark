@@ -35,7 +35,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `hist_vec_test` | A session's token ids and images are changed only through calls that move their version (no write, `clear` or `swap` compiles; capacity grows as a plain vector's), and the ids leave memory and come back in one call each. |
 | `head4_test` | The head's two 4-bit planes: every weight read back from its place, exact rests, bounds above the rests they stand for. |
 | `own_rows_test` | Every rank's plan for a prompt's token rows and Engram cells, put together: each rank gets exactly its rows, and little more is sent. |
-| `restart_plan_test` | The restart a request takes from a conversation it continues: the line's state, the end bookmark or a window snapshot, never past the common prefix, the read reaching what is restored; a join that stopped short reads no stored bookmark; the same prompt sent again with its end kept reads nothing, and never without the snapshot there. |
+| `restart_plan_test` | The restart a request takes from a conversation it continues: the line's state, the end bookmark or a window snapshot, never past the common prefix, the read reaching what is restored; a join that stopped short reads no stored bookmark; after a long pass that was let go of, never the line's own window; the same prompt sent again with its end kept reads nothing, and never without the snapshot there. |
 | `arg_refusal_test` | A bad argument refuses the start (the message, then exit 78, which the unit does not restart), never a crash. |
 | `start_vote_test` | The start-up vote of the encoder beside decode: a rank that cannot start ends the start in a refusal on every rank, never a hang (with controls that show a hang is seen). |
 | `stream_prio_test` | The engine's stream priorities: the main stream one level above the encoder, the side streams highest, the store's image stream at the main stream's level; a tie is refused. |
@@ -45,7 +45,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `alloc_seal_test` | Allocation scopes before and after the sizing read; an outside allocation is printed once per site. |
 | `bounds_test` | The output queue's cap and the prompts' byte budget. |
 | `byte_account_test` | The byte account once the engine is ready: the meminfo and status texts, the parts that count each byte in use once (GPU, processes, kernel, held), a GB10 sample, and the remainder (CUDA's in-use figure minus the system's) with its bound. |
-| `cancel_test` | A client that left: every queue is swept for its request. |
+| `cancel_test` | A client that left: every queue is swept for its request, and a run ends for a request outside it. |
 | `ctl_word_test` | Rank 0's 64-bit control word: an entry's cancel bit at 32 + k, the low half unchanged. |
 | `drift_test` | What keeps rank 0's host memory from growing with the conversations served under steady traffic. Controls: `-DPICO_OLD_DRIFT`, `-DPICO_OLD_ENDWORK`. |
 | `heap_test` | Free heap pages are given back. |
@@ -57,7 +57,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `join_wait_test` | A split conversation's return into a short pool waits beside the decoders, never in their way. |
 | `lease_table_test` | The image leases as one state machine: a randomized run over every event with the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends), and the rules for the work areas. |
 | `lease_test` | Image memory lent per request (protocol 9), in turn under the tops of the helper's ranges, and the predicate that says a read has encoded every image (`encode_finished`: its boundaries and what leaves the work areas owed). |
-| `lend_ride_test` | A change of the pool's memory for images, and the media workers' limits, inside a decoding run: the engine's own loops on four processes over a stand-in device, with image requests of different sizes beside the replies, one after another and overlapping, and a short prompt's layers between the steps. |
+| `lend_ride_test` | A change of the pool's memory for images, and the media workers' limits, inside a decoding run: the engine's own loops on four processes over a stand-in device, with image requests of different sizes beside the replies, one after another and overlapping, and a short prompt's layers between the steps; a client that leaves at any of them. |
 | `lend_pace_test` | What pauses a decoding run (the memory watch does not). |
 | `limiter_test` | The memory-limit client against a stand-in helper: limits raised for what is lent, the order in which the two lines on rank 0's Spark move, set back when the engine stops. |
 | `mem_watch_test` | When a memory reading is a new low worth a log line. |
@@ -325,7 +325,8 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 |---|---|
 | `overlap_test.py` | A decoding session's longest gap while a long prompt is processed; both outputs equal their runs alone. |
 | `stream_test.py` | A long prompt finishes under a stream of short prompts; no decoder waits past the gap. |
-| `cancel_test.py` | Cancels of the processed and the waiting prompt; the session again keeps its rows. |
+| `cancel_test.py` | Cancels of the processed and the waiting prompt, each ended within 0.6 s; the session again keeps its rows. |
+| `drop_pass_test.py` | Clients that leave while their prompt is read: the pass is let go of between two layers, and every prompt read afterwards gives the reply it gives alone. |
 | `push_test.py` | A shorter long prompt processed beside a longer one gets its first token first; outputs equal their runs alone. |
 | `queue_test.py` | A queued prompt's wait counts as queue time. |
 | `config_test.py` | The live settings: a CONFIG frame changes what the next STATS shows. |

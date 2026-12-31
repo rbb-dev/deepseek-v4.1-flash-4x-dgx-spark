@@ -58,6 +58,8 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   back; a session decoding with no long prompt waiting is unaffected.
 - **A queued prompt holds nothing.** Long prompts wait in a queue, first come first served, with no slot and no
   memory; the front one begins when a slot can take it. A cancel ends a queued prompt at once.
+- **A cancel lets go of a pass between two layers.** It ends the decode run at its next step; then every rank drops the paused pass, whose rows are not used.
+  The conversation keeps what was read before that pass, as far as its last bookmark. A prompt read with nobody decoding has no pauses: its pass is read to the end.
 - **A second reader.** A queued prompt with at most `--interleave-push-rows` (131,072) rows to compute starts beside
   the one being processed, so a 60K prompt does not wait behind a 1M one: of the two, the one with fewer rows left is read first. A second
   text prompt of at most 32,768 rows is read on the standing set of buffers, a longer one on the lent set, where its passes run between the first one's.

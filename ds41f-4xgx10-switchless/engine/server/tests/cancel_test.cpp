@@ -68,6 +68,20 @@ int main() {
     eq((long long)cs.marks() + (long long)cs.live(), 0, "all forgotten at their ends");
   }
 
+  // ---- a run ends for the client of a request outside it (red with -DPICO_CANCEL_LATE)
+  {
+    cancel::Looked l;
+    int asked = 0;
+    const auto yes = [&] { return ++asked, true; };
+    const auto no = [&] { return ++asked, false; };
+    check(!l.ends_run(0, yes) && asked == 0, "no cancel so far: nobody is looked at");
+    check(l.ends_run(1, yes), "a waiting request's cancel ends the run");
+    check(!l.ends_run(1, yes) && asked == 1, "once");
+    check(!l.ends_run(2, no) && asked == 2, "one of the run's own, or of a request that is over, does not");
+    check(!l.ends_run(2, yes) && asked == 2, "and is not looked at again");
+    check(l.ends_run(5, yes), "several at once end it once");
+  }
+
   std::printf("%d cases, %d failed\n", g_n, g_bad);
   return g_bad ? 1 : 0;
 }

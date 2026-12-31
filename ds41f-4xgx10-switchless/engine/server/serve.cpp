@@ -137,6 +137,7 @@ static_assert(uint64_t(splitpace::kEndUnits) * model::rules::kImageBlockBytes ==
 constexpr int kIoCpu = 12;
 
 std::atomic<bool> g_stop{false};
+std::atomic<uint64_t> g_cancels{0};  // CANCELs and closed connections so far
 bool g_prof = false;  // rank 0 opened nsys's capture range (--profile-from-req)
 void on_signal(int) { g_stop = true; }
 
@@ -181,7 +182,7 @@ struct Conn {
   explicit Conn(int f) : fd(f) {}
   ~Conn() { close(fd); }
   void kill() {
-    if (!dead.exchange(true)) shutdown(fd, SHUT_RDWR);
+    if (!dead.exchange(true)) ++g_cancels, shutdown(fd, SHUT_RDWR);
   }
 };
 using ConnP = std::shared_ptr<Conn>;
@@ -651,6 +652,7 @@ class Io {
       std::memcpy(&x, p.data(), sizeof x);
       std::lock_guard<std::mutex> l(c->mu);
       c->reqs.cancel(x.req_id);  // an id that is not in flight (ended, or never sent) is not marked: nothing to un-cancel later
+      ++g_cancels;
     } else if (h.type == fe::kRelease) {
       fe::Release x;
       if (p.size() < sizeof x) return false;
@@ -1129,7 +1131,7 @@ class Server {
     }
     // the stop ends what is paused or held (Io::stopping): "the server is stopping" for what sent no token, kCancelled for what did
     sweep();
-    while (!pfq_.empty()) {  // a long prompt being prefilled stops after its last piece; the rest never started
+    while (!pfq_.empty()) {  // their images are being made
       Long& L = *pfq_.front();
       if (L.begun) L.r.cancelled = true, pf_end(L.r);
       else end_queued(L, fe::kCancelled);
@@ -1460,7 +1462,7 @@ class Server {
     const int E = (int)x.hist.size();
     const model::Model::StateInfo info = m_.state_info(x.h);
     if (info.saved < E) v.push_back({kStSave, x.h, info.saved, E});
-    if (resend::save_moves_end(info.end_pos, E, fork_restores_end, pass_paused(&x))) {
+    if (resend::save_moves_end(info.end_pos, E, fork_restores_end, pass_paused(&x) || !restartplan::ring_has(E, x.lo, x.w))) {
       v.push_back({kStSnapEnd, x.h, E, 0});
       x.end_lo = x.lo, x.end_clo = x.clo, x.end_w = x.w, x.end_dec_lo = x.dec_lo;
     }
@@ -3276,7 +3278,16 @@ class Server {
                 il_.on ? "on" : "off", il_.whole_rows, il_.push_rows, il_.gap_ms, il_.share, il_.burst_max_ms);
   }
 
+  cancel::Looked cancels_;
+  // Whether a request outside the run has lost its client
+  bool waiter_left() const {
+    for (const std::deque<Request>* d : {&ready_, &held_, &wait_, &lease_wait_})
+      if (std::any_of(d->begin(), d->end(), [](const Request& r) { return Io::cancelled(r); })) return true;
+    return std::any_of(pfq_.begin(), pfq_.end(), [](const auto& x) { return Io::cancelled(x->f.rq); });
+  }
+  bool cancel_ends_run() { return cancels_.ends_run(g_cancels, [&] { return waiter_left(); }); }
   bool pause_wanted(bool batch, bool ends) {
+    if (cancel_ends_run()) return true;
     if (pull_run_ && pull::pixel_run_over(pull_run_, pixel_waiters())) return true;  // a run given while the reads waited for pixels: one can read (or ends)
     splitpace::PauseIn o;
     o.batch = batch, o.pf = !pfq_.empty(), o.pf_busy = splitpace::pfq_busy(!pfq_.empty(), pf_reading(), pf_waits_), o.burst_over = burst_over();
@@ -4920,8 +4931,29 @@ class Server {
     return R <= o_.small_rows && (reuse_exact < 1 || n <= o_.small_rows);
   }
 
+  // Lets go of r's paused pass on every rank: the conversation ends where it began.
+  void drop_pass(Reader& r) {
+    Session* const S = r.S;
+    const int at = m_.prefill_paused(r.rows_set), of = m_.prefill_layers(r.rows_set) + m_.prefill_replay(r.rows_set);
+    Cmd c{};
+    c.op = kCmdPrefill;
+    c.slot = r.s;
+    c.pos0 = r.pos, c.rows = r.mid_rows, c.rows_set = r.rows_set;
+    c.handle = S->h;
+    c.flags = kPfResume | kPfDrop;
+    issue(c);
+    wd_.started = now_s();
+    run_prefill(m_, c);
+    wd_.started = 0;
+    S->w = std::max(S->w, r.pos + r.mid_rows);
+    S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(), [&](int sn) { return sn > r.pos; }), S->enc_snaps.end());
+    state({{kStDrop, S->h, r.pos, 0}});
+    std::printf("serve: req %llu: its client left: the pass of %d rows from %d on is let go of before layer %d of %d\n", (unsigned long long)r.f->rq.h.req_id, r.mid_rows, r.pos, at, of);
+    r.mid_rows = r.mid_from = 0;
+  }
+
   // One piece of the prompt: rows [pos, pos + R), the next piece's Engram look-ahead sized next_rows. False when
-  // the request was cancelled before it (nothing run).
+  // the request was cancelled before it (nothing run; a paused pass is let go of).
   // `cut`: the pass pauses before that encoder layer (0: it runs to its end). While one is paused (Reader::mid_rows) a call goes on with it, whatever R says.
   bool pf_piece(Reader& r, int R, int next_rows, int cut = 0) {
     const bool more = r.mid_rows > 0;
@@ -4936,7 +4968,8 @@ class Server {
     model::SampleOut& first = r.first;
     int& first_row = r.first_row;
     Turn& tu = *r.tu;
-    if (!more && Io::cancelled(f.rq)) {  // a paused pass is finished first: every rank holds it
+    if (Io::cancelled(f.rq)) {
+      if (more) drop_pass(r);
       r.cancelled = true;
       return false;
     }
@@ -6443,10 +6476,10 @@ class Server {
     bool ctl = false, cancel = false, pause = false;
     uint64_t word = 0;  // rank 0's control word: bit 0 stops the response, kCtlPause pauses the run at the end of what is launched
     pause_why_ = lendpace::Why::None;
-    if (weaving_)  // an arrival ends the run with the step that runs now
+    if (weaving_)  // an arrival or a cancel ends the run with the step that runs now
       m_.set_wait_hook([&] {
         if (ctl) return true;
-        if (!io_.submit_waiting()) return false;
+        if (!io_.submit_waiting() && !cancel_ends_run()) return false;
         m_.set_ctl(word |= kCtlPause);
         return ctl = pause = true;
       });
@@ -6705,10 +6738,10 @@ class Server {
     std::vector<DecodeEnd> dend;
     SpecBatchStats st;
     st.prices = &prices_;
-    if (weaving_)  // an arrival ends the run with the step that runs now
+    if (weaving_)  // an arrival or a cancel ends the run with the step that runs now
       m_.set_wait_hook([&] {
         if (ctl & kCtlPause) return true;
-        if (!io_.submit_waiting()) return false;
+        if (!io_.submit_waiting() && !cancel_ends_run()) return false;
         m_.set_ctl(ctl |= kCtlPause);
         return true;
       });
@@ -7034,12 +7067,18 @@ class Server {
           done(r, fe::kCancelled, 0, 0, now_s(), 0);
           Io::forget(r);
         });
-    for (size_t i = 0; i < pfq_.size();) {  // a queued long prompt holds nothing: its cancel ends it now
-      if (pfq_[i]->begun || !Io::cancelled(pfq_[i]->f.rq)) {
+    for (size_t i = 0; i < pfq_.size();) {
+      Long& x = *pfq_[i];
+      if (!Io::cancelled(x.f.rq) || pull_waits(x)) {  // an image being made ends first
         ++i;
         continue;
       }
-      end_queued(*pfq_[i], fe::kCancelled);
+      if (x.begun) {
+        x.r.cancelled = true;
+        read_ends(x, false);
+        continue;
+      }
+      end_queued(x, fe::kCancelled);
       pfq_.erase(pfq_.begin() + (std::ptrdiff_t)i);
     }
     pfq_left();
@@ -7121,6 +7160,7 @@ class Server {
     }
     if (S) thin(*S);
     win_retry_at_ = 0;
+    if (S && S->slot >= 0 && !restartplan::ring_has((int)S->hist.size(), S->lo, S->w)) persist_slot(S->slot, true);  // the rings no longer hold the history's end
     if (S && S->slot >= 0) {  // the turn saved where its line holds it: its full chunks get their images (write-behind)
       const model::Model::StateInfo info0 = m_.state_info(S->h);
       const int saved = info0.saved, E = (int)S->hist.size();

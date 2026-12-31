@@ -22,6 +22,9 @@ struct Plan {
   }
 };
 
+// Whether the rings, written from lo to w, still hold the window before q.
+inline bool ring_has(int q, int lo, int w) { return std::max(0, q - 128) >= std::max(lo, w - 256); }
+
 // The restart point for continuing session s (its state live or stored) after a common prefix of p, for a prompt of n positions; `ced`: CED prefill is on.
 // `other`: s is not the request's own conversation (its base).
 // `end`: s holds the prompt's kept end.
@@ -51,7 +54,7 @@ Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced, 
   auto from_ring = [](int end, int cap, int lo, int clo, int w) {
     int q = std::min(cap, end);
     if ((q & 1) && q - 1 < std::max(clo, w - 16)) --q;
-    return q >= 0 && std::max(0, q - 128) >= std::max(lo, w - 256) ? q : -1;
+    return q >= 0 && ring_has(q, lo, w) ? q : -1;
   };
   // CED: else the latest restart that replays the decoder
   auto ring = [&](int end, int lo, int clo, int w, int dec_lo) {

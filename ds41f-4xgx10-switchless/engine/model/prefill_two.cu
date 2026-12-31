@@ -629,8 +629,9 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
   half_pre(A, 0), half_rest(A, 0);
   half_pre(B, 0), half_rest(B, 0);
   // the order of a layer is ds41-fast's (MIT): nothing between the bands, then both passes' keys, then both passes' attention
+  bool dropped = false;
   for (int L = 0; L < kEncoderLayers; ++L) {
-    pause_at(L);
+    if ((dropped = pause_at(L))) break;
     both_up(A, B, L), both_down(A, B, L);
     if (L == 0 && !A.early && engram_layer(1) && store) {
       // a prompt's first lookups are still being read: the first pass goes through its attention with its own while the second one's arrive
@@ -649,6 +650,7 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
   comm_join();
   for (Half& x : h) {
     x.rs->e_pos0[x.set] = -1;  // used
+    if (dropped) continue;
     half_use(x);
     ced_project(x.M);
     ced_keep(x.a, x.M);

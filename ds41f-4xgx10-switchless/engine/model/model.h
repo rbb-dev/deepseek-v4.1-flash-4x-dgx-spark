@@ -649,6 +649,9 @@ class Model {
   // Pauses before layer `cut` (0: none); ~0: paused.
   uint64_t prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut);
   uint64_t prefill_resume(int cut, int rows_set);
+  // Lets go of the chunk paused there: its rows, the slot's
+  // rings and the bookmarks it began are not to be used.
+  void prefill_drop(int rows_set);
   int prefill_paused(int rows_set) const;
   // its encoder layers: 20, or 40 as two passes
   int prefill_layers(int rows_set) const;

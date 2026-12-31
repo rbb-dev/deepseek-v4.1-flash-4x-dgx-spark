@@ -459,7 +459,7 @@ int main() {
               has(serve, "Long& P = taken() && !reads_nothing(Q) ? *paused_read() : Q;"),
           "W22 serve.cpp: no other pass on the row set of a paused one");
     check(has(serve, "if (q->begun && q->r.mid_rows > 0 && (!first || rows_left(q->r) < rows_left(first->r))) first = q.get();"), "W22 serve.cpp: of two paused passes the shorter one goes on");
-    check(has(serve, "fork_restores_end, pass_paused(&x))") && has(serve, "src->slot >= 0 && !pass_paused(src)"), "W22 serve.cpp: no bookmark from a conversation whose pass is paused, on either set");
+    check(has(serve, "fork_restores_end, pass_paused(&x) ||") && has(serve, "src->slot >= 0 && !pass_paused(src)"), "W22 serve.cpp: no bookmark from a conversation whose pass is paused, on either set");
     check(has(rest, "if (turns::whole_on_standing(r.rows_set, paused_on(1) != nullptr))") && has(rest, "Long* const first = paused_on(r.rows_set);") && has(rest, "if (first) pf_piece(first->r, 0, 0);") && has(rest, "if (first && first->r.pos >= first->r.n) read_ends(*first, false);") &&
               rest.find("read_ends(*first, false);") < rest.find("while (r.pos < r.n) {"),
           "W22 serve.cpp: a read that cannot wait finishes the paused pass on its set and ends that read, before any pass of its own");
@@ -491,11 +491,11 @@ int main() {
     check(has(ends, "if (pf_end(P.r)) {") && has(ends, "drop_long(&P);") && has(serve, "if (!ok || r.pos >= r.n) read_ends(P, budget);"), "W22 serve.cpp: a read's end");
     check(has(serve, "il::observe_slice(slice_cost_, paused_part(r), from, paused ? r.mid_from : paused_part(r).total(), ms);"), "W22 serve.cpp: every slice teaches its part's cost");
     const std::string replay = region(cu, "void Model::Impl::ced_replay(", "// ---- the prompt's log-probabilities"), pass = region(cu, "uint64_t Model::Impl::prefill(int a, int M,", "// A prompt's last row through the head");
-    check(has(replay, "for (int L = 20; L < kLayers; ++L) {\n    if (L <= kSpecLayer0) pause_at(L);") && has(pass, "for (int L = 0; L < (two ? 0 : ced ? 20 : kLayers); ++L) {\n    if (L <= kSpecLayer0) pause_at(L);"),
+    check(has(replay, "for (int L = 20; L < kLayers; ++L) {\n    if (L <= kSpecLayer0 && pause_at(L)) return;") && has(pass, "for (int L = 0; L < (two ? 0 : ced ? 20 : kLayers); ++L) {\n    if (L <= kSpecLayer0 && pause_at(L)) break;"),
           "W22 prefill.cu: the replay and a pass of every layer pause too, never where the draft windows' rows are made");
-    check(has(pass, "ced_replay(a + M, at_end);\n      next_slot();"), "W22 prefill.cu: the sample's slot is the one after the steps that ran in the replay");
+    check(has(pass, "ced_replay(a + M, at_end);\n      if (dropped()) return ~0ull;\n      next_slot();"), "W22 prefill.cu: the sample's slot is the one after the steps that ran in the replay");
     check(has(cu, "if (prefill_paused(rows_set)) die(") && has(cu, "if (rows_set < 0 || rows_set > 1 || prefill_paused(rows_set)) die(") && has(group, "if (prefill_paused(0)) die("), "W22 model: no pass on the row set of a paused one");
-    check(has(read("model/prefill.h"), "  } slice[2];\n  Slice& own_slice() { return slice[rs == &rows ? 0 : 1]; }") && has(cu, "Prefill::Slice& s = p.own_slice();\n  if (s.cut <= 0 || s.cut != s.base + L) return;"), "W22 model: a paused pass a row set");
+    check(has(read("model/prefill.h"), "  } slice[2];\n  Slice& own_slice() { return slice[rs == &rows ? 0 : 1]; }") && has(cu, "Prefill::Slice& s = p.own_slice();\n  if (s.cut <= 0 || s.cut != s.base + L) return false;"), "W22 model: a paused pass a row set");
     check(has(cmd, "const int slot = m.slot(), end = m.prefill_layers(c.weave_set) + m.prefill_replay(c.weave_set);"), "W22 cmd.cpp: the pass's end is behind the replay");
   }
   {  // two passes' second halves in one read
@@ -753,6 +753,36 @@ int main() {
     check(has(next, "put(0, w.z_wqb.data, w.zn_wqb, {&in_d->rows, 1, dsk::kLowRows})") && has(next, "put(1, w.wqb, plain, {&in_d->rows, dsk::kLowRows + 1, kMaxRows})"), "W30: wq_b in the form the step's rows read");
     check(order(pass, "draft_batch_head(p, R, s);", "\n  comm_->prefetch_join(s);") && order(wide, "draft_batch_head(p, R, s);", "\n  comm_->prefetch_join(s);") && order(one, "  pf_next(s);\n", "\n  comm_->prefetch_join(s);"),
           "W30: every kind of pass waits for its fetches");
+  }
+  {  // a request whose client has left (cancel.h; the loops themselves run in lend_ride_test)
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp"), cu = read("model/prefill.cu"), two = read("model/prefill_two.cu");
+    const std::string wants = member(serve, "  bool pause_wanted(bool batch, bool ends) {"), left = member(serve, "  bool waiter_left() const {"), sweep = member(serve, "  void sweep() {"), piece = member(serve, "  bool pf_piece(Reader& r, int R"),
+                      drop = member(serve, "  void drop_pass(Reader& r) {"), halves = region(two, "void Model::Impl::two_encode(", "\n}\n"), pass = region(cu, "uint64_t Model::Impl::prefill(int a, int M,", "\n}\n"),
+                      out = region(cu, "void Model::prefill_drop(int rows_set) {", "\n}\n"), at = region(cu, "bool Model::Impl::pause_at(int L) {", "\n}\n");
+    const auto order = [](const std::string& s, std::initializer_list<const char*> parts) {
+      size_t i = 0;
+      for (const char* p : parts)
+        if ((i = s.find(p, i)) == std::string::npos) return false;
+      return true;
+    };
+    const auto count = [](const std::string& s, const std::string& a) {
+      int n = 0;
+      for (size_t i = s.find(a); i != std::string::npos; i = s.find(a, i + 1)) ++n;
+      return n;
+    };
+    check(count(serve, "if (!io_.submit_waiting() && !cancel_ends_run()) return false;") == 2 && count(serve, "m_.set_wait_hook([&] {") == 2, "W33: with the step that runs then, when the run carries layers");
+    check(has(serve, "bool cancel_ends_run() { return cancels_.ends_run(g_cancels, [&] { return waiter_left(); }); }") && order(wants, {"{\n    if (cancel_ends_run()) return true;\n", "pull_run_"}) && has(left, "{&ready_, &held_, &wait_, &lease_wait_}") && has(left, "pfq_.begin()"), "W33: a run ends for any request outside it");
+    check(has(serve, "if (!dead.exchange(true)) ++g_cancels, shutdown(") && order(serve, {"c->reqs.cancel(x.req_id);", "\n      ++g_cancels;\n"}), "W33: a CANCEL and a closed connection are counted once they are marked");
+    check(order(sweep, {"if (!Io::cancelled(x.f.rq) || pull_waits(x)) {", "if (x.begun) {\n        x.r.cancelled = true;\n        read_ends(x, false);\n        continue;", "end_queued(x, fe::kCancelled);"}), "W33: a prompt that has begun ends between two runs");
+    check(order(piece, {"if (Io::cancelled(f.rq)) {\n      if (more) drop_pass(r);\n      r.cancelled = true;\n      return false;", "if (more) {"}), "W33: its paused pass is let go of, not read on");
+    check(order(drop, {"c.flags = kPfResume | kPfDrop;", "issue(c);", "run_prefill(m_, c);", "S->w = std::max(S->w, r.pos + r.mid_rows);", "S->enc_snaps.erase(", "sn > r.pos", "state({{kStDrop, S->h, r.pos, 0}});", "r.mid_rows = r.mid_from = 0;"}),
+          "W33: the conversation ends where the pass began, its rings count as written to the pass's end");
+    check(has(serve, "pass_paused(&x) || !restartplan::ring_has(E, x.lo, x.w))"), "W33: no end bookmark is made of them");
+    check(order(member(serve, "  void finish(Flight& f, uint32_t why, bool ran = true) {"), {"if (S && S->slot >= 0 && !restartplan::ring_has((int)S->hist.size(), S->lo, S->w)) persist_slot(S->slot, true);", "if (S && S->slot >= 0) {", "kStSnapEnd"}), "W33: the conversation leaves its line, whose memory past its end goes back");
+    check(order(cmd, {"uint64_t run_prefill(model::Model& m, const Cmd& c) {\n  if (c.flags & kPfDrop) return m.prefill_drop(c.rows_set), ~0ull;", "m.prefill_resume("}), "W33: every rank lets go by the command");
+    check(order(out, {"s.drop = true;", "prefill_resume(0, rows_set);", "s.drop = false;", "d_->drain();"}) && order(at, {"s.co.pause();", "p.rs = rs,", "if (s.drop) return true;", "comm_after();"}), "W33: the pass goes on to its way out, and its kernels are over before its rows are given back");
+    check(order(halves, {"if ((dropped = pause_at(L))) break;", "comm_join();", "e_pos0[x.set] = -1;", "if (dropped) continue;", "half_use(x);", "ced_keep(", "rs->yq = own[k].yq", "p.joint = whole;", "p.rs = &p.big;"}), "W33: two halves put the row set's buffers back");
+    check(order(pass, {"prefill(a, first, nullptr,", "if (sl.drop) return ~0ull;", "return prefill(a + first,", "p.ced_end = -1,", "if (dropped()) return ~0ull;", "ced_project(M)", "ced_replay(", "if (dropped()) return ~0ull;", "spec_prefill_accept("}), "W33: nothing of it is used, and no second part begins");
   }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

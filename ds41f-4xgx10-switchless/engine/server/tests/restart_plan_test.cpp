@@ -225,6 +225,17 @@ int main() {
     expect(restartplan::whole_only(Plan{700, kEnd, -1, 700}, false, slots(2)), 700, kEnd, -1, 700, "the join finished: kept");
     check(asked == 0, "and in those three the store is not asked for the slots");
   }
+  {  // a pass of rows [32768, 65536) let go of: it wrote over the window before 32768
+    Sess s = whole(32768);
+    s.w = 65536;
+    s.enc_snaps = {16384, 32768};
+    expect(choose(s, Info{32768, -1, {16384, 32768}}, true, 40000, 40001), 32768, kSnap, 32768, 32768, "the same prompt again: from the bookmark at the pass's begin");
+    expect(choose(s, Info{32768, -1, {16384}}, true, 40000, 40001), 16384, kSnap, 16384, 16384, "from an older one when it has none there");
+    expect(choose(s, Info{}, true, 40000, 40001), 0, kCold, -1, 0, "without one: cold, never from the line");
+    check(!restartplan::ring_has(32768, 0, 65536) && restartplan::ring_has(32768, 0, 32768), "and no end bookmark is made of such rings");
+    check(restartplan::ring_has(32768, 0, 32768 + 128) && !restartplan::ring_has(32768, 0, 32768 + 129), "128 rows past its end leave the window whole");
+    check(restartplan::ring_has(0, 0, 256) && !restartplan::ring_has(100, 0, 300), "a prompt's first pass");
+  }
   std::printf("%s\n", fails ? "FAILED" : "restart_plan_test: all checks passed");
   return fails ? 1 : 0;
 }

@@ -497,6 +497,7 @@ int run_lend(model::Model& m, const Cmd& c) {
 }
 
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
+  if (c.flags & kPfDrop) return m.prefill_drop(c.rows_set), ~0ull;
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   if (c.flags & kPfScore) m.score_next();
   if (!(c.flags & kPfResume)) m.prefill_apart((c.flags & kPfApart) != 0), m.prefill_from((int)(c.flags / kPfFrom & 127) * 64);

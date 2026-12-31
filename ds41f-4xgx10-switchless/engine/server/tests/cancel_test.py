@@ -2,7 +2,7 @@
 """Interleaved prefill, cancels: a session (A) decodes throughout while a long prompt (B) is read in pieces. Checks that a
 waiting second prompt (C, the next turn of a kept conversation) cancelled at once gets its DONE, counts its wait as queue time and
 leaves its conversation as it was (no DoneTail; the turn sent again goes on from it), that B cancelled at 40 % of
-its read ends within a piece and a window while A goes on, and that B again on its own session keeps its rows and equals
+its read ends between two layers while A goes on, and that B again on its own session keeps its rows and equals
 B read alone. The second reader is off for the test (--interleave-push-rows 0, set live, put back at the end).
 
   cancel_test.py --socket S --tokens T.npy        exit 0 when every check passes
@@ -87,8 +87,8 @@ def main():
     print('C (queued) cancelled: %s, its DONE %.0f ms after the cancel' % (done.get(rc, ('none',))[0], c_ms))
     print('B cancelled at %d rows: %s, its DONE %.0f ms after the cancel; A\'s largest gap during B %.2f s' % (
         b_rows, done.get(rb, ('none',))[0], b_ms, max(gaps) if gaps else -1))
-    res['a queued long prompt\'s cancel ends it within 1 s'] = done.get(rc, ('',))[0] == 'cancelled' and 0 <= c_ms <= 1000
-    res['the reading prompt\'s cancel ends it within 2 s'] = done.get(rb, ('',))[0] == 'cancelled' and 0 <= b_ms <= 2000
+    res['a queued long prompt\'s cancel ends it within 0.6 s'] = done.get(rc, ('',))[0] == 'cancelled' and 0 <= c_ms <= 600
+    res['the reading prompt\'s cancel ends it within 0.6 s'] = done.get(rb, ('',))[0] == 'cancelled' and 0 <= b_ms <= 600
     res['the decoder never waits more than 1 s meanwhile'] = bool(gaps) and max(gaps) <= 1.0
     qc, pfc = times.get(rc, (-1, -1))
     print('C\'s DONE: queue %.2f s, prefill %.2f s' % (qc, pfc))

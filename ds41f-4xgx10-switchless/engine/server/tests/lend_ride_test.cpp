@@ -19,6 +19,7 @@
 
 #include "../cmd.cpp"
 #include "model/tenant.h"
+#include "server/cancel.h"
 #include "server/interleave.h"
 #include "server/kept_end.h"
 #include "server/lease_table.h"
@@ -45,6 +46,8 @@ struct Tally {
   int both = 0, window_steps = 0, window_tokens = 0, window_runs = 0;  // slices beside a paused pass; steps, tokens, runs beside one
   double longest = 0, first[2] = {};  // ms: the longest silence; each prompt's first token
   uint64_t prompt = 0;                // the prompts' own replies
+  int drops = 0;                      // passes let go of
+  double gone_ms = 0;                 // the longest from a client's leaving to its request's end, past the step that ran
 };
 // What the four processes share.
 struct Shared {
@@ -154,6 +157,7 @@ struct Dev {
   int slot = 0;
   std::vector<int> used, live, last;    // the store's pins
   uint64_t log = 0;
+  std::function<void()> wait_hook;      // rank 0, while a step runs
   int32_t token(int s, int pos) const { return 1000 + (s * 7919 + pos * 104729) % 100000; }  // of the reply in slot s
 } D;
 
@@ -171,6 +175,7 @@ void finish(uint64_t n, const char* what) {
       if (S->latched == k) S->word[k] = S->ctl.load(), S->latched = k + 1;
     };
     helpers_step();
+    if (R == 0 && D.wait_hook) D.wait_hook();
     if (R == 0) latch(s);
     if (R == 0 && s + 1 < D.steps.size() && (F.early == 1 || (F.early == 2 && s % 2))) latch(s + 1);
     until("the control word", [&] { return S->latched > s; });
@@ -375,6 +380,13 @@ uint64_t Model::prefill_slice(int, int M, const Sampling* sp, int, const std::ve
   D.pass[set] = {D.slot, M, 0, 0, sp ? 20 : 0};
   return pass_to(cut, set);
 }
+void Model::prefill_drop(int set) {
+  if (!D.pass[set].at) stop("no paused pass to let go of");
+  if (D.slot != D.pass[set].slot) stop("a pass is let go of in another session");
+  mix(D.log, 0xD0 + set), mix(D.log, D.pass[set].at);
+  D.pass[set] = {};
+  finish(D.steps.size(), "the end of a pass that was let go of");
+}
 uint64_t Model::prefill_resume(int cut, int set) {
   if (!D.pass[set].at) stop("no paused pass to go on with");
   return pass_to(cut, set);
@@ -473,6 +485,9 @@ struct Case {
   int area_looks = 0;    // looks until the work areas have room
   int prompt_at[2] = {}, prompt_rows[2] = {};  // the longest reply's tokens when a prompt comes; its rows
   bool at_once = false;  // read whole
+  int gone_at[2] = {};   // the longest reply's tokens when that prompt's client leaves
+  int waiter_gone_at = 0;  // and when a waiting request's does
+  bool by_token = false;   // a cancel is looked for at a token only
   int ends = 0;          // serve_ends: the first read ends 1 with its pass, 2 later
 };
 
@@ -555,6 +570,10 @@ void serve_case(const Case& c) {
   double now = 0, poll_at = 0, next_at = 0;
   bool cancelled = false, arrived = false;
   bool came[2] = {}, reads[2] = {};  // the prompts
+  bool gone[2] = {}, left_at[2] = {}, waiter = c.waiter_gone_at > 0, waiter_gone = false;
+  uint64_t cancels = 0;
+  double gone_t = 0;
+  cancel::Looked looked;
   const il::SliceCost cost;
   const double room = 600 - 1.4 * kStepMs;
   const auto part = [&](int set) { return il::part_ms(cost.read_ms(c.prompt_rows[set]), kStepMs, 600); };
@@ -606,6 +625,21 @@ void serve_case(const Case& c) {
     // between two runs
     ++now;
     if (rider.waits()) answer(rider.left.tenant, rider.left.status), rider.left = {};
+    for (const int i : {0, 1}) {  // the requests whose clients left
+      if (!gone[i]) continue;
+      if (M().prefill_paused(i)) {
+        srv::Cmd f{};
+        f.op = srv::kCmdPrefill, f.slot = c.replies + i, f.rows = c.prompt_rows[i], f.rows_set = i, f.handle = 41 + f.slot, f.flags = srv::kPfResume | srv::kPfDrop;
+        srv::bcast(*ring(), f);
+        srv::apply_ops(M(), f);
+        srv::run_prefill(M(), f);
+        ++S->t.drops;
+      } else if (!reads[i]) {
+        continue;
+      }
+      gone[i] = false, reads[i] = true, S->t.gone_ms = std::max(S->t.gone_ms, D.clock - gone_t);
+    }
+    if (waiter_gone) waiter = waiter_gone = false, S->t.gone_ms = std::max(S->t.gone_ms, D.clock - gone_t);
     srv::Cmd x{};
     x.op = srv::kCmdLend;
     if ((!P->d.active() || now >= poll_at) && command(x)) {
@@ -668,15 +702,26 @@ void serve_case(const Case& c) {
       why = lendpace::pause_why(s);
       if (why != W::None) pausing = true, M().set_ctl(word |= srv::kCtlPause);
     };
+    const auto look = [&] {
+      if (!pausing && looked.ends_run(cancels, [&] { return gone[0] || gone[1] || waiter_gone; })) pausing = true, M().set_ctl(word |= srv::kCtlPause);
+    };
+    D.wait_hook = [&] {  // the clients that leave do so while a step runs
+      for (const int i : {0, 1})
+        if (c.gone_at[i] && reads[i] && !left_at[i] && total() >= c.gone_at[i]) left_at[i] = gone[i] = true, ++cancels, gone_t = D.clock;
+      if (waiter && !waiter_gone && total() >= c.waiter_gone_at) waiter_gone = true, ++cancels, gone_t = D.clock;
+      if (to > 0 && !c.by_token) look();
+    };
     const auto token = [&](int k, int32_t) {
       if (c.cancel_at && !cancelled && k == 0 && total() >= c.cancel_at) cancelled = true, M().set_ctl(word |= who.size() == 1 ? 1ull : ctlw::entry_bit(0));
       if (c.arrival_at && !arrived && total() >= c.arrival_at) arrived = true, pausing = true, M().set_ctl(word |= srv::kCtlPause);
       for (const int i : {0, 1})
         if (c.prompt_rows[i] && !came[i] && total() >= c.prompt_at[i]) came[i] = reads[i] = true, pausing = true, M().set_ctl(word |= srv::kCtlPause);
+      look();
       if (set >= 0) ++S->t.window_tokens;
     };
     const size_t steps0 = D.steps.size();
     re.run(c, r, word, token, hook);
+    D.wait_hook = nullptr;
     D.timed = reading() >= 0;
     if (set >= 0) S->t.window_steps += (int)(who.size() * (D.steps.size() - steps0)), ++S->t.window_runs;
     if (to && M().prefill_paused(set) < to) ++S->t.ended;
@@ -1382,6 +1427,34 @@ int main() {
             }
     check(bad == 0, std::to_string(cases) + " cases of a run with layers that ends early: the prompt is read, the replies are the same" + first);
     check(early >= 36 && lands == 168, "red: " + std::to_string(early) + " runs ended before their last slice; every change of the memory landed");
+  }
+  {  // a client leaves in every step, read or waiting (red with -DPICO_CANCEL_LATE)
+    int bad = 0, cases = 0, drops = 0;
+    double most = 0, by_token = 0;
+    std::string why;
+    for (const int n : {1, 3})
+      for (const int rows : {2600, 5500, 16000})
+        for (int k = 0; k < 16; ++k)
+          for (const int what : {0, 1, 2}) {  // read; waiting; read beside another's paused pass
+            Case plain;
+            plain.replies = n, plain.script.early = k % 3, plain.prompt_at[0] = 60, plain.prompt_rows[0] = rows;
+            if (what == 2) plain.prompt_at[1] = 60, plain.prompt_rows[1] = 16000;
+            Case c = plain;
+            (what == 1 ? c.waiter_gone_at : c.gone_at[0]) = 61 + k;
+            const Result p = run(plain), x = run(c);
+            c.by_token = true;
+            const Result t = run(c);
+            ++cases, drops += x.s.drops, most = std::max(most, x.s.gone_ms), by_token = std::max(by_token, t.s.gone_ms);
+            for (const Result* y : {&x, &t})
+              if (!p.ok() || !y->ok() || y->s.reply != p.s.reply || y->s.prompt != p.s.prompt || !y->s.first[0] || (what == 1 && y->s.drops)) {
+                if (why.empty()) why = " (" + std::to_string(n) + " replies, " + std::to_string(rows) + " rows, " + std::to_string(what) + " at " + std::to_string(k) + told(*y) + ")";
+                ++bad;
+              }
+          }
+    char b[240];
+    std::snprintf(b, sizeof b, "%d cases of a client that leaves beside replies: %d passes let go of; behind the step that ran, a request ends within %.0f ms (looked for with a token only: %.0f)", cases, drops, most, by_token);
+    check(bad == 0, std::string(b) + "; the replies and the next prompt on that row set are the same" + why);
+    check(drops >= 60 && most < by_token - kStepMs, "red: " + std::string(b));
   }
   {  // two paused passes
     int bad = 0, both = 0, cases = 0;

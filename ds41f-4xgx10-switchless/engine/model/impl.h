@@ -834,7 +834,7 @@ struct Model::Impl {
   void embed_p(const std::vector<int32_t>& tok);
   // positions [p0, p1) between layer L's ring (of `unit`; -1: the current one) and the linear window buffer, whose row `row` is position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin, int unit = -1, int row = 0);
-  void pause_at(int L);  // the end of a slice of the chunk in progress, when its command asked for one before layer L
+  bool pause_at(int L);  // a slice's end, if asked for before layer L; true: the chunk is let go of
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit,
                    int rows_set);
   // Several prompts in one pass (prefill_group.cu)

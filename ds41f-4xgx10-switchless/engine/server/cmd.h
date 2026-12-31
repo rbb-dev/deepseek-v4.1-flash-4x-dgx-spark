@@ -124,8 +124,8 @@ enum : int32_t {
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfWatch: after queuing the chunk every rank runs the memory watch's reading and
 // joins its one host all-gather while the device computes (run_prefill; rank 0 asks for it when the period has passed: mem_watch.h chunk_ride_due).
-// kPfResume: the chunk paused on `rows_set` goes on.
-enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfWatch = 4, kPfResume = 8, kPfScore = 16, kPfApart = 32, kPfFrom = 64 };  // kPfFrom: times 0 to 127, Model::prefill_from's rows / 64
+// kPfResume: the chunk paused on `rows_set` goes on. kPfDrop: it is let go of.
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfWatch = 4, kPfResume = 8, kPfScore = 16, kPfApart = 32, kPfFrom = 64, kPfDrop = 1u << 13 };  // kPfFrom: times 0 to 127, Model::prefill_from's rows / 64
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdDecode: pos0 the first position, rows the first step's

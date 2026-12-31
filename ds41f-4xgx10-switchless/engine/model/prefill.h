@@ -186,6 +186,7 @@ struct Prefill {
     int rows = 0;       // rows of the part in progress
     bool inside = false;          // the call in progress is the chunk's (else: another chunk's, while it is paused)
     bool was = false;             // it paused
+    bool drop = false;            // let go of: its calls only put back what they took
     uint64_t n = ~0ull; // what the call returned
   } slice[2];
   Slice& own_slice() { return slice[rs == &rows ? 0 : 1]; }  // the pass in progress

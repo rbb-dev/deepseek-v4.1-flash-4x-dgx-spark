@@ -909,7 +909,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, const std::
   runs(p.r0, p.r0 + p.n, [&](int i, int, int src, int cnt) { ced_copy(p, in + (size_t)(src * p.rq + i - p.r0) * kCedRow, i - p.r0, cnt, false, st); });
   ops::iota(p.rs->pos, s, M, st);
   for (int L = 20; L < kLayers; ++L) {
-    if (L <= kSpecLayer0) pause_at(L);
+    if (L <= kSpecLayer0 && pause_at(L)) return;
     NVTX_RANGE("rep L%02d", L);
     // here x holds this rank's replay rows' layer-L input (DSpark's hidden-state hook, a = s, M = 128)
     if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
@@ -1055,11 +1055,11 @@ void Model::Impl::rows_in(int a, int M) {
   }
 }
 
-// A slice's end, before layer L; prefill_resume goes on here.
-void Model::Impl::pause_at(int L) {
+// A slice's end, before layer L; prefill_resume and prefill_drop go on here.
+bool Model::Impl::pause_at(int L) {
   Prefill& p = *pf;
   Prefill::Slice& s = p.own_slice();
-  if (s.cut <= 0 || s.cut != s.base + L) return;
+  if (s.cut <= 0 || s.cut != s.base + L) return false;
   comm_join();
   Prefill::Rows* const rs = p.rs;
   const int rq = p.rq, r0 = p.r0, n = p.n, a = p.a_cur, end = p.ced_end, slot = cur_slot;
@@ -1071,7 +1071,9 @@ void Model::Impl::pause_at(int L) {
   p.rs = rs, p.rq = rq, p.r0 = r0, p.n = n, p.a_cur = a;
   if (p.ced_end != end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1), p.ced_end = end;  // another chunk ran: its kept rows are not this prompt's
   pf_ablit = ablit, sf = slot_fac[cur_slot];
+  if (s.drop) return true;
   comm_after();  // the comm stream starts behind the steps queued since: its first kernel may read the ring's next number (k_band_mark)
+  return false;
 }
 
 uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos,
@@ -1100,6 +1102,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       Prefill::Slice& sl = p.own_slice();
       sl.layers = sl.base + 2 * kEncoderLayers, sl.rows = first;
       prefill(a, first, nullptr, handle, s0, ced, ablit, rows_set);
+      if (sl.drop) return ~0ull;
       sl.base += kEncoderLayers, sl.rows = M - first;
       return prefill(a + first, M - first, sp, handle, s1, ced, ablit, rows_set);
     }
@@ -1140,7 +1143,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
 #endif
   if (two) two_encode(a, M, snaps, half);
   for (int L = 0; L < (two ? 0 : ced ? 20 : kLayers); ++L) {
-    if (L <= kSpecLayer0) pause_at(L);
+    if (L <= kSpecLayer0 && pause_at(L)) break;
     NVTX_RANGE("%s L%02d", ced ? "enc" : "ex", L);
     bool fresh = L == 0;
     if (engram_layer(L) && store) {
@@ -1167,6 +1170,12 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   next_slot();
   if (!two) p.rs->e_pos0[set] = -1;  // used
   p.jn_on = false;     // the replay's layers are not the join clock's
+  const auto dropped = [&] {
+    if (!p.own_slice().drop) return false;
+    p.ced_end = -1, p.score = p.split_ok = false;
+    return true;
+  };
+  if (dropped()) return ~0ull;
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!ced && !feat_dir().empty()) feat_write(p, ch, a, M, rank, hist.data() + (a - hist.base), st);  // drafter2: feature dump
   if (ced) {
@@ -1176,6 +1185,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       for (const auto& sn : snaps)
         if (sn.first == a + M) at_end.push_back(sn);
       ced_replay(a + M, at_end);
+      if (dropped()) return ~0ull;
       next_slot();
     }
   }
@@ -1373,6 +1383,16 @@ uint64_t Model::prefill_resume(int cut, int rows_set) {
   s.inside = false;
   if (!s.co.paused()) s.cut = 0;
   return s.co.paused() ? ~0ull : s.n;
+}
+
+void Model::prefill_drop(int rows_set) {
+  if (!prefill_paused(rows_set)) die("model: no paused chunk to let go of on row set %d", rows_set);
+  Prefill::Slice& s = d_->pf->slice[rows_set];
+  s.drop = true;
+  prefill_resume(0, rows_set);
+  s.drop = false;
+  if (s.co.paused()) die("model: a chunk that was let go of paused again before layer %d", s.layer);
+  d_->drain();
 }
 
 int Model::prefill_paused(int set) const { return d_->pf && d_->pf->slice[set].co.paused() ? d_->pf->slice[set].layer : 0; }
