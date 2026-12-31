@@ -13,10 +13,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -141,6 +143,28 @@ struct RunSteps {
     on = on_after;
   }
   size_t mean_n() const { return steps ? std::max<size_t>(1, (sum + steps / 2) / steps) : 0; }
+};
+
+// The shared steps' GPU time by their rows, for the log
+template <int kRows>
+struct StepLog {
+  double since = 0;  // s, the first step's; 0: none yet
+  double ms[kRows + 1] = {};
+  int64_t n[kRows + 1] = {};
+  // A run's; the line when every_s have passed, else empty.
+  std::string add(double now_s, const double* run_ms, const int* run_n, double every_s = 600) {
+    int64_t steps = 0;
+    for (int r = 0; r <= kRows; ++r) ms[r] += run_ms[r], n[r] += run_n[r], steps += n[r];
+    if (!steps) return "";
+    if (since <= 0) since = now_s;
+    if (now_s - since < every_s) return "";
+    std::string s = "shared steps, ms by rows (steps):";
+    char b[48];
+    for (int r = 0; r <= kRows; ++r)
+      if (n[r]) std::snprintf(b, sizeof b, " %d: %.1f (%lld)", r, ms[r] / (double)n[r], (long long)n[r]), s += b;
+    *this = {};
+    return s;
+  }
 };
 
 // A turn in steps: the turn's ms over the step's ms, at least one step. ms infinite (no turn): 0 (no limit).

@@ -175,6 +175,16 @@ StepSim step_sim(int turn, int pause_at, bool keep_queued) {
 }  // namespace
 
 int main() {
+  {  // the log's line of the shared steps
+    turns::StepLog<8> l;
+    double ms[9] = {}, none_ms[9] = {};
+    int n[9] = {}, none[9] = {};
+    ms[4] = 90.0, n[4] = 2, ms[8] = 61.5, n[8] = 1;
+    check(l.add(1000.0, none_ms, none).empty() && l.since == 0, "no step: no line, and its time has not begun");
+    check(l.add(2000.0, ms, n).empty() && l.add(2599.0, ms, n).empty(), "no line before its time");
+    check(l.add(2600.0, none_ms, none) == "shared steps, ms by rows (steps): 4: 45.0 (4) 8: 61.5 (2)", "every step since the last line, by its rows");
+    check(l.add(2601.0, ms, n).empty() && l.n[4] == 2 && l.since == 2601.0, "the next line begins anew");
+  }
   {  // a run of four of which three end
     turns::RunSteps r(4);
     r.step(63.0, 4), r.step(62.0, 3), r.step(47.0, 1), r.step(25.0, 1);

@@ -5743,6 +5743,7 @@ class Server {
   }
   void first_measured(double ms) { first_ms_ = 0.7 * first_ms_ + 0.3 * ms; }
   // The time between the last two steps of the run that just ended (ms): the plan's step time (0: none yet)
+  turns::StepLog<model::kMaxRows> step_log_;
   double last_step_ms_ = 0;
   StepPrices prices_;  // what a shared step costs by its size, from the steps themselves (step_prices.h)
   size_t last_step_n_ = 0;  // sessions in it
@@ -6430,6 +6431,7 @@ class Server {
     } else if (steps_done > 1) {
       if (ran.n > 0) last_step_ms_ = ran.ms, last_step_n_ = ran.n;  // the next plan's step time
     }
+    if (const std::string line = step_log_.add(now_s(), st.gpu_ms, st.gpu_n); !line.empty()) std::printf("serve: %s\n", line.c_str());
     std::string ends;
     for (int k = 0; k < n; ++k) {
       Flight& f = fl[k];
