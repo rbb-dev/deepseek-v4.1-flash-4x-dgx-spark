@@ -255,7 +255,9 @@ ranges, a worker limit below what the container holds (its cgroup's anon + shmem
 2 s timeout, so a hung dockerd holds nothing else. The engine raises a limit only after the store's groups it lends have left the
 store, and lowers it before they come back; a grant waits until every rank's limit covers it. Its config (`deploy/pico-memlimit.json.example`; rank 0's with dsfront's range: `deploy/pico-memlimit.rank0.json.example`) names
 the container, the unit and their ranges: the worker from its idle line (128 MiB) up, dsfront from its base (840 MiB) to 840 MiB + 2 x
-the largest lease. Elsewhere a `set front` is answered `err no front here`. Its user is in the docker group, as the media worker's is.
+the largest lease. The engine learns the tops from the helper's refusal of a line past them, and looks again every minute. They bound what all leases hold together, W on
+every Spark and F + E on rank 0's: past them the requests are granted in the order they came as others end, a younger one only while the
+oldest that still grows could reach the largest lease, and one that can never fit is refused (413). On a Spark other than rank 0's a `set front` is answered `err no front here`. Its user is in the docker group, as the media worker's is.
 At its start each engine rank brings its worker's limit to the idle line (waiting up to 30 s) before the store is sized.
 
 ## The request frame (flag 32, pixels)

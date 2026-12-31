@@ -309,7 +309,7 @@ int Model::Impl::window_open(int f) {
   const size_t have = (size_t)g * gb;
   const int spare = used + kMargin < have ? (int)std::min<size_t>((have - used - kMargin) / gb, (size_t)g - 1) : 0;
   const int back = (int)min_of(*host_ring, (uint64_t)spare);
-  if (!window_regrow(back)) lent.owed += back;  // owed: the window no longer holds them
+  if (!window_regrow(back)) lent.owed += back;
   sc.groups = g - back;
   sc.bytes = bufs;
   book_windows();

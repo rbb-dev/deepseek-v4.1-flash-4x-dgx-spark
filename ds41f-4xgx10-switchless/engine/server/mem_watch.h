@@ -3,14 +3,13 @@
 // line when the smallest reading is a new low under `keep - 64 MiB`: once per new low, not once per reading; a reading back at or
 // above `keep` ends the episode, so the next dip prints again.
 //
-// The watch never rides a decoding run and never ends one (ride_due): nothing is done between two decode steps. It is read where the engine is
-// between commands anyway: at the loop's top after a run ended (a request's end, an arrival, a turn), while a prompt's chunk computes
-// (chunk_ride_due), and on an idle engine. What it is for: STATS' available memory by Spark and one log line when the smallest reading is a
-// new low under the memory kept free; it reports and decides nothing. How late it may be: by the length of one decoding run, so by the time
-// until the next request ends or arrives (seconds under load; at worst the whole of the longest single reply when nothing else happens).
-// Before, it rode the runs: rank 0 toggled bit 30 of its control word, every rank read its memory between two steps and joined a host
-// all-gather there.
-// PICO_WATCH_RIDES builds that gate (the red run of tests/mem_watch_test.cpp).
+// The watch never rides a decoding run and never ends one
+// (ride_due). It is read where the engine is between commands:
+// after a run ended, while a prompt's chunk computes
+// (chunk_ride_due), when idle. It reports STATS' available
+// memory and one log line at a new low, and decides nothing.
+// It may be late by one decoding run. PICO_WATCH_RIDES: the
+// other gate, for mem_watch_test.cpp.
 //
 // PICO_OLD_RULES (never defined by the engine) builds the report without the rule: every reading under the threshold prints, and the
 // watch never rides a run (a watch that is due ends the run, as a pause; the bit is never set).
@@ -34,9 +33,9 @@ struct Sample {
   uint64_t avail = 0, heap = 0;
 };
 
-// What a rank sends as its heap line: its glibc heap, on rank 0 less the server's token ids, which live in that heap but are a line
-// of their own (--ids-host-mib), so each is checked against its own cap. PICO_OLD_RULES: the whole heap (measured: "rank 0 glibc
-// heap 5.43 GiB > 1.00 GiB" with 2.41 GiB of it the ids).
+// What a rank sends as its heap line: its glibc heap, on rank
+// 0 less the server's token ids, a line of their own
+// (--ids-host-mib). PICO_OLD_RULES: the whole heap.
 inline uint64_t heap_line(int rank, uint64_t heap, uint64_t ids) {
 #ifdef PICO_OLD_RULES
   (void)rank, (void)ids;

@@ -5,7 +5,7 @@ int main() {
   struct Want {
     int rows;
     bool two, y;
-    int form;  // rows a block that were fastest
+    int form;  // rows a block hc_form should take
   };
   constexpr Want want[] = {
       {448, false, false, 16}, {768, false, false, 16}, {896, false, false, 32}, {1024, false, false, 32}, {1280, false, false, 32}, {1792, false, false, 16},

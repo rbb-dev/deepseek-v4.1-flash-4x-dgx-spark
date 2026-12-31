@@ -12,12 +12,11 @@
 
 namespace model::vitslots {
 
-// How many output slots the encoder beside decode has (Model::kVitOutSlots), and the jobs `images` images make (two a job: serve.cpp's
-// units, pull::kBesideUnitMax). Sixteen: a prompt piece's images are then all queued at once (40 images are read in pieces of
-// 13-14 images, 7 jobs; a 5,000-row piece of the smallest images is 28 images, 14 jobs), so the read waits once a piece, for its last
-// image, and the decoders' run beside it ends once a piece, as with no slots. With four slots the read would run again every four jobs: one
-// to three more run edges a piece (vit_slots_test). Their cost: 16 x 5.0 MiB = 80 MiB of the encoder's work area on each rank, lent
-// only while image requests run (ESTIMATED with the areas' 391.6 MiB: 471.6 MiB, inside the area's 3 groups of 534 MiB).
+// The output slots of the encoder beside decode
+// (kVitOutSlots). A prompt piece's images are all queued at
+// once, two a job (pull::kBesideUnitMax): the read waits once
+// a piece, for its last image. Lent only while image requests
+// run.
 constexpr int kOutSlots = 16;
 constexpr int jobs_for(int images) { return (images + 1) / 2; }
 

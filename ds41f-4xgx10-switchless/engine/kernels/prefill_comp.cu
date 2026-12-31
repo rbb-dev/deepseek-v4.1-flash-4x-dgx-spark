@@ -1,9 +1,8 @@
-// The compressor for prefill chunks (M5): the projections as one tensor-core GEMM (gemm_bf16_rows_p on
-// wkv / wgate as they are) and the entries a chunk completes, 16 per CTA, with the index key's wk
-// projection on tensor cores (attn's emit runs one CTA per row and a warp per output, re-reading wk's
-// 128 KB for every entry). Pooling, both RMSNorms, RoPE and the FP4 formats are attn::compressor_emit's
-// op for op, so the KV entries are bit-identical; wk's sums run in another order before their bf16
-// rounding, which can move an index-key element by one FP4 step in rare entries.
+// The compressor for prefill chunks: the projections as one
+// GEMM (gemm_bf16_rows_p), the completed entries 16 per CTA,
+// wk's projection on tensor cores. The rest is
+// attn::compressor_emit's op for op: KV entries bit-identical;
+// an index-key element may move by one FP4 step.
 #include "attn/attn_common.cuh"
 #include "common/check.h"
 #include "kernels/dsk.h"
@@ -18,7 +17,7 @@ using attn::kIdxDim;
 
 constexpr int kEE = 16;                  // entries per CTA (an m16 tile of wk's MMA)
 constexpr int kEThreads = 128;
-constexpr int kLatStride = kHead + 32;   // latent row in shared memory (1088 B: lds.128 conflict-free)
+constexpr int kLatStride = kHead + 32;   // latent row in shared memory (1088 B)
 
 struct ESmem {
   uint16_t lat[kEE][kLatStride];   // the normalised latents (bf16 values)

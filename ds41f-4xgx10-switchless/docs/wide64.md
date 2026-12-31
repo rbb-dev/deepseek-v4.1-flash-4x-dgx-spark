@@ -173,10 +173,14 @@ with `tools/route_rows.py`.
 128 rows: two more wide bodies (112 and 128 rows) join the list, and `DSGB10_WIDE` may be set up to 128. A start with `DSGB10_WIDE=96` on a
 128 build runs the 96 build's bodies, the steps of 65 to 96 rows on the 96-row sampler (`ops::row_budget`: 8, 16, 64, 96, else 128); the
 128-row sampler runs 32 blocks of 4 rows. The kernels at 7 and 8 groups, each row's arithmetic that of its group of 16 rows:
-- the slice-serial FP8 kernel (`k_gemv_fp8_rs`, served for wq_a + wkv, wq_b, wo_b) takes 7 and 8 groups in one launch, in passes of 3 groups
-  over the warp's weight tile (`DSK_RS_PASS=3`, the default) or of 4 (`DSK_RS_PASS=4`); a pass after the first reads the tile again, from L2;
-- the bf16 row-group kernels (the router's gate, wo_a, the head) and the FP8 row-group kernel without the slice-serial path run rows 0..95
-  and then rows 96.. as two calls of the 96-row forms: the weights are read twice;
+- the slice-serial FP8 kernel (`k_gemv_fp8_rs`, served for wq_b and wo_b) takes 7 and 8 groups in one launch, in passes of 3 groups
+  over the warp's weight tile (`DSK_RS_PASS=3`, the default) or of 4 (`DSK_RS_PASS=4`);
+- the Engram's projection (`k_gemv_fp8_rm`) keeps its activations in shared memory and makes all its passes, of 3 groups, over one slice of the
+  sum before the next slice;
+- the FP8 kernel with a warp a slice (`k_gemv_fp8_rp`, served for wq_a + wkv and, at 33 to 48 rows, the Engram's projection) and the FP8 row-group kernel (`k_gemv_fp8_rg`) take them in one launch too, in
+  passes of 3 groups over a warp's slice;
+- the bf16 row-group kernels (the router's gate, wo_a, the head) run rows 0..95 and then rows 96.. as two calls of the 96-row forms: the
+  weights are read twice;
 - the experts' union keeps a fourth word of row bits (rows 96..127); `k_moe_down_ra`'s block (about 55 KiB: the sums of 128 rows) is the
   launch's dynamic shared memory and an SM holds one block of 4 warps (two at 96 rows in a 96 build): its adds and their order are the same.
 A dump of `DSGB10_ROUTE_DUMP` of a 128 build has records of 62,472 bytes (`tools/route_rows.py` tells the three sizes apart).

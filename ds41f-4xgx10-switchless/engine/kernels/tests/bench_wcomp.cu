@@ -18,10 +18,7 @@
 // order, so the outputs are k_gemv_fp8's with the same wk, bit for bit. `run` checks that against
 // today's kernels (and the decoded bytes against the file's) before it times anything.
 //
-// History: the first decoder (d0610b1) checked the ring and refilled with branches around every ballot:
-// 723 SASS instructions a warp-step, 1.4-3x slower than today's kernels. This one manages the ring once
-// per step and refills without branches: 497. Result: exact on every layer and grid, and 10-58 % slower
-// than today's kernels at one row (wo_b, wq_b, wq_a + wkv), so FP8 Huffman was dropped (docs/engine.md).
+// This one manages the ring once a step, without branches.
 //
 // usage: bench_wcomp prep RANKFILE OUTDIR [layers]   CPU only: read the sites' tensors, build the codes,
 //                                                    encode, check the decode, write OUTDIR/<site>.zb
@@ -640,8 +637,8 @@ void launch_z(int S, const uint8_t* xq, const uint8_t* xs, int M, const ZSegs& s
 }
 
 
-// ------------------------------------------------------------------ the fixed-length code (stack5, 2026-11-11)
-// What the study costed from SASS only ("FP8: a 3-bit exponent code, with a lane fallback"), built and run.
+// ---- the fixed-length code
+// FP8 with a 3-bit exponent code and a lane fallback.
 // An e4m3 byte is sign | 4-bit exponent | 3-bit mantissa. Per 64-byte step of 8 rows (512 bytes, a warp-step)
 // the code keeps 448 bytes: lane l's 16 bytes become a u64 of (sign << 3 | mantissa) nibbles at 8l, and 48 bits
 // of 3-bit exponent codes (a u32 at 256 + 4l, a u16 at 384 + 2l). The code of a byte is (exponent - B) mod 16
@@ -783,11 +780,10 @@ size_t x_smem(int wk, int M, int K, bool norm) {
   return (size_t)wk * kXF * 4 + (size_t)2 * wk * 64 * sizeof(float) + (norm ? (size_t)M * (K + 32) + (size_t)M * (K / 32) : 0);
 }
 
-// k_gemv_fp8p's decomposition and arithmetic (CTA b: tiles [t0, t1); warp w: slice w of each; per tile the
-// slices' partial sums added in slice order), the weights read straight from global memory in two register
-// buffers of U steps used in turn, as k_gemv_fp8 does, and decoded in registers. The side list's addresses
-// depend on the flags, so a warp reads its whole run's flags into shared memory first (v1 requested them one
-// batch ahead, a dependent load chain: 1.2 % faster to 7.6 % slower than today's kernels).
+// k_gemv_fp8p's decomposition and arithmetic, the weights read
+// from global memory in two register buffers of U steps and
+// decoded in registers. The side list's addresses depend on
+// the flags: a warp reads its run's flags first.
 template <bool NORM, bool DUMP, int CPM, int U>
 __global__ void __launch_bounds__(512, CPM) k_gemv_fp8x(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                          int M, ZSegs segs, int K, int ntile, dsk::NormIn nin, XW z,

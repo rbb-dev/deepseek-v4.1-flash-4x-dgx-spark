@@ -227,7 +227,7 @@ and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dg
 - Setting: `DSGB10_PF_DOWN_CS` (`1`; `0` turns it off).
 - Measured: PP +0.3 % on a 131K-token prompt. Bit-equal.
 
-**Two passes of a prompt at a time.** A piece of 3,584 rows or more runs as two passes through the 20 encoder layers together: while one
+**Two passes of a prompt at a time.** A piece of 2,624 rows or more runs as two passes through the 20 encoder layers together: while one
 calculates, the other's data travels between the Sparks, and the experts' weights are read from memory once for both. The experts' sums are
 added in the L2 cache, a band of 512 columns at a time, straight into the network's buffer. The method is ds41-fast's (knapcio, MIT).
 - Setting: `two=0` in `DSGB10_PF_TUNE` turns it off.

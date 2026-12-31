@@ -8,7 +8,6 @@
 
 namespace comm {
 
-// A piece smaller than this costs more in its post than its wire saves.
 constexpr uint32_t kAgMinChunk = 64u << 10;
 
 // The piece of an all-gather on a ring of capacity `cap`: want 0 = the ring's own (cap rounded down to 64),

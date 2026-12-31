@@ -70,7 +70,7 @@ it unchanged:
 | 400 `invalid_request_error` | A value out of range, or an image the encoder cannot take. A forced tool choice (`required` or a named tool; Anthropic's `any` is served as `auto`) while thinking is on, the default: turn thinking off for that request (`thinking: {"type": "disabled"}`; on `/v1/responses`, `reasoning: {"effort": "none"}`). `json_object` on the OpenAI routes when no message mentions JSON. |
 | 401 | No key, or the wrong key. |
 | 408 | A request body that sends nothing for `--body-idle-s` (30), or comes slower than `--body-min-kib-s` (16 KiB/s) over that time. |
-| 413 | A body over `--max-body-mb`, or a request whose images need more than the largest lease (`--lease-max-mib`, 1,434). |
+| 413 | A body over `--max-body-mb`, or a request whose images need more than the largest lease (`--lease-max-mib`, 1,434) or than the ranges in `pico-memlimit`'s config. |
 | 503 with `Retry-After` | The engine is stopping or restarting past `--hold-s`, has no room for a larger window, or cannot lend image memory. |
 
 A stream's headers wait up to a second for the engine's first answer, so an immediate refusal gets its own status; a later one

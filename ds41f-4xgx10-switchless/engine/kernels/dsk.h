@@ -62,43 +62,30 @@ struct GemvCfg {
   bool rm = false;
 };
 
-// EXPERIMENT: DSK_CARVEOUT=<percent> gives every launch a shared-memory carveout preference (off by
-// default). At 100 the SMs keep one L1 / shared split across the step, so the next kernel's CTAs can
-// start beside the previous one's (PDL) without the SM draining to change it: bench_chain at one row
-// 18.21 -> 18.04 ms, the decode loop at k = 1 18.56 -> 18.46 ms; but spec steps of 2-6 rows took
-// 0.3-1.9 ms longer (the 28 KB of L1 left does not hold their activations), so it stays off.
+// EXPERIMENT: DSK_CARVEOUT=<percent> gives every launch a
+// shared-memory carveout preference (off). At 100 the SMs keep
+// one split across the step
 inline int carveout_pref() {
   static const int c = getenv("DSK_CARVEOUT") ? atoi(getenv("DSK_CARVEOUT")) : -1;
   return c;
 }
 
-// DSK_AMOE (on by default; DSK_AMOE=0 turns it off) hides the next GEMV's weight load behind the FFN's closing
-// all-reduce at one row, the MoE site only: k_moe_down and that allreduce_hc ask for the large-shared
-// carveout (the persistent wq_a + wkv's ring can then fill while the all-reduce waits on the wire), and
-// the all-reduce launches 64 threads, not the 8-row block, so its blocks leave the SM room for that GEMV's
-// CTA. Launch configuration only: the outputs keep their bits. Upstream measured the two sites together
-// (the carveout at wo_b, k_moe_down and both all-reduces, 64-thread all-reduces): the attention
-// site's all-reduce paid +6.2 us for a fill its ~10 us window cannot hide, the MoE site's came out
-// 4.6 us faster with wq_a + wkv's tail 15.1 -> 8.8 us, so the attention site keeps its launches here.
-// Two rows and more keep today's launches (DSK_CARVEOUT above, every launch asking: 0.3-1.9 ms). Measured at
-// one row (32k context, 60 steps, two runs each way): 17.300 -> 17.243 ms a step (DSK_PERSIST and DSK_PRE2 already
-// hide most of that load); three-row steps unchanged; the same tokens.
+// DSK_AMOE (on; 0: off): at one row the next GEMV's weights
+// load during the FFN's all-reduce: k_moe_down and that
+// allreduce_hc ask for the large-shared carveout, and the
+// all-reduce launches 64 threads. The same bits.
 inline bool amoe_on() {
   static const bool on = !getenv("DSK_AMOE") || atoi(getenv("DSK_AMOE")) != 0;
   return on;
 }
 
-// The normed GEMVs (wq_a + wkv, wq_b (+ the indexer's), the router gate: each follows a collective)
-// take the persistent kernels (GemvCfg::ring = 0, the same bits) up to this many rows, whatever their
-// GemvCfg says: their rings load while the collective runs. One row by default (the decode loop at
-// k = 1, 1k: 18.58 -> 18.32 ms; spec steps of 2-6 rows unchanged). With more rows the rings still fit (the
-// gate's does not at 8 rows) but hold about what the classic kernels' registers hold before the wait
-// (below), except wq_b's, and the rings measured slower at 2-6 rows, so the classic kernels stay there.
-// DSK_PERSIST=<rows> sets another bound, 0 turns it off.
-// The classic GEMVs request their first weight batch before waiting on the previous kernel (PDL). Up to 8 rows
-// (kLowRows), the normed GEMVs that follow a collective (wq_a + wkv in FP8, the router gate in bf16) also request
-// their second batch before the wait, in kernels of their own (kPre in gemv_fp8.cu, gemv16.cu). Only the issue
-// time of the loads changes. DSK_PRE2=<mask> selects them: 1 the FP8 GEMVs, 2 the gate; default 3, 0 none.
+// The normed GEMVs behind a collective take the persistent
+// kernels (GemvCfg::ring = 0, the same bits) up to this many
+// rows: their rings load while it runs. DSK_PERSIST=<rows>,
+// one by default, 0 off. Up to kLowRows rows they also ask for
+// their second batch before the wait (kPre in gemv_fp8.cu,
+// gemv16.cu): DSK_PRE2=<mask>, 1 the FP8 GEMVs, 2 the gate;
+// default 3.
 inline int pre2_mask() {
   static const int m = getenv("DSK_PRE2") ? atoi(getenv("DSK_PRE2")) : 3;
   return m;
@@ -178,9 +165,9 @@ struct Fp8Seg {
   int ld = 0;
 };
 constexpr int kMaxSegs = 4;
-// n products of one shape in one launch, group after group (all row tiles of a group, then the next group's): a group's arrays lie this far
-// after the group's before it, in elements (x, xs the inputs and their scales, W, S the weights and theirs, y, ys the outputs and theirs). The same
-// bits as n launches, without the SMs that stand idle at the end of each.
+// n products of one shape in one launch, group after group:
+// how far a group's arrays lie behind the group's before it,
+// in elements. The same bits as n launches.
 struct GemmGroups {
   int n = 1;
   size_t x = 0, xs = 0, W = 0, S = 0, y = 0, ys = 0;
@@ -219,9 +206,10 @@ void gemv_bf16(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, fl
 void gemv_bf16_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W, int N, int K,
                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st, uint8_t* q_out = nullptr,
                     uint8_t* qs_out = nullptr);
-// bf16 weights coded exactly in fewer bytes (the vocab head: 3/4 of them): W as gemv_bf16 reads it, each
-// tile of 8 rows x 32 values with its exponents as 4-bit offsets from the tile's least (a tile whose
-// exponents span more than 16 values stays raw). bf16x_encode returns the coded copy (cudaMalloc'd, *bytes;
+// bf16 weights coded exactly in fewer bytes (the vocab head):
+// tiles of 8 rows x 32 values, exponents as 4-bit offsets (a
+// tile over 16 stays raw). bf16x_encode returns the coded copy
+// (cudaMalloc'd, *bytes;
 // *raw tiles kept raw; synchronises); bf16x_check counts the 16-byte pieces of W that X does not decode
 // to (0: exact). gemv_bf16x / gemv_bf16x_norm read X and give gemv_bf16's / gemv_bf16_norm's bits (tensor
 // cores, mt 1 or 2; the one-tile-per-CTA kernel whatever cfg.ring says).
@@ -237,8 +225,8 @@ void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float 
 void prenorm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, int K, __nv_bfloat16* out, GemvCfg cfg, cudaStream_t st);
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
                             int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, const __nv_bfloat16* pre = nullptr);
-// wide64, the coded-head GEMM: gemv_bf16x_norm (coded) / gemv_bf16_norm over M <= kWideRows rows, fp32 out, the weights read
-// once for every group of 16 rows (twice past 96 rows); the bits of calls of 16 rows in row order (M <= 16: that call).
+// wide64: gemv_bf16x_norm (coded) / gemv_bf16_norm over M <=
+// kWideRows rows, fp32 out: the bits of calls of 16 rows
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
                          bool coded, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st,
                          __nv_bfloat16* pre = nullptr);
@@ -285,8 +273,9 @@ void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // 4, K a multiple of 128 * wk. Each output is gemv_fp8w_f32's with the same wk on the same weight values.
 void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
-// The same weights for any number of rows M >= 1 at once (read once: tiles of up to 192 rows), with N a multiple of 64 and K a multiple of 128:
-// each row's outputs are gemv_fp4w_f32's with wk 1 (one warp over K) in the same order, whatever the other rows are.
+// The same weights for any M >= 1 (tiles of up to 192 rows), N
+// a multiple of 64, K of 128: each row's outputs are
+// gemv_fp4w_f32's with wk 1, whatever the other rows are.
 void gemm_fp4w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                      cudaStream_t st);
 // The drafter's dense weights as MXFP4, for its batch passes (DSGB10_DRAFT_FP4; the work of bonellisystems, author michaeldeblok,
@@ -389,15 +378,13 @@ struct MoeCfg {
   int up_grid = 0;       // CTAs of the persistent first kernel; 0 = all that fit
   bool pdl = true;
   int carveout = -1;     // moe_down's shared-memory carveout preference at up to 8 rows (percent; -1: none, or DSK_CARVEOUT's)
-  int phases = 3;        // bit 0: moe_up, bit 1: moe_down (benchmarks)
-  bool dyn = false;      // true: moe_up's tasks past the first wave go to whichever CTA is free (a counter
-                         // in the workspace); false: CTA b takes tasks b, b + grid, ... Same bits. The engine
-                         // sets it in steps of 2..16 rows; at one row it measured the same (docs/engine.md).
-  int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
-                             // fastest pair at 9, 12 and 16 rows (README, 9-16 rows). down16 5: one warp a tile
-                             // (k_moe_down_t16; DSK_DOWN16=1 puts it in 2's place), 6 its test control, 8 the
-                             // same asking for three steps' activations at a time (DSK_DOWN16=3). up16 5: 4 with
-                             // selector MMAs and 16-bit scale loads (DSK_SEL16=1 puts it in 4's place)
+  int phases = 3;        // bit 0: moe_up, bit 1: moe_down
+  bool dyn = false;      // true: tasks past the first wave go to any free CTA;
+                         // false: CTA b takes b, b + grid, ... Same bits.
+  int up16 = 4, down16 = 2;  // 9..16 rows: run_moe16's variants; down16 5: a warp a tile
+                             // DSK_DOWN16=1 puts it in 2's place), 6 its test control, 8
+                             // three steps' activations at a time (DSK_DOWN16=3). up16 5: 4
+                             // with selector MMAs and 16-bit scale loads (DSK_SEL16=1)
   const MoeSh4* sh4 = nullptr;  // given: the shared expert's 4-bit copy where a kernel above reads it (otherwise the FP8 one); last, so that {up, down, ..} still reads
 };
 
@@ -442,14 +429,15 @@ constexpr size_t moe_hs_offset(int M) { return (size_t)(row_budget(M) * kTopK + 
 // its first use (the kernels leave its task counters at zero).
 void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
          float* y, MoeCfg cfg, cudaStream_t st);
-// exact wide: moe() for M <= kWideRows rows with the decode kernels' arithmetic and each expert of the step's union read once
-// (moe.cu, k_moe_up_rg / k_moe_down_rg): y is, row by row, what moe() gives for any call of 1..16 rows holding that row,
-// bit for bit. idx / wts from router_topk. ws: moe_rows_workspace_bytes() (no initialisation). gq: 0 (2 groups of 16
-// row slots a pass up to 32 rows, 4 above), or 2 / 4, or 1 (M <= 16 and the code scales in form 3 only; else 0); + 16: read the raw scales even when w carries their 1-bit code
-// (c1 / c3, c2; the same bits either way). phases: 1 the routed experts' up tasks, 2 the shared expert's up tasks (they read
-// no route: idx / wts may be null, and the launch may run on another stream, from the normed input on), 4 the down; the sum is
-// what runs (7, the default: all, one after another, as before). A split call (2 on a side stream, 1, a join, then 4) writes the
-// same bytes as 7: the two up parts write different slots of ws, and the down reads both after the join.
+// exact wide: moe() for M <= kWideRows rows, each row bit for
+// bit as in any call of 1..16 rows (k_moe_up_rg,
+// k_moe_down_rg). idx, wts from router_topk; ws:
+// moe_rows_workspace_bytes(). gq: 0 (2 groups of 16 row slots
+// a pass up to 32 rows, 4 above), 2, 4, or 1 (M <= 16, code
+// scales in form 3); + 16: the raw scales.
+// phases: 1 the routed up tasks, 2 the shared ones (no route
+// read: may run on another stream), 4 the down; 7: all. A
+// split call (2, 1, a join, 4) writes the same bytes.
 size_t moe_rows_workspace_bytes();
 // The hand-over of the experts' two kernels, an expert at a time (moe.cu hand_done; served): steps of 9 to kWideRows rows. DSGB10_MOE_HAND=0: off. The same bits.
 // A wide step's shared expert then runs in the up kernel (moe_rows with phases 7), not on a side stream. moe_hand_init: before the first capture (oea_init and
@@ -472,8 +460,9 @@ void moe_rows_routed(const float* logits, const float* bias, int E, float route_
 // 3: each expert's output added without its bf16 rounding).
 int moe_down_async();
 void set_moe_down_async(int v);
-// DSGB10_DOWN_NCH=3|1|4 (unset: 3, today's code and launch; anything else dies; read once, at the first call): k_moe_down_ra's form for the code
-// scales: 3 a unit's weights in one bulk copy and its code words in a second, 1 one bulk copy a unit, the code words by a plain load a
+// DSGB10_DOWN_NCH=3|1|4 (unset: 3): k_moe_down_ra's form for
+// the code scales: 3 two bulk copies a unit (weights, codes),
+// 1 one bulk copy a unit, the code words by a plain load a
 // unit ahead, the union built in two parts with the first unit asked for between them, and the pass's operands in k_moe_up_rg's form 3
 // (moe.cu, DownRaSmem); 4 as 3 with that pass form alone.
 // The same bits. A test control; the raw-scale kernel
@@ -526,8 +515,8 @@ void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs,
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
 // Four products of one shape whose bf16 outputs are added in order and rounded once, y = bf16(((p0 + p1) + p2) + p3), in one kernel: part k's arrays lie
-// grp's strides after the part before's (seg: part 0's weights, y the sum). The bits of gemm_fp8_p a part and sum4_bf16_p, without the parts' trip through
-// memory: a tile runs through the four parts and keeps its running total in `total`, [M][N] fp32 of scratch, in the L2. N a multiple of 128, K of 128.
+// grp's strides after the part before's (seg: part 0's weights, y the sum). The bits of gemm_fp8_p a part and sum4_bf16_p. total: [M][N] fp32 scratch.
+// N a multiple of 128, K of 128.
 void gemm_fp8_sum4_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg& seg, int K, const GemmGroups& grp, float* total, cudaStream_t st);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
@@ -545,8 +534,9 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st, const GemmGroups& grp = {}, bool turned = false);
 
-// wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
-// up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.
+// wide64: gemv_fp8w_f32's matrix as a GEMM, fp32 out, up to
+// 128 rows (the one-pass drafter's FP8 head). N a multiple of
+// 64.
 void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* y,
                      cudaStream_t st);
 
@@ -555,9 +545,6 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
 // pick's output rounded to bf16, then per row summed in expert-id order in fp32, shared expert last.
 // ws: moe_prefill_workspace_bytes(M, E) bytes (no initialisation needed); bands: of moe_band_up / moe_band_down (M: the rows of both passes).
 size_t moe_prefill_workspace_bytes(int M, int E, bool bands = false);
-// Benchmark hook: tile-configuration variants of the prefill kernels (0 = the defaults; down: 1 =
-// separate combine kernel, 2 = combine fused into the down kernel, 0 = by size; l2: the MoE's L2
-// eviction priorities as bits, see MoePArgs::l2 in prefill.cu, -1 = the default).
 struct PrefillTuning {
   int fp8 = 0, w16 = 0, up = 0, down = 0, l2 = -1;
   // the dense GEMMs' small-M tiles (0: off): narrower N tiles, so that a short chunk gives every SM work;
@@ -573,7 +560,7 @@ struct PrefillTuning {
   int gate_m = 0;  // the router gate (gemm_bf16_p with N = 384) in 32x32 tiles for calls of up to gate_m rows
   int sh_m = 0;    // the shared expert's w1/w3 in 32x64 tiles for calls of up to sh_m rows
   int down_m = 0;  // the down kernel by column groups (dgrp 10) and tile order 1 for chunks of down_m rows or more
-  int sf = 0;      // 1: the dense FP8 GEMMs' default tile gets its scales ahead of each stage (the same bits) where that is faster; 2: always
+  int sf = 0;
   int two = 1;     // 1: pieces may run as two passes together (prefill_two.cu)
   int from = 0;    // from how many rows on it does; 0: model/halves.h's
   int pair = 1;    // 1: their second halves in one read (moe_band_pair)
@@ -586,11 +573,13 @@ int prefill_comb_blocks();
 bool prefill_two();
 bool prefill_pair();
 int prefill_from();
-// DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M],sf[=1|2] (unset or empty: today's kernels). hc: the split mHC boundary
-// (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
-// for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096); sf: PrefillTuning's. rs=N, comb=N: PrefillTuning's blocks (8,
-// 8); two=0|1, from=R, pair=0|1: PrefillTuning's; hcr=R: the whole mHC boundary with R rows per block (4, 8, 16 or 32);
-// hcp=P: its input fetched P blocks of columns ahead (0 to 16). Without them hc_form.h.
+// DSGB10_PF_TUNE: words by commas (unset: the default kernels)
+// hc[=ROWS]: the split mHC boundary up to ROWS a rank (344)
+// gate, sh, small (both) [=M]: small tiles up to M rows (256)
+// down[=M]: dgrp 10 and tord 1 from M rows (4096)
+// sf, rs, comb, two, from, pair: PrefillTuning's
+// hcr=R, hcp=P: the mHC boundary's rows a block (4, 8, 16, 32)
+// and blocks fetched ahead (0 to 16); without them hc_form.h
 // DSGB10_PF_TUNE=@FILE (tests): the same text read from FILE, re-read by prefill_tune_poll() when the file changes.
 void prefill_tune_env(int rank);
 void prefill_tune_poll();
@@ -605,7 +594,7 @@ struct MoePCfg {
 };
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
-// Whether moe_prefill runs the combine inside the down kernel at M rows (outputs kept in L2).
+// Whether moe_prefill combines inside the down kernel.
 bool moe_prefill_fuses(int M);
 // The shared expert's activations that a moe_prefill call of M rows left in ws: hq [M][576] e4m3, hs [M][18] ue8m0
 // (read by model/ablit.h).
@@ -617,12 +606,16 @@ void moe_prefill_shared(void* ws, int M, int E, const uint8_t** hq, const uint8_
 // cover [0, M) between them leave the workspace as one launch of all M rows (cfg.phases & 2) does, bit for bit.
 void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, int M, int E, const MoeWeights& w, void* ws,
                      cudaStream_t st, bool first = false);  // first: only the first half (its second one runs in moe_band_down)
-// Two chunks of MA and MB rows (MB may be 0) at the same layer: rows [0, MA) and [MA, MA + MB) of xq, xs, idx, wts; ws of moe_prefill_workspace_bytes(MA + MB, E, true).
-// The experts' first half runs over all their rows in one read of its weights, the second half, the sums and the reduce-scatters a chunk at a time in bands of 512
-// columns (ds41-fast's prefill, MIT). QA, QB: rows a rank owns of each chunk. An expert's picks lie chunk by chunk, and in each those of the first half of every
-// rank's rows before the rest: a band's sums over half of the rows fit the L2. The order: the shared expert's rows (moe_shared_rows with M = MA + MB and `first`);
-// BandRun::begin; moe_band_up; moe_band_down for chunk 0, then 1, with no other collective on the channel between. out: this rank's rows of the chunk. The bits of
-// moe_prefill and moe_combine_rs. More than 16,384 rows: a workspace for bands alone.
+// Two chunks of MA and MB rows (MB may be 0) at one layer:
+// rows [0, MA) and [MA, MA + MB) of xq, xs, idx, wts. The
+// experts' first half over all rows; the second half, the sums
+// and the reduce-scatters a chunk at a time in bands of 512
+// columns (ds41-fast's prefill, MIT). QA, QB: a rank's rows of
+// each. Order: the shared expert's rows (moe_shared_rows,
+// `first`); BandRun::begin; moe_band_up; moe_band_down for
+// chunk 0, then 1, no other collective between. out: this
+// rank's rows. The bits of moe_prefill and moe_combine_rs.
+// Above 16,384 rows: a workspace for bands alone.
 bool moe_band_fits(const comm::DevChannel& ch, int QA, int QB);
 // Whether both chunks' second halves run in one read: then
 // moe_band_down with kBandPair, kBandLast, kBandLast + 1
@@ -652,11 +645,12 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32);
 
 // ---- the decode step's L2 prefetch (l2pf.cu) ------------------------------------------------------
-// While a collective, or the attention, leaves DRAM idle, a side stream prefetches into L2 the weights the
-// step reads next (model::Options::l2pf, on by default). It writes nothing the model reads.
-// A layer's weights the plan may prefetch, in the order its step reads them: wq_a + wkv, wq_b (+ the indexer's
-// wq_b), wo_a, wo_b, the router gate, the shared expert's w1 and w3 (the experts' first kernel starts with them), and, taken before all of them in window 1, the small
-// tables of a layer with an index of its own (the key projection and the head weights); each up to four tensors (weights, scales; n 0: none).
+// A side stream prefetches into L2 the weights the step reads
+// next (Options::l2pf, on). A layer's, in reading order: wq_a
+// + wkv, wq_b (+ the indexer's), wo_a, wo_b, the router gate,
+// the shared expert's w1 and w3; before them in window 1 the
+// small tables of a layer with an index. Each up to four
+// tensors (n 0: none).
 enum { kL2pfWqa, kL2pfWqb, kL2pfWoa, kL2pfWob, kL2pfGate, kL2pfSh13, kL2pfKeys, kL2pfTargets };
 struct L2pfTarget {
   const void* p[4];

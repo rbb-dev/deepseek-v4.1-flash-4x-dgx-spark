@@ -2,11 +2,12 @@
 // w1/w3, 576-column slices of w2) and the FP8 shared expert, for M <= 16 rows (from 9 rows the _r16
 // kernels: the MMAs' upper half carries rows 8..15, the union holds up to 96 experts).
 //
-// Two kernels. moe_up: for every expert in the union of the rows' picks (each read once), w1 and w3
-// in one task per 32 intermediate rows, then SwiGLU (up clamped to +-10, gate to <= 10), the routing
-// weight, bf16, and the per-32 activation quantisation w2's Linear would do. moe_down: per 16 output
-// rows, w2 of every expert in the union, each output rounded to bf16, summed in fp32 in expert-id
-// order for the rows that picked it, then the shared expert's output added: the reference's order.
+// Two kernels. moe_up: for every expert of the union, w1 and
+// w3 in tasks of 32 intermediate rows, SwiGLU, the routing
+// weight, bf16, w2's activation quantisation. moe_down: per 16
+// output rows, w2 of every expert, rounded to bf16, summed in
+// fp32 in expert-id order, then the shared expert: the
+// reference's order.
 //
 // Both compute the union themselves from the router's output, so moe_down can stream its weights
 // while moe_up finishes (PDL), and moe_up's shared-expert tasks start before the router is done.
@@ -78,18 +79,20 @@ struct Params {
 
 // ---- the hand-over of the experts' two kernels, an expert at a time (DSGB10_MOE_HAND) ----
 // The down kernel's blocks come onto an SM as the up kernel's last blocks leave it. They do not wait for that kernel's end: a counter a unit (an expert of the
-// union, or the shared expert) says how many of its kJB tasks are done, and a warp takes a unit once its counter is full. The same operands, MMAs and sums in the
-// same order: the same bits. After ds41-fast's pair (include/ds41_decode_moe_lpt.cuh, MIT).
-// Words, all zero between two calls: the up kernel's tasks done, its queue, the down kernel's warps done, the experts of the list below, then a counter a unit.
-// The last warp of the down kernel clears them; the kernels after it start behind its end.
-// A block of the up kernel also leaves its list of the experts there, which takes 10 to 20 us to make from the rows' logits: the down kernel's blocks read it.
-// They share the routing: a warp takes a row at a time (route_rows), so that nobody works out every row's picks for itself.
+// union, or the shared expert) says how many of its kJB tasks
+// are done; a warp takes a unit once its counter is full. The
+// same bits. After ds41-fast's pair
+// (include/ds41_decode_moe_lpt.cuh, MIT). Words, zero between
+// two calls: up tasks done, its queue, the down warps done,
+// the list's experts, then a counter a unit; the last down
+// warp clears them. They share the routing: a warp takes a row
+// at a time (route_rows).
 constexpr int kHandDone = 0, kHandNext = 1, kHandOut = 2, kHandReady = 3, kHandRow = 4 /* two passes: rows taken, rows done */, kHandCore = 8 /* the core experts' bits */;
 constexpr int kHandUnit = 24, kHandShared = 384, kHandWords = kHandUnit + kHandShared + 1;
 static_assert(kHandCore + kMaskWords <= kHandUnit, "the hand-over's words");
 constexpr int kHandId = kHandWords, kHandRows = kHandId + 384, kHandOff = kHandRows, kHandPk = kHandOff + 385;  // the list: ids, then rows (Union) or offsets and picks (UnionKeep)
 constexpr int kHandSel = kHandPk + 384, kHandAll = kHandSel + 2 * kMaxRows * kTopK;  // a narrow step's picks and weights, where the caller wants none
-constexpr int kHandLooks = 40000;  // of 64 ns and a load each: 10 ms or so; the longest up kernel runs 3
+constexpr int kHandLooks = 40000;
 // One thread, behind the block's barrier: a task of `unit` is done and its activations are visible to whoever reads the counters with hand_wait
 __device__ __forceinline__ void hand_done(uint32_t* h, int unit) {
   asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(h + kHandUnit + unit), "r"(1u) : "memory");
@@ -291,11 +294,10 @@ __device__ __forceinline__ void union_get(Union<RB>& U, const uint32_t* h) {
   __syncthreads();
 }
 
-// One m16n8k32 step on a packed e2m1 word of a tiled FP4 row: word = 8 values (k = 8t..8t+7 of a
-// block), A = the matching 8 activation bytes. The k order inside the block is permuted the same
-// way for A and B, which the per-block scales make invisible.
-// A word of eight e2m1 weights expanded at once (e2m1x8_split: the same two registers as e2m1x4_expand of its halves, every word
-// checked by test_kernels upx): six instructions where the halves took twelve.
+// One m16n8k32 step on a packed e2m1 word of a tiled FP4 row:
+// word = 8 values, A = the matching 8 activation bytes, in the
+// same permuted k order. e2m1x8_split expands a word at once
+// (checked by test_kernels upx).
 __device__ __forceinline__ void mma4(float c[4], uint2 a, uint32_t word, uint32_t sfa, uint32_t sfb) {
   uint32_t lo, hi;
   e2m1x8_split(word, lo, hi);
@@ -322,8 +324,7 @@ __device__ __forceinline__ float2 e4m3x2_to_f2(uint32_t v16) {
   return __half22float2(*reinterpret_cast<__half2*>(&h));
 }
 
-// Floats from a row of an up kernel's partial sums to the next: 64 and a gap of 8. With 64 the eight lanes that write one column of eight rows would all hit one bank of the
-// shared memory, one after the other; a pair a store and rows 8 banks apart fill the 32 banks twice, the least 64 words can take.
+// Floats from a row of partial sums to the next: 64 and a gap.
 constexpr int kRedRow = 72;
 
 // Activation fragments of step p (blocks 2p, 2p+1) for this lane's row; zero rows past M.
@@ -407,9 +408,9 @@ __device__ __forceinline__ void mma16(float c0[4], float c1[4], const uint2 (&av
     mma4h(c1, av[1], av2[1], w.w, sfa[1], sc >> 24);
   }
 }
-// mma4 with the scale words handed whole (the MMA's byte selectors pick each byte: no shift and mask before it), and the
-// activation's two scale bytes of a step in one 16-bit load (act_frag_w): k_moe_down's form of k_moe_up_rg's form 3 (in k_moe_up
-// it costs two more spilled pointers under the 512-thread block's 128 registers, so k_moe_up keeps mma4).
+// mma4 with the scale words whole (byte selectors) and a
+// step's two activation scale bytes in one load (act_frag_w):
+// k_moe_down's form of k_moe_up_rg's form 3.
 __device__ __forceinline__ void mma4s(float c[4], uint2 a, uint32_t word, uint32_t sfa, uint16_t ba, uint32_t sfb, uint16_t bb) {
   uint32_t lo, hi;
   e2m1x8_split(word, lo, hi);
@@ -1435,12 +1436,10 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   else build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
   const int nr = U.n * R, nunits = nr + 2 * R;
 
-  // CS: a routed unit's step takes its group's code word (scale_code) or, flagged raw, the raw group. A unit's
-  // code words sit one a lane (x: lane p holds step p's; a shared unit's u16 scales likewise) and its first
-  // four raw groups eight lanes each (y), shuffled out per step: two registers a buffer instead of nine (with
-  // nine, the 512-thread variant spills right after its loads, stalling on them). The raw groups' loads need
-  // the unit's flags: each warp reads its units' flags into shared memory first (before pdl_wait, while
-  // moe_up finishes).
+  // CS: a routed unit's step takes its code word (scale_code)
+  // or, flagged raw, the raw group. Code words sit one a lane,
+  // the first four raw groups eight lanes each. The raw loads
+  // need the unit's flags: each warp reads them before pdl_wait.
   __shared__ uint32_t sfl[CS ? kLowRows * kTopK * R : 1];
   if constexpr (CS) {
 #pragma unroll 1
@@ -1616,11 +1615,10 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   }
 }
 
-// moe_down, second form (DSGB10_MOE_DN_V2; one row, the scale code only): k_moe_down<4, 1, true>'s units, MMAs and fold, with each unit's
-// nine steps loaded in three groups of three through two buffers, so that the kernel keeps to fewer registers and more blocks fit an SM.
-// The next unit's first three steps are requested before the current unit's last three are used. Each step takes the operands it takes in
-// k_moe_down (the same MMAs in the same order, the same bf16 outputs, the same fold), so the bits are the same.
-// Adapted from the repository tu95/tu95-dgx-ds4.1 (k_moe_down_v2, MIT).
+// moe_down, second form (DSGB10_MOE_DN_V2; one row, the scale
+// code only): k_moe_down<4, 1, true>'s units, MMAs and fold,
+// nine steps in three groups through two buffers: the same
+// bits. Adapted from tu95/tu95-dgx-ds4.1 (k_moe_down_v2, MIT).
 template <int W, int R>
 __global__ void __launch_bounds__(32 * W) k_moe_down_v2(Params a) {
   static_assert(kP2 == 9, "k_moe_down_v2 assumes kP2 == 9 (3 x 3)");
@@ -2114,11 +2112,14 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
 // moe_down for 9..16 rows with one warp a tile (DSK_DOWN16=1; the scale code only): k_moe_down_r16's units, operands, MMAs and adds.
 // Warp w of a block makes one tile of 16 output columns: the routed experts in id order, then the shared expert's two halves. A lane's
 // MMA result is then always the same rows (g and g + 8) and columns, so the lane keeps those eight sums itself: no outputs in shared
-// memory, no fold, no block barrier, and two blocks an SM hold the whole grid at once. A unit's weights and code words come by bulk
-// copies into one of the warp's two stages: the first two units are asked for before the wait, each later one once the unit two before it
-// has been read from its stage. CTL 1, a test control: no bf16 rounding of an expert's output (other bits).
-// KACT: the steps whose activations are asked for together: all nine (down16 5), or 3 (down16 8: fewer registers, if 5 spills).
-// (its MMAs are mma4h's with the scale words handed whole, the byte selectors picking.)
+// memory, no fold, no block barrier, and two blocks an SM
+// hold the whole grid. A unit's weights and code words come
+// by bulk copies into one of the warp's two stages: two
+// units are asked for before the wait, each later one once
+// the unit two before it has left its stage. CTL 1, a test
+// control: no bf16 rounding of an expert's output.
+// KACT: the steps whose activations are asked for together:
+// all nine (down16 5), or 3 (down16 8).
 // HAND: a unit starts when its own tasks of moe_up are done (hand_wait), not when all are.
 template <int CTL, int KACT, bool HAND = false>
 __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
@@ -2508,15 +2509,13 @@ __device__ __forceinline__ void build_union_d2(UK& U, SC& S, int M, const int (&
 }
 __device__ __forceinline__ void build_union_d2(UnionW& U, int M, const int (&ids)[kDownTurns]) { build_union_d2(U, U, M, ids); }
 
-// moe_up: k_moe_up_r16<2, 4, 2>'s tasks (expert, 32 intermediate rows), weight loads and MMAs. GQ: the groups of 16
-// row slots whose sums a pass over the task's weights keeps in registers (an expert picked by more rows takes another
-// pass over its weights, from L2).
-// F, how a routed task's operands reach its MMAs (DSK_MOE_UPF; every form gives the same operand registers, so the same
-// bits): 0 a weight word expanded as two halves (mma4h) and each scale byte shifted and masked out; 1 the word expanded at
-// once (e2m1x8_split); 2 and the weight scale word handed whole to the MMA, its byte picked by the selector; 3 and the
-// activation's two scale bytes of a step read as one 16-bit word, picked the same way (served: form 3; the others for the tests).
-// The shared tasks (FP8) keep their form.
-// HAND (part 3): each task says so when it is done (hand_done), and blocks take tasks from a queue as they get free, a task ahead.
+// moe_up: k_moe_up_r16<2, 4, 2>'s tasks, loads and MMAs. GQ:
+// groups of 16 row slots a pass keeps in registers. F, how the
+// operands reach the MMAs (DSK_MOE_UPF; the same bits): 0 in
+// halves (mma4h), 1 the word at once (e2m1x8_split), 2 and the
+// weight scales by selector, 3 and the activation's two scale
+// bytes in one word (served). HAND: a task says when it is
+// done (hand_done), and blocks take tasks from a queue.
 template <int GQ, bool CS, int F = 0, bool HAND = false>
 __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   constexpr int NT = 2, WN = 2, WK = 4, KU = 2, RB = kMaxRows;
@@ -3005,8 +3004,8 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
 // (DSGB10_DOWN_NCH=4: NCH 3 with FX 1)
 // NCH 1: one copy; code words by a plain load a unit ahead,
 // the union built in two parts under the first fetch
-// FX, bits: 1 the operands of k_moe_up_rg's form 3; 32 (F2)
-// the shared half-units first, added last; 64 (F3) raw scale
+// FX, bits: 1 the operands of k_moe_up_rg's form 3; 32
+// the shared half-units first, added last; 64 raw scale
 // groups past the fourth with the first four
 // Controls that must differ: CTL 1 descending order, 2 no bf16
 // rounding; FX 2 own code words, 4 a short copy, 8 selectors
@@ -3800,15 +3799,13 @@ size_t moe_fused16_launches() { return g_moe_alt_fused; }
 namespace {
 
 // ---- the 12..16-row up and down kernels in one persistent launch (DSGB10_MOE_FUSED16; the scale code only) ---------------------------
-// k_moe_up_r16<2, 4, 2, true, false, false, true>'s tasks, MMAs and epilogue, then k_moe_down_r16<8, 2, true>'s units and fold, in one grid of
-// at most one block an SM: each block takes up tasks from a counter (the first ones its own index), and a down tile's warps wait on the
-// per-expert counter a task's last block raises (release) before they read that expert's activations (acquire), so the up and the down
-// kernel's two builds of the router's union and the gap between the kernels are gone. The sums are the served kernels' bits: the same MMAs
-// in the same order per output, the up epilogue's sum over its four warps, and the down fold in unit order (the routed experts in
-// expert-id order, then the shared expert). The grid is the SMs less one: every block must be resident for the waits to end, because a block's
-// first up task is its own index and no other block takes it.
-// The counters sit at kCtrOff (kFusedCounters words); the last block to finish zeroes them. Adapted from the repository
-// tu95/tu95-dgx-ds4.1 (k_moe_fused_r16, MIT).
+// k_moe_up_r16's and k_moe_down_r16's work in one grid of at
+// most one block an SM: blocks take up tasks from a counter,
+// and a down tile waits on its expert's counter (release /
+// acquire). The served kernels' bits. The grid is the SMs less
+// one: every block must be resident for the waits to end. The
+// counters sit at kCtrOff; the last block zeroes them. Adapted
+// from tu95/tu95-dgx-ds4.1 (k_moe_fused_r16, MIT).
 __device__ __forceinline__ int fused_atom_rel_add(int* p, int v) {
   int r;
   asm volatile("atom.release.gpu.global.add.s32 %0, [%1], %2;" : "=r"(r) : "l"(p), "r"(v) : "memory");

@@ -1,6 +1,6 @@
 // k_moe_down_ra's NCH 1 (one bulk copy a unit, the code words a unit ahead, the union's first unit asked for between its two parts) and
 // its pass forms (k_moe_up_rg's form 3), also on NCH 3 (NCH 3
-// + D2, DSGB10_DOWN_NCH=4, served), against NCH 3 (the
+// with the pass forms, DSGB10_DOWN_NCH=4, served), against NCH 3 (the
 // kernel with DSGB10_DOWN_NCH unset) and k_moe_down_rg:
 //   bits   every form's whole y (M x 5120 words) against k_moe_down_rg's and NCH 3's, on the served route and on spread unions, at 9 / 16 / 17 /
 //          32 / 48 / 64 rows; the controls that must differ (the code words of the unit in place of its next one, a copy 16 bytes short,
@@ -349,7 +349,7 @@ static void test_time(const Route& real, bool cold) {
     printf("%s fit %-28s: t = %.1f us + %.2f us an expert (the fixed part and the slope; NCH 3 measured warm on 40 / 80 / 128: 60.7 us + 6.52)\n",
            tag, kForms[k].name, a, b);
   }
-  {  // the served route (measured: 533.1 us)
+  {  // the served route
     route_use(real);
     for (int k = 0; k < kT; ++k) {
       use_form(kForms[k]);

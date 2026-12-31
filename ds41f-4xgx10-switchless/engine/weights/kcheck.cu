@@ -114,8 +114,6 @@ void bytes_dense(const char* what, const Npy& w, const Npy* s, const DeviceTenso
 
 // ---- part 2: GEMVs on the file's tensors, judged as engine/kernels/tests/test_kernels.cu does
 
-// bf16 outputs: no element further than 1 bf16 ulp from the reference (or within fp32 noise of the
-// row), and at least 98 % bit-exact.
 void check_bf16(const char* what, const uint16_t* got, const uint16_t* exp, int rows, int cols, int ld_exp) {
   size_t exact = 0, n = 0, far = 0;
   for (int r = 0; r < rows; ++r) {
@@ -148,7 +146,6 @@ void check_f32(const char* what, const float* got, const float* exp, int rows, i
   result(max_rel <= tol, what, d);
 }
 
-// fp32 sums of bf16 values: at least 95 % bit-exact, none off by more than far_rel of the row's maximum.
 void check_f32_rows(const char* what, const float* got, const float* exp, int rows, int cols, double far_rel) {
   size_t exact = 0, far = 0, n = size_t(rows) * cols;
   for (int r = 0; r < rows; ++r) {

@@ -578,8 +578,6 @@ class StoreCore {
     uint64_t imaged = 0, image_cmds = 0, image_voids = 0, image_waits = 0, image_wait_ns = 0, rides = 0, returns_read = 0, marked_bk = 0;
     uint64_t join_taken = 0;  // whole numbers the joins took (the count a join command carries is counted against it)
   } split_counts;
-  // What the blocks' zones cost the engine's thread: pieces queued with their ids, pieces whose ids were not at hand, markers queued
-  // with a conversation's record or without one and why, the bytes copied, and the time, summed and longest.
   struct ZoneCounts {
     uint64_t piece_ids = 0, id_bytes = 0, ids_missing = 0;
     uint64_t markers = 0, records = 0, record_bytes = 0, server_bytes = 0, rec_no_server = 0, marks_cut = 0, table_pieces = 0;
@@ -639,13 +637,14 @@ class StoreCore {
   void slot_reserve(int s, int numbers, int img);  // `numbers`: what the server counted for the request (Model::slot_chunks_for)
   void slot_unreserve(int s);
   void slot_release(int s);
-  // Slot s's unit holds stored session h from now on (no copy: its rows are h's lists). `upto`: only what lies below position `upto` is brought back (joined from its
-  // quarter slots, read back from the disk tier); what lies above it stays where it is, so the rows hold the guard for it.
-  // THE CONTRACT of a bounded attach (a restart: admission_ops.h): the same command ends with drop(h, from) for a `from` <= `upto`, which discards everything above
-  // `from` (drop cuts the lists where the pieces left on the disk tier or as slots begin), and until then nothing may read or write what lies above `upto`. So `upto`
-  // must reach everything the command's own loads and restores read: the restart point, the window bookmark the restore reads (its position, one more than the
-  // restart point when it is odd), the end bookmark for an end restore (end_get reads below its position: load has dropped the images of the pieces above the
-  // restart point, so a piece below the bookmark that was not read can no longer be). admission::restart_upto is the one value; INT32_MAX: everything.
+  // Slot s's unit holds stored session h from now on (no copy).
+  // `upto`: only what lies below it is brought back; the rows
+  // hold the guard for the rest. A bounded attach (a restart:
+  // admission_ops.h) ends, in the same command, with drop(h,
+  // from) for a `from` <= `upto`; until then nothing may read or
+  // write above `upto`, which must reach everything the
+  // command's own loads and restores read
+  // (admission::restart_upto). INT32_MAX: everything.
   void slot_attach(int s, int h, int upto = INT32_MAX);
   void save(int h, int from, int to, int unit);
   void load(int h, int to, int unit, int slot);
@@ -783,7 +782,6 @@ class StoreCore {
   int64_t unheld() const;
   bool quarter_from(uint32_t top) const;
   // Whether that take would evict nothing: the free numbers cover the numbers cut off and the promises, and no quarter number is in the cut.
-  // (A holder on a line, a pinned or a running one no longer matters: a move takes it below the cut.)
   bool take_free(size_t removed, uint32_t top) const;
   void alloc_shrink(size_t top);
   void alloc_grow(size_t nums);
@@ -884,7 +882,7 @@ class StoreCore {
   void qsnap_drop(Store::Sess& x, int pos);  // the slots of a split window bookmark go (its key stays only if the caller keeps it)
   void qend_drop(Store::Sess& x);            // likewise the end bookmark's
   size_t bk_slots(size_t bytes) const;       // quarter slots a bookmark of `bytes` stands on: a quarter of it, in slots
-  void cut_twin(uint32_t c);          // number c's content no longer equals a slot's
+  void cut_twin(uint32_t c);
   bool take_quarter_number(uint32_t* c);  // a number for quarter slots, taken without evicting and outside the lend zone; false: none
   void release_slot(uint32_t slot);   // one holder of the slot goes; its number goes back when the last slot of it is free
   bool dirty(Ref c);   // the entry's number is about to change content: its disk image link is cut when it is the only holder
@@ -913,8 +911,8 @@ class StoreCore {
   size_t take_blocks(size_t bytes);                               // takes the file blocks for an image of `bytes` (kNone when not enough are free); the first block is the image's name
   // the head fields of a block written now that the host knows: the next save number, the writer's handle, factor and use number
   BlockHead head_info(int h, uint32_t kind, int list, int piece, int pos, int written);
-  uint64_t save_of(size_t off) const;  // the save the image at `off` was written under (0 means none)
-  size_t end_units() const { return BlockPool::blocks_for(end_ibytes()); }    // the number of blocks the end bookmark's image costs a ride's budget
+  uint64_t save_of(size_t off) const;
+  size_t end_units() const { return BlockPool::blocks_for(end_ibytes()); }
   size_t snap_units() const { return BlockPool::blocks_for(snap_ibytes()); }  // the same for a window bookmark's image
   void drop_images(int h);
   void free_lists(int h);

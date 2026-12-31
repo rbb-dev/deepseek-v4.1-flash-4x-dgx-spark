@@ -1666,7 +1666,7 @@ static uint8_t* dev_fill16(size_t n, uint32_t seed, int lo = 0, int span = 0) {
 }
 
 // w1 and w3 side by side against two arrays: every kernel that
-// reads them, bit for bit. Control: the old stride
+// reads them, bit for bit. Control: the stride of two arrays
 static void test_moe_side() {
   constexpr int E = 384, I = 576, D = 5120, M = 256;
   constexpr size_t w13 = dsk::kExpertBytes13, w2b = (size_t)D * I / 2, s13 = (size_t)I * D / 32, s2b = (size_t)D * I / 32;
@@ -4015,10 +4015,10 @@ static void test_rg() {
         printf("  TIME %-14s M=%2d: wide moe_prefill %.3f (code %.3f) | 16-row groups %.3f | row-group gq2 %.3f gq4 %.3f code %.3f\n",
                rname[routing], m, tw, twc, tg, t2, t4, tc);
       }
-      // The up and the down kernel each ALONE, exact path and plain path, with the model-like pool (98 % of the scale groups coded, the
-      // code path both engines run), the pair and the pair with the shared expert on a side stream (Fix 1's serving order). Each
-      // call is timed alone (TK_COLD=1: L2 evicted before it; unset: warm, back to back), median of 10. The kernel test's old pair line
-      // (up + down together) hid that k_moe_down_rg is slower than k_moe_down_p while k_moe_up_rg is faster than k_moe_up_ws.
+      // The up and the down kernel alone, exact and plain path, with
+      // the model-like pool, the pair, and the pair with the shared
+      // expert on a side stream. TK_COLD=1: L2 evicted before each
+      // call; unset: warm.
       //  exact (moe_rows): phases 3 = routed + shared up tasks in one launch (k_moe_up_rg), 1 = routed only, 2 = shared only, 4 = down
       //    (k_moe_down_rg, reads the up's slots from ws), 7 = all; the side-stream pair is 2 on a side stream, 1, join, 4.
       //  plain (moe_prefill): phases 1 bucketing, 2 shared expert, 4 routed up (k_moe_up_ws), 8 down (k_moe_down_p, the combine
@@ -4573,9 +4573,8 @@ static void time_nmoe(NMoe& n) {
       if (k.rfind("down sched=today", 0) == 0) slope.push_back(b), fixed.push_back((f.y - b * f.x) / f.n);
       if (k == "up sched=static") up_fixed = (f.y - b * f.x) / f.n;
     }
-    // The 9..16-row down kernel against the best reader of this shape measured (245 GB/s, 6.08 us an expert): over that bar by more
-    // than the null, it costs more an expert than its bytes. Whether a rewrite pays also takes ncu's share of barrier stalls in it
-    // (TK_NARROW=ncu). The ms are a 16-row step's down kernel alone, 40 layers of 53 experts.
+    // Whether a rewrite pays also takes its share of barrier
+    // stalls (TK_NARROW=ncu). A 16-row step's down kernel alone.
     if (m == 16 && slope.size() == 2) {
       const double b = (slope[0] + slope[1]) / 2, null = std::fabs(slope[0] - slope[1]), bar = 1490.0 / 245, over = b - bar;
       printf("NARROW-VERDICT DOWN rows=16 us_an_expert=%.2f gb_s=%.0f bar_us=%.2f null_us=%.2f fixed_us=%.1f up_fixed_us=%.1f "
@@ -5043,9 +5042,8 @@ static void test_narrow() {
           std::sort(hi.begin(), hi.end());
           const int got = (int)(std::unique(hi.begin(), hi.end()) - hi.begin());
           dead += got != n;
-          // the control: EVERY pick's weight of every row moved, by spread amounts (x 1.5, + 0.25 .. 0.75), so no row's output can stay
-          // as it was unless the comparison cannot see a change (measured: moving row 0's first weight alone left one cell of
-          // M = 4 unchanged, a blind control, not a failure of the path compared above)
+          // the control: every pick's weight of every row moved, so that
+          // no row's output can stay as it was
           auto hw = host(ww, M * 6);
           for (size_t i = 0; i < hw.size(); ++i) hw[i] = 1.5f * hw[i] + 0.25f + 0.125f * (float)(i % 5);
           CUDA_CHECK(cudaMemcpy(ww, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));

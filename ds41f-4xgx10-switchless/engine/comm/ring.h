@@ -26,7 +26,7 @@
 
 namespace comm {
 
-// One cache line per flag. Writers set nbytes and op, then seq; waiters compare seq for equality.
+// Writers set nbytes and op, then seq; waiters compare seq.
 struct alignas(64) Flag {
   uint64_t seq;
   uint32_t nbytes;
@@ -82,11 +82,9 @@ struct Options {
   size_t room = 0;                     // bytes of registered memory for placed posts (kOpPlaced), behind the buffer sets
   int port = 18620;                    // TCP bootstrap port on the ring-link addresses
   int bootstrap_timeout_s = 600;       // give up if a neighbour has not connected by then
-  // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's
-  // main thread); a sleeping core takes up to 433 us to wake, so the proxy spins. -1: no pin.
+  // Pin the proxy thread. -1: no pin.
   int proxy_cpu = 5;
-  // After this long without traffic the proxy polls every idle_poll_us instead of spinning, so an
-  // idle engine does not burn a core; the first collective after that pays ~0.5 ms. 0: always spin.
+  // 0: always spin.
   int idle_backoff_ms = 1000;
   int idle_poll_us = 50;
   bool verbose = false;
@@ -98,11 +96,8 @@ struct Options {
   // (each NIC function DMA-reads its half in parallel); smaller ones use domain 0 only.
   uint32_t split_domains_from = 4096;
   int relay_domain = 1;  // the PCI domain all-exchange relays travel on (reduce-scatter: the other)
-  // Reduce-scatter: percent of the opposite rank's quarter that takes the path across the slow link
-  // (kSlowLink); the rest goes the other way round. 50 splits it evenly. 25 would load L0 with 1.5
-  // instead of 2 quarters per direction, as much as the busier PCI domain of a 200G link, but measured
-  // slower (14.4 against 18.4 GB/s at 64 MiB): relays are store-and-forward, so a post's time follows
-  // its larger relayed part over two hops, not the links' loads.
+  // Reduce-scatter: percent of the opposite rank's quarter over
+  // the slow link (kSlowLink); the rest goes the other way.
   int rs_slow_pct = 50;
   // Direct mode, for fleets where every rank reaches every other in one hop (a switch): each rank also
   // connects to the opposite rank and writes its contribution there itself, so no proxy relays anything
@@ -121,9 +116,7 @@ struct Options {
   // Proxy-side statistics per (op, size class), printed to stderr every stats_s seconds while there is traffic
   // (diagnostics: every data chain is then signalled). -1: from the environment (DSGB10_COMM_STATS), 0 = off.
   int stats_s = -1;
-  // The queue pairs' acknowledgement timeout exponent (comm/qp_retry.h): each try waits 4.096 us * 2^ack_timeout, and
-  // after 7 tries without an acknowledgement the ring stops the engine, so a link may be gone for 7 tries with traffic
-  // in flight (14: 0.47 s; 20: 30 s). -1: from the environment (DSGB10_RING_ACK_TIMEOUT), 14 if unset.
+  // -1: DSGB10_RING_ACK_TIMEOUT, 14 if unset.
   int ack_timeout = -1;
   int tclass = -1;  // the RoCE traffic class of every packet (qp_retry.h resolve_tclass); -1: DSGB10_RDMA_TC, else 0
   // Direct mode: a queue pair that runs out of resends (or is flushed into ERR) is rebuilt in place, with every
@@ -168,7 +161,7 @@ class Ring {
   const TraceRec* trace() const;       // Options::trace records, indexed by seq (valid once idle)
   std::string describe() const;        // proxy and flag state, for diagnosing a hang
 
-  // Host-side helpers over the bootstrap sockets (setup and tests only, ~100 µs).
+  // Host-side helpers over the bootstrap sockets.
   void barrier();
   // all = 4 × n bytes, rank order. `call`: the call's id (host_gather.h HostCall): every hop carries it and its size, and a rank that meets another call stops naming both
   void allgather_host(const void* mine, void* all, size_t n, uint32_t call = 0);

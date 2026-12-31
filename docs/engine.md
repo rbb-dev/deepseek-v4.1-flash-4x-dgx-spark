@@ -165,7 +165,7 @@ is freed on a timer; memory goes back when a consumer asks.
   flight, a line reserving chunks it does not hold is logged as `BUG: idle line holds a reservation`.
 - `Cmd::live` names the conversations of running requests: those on idle and paused lines are evictable like stored ones. Three
   commands name every request in flight instead, paused or not: a split, a tenant's change and a window's opening (they run between
-  decode runs, where every running request is paused: `reclaim::names_flights`). When more are in flight than one command can name,
+  decode runs, where every running request is paused; a change for images also runs between two steps: `reclaim::names_flights`). When more are in flight than one command can name,
   nothing is sent and the change or the window is asked again (the next pass; a window within a second).
 - A window is made from a plan (`Model::window_plan`): the sessions holding a chunk the window takes are detached when idle or
   paused, the pool gives back what is still short, then one command goes out. While a running request holds what the window

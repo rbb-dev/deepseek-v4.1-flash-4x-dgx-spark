@@ -809,11 +809,9 @@ bool allgather_placed(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStr
 }
 
 void allgather_multi_quiet(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks, uint32_t sleep_ns) {
-  // An SM runs blocks of one L1 / shared-memory split at a time. This kernel uses no shared memory, so by default its blocks
-  // are placed under a small split, and while one waits on an SM no block that needs a large split (the encoder's GEMM:
-  // 82,944 B) can run there: measured on one GB10 (bench_vit --corun), 8 resident blocks cost a GEMM +16 % and an attention
-  // +12-23 %, 16 blocks +43 % / +36-47 %, whatever the poll; at the largest split, -0.5 % / +0.2-7.5 %. So its blocks ask for
-  // the largest shared-memory split (a preference the driver applies at launch; the kernel's code is unchanged).
+  // An SM runs blocks of one L1 / shared-memory split at a time.
+  // This kernel uses no shared memory, but waits: it asks for
+  // the largest split, so a kernel that needs it can run beside.
   static const bool carveout = [] {
     CUDA_CHECK(cudaFuncSetAttribute((const void*)allgather_multi_quiet_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     (int)cudaSharedmemCarveoutMaxShared));

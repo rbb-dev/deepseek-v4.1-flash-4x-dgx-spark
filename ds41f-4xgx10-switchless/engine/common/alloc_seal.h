@@ -60,7 +60,7 @@ inline Counts counts() {
   return {g_state.n[kSide].load(), g_state.n[kStore].load(), g_state.n[kRegion].load(), g_state.n[kNone].load()};
 }
 
-// One counted call: its name, its size, the caller's return address. A cheap compare when the seal is not open.
+// One counted call: name, size, the caller's return address.
 inline void note(const char* call, uint64_t bytes, const void* ret) {
 #ifndef PICO_OLD_RULES
   if (!g_state.open.load(std::memory_order_acquire)) return;

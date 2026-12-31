@@ -237,7 +237,6 @@ inline std::vector<char> ids_frame(uint32_t ver, uint16_t type, const std::vecto
 // kHeld (kVersionLease only): every session the engine holds, sent once at the connect right after kCaps
 // and before any SUBMIT is read.
 inline std::vector<char> held_frame(uint32_t ver, const std::vector<uint64_t>& ids) { return ids_frame(ver, fe::kHeld, ids); }
-// kDropped (kVersionLease, when the HELLO asked): ids the engine held and no longer holds, in kHeld's layout
 inline std::vector<char> dropped_frame(uint32_t ver, const std::vector<uint64_t>& ids) { return ids_frame(ver, fe::kDropped, ids); }
 // Whether a HELLO asks for kDropped: protocol 9 with kHelloDropped
 inline bool wants_dropped(uint32_t ver, const fe::HelloFe& hi) { return has_lease(ver) && (hi.flags & fe::kHelloDropped) != 0; }

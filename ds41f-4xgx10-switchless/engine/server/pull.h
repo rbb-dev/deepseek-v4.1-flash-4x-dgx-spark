@@ -7,15 +7,14 @@
 // for or for one already received is read and dropped; a frame whose length is not its grid's is that request's error (the request ends
 // with DONE, the connection lives).
 //
-// The window: the next images the read still needs, in span order, by vitsched::next_unit's own predicate at the read's current position
-// (not written, the span ends after the position), as many as their pixel bytes fit in kWindowBytes (two of the largest image; twelve of
-// 39 x 39 patches): asked for at every refill, so an image is usually here before the piece that reaches it, and an encode unit, which runs
-// only the images that are here, can fill its budget (with two images at a time, 40 small images would be 20 units, each a switch the
-// decoders pay a run edge for). The engine never waits for pixels: a unit is sized only once its first image is here and runs the images
-// from it that are here (pulled_unit); a read whose first image is not here is pending (ready_step): no unit runs, nothing is owed for
-// it, and the scheduler gives the turn to the decoders, an arrival, or the loop's sleep until a frame comes. An image asked for longer
-// ago than --pull-timeout-s ends its request in an error. A read whole (go()) of a pulling request starts only with every image it
-// encodes here; else it is read in two phases, its images encoded ahead (read_of).
+// The window: the next images the read needs, in span order
+// (vitsched::next_unit), as many as fit in kWindowBytes. The
+// engine never waits for pixels: a unit runs the images that
+// are here (pulled_unit); without its first one the read is
+// pending (ready_step) and the turn goes to others. An image
+// later than --pull-timeout-s ends its request. A read whole
+// (go()) starts only with every image it encodes here; else
+// its images are encoded ahead (read_of).
 //
 // PICO_OLD_RULES (never defined by the engine) builds the rules without the window: nothing is asked for ahead (an image is asked for
 // only when the unit that encodes it is due) and a unit runs only when its whole run is here, so the tests can show the difference.
@@ -46,9 +45,8 @@ constexpr int kReadsHolding = 2;
 // One read's window in pixel bytes: kWindow of the largest image. The window asks ahead as many images as fit in it, so small images come
 // many at a time and an encode unit can fill its budget (pull::window).
 constexpr size_t kWindowBytes = size_t(kWindow) * size_t(vit::kMaxPatches) * pixels::kPatchBytes;
-// ... and at most this many images: about what one encode unit's budget fits at the smallest images the front sends
-// (39 x 39 patches, 39 ms each by EncCost, a 570-600 ms unit), so more ahead buys no unit nothing; without it a request of tiny images
-// (16 patches: some 1,150 fit in the bytes) would have hundreds of pixel calls outstanding against a media worker's lane of one a request.
+// ... and at most this many images: tiny ones would have
+// hundreds of calls outstanding at the media worker.
 constexpr int kWindowMaxImages = 16;
 constexpr size_t kHeldBytesMax = size_t(kReadsHolding) * kWindowBytes;
 
@@ -111,9 +109,9 @@ class Slots {
     q->second.err = why;
     return true;
   }
-  // Every request with a slot ends in an error (the connection no longer speaks the pull frames: its HELLO changed the version):
-  // each one's next unit sees it (ready_step's kFailed); one that has not asked yet ends when its ask cannot go (ask_image). The
-  // requests whose error is set now.
+  // Every request with a slot ends in an error at its next unit
+  // (ready_step's kFailed), one that has not asked yet at its
+  // ask (ask_image). The requests whose error is set now.
   int fail_all(const std::string& why) {
     std::lock_guard<std::mutex> l(mu_);
     int n = 0;
@@ -261,10 +259,6 @@ int arrived_prefix(int first, int count, Ready ready) {
 #endif
 }
 
-// What a pulling read does with its unit's first image when the unit is due; the engine never waits for it. kEncode: the image
-// is here; kPending: not yet, and nothing ends the request: no unit runs, nothing is owed or measured for it, the read stays at that image
-// with its ask outstanding and the scheduler goes on (the decoders, an arrival, or the loop's sleep until a frame comes); kFailed: a frame
-// of the request was not its grid's length, or its connection no longer speaks the pull frames (the request ends in an error);
 // kCancelled: a cancel, a dead connection or the stop (the request ends cancelled); kTimedOut: the image was asked for `asked_ms` ago,
 // at least --pull-timeout-s (`timeout_ms`; 0: no bound), and has not come (the request ends in an error and its room goes back).
 enum class Step { kEncode, kPending, kFailed, kCancelled, kTimedOut };
@@ -423,11 +417,11 @@ inline int64_t grow_ask(int64_t add, int64_t resv) { return std::max<int64_t>(0,
 inline int64_t resv_after_take(int64_t resv, int64_t add) { return std::max<int64_t>(0, resv - add); }
 inline int64_t resv_after_trim(int64_t resv, int64_t given, int64_t allowance) { return std::min(allowance, resv + given); }
 
-// The images queued for the encoder beside decode as one command (serve.cpp vit_beside): from `first`, the consecutive images of `n`
-// whose pixels are here (here(k)), at most kBesideUnitMax. Two or more run two in flight (Model::vision_unit's overlap, inside the
-// green context); one is the one-image command. A unit is the worker's to the end, and a request that ends meanwhile waits for it
-// (img_free). One pair: vit::run_overlapped queues every launch of a unit at once, and the main thread's launches beside it must not
-// wait behind thousands (with units of 8, a row piece of 520 ms takes 1,058 ms); two in flight is the overlap.
+// The images queued for the encoder beside decode as one
+// command (serve.cpp vit_beside): from `first`, the
+// consecutive ones whose pixels are here, at most
+// kBesideUnitMax: two run in flight together. More would queue
+// launches the main thread's wait behind.
 constexpr int kBesideUnitMax = 2;
 template <class Here>
 inline int beside_unit(int first, int n, Here here) {
@@ -436,13 +430,15 @@ inline int beside_unit(int first, int n, Here here) {
   return c;
 }
 
-// The image a read in pieces beside the encoder (serve.cpp vit_beside) waits for before its piece [pos, pos + rows): `enc` is each
-// image's state (0 not queued, 1 written, 2 queued for the encoder beside decode), `start`/`len` its span; images before `first` are
-// not the flight's. -1: every image the piece reaches is written. An image not queued (its pixels or its rows' room are not here) is
-// waited for first; else the LAST queued one the piece reaches: the decoders' run lasts until the piece can be read, not one image
-// (a run that ends at every image makes 40 run edges in a 10.5 s read and holds the decoders at 72 % of their rate). `queued`: the
-// image is being encoded.
-// `no_slot`: the image the queue stopped at because every output slot of the encoder holds a job not copied out yet (model/vit_slots.h;
+// The image a read beside the encoder waits for before its
+// piece [pos, pos + rows): `enc`: each image's state (0 not
+// queued, 1 written, 2 queued), `start`/`len` its span; those
+// before `first` are not the flight's. -1: all written. One
+// not queued is waited for first, else the last queued one:
+// the decoders' run lasts until the piece can be read.
+// `queued`: it is being encoded. `no_slot`: the image the
+// queue stopped at, every output slot being taken
+// (model/vit_slots.h;
 // -1: none). It is not waited for itself while images of this read are queued before it: the LAST of those is, as above. When it is
 // done the pass copies this read's jobs out, their slots are free and the next ones are queued: the decoders' run ends once for the
 // slots' worth of jobs, not at every job. With none of its own queued (the slots hold other jobs) it is returned as not queued and the

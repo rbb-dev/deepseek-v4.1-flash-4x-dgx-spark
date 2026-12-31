@@ -1,9 +1,9 @@
-// Weight-streaming GEMV with MXFP4 weights (e2m1 under a power-of-two scale per 32 values of a row) and bf16
-// activations, fp32 out, for a few rows: the drafter's head as MXFP4 (docs/engine.md, "The draft pass's
-// approximations"). A lane widens its e2m1 values to bf16 in registers (times their group's scale, exact) and
-// runs gemv16.cu's kWOA MMAs on them (m16n8k16 bf16, fp32 accumulation; split-K across the warps of a CTA,
-// fixed-order reduction), the same steps in the same order: on weights that the FP8 head also holds, with the
-// same wk, gemv_fp4w_f32 gives gemv_fp8w_f32's bits at half the weight bytes.
+// Weight-streaming GEMV with MXFP4 weights (e2m1, a scale per
+// 32 values) and bf16 activations, fp32 out, for a few rows:
+// the drafter's head (docs/engine.md). A lane widens its
+// values to bf16, exact, and runs gemv16.cu's kWOA MMAs in the
+// same order: on weights the FP8 head also holds,
+// gemv_fp4w_f32 gives gemv_fp8w_f32's bits (same wk).
 #include <type_traits>
 
 #include "common/check.h"
@@ -163,15 +163,16 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 
 namespace {
 
-// Weights of four bits for many rows at once: a CTA takes 64 weight rows, a warp one or two rows of tiles in the GEMVs' layouts,
-// and up to MAXG groups of 16 activation rows, so the weights are read once for all of them. The activation rows go through shared memory 64 values of K at a
-// time, and a warp uses what it reads of them for all its tiles: those reads are what bounds a launch of many rows. For each row the MMAs, their operands and
-// their order are the GEMV's with one warp over K (wk 1), so a row's outputs do not depend on the other rows or on M, and equal that GEMV's
-// (dspark/tests/lite_tests.cu compares them bit for bit; the GEMV's wk 8 adds eight partial sums in warp order instead and differs in the last bits).
-// The work of bonellisystems (author michaeldeblok), adapted from shan-krish/pico-dgx-ds4, commit ae83a334 (MIT); the two tiles a warp, the tiles on their
-// way and the staged rows' places are this engine's.
+// Weights of four bits for many rows: a CTA takes 64 weight
+// rows, a warp one or two rows of tiles, up to MAXG groups of
+// 16 activation rows, staged 64 values of K at a time. MMAs,
+// operands and order are the GEMV's with wk 1: a row's outputs
+// do not depend on the other rows (lite_tests.cu). The work of
+// bonellisystems (author michaeldeblok), adapted from
+// shan-krish/pico-dgx-ds4, commit ae83a334 (MIT); two tiles a
+// warp and the staging are this engine's.
 constexpr int kStageRow = 72;  // a staged row's 64 values and 16 bytes more, so that the eight rows a warp reads at once lie in different banks of the shared memory
-// A warp's rows of tiles: two, but one from 8 groups on, whose sums alone would take most of the registers (160 rows: 1.2 ms against 2.0).
+// A warp's rows of tiles: two, one from 8 groups on.
 template <int MAXG>
 constexpr int kLowTiles = MAXG >= 8 ? 1 : 2;
 template <int MAXG>
@@ -182,7 +183,7 @@ __global__ void __launch_bounds__(kLowThreads<MAXG>, MAXG >= 8 ? 2 : 3) k_gemm_l
   __shared__ __align__(16) __nv_bfloat16 sA[2][64][kStageRow];
   constexpr int MT = kLowTiles<MAXG>, KT = 128, H = KT / 64;  // tiles a warp, a tile's values of K, its steps of 64
   constexpr int SR = kLowThreads<MAXG> / 8;  // the rows a pass of the threads stages, 8 values each
-  constexpr int KU = 4;  // tiles in K at a time, the next KU on their way meanwhile: a launch of few CTAs keeps the memory busy no other way
+  constexpr int KU = 4;  // tiles in K at a time, the next KU on their way meanwhile
   constexpr int GS = MAXG < 4 ? MAXG : 4;  // groups staged at a time
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int n0 = blockIdx.x * 64 + warp * 8 * MT, m0 = blockIdx.y * (MAXG * 16), J = K / KT;

@@ -7,8 +7,7 @@
 // y is the exact head kernel's fp32 logit.
 //
 // Sixteen weights in a row share a scale s and hold a sign and one of eight levels, value = +-level * s. The levels {1, 3, 5, 7, 9, 11, 14, 18} have at most four
-// significant bits and so does s: level * s is a bf16 number, the MMA multiplies the decoded weight itself. On weights of a normal distribution the plane leaves
-// 7.2 % of a row's norm (an evenly spaced 4-bit grid 8.1 %, e2m1 with one scale for 32 values 12.5 %).
+// significant bits and so does s: level * s is a bf16 number, the MMA multiplies the decoded weight itself.
 //
 // mma.m16n8k16 takes for lane l of a warp column l >> 2 and the k pairs {2t, 2t + 1}, {8 + 2t, 9 + 2t} (t = l & 3). The nibbles lie in that order: a lane loads its own
 // operands with one 16-byte load for 128 columns, and nothing is staged.

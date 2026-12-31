@@ -224,8 +224,6 @@ inline bool zone_ok(const uint8_t* pages, const BlockHead& h) {
 }
 
 // ---- what a reader expects of a head -----------------------------------------------------------------------------------------
-// A head is the block's own only if it is of the kind, rank, list and piece the reader looks for and of the save the store recorded
-// when it wrote it: the same place with another save number is another write (an older or a newer one), never this one's bytes.
 struct Expect {
   uint32_t kind = 0, rank = 0;
   int32_t list = 0, piece = 0;

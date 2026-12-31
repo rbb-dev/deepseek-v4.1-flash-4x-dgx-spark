@@ -87,10 +87,10 @@ int64_t unheld_sum(int n, Resv resv, Held held, Img img) {
   return sum;
 }
 
-// The free numbers beside the reservations, signed: where the running requests are owed more than is free (stored conversations back
-// the difference, which the pool can give back), the count is negative, so that what eviction gives is not counted for the reservation
-// a second time. `covers` is the same rule: `spare(free, reserved) + giveable >= n` exactly when `free + giveable >= reserved + n`.
-// Old rules: clamped at 0, which counted the backing numbers again.
+// The free numbers beside the reservations, signed: negative
+// where the running requests are owed more than is free, so
+// that what eviction gives is not counted twice. `covers`:
+// spare(free, reserved) + giveable >= n. Old rules: from 0.
 inline int64_t spare(int64_t free, int64_t reserved) {
 #ifdef PICO_OLD_RULES
   return std::max<int64_t>(0, free - reserved);
@@ -175,9 +175,10 @@ inline uint64_t split_buffer_bytes(bool on) {
 constexpr uint64_t kImageBlockBytes = 786432, kEndImageBlockBytes = 3 * 786432;  // the end bookmark's image with the draft module's windows: three blocks
 inline uint64_t imager_buffer_bytes(bool on, uint64_t gather_bytes) { return on ? kImageBlockBytes + gather_bytes + kEndImageBlockBytes + 5 * 8 : 0; }
 
-// The count a join command (kStJoin) carries, from what is left of the join's budget (restore_budget, read once in the pass that makes the
-// reservation; each command takes some of it): never 0, which on the wire means no limit. -1: nothing is left, no command is sent. The old
-// rules sent 0 every time (the bookmarks' numbers then came out of what admission counted for the reservation).
+// The count a join command (kStJoin) carries, from what is
+// left of its budget (restore_budget): never 0, which means no
+// limit on the wire. -1: nothing is left, no command. Old
+// rules: 0.
 inline int64_t join_command_count(int64_t left) {
 #ifdef PICO_OLD_RULES
   (void)left;

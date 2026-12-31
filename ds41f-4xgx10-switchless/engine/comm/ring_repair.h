@@ -14,22 +14,19 @@
 //   GO    every proxy waits for its ports, moves to RTS with sq_psn = psn_for(epoch), resends to each peer q its own
 //         posts s with s >= last[q] (replay_range), and passes GO on once those resends have completed.
 //   RUN   every proxy takes doorbells again.
-// Why exactly those resends: a rank posts s only after every rank's s - 1 has arrived (docs/ring.md, flow control), so
-// peer q having posted last[q] proves that our posts up to last[q] - 1 are in q's memory, and our own last post P
-// proves last[q] >= P - 1: at most P - 1 and P are resent. Their bytes are still in the send buffer: the GPU rewrites
-// slot (P - 1) % 3 for P + 2 only after ringing P + 1, which needs every peer's P, so every last[q] >= P and P - 1 is
-// resent to nobody; slot P % 3 is rewritten for P + 3 only after every peer's P + 1 has arrived, so every last[q] = P + 1
-// and P goes to nobody either. Both arguments need the posts frozen from STOP to RUN: a rank that
-// resumed early could post P + 1 and let a slower rank's GPU rewrite a slot that rank then resends.
-// What keeps an older epoch's packets out of a re-armed queue pair is that wait, not the PSN: bootstrap PSNs are
-// random and a PSN advances once per MTU packet, so a stale packet can carry any PSN. When ARM reaches a rank every
-// sender stopped before (STOP had passed them all), and the rank's queue pairs have been in ERR since, dropping what
-// arrives; packets meant for a port that was down may wait in the switch until it is up. So after quiet_s of the
-// rank's ports up, every packet sent before STOP has arrived and been dropped, PROVIDED no packet stays in the fabric
-// longer than quiet_s while the port it goes to is up. That bound is the fabric's (switch buffers, PFC pauses), not
-// this code's: it is assumed, not measured.
-// A second error during the repair starts the next epoch from STOP. Past repair_s seconds out of service, die. A rank
-// that never hears STOP has no limit here: its step stops at the engine's step watchdog (--step-timeout).
+// Why exactly those resends: a rank posts s only after every
+// rank's s - 1 (docs/ring.md, flow control). Peer q's last
+// post last[q] proves ours up to last[q] - 1 are there, and
+// our last post P proves last[q] >= P - 1: at most P - 1 and P
+// are sent again. Their bytes are still in the send buffer: a
+// slot is rewritten only after every peer has passed it.
+// What keeps an older epoch's packets out of a re-armed queue
+// pair is the wait, not the PSN: when ARM comes every sender
+// has stopped, and after quiet_s of the ports up every older
+// packet has come and been dropped, provided none stays longer
+// in the fabric. A second error starts the next epoch from
+// STOP. Past repair_s out of service: die. A rank that never
+// hears STOP ends at the step watchdog (--step-timeout).
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -280,7 +277,7 @@ class Machine {
   // The pass this rank is in, as far as it can go now; at its end the pass goes on (rank 0: the next pass starts).
   void advance(double now, Hooks& h) {
     if (st_ == kArming) {
-      if (now - polled_ >= kPortPollS) {  // the ports are asked at most every 10 ms
+      if (now - polled_ >= kPortPollS) {
         polled_ = now;
         if (!h.ports_up()) up_since_ = -1;
         else if (up_since_ < 0) up_since_ = now;

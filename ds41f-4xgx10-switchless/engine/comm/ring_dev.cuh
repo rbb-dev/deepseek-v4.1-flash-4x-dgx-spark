@@ -73,7 +73,7 @@ __device__ __forceinline__ void ring_bell(const DevChannel& ch, uint64_t s, uint
 }
 
 // The same post by a thread that has not yet ordered the contribution at system scope: length and kind first, then one fence for them and for the contribution,
-// then the number. (ring_bell behind a fence of its own orders twice: 0.37 us a post.)
+// then the number.
 __device__ __forceinline__ void fence_and_bell(const DevChannel& ch, uint64_t s, uint32_t nbytes, Op op) {
   Flag* f = ch.post[slot(s)];
   st_relaxed_sys_u32(&f->nbytes, nbytes);
@@ -165,8 +165,6 @@ __device__ __forceinline__ void wait_posted(const DevChannel& ch, uint64_t s) {
   __syncthreads();
 }
 
-// Consumer: every block calls this when it no longer reads the contributions; the last block to
-// leave advances the device-side counter, which makes the next next_seq() return s + 1.
 __device__ __forceinline__ void finish_grid(const DevChannel& ch, uint64_t s) {
   __syncthreads();
   if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {

@@ -72,10 +72,10 @@ class WeightFile {
 
   // A paired tensor comes only from paired() and find_paired(),
   // whose callers take its stride; operator[] and find() die
-  const DeviceTensor& operator[](const std::string& name) const;   // dies if missing, not loaded or side by side
-  const DeviceTensor* find(const std::string& name) const;         // nullptr if missing; dies on one side by side
-  const DeviceTensor& paired(const std::string& name) const;       // as operator[], one side by side too
-  const DeviceTensor* find_paired(const std::string& name) const;  // as find(), one side by side too
+  const DeviceTensor& operator[](const std::string& name) const;   // dies if missing, not loaded or paired
+  const DeviceTensor* find(const std::string& name) const;         // nullptr if missing; dies on a paired one
+  const DeviceTensor& paired(const std::string& name) const;       // as operator[], paired ones too
+  const DeviceTensor* find_paired(const std::string& name) const;  // as find(), paired ones too
   const std::vector<DeviceTensor>& tensors() const { return tensors_; }
   const Header& header() const { return header_; }
   void* arena() const { return arena_; }

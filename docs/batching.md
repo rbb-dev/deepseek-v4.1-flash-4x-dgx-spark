@@ -50,6 +50,20 @@ a chain. Each checked draft moves an offset for its place in the chain, kept apa
 drafts and other sampled ones. `3` (served) applies it to shared steps and to a request alone, `1` to shared steps only,
 `2` to a request alone only, `0` turns it off.
 
+### The first step of a run
+
+A run that ends for an arrival or at its turn leaves each reply the rows its last step chose, and the next run starts by checking them
+(`server/run_start.h`). A reply whose prompt was just read has none. For all such replies together every rank then runs one draft pass
+and the gate alone before the run (`kCmdDrafts`, `Model::launch_drafts`), and the first step checks drafts like any other. The gate
+counts the rows and tokens the other replies bring to that step. The first token is already sent by then, and a request that ends with
+it never gets a pass.
+
+One rule (`runstart::fits`) says whether a first step of so many rows keeps the replies' longest silence within the gap. The start of
+the run asks it, and so does the pass before, with its own time added; without room for a draft there is no pass. None is made in the
+replies' window beside a prompt that is being read. Which drafts are made changes no token.
+
+Tests: `run_start_test`, `wiring_test`, `copy_gate_test`, `run_start_gpu.py`.
+
 ### Record drafts
 
 In a table, a list or JSON the last records tell how the next one goes on (`engine/model/pattern.h`, `DSGB10_PATTERN`). Behind the
@@ -220,6 +234,10 @@ When more requests decode than a step holds, the decoders take turns by one rule
   `age` the time the request longest without a token has waited: one step until the next check, two for the pause to land, F for
   the waiter's first token, and m the margin: the largest amount by which the last 8 turns' measured gaps passed their forecast
   (one step until 8 turns are measured). The step count in the command is a plan from the last measured step of the run that ended.
+- **Waiting for memory or a line.** Such a request is not served by a turn, so its silence neither ends a turn nor cuts one short. It is asked again
+  after every turn and when a request ends, and the run ends for it as soon as it can have what it waits for.
+  Of the requests parked on the SSD only the one there longest is asked for. If a run was ended for nothing, that request is not asked about for a second; a queued
+  request's question is not affected.
 - **Seats.** A seat that frees inside a run (a request that ended) is refilled when that pays, and a pause keeps the tokens of the
   step already queued. An entry that ends by its length in a run's last step is finished at once, its history ending before its
   last token, which is what its DONE reports.
@@ -300,20 +318,21 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
   the Engram's) first write the step's activations once as a tile in the tensor cores' operand order (`k_atile_fp8`: a lane's
   16-byte load is the MMA's four operand registers; rows past the step's zeros with scale 127), then run the slice-serial kernel
   (`k_gemv_fp8_rs`): one warp walks every K slice of its 8 weight rows in order and adds the slices' sums in the order
-  `k_gemv_fp8_rg` adds them, with no split-K reduction through shared memory. The same loads and MMAs in the same order: the same
-  bits. A block is 4 warps for wq_a + wkv and 16 for the others. The GEMV follows its tile kernel by PDL, so it reads the tile with
+  `k_gemv_fp8_rg` adds them. The same loads and MMAs in the same
+  order: the same bits. A block is 4, 8 or 16 warps. In a third form (`k_gemv_fp8_rp`) every slice has its own warp and the slices' sums meet in shared memory; in a fourth (`k_gemv_fp8_rm`) a block's warps read the activations from
+  shared memory. The GEMV follows its tile kernel by PDL, so it reads the tile with
   `ld.global.ca` (`__ldca`), never `ld.global.nc` (`__ldg`): ptxas may schedule an `.nc` load above `griddepcontrol.wait`. `engine/tools/sass_pdl_check.py` checks every kernel of a build
-  for that. `2` takes each site in the step's row range where the slice-serial kernel is faster
-  (`rs_runs` in `model/exact_rule.h`): wq_a + wkv runs the slice-serial kernel above 80 rows, the indexer's
-  wq_b above 32, wq_b alone, wo_b and the Engram's GEMV at every size; the other sizes run the row-group kernel. `1` takes the
-  slice-serial kernel at every site and size. Both forms give the same bits.
+  for that. `2` takes for each site and size the form measured fastest (`fp8_form` in `model/exact_rule.h`): wq_b and wo_b the slice-serial kernel; wq_a + wkv
+  the row-group kernel with two tiles a block below 32 rows and a warp a slice from there; the Engram's GEMV the row-group kernel up to 32 rows, a warp a slice
+  up to 48, the activations in shared memory above. `1` takes the slice-serial kernel at every site and size. All forms give the same bits.
 - `DSK_MOE_DOWN=0|1` (unset: 0; served: 1): with bits 8 and 64, `moe_rows`' down kernel is `k_moe_down_ra` in place of `k_moe_down_rg`:
   the same units, rows, MMAs and sums (the same bits), with a tile's work in one warp (no fold, no block barrier: each warp adds its
   units' bf16-rounded outputs into its own fp32 sums in shared memory in the fold's order) and a unit's weights brought into shared
-  memory by bulk asynchronous copies (`cp.async.bulk`, a ring of three stages per warp, one mbarrier per stage), two blocks per SM.
-- `DSGB10_DOWN_NCH=3|1|4` (unset: 3; served: 4): how `k_moe_down_ra` brings a unit's weights to shared memory. `3` takes them in three
-  bulk copies, `1` in one (a unit's 9 steps, 4,608 contiguous bytes, are one stage), `4` in three with the operand forms of
-  `k_moe_up_rg`'s form 3. The same units, rows, MMAs and sums: the same bits. Any other value stops the start.
+  memory by bulk asynchronous copies (`cp.async.bulk`, a unit a warp at a time, one mbarrier), two blocks per SM.
+- `DSGB10_DOWN_NCH=3|1|4` (unset: 3; served: 4): the form of `k_moe_down_ra`. Each brings a unit's weights (9 steps, 4,608 contiguous
+  bytes) to shared memory in one bulk copy. `3` copies the unit's code words (or raw scales) in a second one, `4` is `3` with the
+  operand forms of `k_moe_up_rg`'s form 3, and `1` has those forms and loads the code words by plain loads. The same units, rows, MMAs
+  and sums: the same bits. Any other value stops the start.
 - `DSK_MOE_UPF=0..3` (unset: 3): how `k_moe_up_rg` brings a routed task's operands to its MMAs. Form 0 expands each 32-bit word
   of e2m1 weights as two 16-bit halves (`e2m1x4_expand` of `word & 0xFFFF` and `word >> 16`) and shifts and masks each scale
   byte out; 1 expands the word at once (`e2m1x8_split`: two masked shifts and two byte permutes, six instructions for twelve);

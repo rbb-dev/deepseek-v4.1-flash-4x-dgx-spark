@@ -27,12 +27,10 @@ __host__ __device__ inline int spec_body_rows(int R) {  // the rows that body ru
   return R <= kDecodeRows ? R : wide_bucket_rows(spec_body(R) - kDecodeRows);
 }
 
-// The price of a step of R rows in the gate's tokens-per-ms trim (ms, on the line's scale): R <= kDecodeRows: wcost[0] + wcost[1] R; a
-// wide body of Rb rows: wcost[2] + wcost[3] Rb (the line, DSGB10_WIDE_COST). A body past 96 rows with a measured table (wbig: the full
-// step's ms in the 112- and in the 128-row body over its ms in the 96-row body, at 24 and at 32 sessions; DSGB10_WIDE_PRICE) costs the
-// line's price of the 96-row body times that ratio at the step's sessions (linear from 24 to 32, the nearer point outside them). The trim
-// compares prices only by their ratios, so a measured ratio carries over to the line's scale, which reads the wide steps low by a
-// constant share. A table of zeros gives the line: the trims choose as without one. The same values on every rank.
+// The price of a step of R rows in the gate's trim (ms): R <=
+// kDecodeRows: wcost[0] + wcost[1] R; a wide body: wcost[2] +
+// wcost[3] Rb (DSGB10_WIDE_COST). A table of zeros gives the
+// line. The same values on every rank.
 static_assert(kPriceBodies == kDecodeRows + kNumWideBuckets, "StepIn::price");
 __host__ __device__ inline float wide_step_price(const float* wcost, const float* wbig, int sessions, int R, const float* price = nullptr) {
   if (price && price[0] > 0.f) return price[spec_body(R)];  // learned (StepIn::price)
@@ -98,10 +96,12 @@ __host__ __device__ inline int pass_body(int S) { return S < 1 ? 0 : S - 1; }  /
 __host__ __device__ inline int pass_body_ents(int S) { return S < 1 ? 1 : S; }  // the entries that body runs
 __host__ __device__ inline int pass_bodies(int entries) { return entries; }     // bodies for runs of up to `entries`
 
-// How far the drafter's confidence can be trusted, learned while serving: for each draft of a chain, apart for greedy sessions, those whose drafts are picked with
-// the sampler's own noise (kSampGumbel; more of those hold than their confidence says, the first above all) and other sampled ones, an offset on the logit of "it
-// holds, given the ones before". Every checked draft moves it by what came of it over what is known so far (a Newton step on the log-loss, forgetting). The gates choose which drafts
-// a step checks by the chances so put right; that changes no token. The same on every rank: the same kernels on the same inputs, summed in entry order.
+// How far the drafter's confidence can be trusted, learned
+// while serving: for each draft of a chain an offset on the
+// logit of "it holds", apart for greedy, coupled (kSampGumbel)
+// and other sampled sessions. Every checked draft moves it (a
+// Newton step on the log-loss, forgetting). It changes which
+// drafts are checked, no token. The same on every rank.
 struct Trust {
   static constexpr int kDepths = kLongDrafts, kKinds = 3;  // greedy, shared dice, sampled without them
   static constexpr float kPrior = 40.f;        // what the starting offsets count for, in units of p (1 - p): about 250 checked drafts
@@ -116,7 +116,7 @@ struct Trust {
 };
 // `corrected`: another setting puts the confidence right already (DSGB10_BATCH_CAL, DSGB10_GCOUPLE_CF): every offset starts at 0
 __host__ __device__ inline void trust_start(Trust& t, bool corrected = false) {
-  const float dice[Trust::kDepths] = {.42f, .13f, .07f, 0.f, 0.f, -.2f, -.4f};  // measured on public questions with shared dice
+  const float dice[Trust::kDepths] = {.42f, .13f, .07f, 0.f, 0.f, -.2f, -.4f};
   for (int k = 0; k < Trust::kKinds; ++k)
     for (int d = 0; d < Trust::kDepths; ++d) t.c[k][d] = {k == 1 && !corrected ? dice[d] : 0.f, Trust::kPrior};
   for (int u = 0; u < kMaxUnits; ++u) t.pend[u].n = 0;

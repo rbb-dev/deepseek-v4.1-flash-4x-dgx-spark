@@ -60,8 +60,8 @@ __global__ void hc_sum_chunks_kernel(const float* chunks, int nchunks, int rows,
   out[i] = s;
 }
 
-// torch's 4-element sums (measured, tests/probe_sinkhorn.py): over the last dim and inside softmax
-// (a 4-lane butterfly) (a+c)+(b+d); over dim -2 sequential ((a+b)+c)+d.
+// torch's 4-element sums: over the last dim and in softmax
+// (a+c)+(b+d); over dim -2 ((a+b)+c)+d.
 __device__ __forceinline__ float sum4_last(float a, float b, float c, float d) {
   return __fadd_rn(__fadd_rn(a, c), __fadd_rn(b, d));
 }

@@ -22,14 +22,13 @@ struct Cand {
   uint64_t positions = 0;
 };
 
-// The handles whose ids go out when the ids in memory (`in_memory_bytes`, all conversations') pass `cap_bytes`: the least
-// recently used first (the lowest handle on a tie), until what is left is within the cap. Only the candidates' own bytes can
-// leave; a sum that stays over the cap with every candidate out is a running request's, which the cap does not touch.
-// `budget` limits the call: at most about this many bytes go out in one call (always at least one conversation), and at most `max_files` conversations, so a
-// call at a request's end stays short (4 MiB of 8 KB histories would be 512 of them); the idle call has neither limit.
-// `need` and `need_files` (end_need, end_files): before the budget and the count are counted, up to `need_files` conversations go
-// out while fewer than `need` bytes have gone: that is what the request that just ended brought in. So one call frees at most
-// `need_files` + `max_files` conversations.
+// The handles whose ids go out when the ids in memory pass
+// `cap_bytes`: the least recently used first (the lowest
+// handle on a tie), until the rest is within the cap.
+// `budget`: about this many bytes a call (at least one
+// conversation), `max_files`: conversations. `need`,
+// `need_files`: before those are counted, what the request
+// that just ended brought in. The idle call has no limit.
 inline std::vector<int> pick_out(std::vector<Cand> c, uint64_t in_memory_bytes, uint64_t cap_bytes, uint64_t budget = UINT64_MAX,
                                  int max_files = INT_MAX, uint64_t need = 0, int need_files = 0) {
   std::vector<int> out;

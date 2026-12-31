@@ -1,10 +1,11 @@
-// What a shared step costs by its size, learned while serving from the steps' own GPU times, by trial. A step's gate weighs its least likely drafts against
-// the time the larger step takes (spec_batch.h wide_step_price). Set prices are right for one clock, one build and one number of sessions. Watching the steps
-// is not enough: a step that is small of itself has few sessions, one that was cut to that size keeps all of them and takes longer (40 rows of 16 sessions:
-// 112.6 ms against 118.7, so a cut from 48 seemed to save 16 ms and saved 10). So of `every` steps two run one size off the gate's pick, chosen by a counter and
-// not by what is in them, and only the difference to the steps left alone prices a size against the next. Which drafts a step verifies changes no token.
-// Rank 0 takes in the times the run's loop reads in any case, a few additions a step on the host; the next run's command carries the prices to every rank
-// (Cmd::price): no message, no wait and no work on the device of their own.
+// What a shared step costs by its size, learned while serving
+// from the steps' GPU times. The gate weighs its least likely
+// drafts against the time the larger step takes
+// (wide_step_price). Of `every` steps two run one size off the
+// gate's pick, chosen by a counter, and the difference prices
+// a size against the next. It changes no token. Rank 0 takes
+// the times; the next run's command carries the prices
+// (Cmd::price).
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -50,7 +51,6 @@ struct StepPrices {
     const float none[4] = {};
     for (int b = 0; b < kB; ++b) set[b] = model::ops::wide_step_price(wcost, none, 0, rows(b));
   }
-  // Measured over set, by the size picked most (0: too little seen); that size
   float scale(int c, int* at = nullptr) const {
     int a = k16;
     for (int b = k16; b < kB; ++b)

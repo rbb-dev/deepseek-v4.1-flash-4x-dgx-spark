@@ -3,8 +3,8 @@
 //
 //   DSGB10_PF_DP        0 | 1     1: on the encoder's layers each rank computes the attention of its own rows with all 64 heads, in place
 //                                 of every row with its own 16. Unset or 0: by heads, and the weights below are not held. Served: 1 (server/served.h).
-//   DSGB10_PF_DP_ROWS   1..1000000  the smallest pass that goes by rows (default 1,024: the ranks' shares are rounded to 8 rows, which costs
-//                                 a short pass more than it gains). Both ways give the same bits, so it is a speed setting only.
+//   DSGB10_PF_DP_ROWS 1..1000000: the smallest pass that goes
+//   by rows (1,024)
 // The four ranks must hold the same values: the two ways issue different collectives (server/main.cpp compares them at the start).
 #pragma once
 #include <cstddef>

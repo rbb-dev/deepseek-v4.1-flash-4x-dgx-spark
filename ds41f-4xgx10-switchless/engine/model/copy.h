@@ -511,9 +511,7 @@ CPY_HD inline void gate_row(const Learn& L, const Sess& s, int b, const float* b
   learned_row(L, &s, b, base, m, t);
 }
 
-// What a gate kernel records for the host, one word an entry: bit 0 an outcome was taken; 1-2 its bucket; 3-5 the copy rows that
-// landed; 6-7 the free outcome (0 none, 1 miss, 2 hit); 8-10 the copy rows that were verified; 11-13 the copy rows kept for the
-// next step; 14 the gate made a proposal; 16-31 the conversation's ratio in 1/256. A word of 0 is a step that had nothing to say.
+// A word of 0 is a step that had nothing to say.
 CPY_HD inline uint32_t pack_obs(const Taken& t, int kept, bool proposed, float rho) {
   uint32_t w = (uint32_t)round_u32(fmul_rn(rho, 256.f)) << 16;
   w |= (uint32_t)(kept & 7) << 11 | (proposed ? 1u << 14 : 0u);

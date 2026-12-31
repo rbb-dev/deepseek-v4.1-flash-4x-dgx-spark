@@ -270,14 +270,15 @@ from any connection, version 9 included: no lease accounts for them. Rows sent a
   Its `req_id` is the request's: the lease is opened before the request's `SUBMIT`, which carries the same id.
 - Every `STAGE` that grows a lease is answered: `STAGED` granted (state 1) with the sizes held, once the store has lent them (the request
   waits, and its client sees no error; a `WAIT` of kind 5 says why), or refused (state 4). A `STAGE` that does not grow, and a shrink, are
-  answered granted at once. Grants go oldest lease first; no room is kept for a lease's growth that has not been asked. A growing ask
-  the store cannot lend, with no other request running and no other granted lease to wait for, is refused (state 4, unavailable: 503).
+  answered granted at once. Grants go oldest lease first; no memory is kept for a lease's growth that has not been asked, but under the
+  tops of the helper's ranges the oldest growing lease can still reach its largest size ([media.md](media.md#the-memory-limit-helper)). A growing ask the
+  store cannot lend, with no other request running and no other granted lease to wait for, is refused (state 4, unavailable: 503).
 - The final size (`flags` 1, `STAGE_FINAL`) goes right before the `SUBMIT`; the front-end waits for its answer and sends the `SUBMIT` only
   once it is granted. After the `SUBMIT` a lease never grows. A pulling `SUBMIT` whose lease the engine does not hold (after the earlier
   `STAGE`s of its connection) ends at once with `DONE{reason = ERROR}`.
 - A refusal ends the lease: everything it held goes back, and the front-end sends nothing more for it. `STAGED` refused with `flags` 2
-  means the engine could not lend it now (the media workers' memory limits could not be set): the front-end answers 503. Without it the
-  lease was past `lease_max_bytes`: 413. The front-end checks `lease_max_bytes` itself before every growth and the final size, and answers
+  means the engine could not lend it now (the media workers' memory limits could not be set): the front-end answers 503. With `flags` 4
+  it asked for more than the ranges of the memory-limit helper allow: 413, saying so. Without either the lease was past `lease_max_bytes`: 413. The front-end checks `lease_max_bytes` itself before every growth and the final size, and answers
   413 without staging.
 - The lease holds F, E and W to the request's `DONE`, which ends it (`STAGED` closed, state 3): the engine may read a request's images
   again until then. A lease whose `SUBMIT` does not come within 120 s of its first `STAGE`, or of the last `RECONCILE` that named it, ends.

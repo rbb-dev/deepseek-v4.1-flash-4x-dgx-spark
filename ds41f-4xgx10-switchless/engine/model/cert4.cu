@@ -15,7 +15,6 @@ namespace h4 = ::head4;
 constexpr int kDim4 = h4::kDim, kSeeds = 8, kCta = 16;  // kCta: output rows of a CTA of the exact head
 static_assert(kDim4 == kDim && kCert4Rows == 64);
 
-// What a plane read lets go of leaves the L2 first: every byte is read once
 __device__ __forceinline__ uint64_t once_policy() {
   uint64_t p;
   asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
@@ -188,7 +187,8 @@ __device__ __forceinline__ bool served(const ops::StepIn* in, int R, bool samp) 
   return ok;
 }
 
-// The settings of a lane's step rows g + 8 h: up to 16 rows they stay in registers, of more they are read again at each group (from the L1)
+// A lane's step rows g + 8 h: up to 16 rows in registers,
+// above read again at each group
 template <int MT>
 struct Rows {
   static constexpr int H = MT / 8;

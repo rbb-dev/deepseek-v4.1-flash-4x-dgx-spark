@@ -326,7 +326,7 @@ class EngineDev : public StoreDev {
     CUDA_CHECK(cudaMalloc(&d_sums, sums_slots * 5 * sizeof(uint64_t)));
     CUDA_CHECK(cudaMemset(d_sums, 0, sums_slots * 5 * sizeof(uint64_t)));
     warm_kernels();
-    if (!image_scratch()) {  // only the kernels' first launches used it: an image is made in its staging slot, so it would be held for nothing
+    if (!image_scratch()) {  // only first launches use it: images are made in staging
       CUDA_CHECK(cudaFree(gq));  // (the start table's split line still counts its 0.75 MiB: the older path can be selected)
       gq = nullptr;
     }
@@ -542,9 +542,9 @@ class EngineDev : public StoreDev {
   uint64_t image_quarter(uint32_t c, size_t off, const BlockHead& info, const std::vector<uint8_t>& zone_bytes) override {
     need_scratch();
     begin_cmd();
-    // The image is made in its staging slot: the quarter's gather, the head and the block's sum write and read the pinned memory the
-    // writer thread writes from, so no copy to staging follows (measured on a GB10: 0.49 ms for 64 units against 2.15 through
-    // device scratch and a copy). DSGB10_IMAGE_SCRATCH=1 (a test control): the path of before, through gq and a copy.
+    // The image is made in its staging slot, the pinned memory the
+    // writer thread writes from: no copy. DSGB10_IMAGE_SCRATCH=1
+    // (a test control): through gq and a copy.
     const bool scratch = image_scratch();
     uint64_t seq = 0;
     BlockHead b = info;

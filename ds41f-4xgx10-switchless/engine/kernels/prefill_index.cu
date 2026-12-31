@@ -1,13 +1,9 @@
-// The indexer for prefill chunks (M5): attn::index_score's dense scores for thousands of rows, and the
-// top-k selection in L2-sized batches of rows.
 //
-// The O(n^2) part of prefill: every row scores every compressed position before it (32 heads x 128 dims of
-// e2m1 with ue8m0 per 32, the mxf4nvf4 MMA). attn's kernel stages 8 rows of q and reloads the keys for every
-// 8 rows; here a CTA keeps 256 positions of keys in registers as the MMA's A operand (16 positions per
-// tile, two tiles per warp) and streams q through shared memory for all of its rows, so keys are read once
-// per CTA and q once per position block. The epilogue is attn's in the same order (bf16 rounding of each
-// head's dot product, relu, times the head weight, rounded, fp32 sum over heads in head order, then over
-// the lane quad), with the relu-multiply-round done two heads at a time in bf16x2: keys are bit-identical.
+// Every row scores every compressed position before it (32
+// heads x 128 dims of e2m1). A CTA keeps 256 positions of keys
+// in registers and streams q through shared memory. The
+// epilogue is attn's in the same order, two heads at a time in
+// bf16x2: bit-identical keys.
 #include <algorithm>
 #include <vector>
 
@@ -228,16 +224,17 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 namespace {
 
 // ---- DeepSelect ----------------------------------------------------------------------------------------------------
-// The top-512 of every row's scores without writing the scores (adapted from tu95/tu95-dgx-ds4.1, MIT: the waves, the candidate
-// compaction and the idea of the exact fallback). The blocks of 256 positions are scored in waves, in a pseudo-random order, so
-// that the first wave samples the whole range. A position is kept only if it beats the 512th best of the positions seen before it
-// (a higher key, or an equal one at a lower position: the order attn::index_topk selects by), which almost none do; after each wave
-// one CTA per row keeps the exact best 512 of what it holds and publishes the new 512th best. The scores are computed by the code of
-// score_p_kernel, so a key is the key attn::index_score gives; the picks are attn::index_topk's: the keys above the threshold key
-// and the first `need` equal to it by position, in ascending position, as pool entries, -1 padded. A row whose survivors outgrow its
-// candidate room (a block of equal maxima) is selected by ds_fallback_kernel, exactly, from its own three passes over the scores.
-// The candidates live in the caller's score buffer (batch x keys_stride keys, which a pass without DeepSelect fills with scores),
-// as many rows at a time as the room holds.
+// The top-512 of every row without writing the scores (adapted
+// from tu95/tu95-dgx-ds4.1, MIT). Blocks of 256 positions are
+// scored in waves, in a pseudo-random order; a position is
+// kept only if it beats the 512th best before it
+// (attn::index_topk's order), and after each wave a CTA per
+// row publishes the new 512th best. The keys are
+// attn::index_score's, the picks attn::index_topk's: ascending
+// positions,
+// -1 padded. A row that outgrows its candidate room goes to
+// ds_fallback_kernel, exactly. The candidates live in the
+// caller's score buffer.
 constexpr int kDsK = 512;                    // the selection's size
 constexpr int kDsMinCap = 5120;              // the minimum candidate room of a row (wave 0 holds 2,048; the first threshold keeps 512)
 constexpr int kDsFirstWave = 8;              // blocks of the first wave (2,048 positions)

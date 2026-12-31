@@ -36,9 +36,7 @@ class VisionWeights {
 
   // Device bytes held once loaded: the arena and the two small buffers.
   uint64_t device_bytes() const { return arena_bytes_ + extra_bytes_; }
-  // What the vision path holds beyond the weights' own bytes, as measured around load(): device memory the driver
-  // reports free before and after (cudaMemGetInfo), the host's MemAvailable before and after, and the pinned staging
-  // still held at return. Readings, in bytes; a reading of another process's change is inside them.
+  // Readings, in bytes; other processes' changes are inside.
   struct Held {
     uint64_t staging_peak = 0, staging_held = 0;
     int64_t device_fell = 0, host_fell = 0;  // free before - free after (positive: it fell)

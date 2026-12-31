@@ -29,9 +29,6 @@ struct Weights {
 inline const uint16_t* u16(const __nv_bfloat16* p) { return reinterpret_cast<const uint16_t*>(p); }
 inline uint16_t* u16(__nv_bfloat16* p) { return reinterpret_cast<uint16_t*>(p); }
 
-// qa [n][1280] (wq_a's output) -> qr = q_norm(qa), its act_quant qq / qs, and the queries qo [4][q][8192].
-// wq_b is one launch a group, not one of four segments: a GEMM's tiles run along the weight rows first, so one launch would read the
-// four quarters (42 MB) again for every 128 rows, where a quarter (10.5 MB) stays in the L2.
 inline void queries(const Weights& w, const __nv_bfloat16* norm, int n, int q, const __nv_bfloat16* qa, __nv_bfloat16* qr, uint8_t* qq,
                     uint8_t* qs, __nv_bfloat16* qo, cudaStream_t st) {
   if (n <= 0) return;

@@ -5,10 +5,10 @@
 //  R3  the smallest exponent for an outage: 8 s -> 19, 20 s -> 20, 30 s -> 20, 31 s -> 21; past t = 31's budget none
 //  R4  the exponent a ring uses: the option when set, else DSGB10_RING_ACK_TIMEOUT, else 14; 0, 32, -3, "20s" and ""
 //      handled (0 and out-of-range refused, "" = unset)
-//  R5  the recorded link renegotiations (8-20 s down, 11-02) against the budget: 20 covers every one, 19 not the longest
+//  R5  renegotiation times: 20 covers every one, 19 not
 //  R6  the most a queue pair may wait (4 Ttr * 8, IBA C9-141/142): 14 gives 2.15 s, 20 gives 137 s; always above the least
-// The control: the default exponent (14) must NOT cover the shortest recorded outage (8 s); it is reported as
-// "control rejected", which is the engine stopping at today's settings.
+// The control: the default exponent (14) must NOT cover the shortest outage (8 s); it is reported as
+// "control rejected", which is the engine stopping at the default.
 // Command: qp_retry_test (exit 0 = all pass)
 #include <cmath>
 #include <cstdio>

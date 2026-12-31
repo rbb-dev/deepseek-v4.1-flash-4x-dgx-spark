@@ -728,9 +728,9 @@ constexpr int kDenseRows = kDecodeGroup;  // rows of a CTA's group
 constexpr size_t kDenseSmemScore = (size_t)kDenseRows * kIdxHeads * (64 + 8) + 2 * (size_t)kDenseRows * 4096;
 constexpr size_t kDenseSmem = kDenseSmemScore > (size_t)kDenseCand * 8 ? kDenseSmemScore : (size_t)kDenseCand * 8;
 
-// Rows per group: as few as the G CTAs have room for with up to two chunks each (a CTA preps its rows'
-// queries, about a chunk's scoring per row, so a second chunk costs less than more rows); all the rows once
-// the chunks fill the CTAs.
+// Rows per group: as few as the G CTAs have room for with up
+// to two chunks each; all of them once the chunks fill the
+// CTAs.
 __device__ __forceinline__ int dense_per(int rows, int chunks, int G) {
   int per = 1;
   while (per < rows && (chunks >= G || (rows + per - 1) / per * ((chunks + 1) / 2) > G)) ++per;
@@ -874,7 +874,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
   const int* rb = mine && s.blocks ? s.blocks + (size_t)r0 * s.nblocks : nullptr;  // a block list: the group's one row
   const uint32_t* lrow = kSlots && mine ? s.list + (size_t)sslot[r0] * s.list_stride : s.list;  // the group's session's keys
   TileKeys cur{};
-  const bool old = mine && (s.blocks || lo + (c + 1) * kDensePos <= slen[r0] - kNewKeys);  // the first tile's keys are
+  const bool old = mine && (s.blocks || lo + (c + 1) * kDensePos <= slen[r0] - kNewKeys);  // old keys: read before the wait
   if (old) cur = load_tile(s, lrow, rb, c * kDensePos + warp * 16, n, lo, lane);
   if (mine)
     for (int i = (r0 - q0) * 1024 + tid; i < (r1 - q0) * 1024; i += kSelThreads) {
@@ -886,7 +886,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
     if (blockIdx.x == 0 && tid == 0) *a.whole = nparts == 1;
   if (mine) {
     if (!old) cur = load_tile<true>(s, lrow, rb, c * kDensePos + warp * 16, n, lo, lane);
-    if (tid == 0) cta_lo = lo, cta_stride = stride;  // not kept in registers through the queries' preparation (they spilled there)
+    if (tid == 0) cta_lo = lo, cta_stride = stride;  // not kept in registers through the queries' preparation
     QIn qi = q_load(a.iq_pre + ((size_t)r0 * kIdxHeads + warp) * kIdxDim, s.pos[r0], rope_off(a.table, r0), a.table, lane);
     float wq = a.wproj[r0 * kIdxHeads + warp];
     for (int r = r0; r < r1; ++r) {  // the queries (warp h: head h of each row), the next row's loading

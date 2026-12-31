@@ -1,8 +1,7 @@
-// What STATS publishing from the decode loops costs on the host (no model, no GPU): the call every decode step makes (a clock read and
-// lendpace::publish_due, which says no for 0.5 s) and, for the once-per-0.5 s case, the part of publish() that has no model behind it:
-// the 63-field StatsFrame filled, copied into the frame's byte vector and swapped under a mutex. The model's own reads (tier_stats,
-// pool_stats, tenant_rows: a few loads and a vector of at most 16 rows) are not in it: they are measured in the speed session's arm.
-// Prints ns per call and the share of a decode step they take at 0.5 s and at a 20 ms step.
+// What STATS publishing costs a decode step on the host: the
+// clock read and lendpace::publish_due, and publish()'s part
+// with no model behind it: the StatsFrame filled, copied and
+// swapped under a mutex. ns a call and the share of a step.
 #include <chrono>
 #include <cstdio>
 #include <cstring>

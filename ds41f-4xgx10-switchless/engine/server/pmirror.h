@@ -1,11 +1,11 @@
 // The prompt's tokens under copy drafting: what rank 0 sends (DSGB10_COPY_DELTA). Pure, host only: tests/pmirror_test.cpp.
 //
-// Copy drafting (model/copy.h) keeps each slot's whole token history in a mirror on every rank's GPU, so without this switch every
-// request sends its whole prompt to every rank from position 0, however much of it the slot's mirror already holds (4 bytes a
-// token through the host all-gather: about 12 ms a request at 1M tokens, 50 ms at 4M). With DSGB10_COPY_DELTA=1 rank 0 sends the
-// prompt from the first position the mirrors may not hold, and every rank makes its table again from its own mirror with the
-// same kernels and arguments a set of the whole prompt runs (Model::set_tokens' mirror_whole). The mirror, its length and its
-// table come out as the whole prompt's, bit for bit; only the bytes on the wire change.
+// Copy drafting keeps each slot's token history in a mirror on
+// every rank's GPU. DSGB10_COPY_DELTA=1: rank 0 sends a prompt
+// from the first position the mirrors may not hold, and every
+// rank makes its table again from its own mirror
+// (Model::set_tokens' mirror_whole): the whole prompt's, bit
+// for bit.
 //
 // A mirror is on the device, so rank 0 does not compare it: it keeps a record of what every rank's mirror of a slot is known to
 // hold, and every rank keeps the same record from the same commands.
@@ -21,19 +21,17 @@
 // another conversation since, a session that ran in another slot since, a session read back from the disk tier into another
 // slot, a fork in a slot of its own, a restart (no record), an image the two prompts do not hold alike below that point.
 //
-// Before the tokens go every rank says whether its own record of the slot names the same set and reaches the first position sent
-// (one host all-gather of 16 bytes a rank). Where any rank's does not, the whole prompt goes, on every rank alike: a mirror
-// out of step costs the bytes, never a wrong history.
+// First every rank says whether its record of the slot names
+// the same set and reaches that position (one host
+// all-gather).
 //
-// A mirror is a ring of cap positions (model/copy.h Unit): it holds a history's latest cap positions, and a write at position w
-// takes the slot of position w - cap. So a tail is sent only when every position the whole prompt's set leaves in the ring,
-// [max(0, n - cap), n), is either in the tail or still in the ring: the record keeps `top`, the highest position any write may
-// have reached since its set (the set's end; each command's steps' bound, steps_top below), and a tail that would need a position
-// under top - cap (its slot may hold a later position: a regenerate or an edit after the conversation passed cap) starts at
-// max(0, n - cap) instead, where the tail fills the ring by itself. `top` is each command's bound (min(limit, pos0 + max_new) + the
-// step spill), not the position the reply reached, so past cap an ordinary turn whose bound runs past the new text (agent clients send
-// max_tokens 32000) also sends the ring whole: ~8 MiB a request past 2,097,152 positions. Below cap the tail is unchanged while top <=
-// cap; a prompt within one bound of cap (n + bound > cap) sends its whole prompt.
+// A mirror is a ring of cap positions (copy.h Unit). A tail is
+// sent only when every position of [max(0, n - cap), n) is in
+// the tail or still in the ring: the record keeps `top`, the
+// highest position a write may have reached, and a tail that
+// needs one under top - cap starts at max(0, n - cap) instead.
+// `top` is each command's bound, not the reply's end, so near
+// or past cap an ordinary turn may send the ring whole.
 //
 // DSGB10_COPY_DELTA=2 is the audit, a test setting: everything 1 does (the tail goes and is set on 1's device path), then on every
 // rank the state that path left (the mirror's length, its tokens, a hash of its table, read back from the device) is compared with a
@@ -144,9 +142,6 @@ struct Ask {
   int cap = 0;  // the positions the slot's mirror holds (its ring's cap; Model::mirror_cap); 0: not known, no ring rule
 };
 
-// c lowered so that the tail [c, n) and the ring together hold the whole prompt's set's positions [max(0, n - cap), n): when the
-// ring may no longer hold one of [max(0, n - cap), c) (a write since the set may have reached past it by cap: held.top - cap above
-// it), c becomes max(0, n - cap) and the tail fills the ring itself.
 inline int ring_from(const Ask& a, int c) {
 #ifdef PICO_PMIRROR_NO_RING  // tests/pmirror_test.cpp's control: the rule of 186142b, no ring
   (void)a;

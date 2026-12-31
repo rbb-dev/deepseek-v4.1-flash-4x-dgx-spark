@@ -1,9 +1,7 @@
-// server/resend.h (host only, no GPU): a conversation is simulated the way serve.cpp drives the rules (choose()'s window snapshots,
-// pf_begin's cut at the restart point, the snapshots a prompt's pieces take, pf_end's prompt-end snapshot and the snapshot for the
-// prompt sent again, a reply long enough that the live ring and the end snapshot no longer reach back), and the restart of each
-// prompt is read. Built with -DPICO_OLD_RESEND (the rule before: only the encoder's snapshot at n - 128) the red cases fail. Every
-// snapshot taken from the working ring is checked against the ring's exact ranges, and every restart that runs every layer against
-// the decoder's rings its snapshot holds. Exit 0 when every case passes.
+// server/resend.h: a conversation as serve.cpp drives the
+// rules, and the restart of each prompt. -DPICO_OLD_RESEND:
+// the red cases fail. Every snapshot is checked against the
+// ring's exact ranges. Host only.
 #include <algorithm>
 #include <cstdio>
 #include <set>
@@ -91,8 +89,8 @@ void expect(int got, int want, const char* what) {
 }  // namespace
 
 int main() {
-  // 1. the first turn's prompt sent again (the measured case: 1,758 and 1,770 reused 1,024 before the encoder's snapshot): even n
-  //    restarts at n - 128, odd n at n - 1. Not changed by this rule (green before and after).
+  // 1. the first turn's prompt sent again: even n
+  //    restarts at n - 128, odd n at n - 1. Not changed by this rule.
   for (const int n : {1758, 1770, 624, 2048}) {
     Conv c;
     c.send(n, 0);
@@ -112,10 +110,8 @@ int main() {
     expect(c.send(n, n), n - 1, "odd first prompt sent again");
   }
 
-  // 2. a second turn of 60 new positions that restarted from the first prompt's end snapshot at 1,770 (the history shares the first
-  //    prompt whole): sent again it restarts at 1,770, where the turn began; before, its working ring (from 1,642) no longer held
-  //    [1,574, 1,702) for the encoder's snapshot at 1,702, the snapshot at 1,770 had gone with the new prompt-end one, and it fell
-  //    back to the window snapshot at 1,024.
+  // 2. a second turn of 60 new positions that restarted from the first prompt's end snapshot at 1,770:
+  //    sent again it restarts at 1,770, where the turn began, not at the window snapshot at 1,024.
   {
     Conv c;
     c.send(1770, 0);

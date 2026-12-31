@@ -271,11 +271,12 @@ __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logit
   }
 }
 
-// Step j of the Markov chain on this rank's vocab slice: the Markov embedding e of the step's token (mrows' row q: ids[0]
-// for j = 0, else the gathered argmax of step j - 1; forced[j] when given; summed over the ranks by markov_part_kernel or
-// prep_part_kernel), bias = head slice . e (fp32), dl[j] =
-// logits[j] + bias, and dl[j]'s argmax (ties: the lowest id). A warp per L2 row group of 8 rows: lane l holds 8
-// values of row l/4 per 512-byte chunk; the last CTA to finish reduces the CTAs' candidates into cand[j].
+// Step j of the Markov chain on this rank's vocab slice: the
+// embedding e of the step's token (mrows' row q: ids[0], then
+// step j - 1's argmax, or forced[j]; summed over the ranks by
+// markov_part_kernel or prep_part_kernel), bias = head slice .
+// e (fp32), dl[j] = logits[j] + bias, its argmax (ties:
+// lowest).
 // F8: the Markov head as markov_fp8() lays it out (mhead e4m3, mscale its 32x32 blocks' ue8m0), the same values
 // per lane: each decoded to fp32 times its block's scale (exact) and multiplied in the same order, so the bias
 // is sim_fp8_l2's bit for bit.
@@ -1126,7 +1127,6 @@ void markov_fp8(const uint8_t* markov_head, uint8_t* q, uint8_t* s, cudaStream_t
   launch(markov_fp8_kernel, dim3(kVocabRank / 32 * (kMarkov / 32) / 8), dim3(256), 0, st, false, markov_head, q, s);
 }
 
-// ---- EXPERIMENT, measurement only: the draft pass study's rounded weights ---------------------------------------
 
 namespace {
 // a warp per 32x32 block, lane = column; row i's 32 values are one group
@@ -1481,7 +1481,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int ent, in
   nd_cur_ = nd;
   if (rows) nd_set1_kernel<<<1, 1, 0, s>>>(nd);  // this body's rows, before its kernels read them
   const size_t stream_bytes = (size_t)nd * kHc * kDim * 2;
-  // wq_b and wo_b with two MMA tiles per warp: half the CTAs, each row's sums as with one (~10 us less per block)
+  // wq_b and wo_b with two MMA tiles a warp: the same sums
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
   dsk::MoeCfg mc{};
@@ -1761,7 +1761,7 @@ void Draft::pf_experts(const BlockW& w, bool fn, cudaStream_t s) {
 }
 
 constexpr float kNextUs = 30;
-constexpr int kNextRows = 128;  // a pass's, at most, for it
+constexpr int kNextRows = 128;  // the largest pass that prefetches the next weights
 void Draft::pf_next(cudaStream_t s) const {
   for (const Next& x : next_)
     if (x.p[0]) comm_->prefetch(6, x.p, x.n, kNext, s, kNextUs, x.when);
@@ -1802,8 +1802,8 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     a.pos = b.bpos, a.table = table_, a.qa = b.bqa, a.q_norm = w.q_norm, a.qq = b.bqq, a.qs = b.bqs;
     a.kv_pre = b.bkvp, a.kv_norm = w.kv_norm, a.win = win(i, p.slot);
     attn::decode_prep(a, R, true, s);
-    // DSGB10_DRAFT_FP4: a pass of 2 or 3 sessions reads the MXFP4 copies of wq_b, wo_a and wo_b where it has them (a pass of one session
-    // reads the FP8 weights: 4 bits gain nothing there); the activations are the FP8 path's, so only the weights differ
+    // DSGB10_DRAFT_FP4: 2 or 3 sessions read the MXFP4 copies of
+    // wq_b, wo_a and wo_b; the activations are the FP8 path's
     if (fp4 && w.wq_b_4) dsk::gemv_mxf4(b.bqq, b.bqs, R, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.bqb), c4, s);
     else dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
     if (ahead) pf_attention(w, s);
@@ -1856,8 +1856,9 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
     if (v < 0) die("DSGB10_DRAFT_HEAD4_BATCH=%s: 0, or 1..%d rows", getenv("DSGB10_DRAFT_HEAD4_BATCH"), rule::kMaxPassRows);
     return v;
   }();
-  // stack4: with the FP8 copy kept beside the MXFP4 head (DSGB10_HEAD4_C1), passes of several entries read the FP8 copy
-  // once (the paths below) instead of the MXFP4 head once per entry; one-entry passes and draft() read the MXFP4 head
+  // stack4 with the FP8 copy beside the MXFP4 head
+  // (DSGB10_HEAD4_C1): passes of several entries read the FP8
+  // copy, one-entry passes and draft() the MXFP4 head
   if (w_.head4 && p.n > 1 && R <= head4_rows && vrows_ == kVocabRank) {
     dsk::gemm_fp4w_f32_p(bf(b.bhxn), R, w_.head4, w_.head4_s, kVocabRank, kDim, b.blogits, s);
   } else if (w_.head4 && (p.n == 1 || !w_.head8)) {  // at most 8 rows per call: each entry's 5, draft()'s call
@@ -1865,7 +1866,7 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
       dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)q * ndb * kDim, ndb, w_.head4, w_.head4_s, vrows_, kDim,
                          b.blogits + (size_t)q * ndb * kVocabRank, ch8, s);
   } else if (w_.head8 && R > brows && vrows_ == kVocabRank) {
-    // wide64: the FP8 head as one GEMM over every entry's rows (the head read once, not once per 3 entries)
+    // wide64: the FP8 head as one GEMM over every entry's rows
     dsk::gemm_fp8w_f32_p(bf(b.bhxn), R, w_.head8, w_.head8_s, kVocabRank, kDim, b.blogits, s);
   } else {
     for (int r0 = 0; r0 < R; r0 += brows) {  // calls of at most 3 entries (the GEMVs' 16 rows)
@@ -1901,11 +1902,11 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   }
 }
 
-// wide64, the one-pass drafter: every entry's rows in one pass (up to kWideEnts entries, kWideRows rows), the dense
-// projections as prefill GEMMs and the MoE as moe_prefill, so each weight is read once for all the entries instead of
-// once per 3. decode_prep runs in calls of 3 entries (its 16 rows); everything else takes the pass's rows at once.
-// Each row is still its own (no cross-row sums), within ~1 ulp of the 15-row pass: the drafts may differ, the
-// tokens of a spec decode cannot (the target verifies every one).
+// wide64, the one-pass drafter: every entry's rows in one
+// pass, the projections as prefill GEMMs, the MoE as
+// moe_prefill; decode_prep in calls of 3 entries. The drafts
+// may differ from the narrow pass's, the verified tokens
+// cannot.
 void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   Buf& b = *b_;
   const int ndb = p.nd, brows = kBatchRows;

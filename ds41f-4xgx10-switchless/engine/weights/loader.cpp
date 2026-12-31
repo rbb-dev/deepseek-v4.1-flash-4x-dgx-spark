@@ -98,7 +98,7 @@ const DeviceTensor& WeightFile::paired(const std::string& name) const {
 }
 
 const DeviceTensor& WeightFile::operator[](const std::string& name) const {
-  find(name);  // dies on one side by side
+  find(name);  // dies on a paired tensor
   return paired(name);
 }
 

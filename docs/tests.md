@@ -52,15 +52,16 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `nap_test` | A wait with the core's clock stopped (`DSGB10_SPIN_NAP`) ends at a store to its word, at a signal and at its deadline. |
 | `held_test` | The held sessions' list at connect and the HELD-follows flag. |
 | `img_hold_test` | A request's image rows: taken once, held across resumes, freed at every end. |
-| `interleave_test` | Interleaved prefill's decisions against a table of cases. |
+| `interleave_test` | Interleaved prefill's decisions against a table of cases; for whom a run ends beside requests that wait. |
 | `coroutine_test` | The call a prompt pass pauses in: it keeps its locals, goes on where it stopped and can run again; two at a time do not mix. |
 | `join_wait_test` | A split conversation's return into a short pool waits beside the decoders, never in their way. |
 | `lease_table_test` | The image leases as one state machine: a randomized run over every event with the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends), and the rules for the work areas. |
-| `lease_test` | Image memory lent per request (protocol 9), and the predicate that says a read has encoded every image (`encode_finished`: its boundaries and what leaves the work areas owed). |
+| `lease_test` | Image memory lent per request (protocol 9), in turn under the tops of the helper's ranges, and the predicate that says a read has encoded every image (`encode_finished`: its boundaries and what leaves the work areas owed). |
+| `lend_ride_test` | A change of the pool's memory for images, and the media workers' limits, inside a decoding run: the engine's own loops on four processes over a stand-in device, with image requests of different sizes beside the replies, one after another and overlapping, and a short prompt's layers between the steps. |
 | `lend_pace_test` | What pauses a decoding run (the memory watch does not). |
-| `limiter_test` | The memory-limit client against a stand-in helper: limits raised for what is lent, set back when the engine stops. |
+| `limiter_test` | The memory-limit client against a stand-in helper: limits raised for what is lent, the order in which the two lines on rank 0's Spark move, set back when the engine stops. |
 | `mem_watch_test` | When a memory reading is a new low worth a log line. |
-| `memlimit_test` | The helper's lines and the borrowers' limits. |
+| `memlimit_test` | The helper's lines, the borrowers' limits and when they are gathered. |
 | `node_stats_test` | A rail's counters and its PCIe link width and speed, from a fake sysfs tree. |
 | `pixels_test` | A request frame carrying pixels: the layout and the two kinds of wrong frame. |
 | `pmaudit_test` | The `DSGB10_COPY_DELTA=2` audit, with faults of the tail's path; red cases fail against the earlier audit (`-DPICO_PMAUDIT_V1`). |
@@ -81,6 +82,9 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `split_pace_test` | When a split command is due and what it leaves pending. |
 | `start_refusal_test` | A refused start exits with its message, never aborts. |
 | `turns_test` | Which waiting request leads the next run. |
+| `hc_form_test` | The hyper-connection kernel's rows a block and fetch distance by the rows of a call: the faster of its two measured forms, blocks of 16 and of 32 rows, at each size. |
+| `halves_test` | Which pieces of a prompt run as two halves and where they are cut. |
+| `band_pair_test` | Two passes in one band of the experts' second half: every row has a place of its own in its owner's part, the shared expert's tiles too. |
 | `trace_record_test` | `engine/model/tests/traces/record.sh` on stubs for `ssh`, `scp`, `systemctl` and `engine-test.sh`: what each recording starts, compares, keeps and refuses, that its temporary disk tag is removed, and that `finish` places a recording only when the core followed it. |
 | `vit_sched_test` | What an image costs on the four ranks; the next unit of a pixel request. |
 | `vit_slots_test` | The encoder's output slots beside decode: a randomized run of the engine and the worker. |
@@ -180,6 +184,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `kernels/l2pf_plan_test` | The L2 prefetch's plan on known inputs. |
 | `alloc_audit` (target), `alloc_audit_test` | Every allocation site in the sources against `engine/alloc_sites.txt`; the build target fails when they differ. |
 | `sass_pdl_check` (target), `sass_pdl_check_test` | No kernel reads its PDL predecessor's output before its wait. The target checks the built kernels (needs `cuobjdump`); the test runs the checker on SASS excerpts. |
+| `sass_early_check`, `sass_ur_check` (targets) | What a kernel loads before its wait and the fence in front of its start sign; no uniform register is read that nothing writes. Both read the built kernels (need `cuobjdump`). |
 | `store_trace_check_test` | The trace checker's `same` on a real failed give-back. |
 | `copy_replay` (`engine/build/copy_replay` with no arguments) | The copy-drafting replay tool's self-test: planted repeats with known answers, a stream without repeats, the span finder, the matcher against a plain reference. |
 
@@ -201,6 +206,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `kernels/test_pattn` | The prefill attention side against the decode kernels and reference cases. | |
 | `kernels/fp8z_test` | The packed 8-bit weights: every byte back, the products bit for bit those of the plain ones; one wrong bit must be seen. | On request, engine stopped |
 | `kernels/test_moedown` | The exact down kernel's forms: bits, controls that must differ, timing. | On request |
+| `kernels/moe_late_test` | The prompts' and drafts' expert kernels behind routes that are written late, on a workspace that holds other routes' lists: the same bits as without the delay; a late list must show. | On request; no reference data |
 | `kernels/test_kernels_red`, `test_kernels_red128` | The red runs of the 96- and 128-row gates (the kernels refuse rows past their build). | On request, in the 64- and 96-row build directories |
 | `kernels/mma_pad_probe` | Which padding bits of the e2m1 byte the MMA reads (bits 1:0 change the product, 7:6 do not). | Not run by the build |
 | `kernels/probe_ctx` | Two context probes: an event orders the kernels of a green-context stream and a primary-context stream both ways, and a kernel launched on a green stream stays on its SMs. | |
@@ -216,7 +222,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `model/group_rows_test` | A prompt's rows inside a pass of several prompts and in a pass of their own, every kernel of the pass, bit for bit, with controls. | On request, engine stopped |
 | `model/row_attn_test` | Attention by rows and by heads from the same inputs, bit for bit, with three controls. | On request, engine stopped |
 | `dspark/dspark_tests` | The DSpark drafter at TP=4 against the reference, four ranks emulated on one GPU. | |
-| `dspark/lite_tests` | The draft pass's cheaper formats reproduce their simulations bit for bit. | |
+| `dspark/lite_tests` | The draft pass's cheaper formats reproduce their simulations bit for bit; a pass's word chain picks what each reply's own chain picks, its confidence network gives one thread's bits (`--only chain` needs no file). | |
 | `vision/vit_test` | Every encoder kernel and the tower, split against unsplit, in bytes; wrong builds must differ. | |
 | `vision/vit_teacher` | Each encoder operation on the reference's own tensors, judged by `tools/vision/vit_compare.py`. | |
 | `vision/vit_load_test` | The encoder's and the ring's kernels load eagerly. | |
@@ -251,6 +257,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `logprob_temperature_test.py` | A request's log-probabilities are the model's own distribution (temperature 1): the same reply at two temperatures reports the same values; greedy rows report what they did. |
 | `batch_test.py` | Requests decoding together each give what they give alone, bit for bit (greedy and seeded); a cancel reaches its own request with any number of lines. |
 | `group_test.py` | Short prompts read by one pass each give what they give alone, bit for bit. |
+| `short_prompt_test.py` | Prompts of 40 to 12,000 tokens read in parts between the steps of running replies: every reply is the one it gives alone, so are a prompt's own log-probabilities, and no reply is silent longer than the gap (an engine without its front-end). |
 | `paused_set_test.py` | A prompt read whole beside a paused pass gives the reply it gives alone (an engine without its front-end). |
 | `slice_test.py` | Overlapping requests under turns give what they give alone; cancels of paused requests. |
 | `resume_test.py` | More sessions than a run holds take turns, each equal to its run alone; a paused request keeps its line. |

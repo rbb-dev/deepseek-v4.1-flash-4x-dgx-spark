@@ -47,8 +47,8 @@
 namespace comm {
 namespace {
 
-// Flags per buffer set, one cache line each. A/B: first and second half of a neighbour's direct write
-// (A is the half this rank relays onward, so it is sent first).
+// A, B: the halves of a neighbour's direct write; A is relayed
+// onward, so it goes first.
 enum FlagIdx { kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1, kPost, kFlagsPerParity = 8 };
 
 // Byte offsets inside the region; identical on every rank, so remote address = peer base + offset.
@@ -412,9 +412,6 @@ void close_link(Link& L) {
 
 // ---------------------------------------------------------------- host region
 
-// cuMemCreate on the host NUMA node, mapped for the GPU and the CPU at one address: GPU reads run
-// at full DRAM speed (cudaHostAlloc memory reads ~25 % slower, micro/hostmem.cu) and the NIC can
-// register it.
 struct HostRegion {
   void* ptr = nullptr;
   size_t size = 0;
@@ -422,9 +419,8 @@ struct HostRegion {
   bool pages = false;  // locked pages of this process (alloc_pages), not cuMemCreate's
 };
 
-// The process's own pages, huge, locked and registered with CUDA: at one address for the CPU, the GPU and the NIC too. For what the GPU reads more than once: the
-// second read comes from its L2, as from its own memory (1,590 GB/s); of the kind below every read goes to memory (265 GB/s), but a first read is faster there
-// (236 GB/s against 162). The experts' first half with its inputs in each, 32K rows: here 14.7 ms, in GPU memory 14.6, below 22.3.
+// The process's own pages, huge, locked, registered with CUDA:
+// one address for the CPU, the GPU and the NIC.
 HostRegion alloc_pages(size_t bytes) {
   constexpr size_t two = size_t(2) << 20;
   HostRegion R;
@@ -435,7 +431,7 @@ HostRegion alloc_pages(size_t bytes) {
   char* const q = reinterpret_cast<char*>(((uintptr_t)m + two - 1) / two * two);
   if (q > m) munmap(m, q - m);
   if (m + two > q) munmap(q + R.size, m + two - q);
-  madvise(q, R.size, MADV_HUGEPAGE);  // advice: small pages work too, and cost a few percent
+  madvise(q, R.size, MADV_HUGEPAGE);
   memset(q, 0, R.size);
   CUDA_CHECK(cudaHostRegister(q, R.size, cudaHostRegisterMapped));  // locks them
   void* d = nullptr;
@@ -526,7 +522,7 @@ struct Ring::Impl {
   } sp[16]{};
   struct StatBucket {
     uint64_t n, bytes, all_ns, sent_ns, lag_ns, gap_ns, early_ns, piped, laggard;
-    uint64_t gh[4], gs_ns;  // gaps under 25 us / 100 us / 1 ms / longer, and the sum of those under 1 ms
+    uint64_t gh[4], gs_ns;
   } sb[2][33]{};
   uint64_t stat_arrival = 1, stat_fin = 1, stat_prev_last = 0, stat_last_print = 0, stat_printed_n = 0, stat_n = 0;
   void stat_sig(ibv_send_wr& w, uint64_t seq) {
@@ -1292,12 +1288,13 @@ void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_
   }
 }
 
-// Statistics (Options::stats_s), direct mode. Per collective, on this box's clock: `sent` = own doorbell seen -> the
-// last of this rank's writes acknowledged (its data is in every peer's memory: time on the wire, with the peers'
-// traffic on the same ports); `all` = own doorbell -> the last of the six arrival flags (what a kernel that posts and
-// then waits sees; 0 and counted as `laggard` when everything was here before this rank posted); `lag` = all - sent
-// when positive (the peers posted later than this rank, or their path was slower); `early` = how long before this
-// rank's own post the last flag arrived, for the laggard ones; `gap` = the previous collective's last arrival -> this
+// Statistics (Options::stats_s), direct mode, a collective, by
+// this box's clock. `sent`: own doorbell -> the last write
+// acknowledged. `all`: own doorbell -> the last of six arrival
+// flags (0, a `laggard`, when all were here before). `lag`:
+// all
+// - sent when positive. `early`: how long before this rank's
+// post the last flag came. `gap`: the last arrival before this
 // doorbell (the GPU side: reduce, compute, copy in; `piped` counts posts made before the previous one had arrived).
 void Ring::Impl::stat_step() {
   static const int ks[kNumWait] = {kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1};
@@ -1469,8 +1466,8 @@ void Ring::Impl::proxy_loop() {
         slept = true;
       }
     }
-    // nothing to do until the next doorbell: a completion (a queue pair's error, or its send queue's room, which post_chain also polls
-    // for) may wait a nap. A nap counts as 256 rounds, about the time it takes, so the clock and the repair are read as often as before
+    // nothing to do until the next doorbell: a completion may wait
+    // a nap, which counts as 256 rounds
     if (naps && !did && !slept && (!repair || rep.running())) {
       const Flag* f = flag(next_post % kSlots, kPost);
       const auto s = load_acquire(&f->seq);

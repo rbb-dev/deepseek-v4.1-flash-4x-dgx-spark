@@ -1,5 +1,5 @@
-// Host references of the encoder's operations, written from the model's definition (vision.py), used by the
-// host and GPU tests. Slow and plain on purpose.
+// Host references of the encoder's operations, written from
+// the model's definition (vision.py). Plain on purpose.
 #pragma once
 #include <cmath>
 #include <cstdint>

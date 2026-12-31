@@ -4,7 +4,7 @@
 Every reply is first written alone with nothing arriving, then beside short requests that keep ending the run. Its tokens and
 log-probabilities must be the same, some of its runs must have started from kept rows (the engine's closing lines), and no reply
 may be silent longer than the gap. The same test on a start with DSGB10_KEEP_ROWS=0 (--control) must report no such run: it is
-the measure of today's silences and speed, written with --out and read with --against: a long prompt beside replies must be read
+the measure of silences and speed, written with --out and read with --against: a long prompt beside replies must be read
 as fast as there. A start with DSGB10_STEP_GROUPS=2 (--groups): shared runs keep no rows, the replies stay the same.
 The first steps: a reply's first step after its prompt verifies drafts too: alone, beside seven others, with a stop at its first token
 and inside its first step.

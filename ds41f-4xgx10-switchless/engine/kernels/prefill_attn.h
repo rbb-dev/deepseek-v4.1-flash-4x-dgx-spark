@@ -34,11 +34,8 @@ void sparse_attn_p64(const uint16_t* q_pre, size_t stride, const int* pos, int r
 // newest block pinned to 0xFFFF). max_n >= n sizes the grid; keys_stride >= max_n rounded up to 256.
 void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
                    uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s);
-// The indexer's selection for a prefill chunk's rows on this rank (ascending positions): batches of
-// `batch` rows, each scored (index_score_p) and then selected by attn::index_topk (torch.topk-exact: the
-// min(kmax, len) best positions ascending, -1 padded; out [rows][kmax]) while the batch's keys
-// [batch][keys_stride] are still in L2. With bkeys ([batch][keys_stride/8] scratch) also the pool of
-// layer 20: the best pool_k blocks of 8 positions [rows][pool_k].
+// With bkeys ([batch][keys_stride/8] scratch) also layer 20's
+// pool: the best pool_k blocks of 8 positions [rows][pool_k].
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s);
@@ -56,10 +53,10 @@ int index_deepselect_overflow_rows(const uint16_t* keys, int rows, int batch, in
 // ratio 1 rounds kv to bf16 values), summation order only.
 void compressor_project_p(const uint16_t* x, const attn::CompressorWeights& w, float* kv, float* score, int rows,
                           cudaStream_t s);
-// attn::compressor_emit for many rows, with the same contract (row r completes entry pos[r]/ratio when
-// (pos[r]+1) % ratio == 0; ratio 2 pools rows r-1 and r, or the carry for r = 0; then the carry keeps the
-// last 16 rows). Rows: consecutive positions, or pairs of them for ratio 2. KV entries bit-identical; wk
-// runs on tensor cores in another summation order (rare one-step differences in index-key elements).
+// attn::compressor_emit for many rows, the same contract.
+// Rows: consecutive positions, or pairs for ratio 2. KV
+// entries bit-identical; wk sums in another order (one-step
+// differences in index-key elements).
 void compressor_emit_p(const float* kv, const float* score, const int* pos, int rows, const attn::CompressorWeights& w,
                        attn::CompressorCarry carry, attn::Rope table, attn::Compressed ckv, attn::IndexKeys ik,
                        cudaStream_t s);
@@ -73,16 +70,14 @@ void hc_fn_parts(const float* fn, uint32_t* parts, cudaStream_t s);
 //   y = hc_post(sub, res, post, comb)                    (no sub: y = res, nothing written)
 //   x_out = norm_w * RMSNorm(hc_pre(y, pre)), optional act_quant -> xq / xs (no norm_w: hc_pre only)
 //   pre_out, post_out, comb_out = Sinkhorn(hc_fn . y * rsqrt(mean(y^2) + eps))   (with fn_parts)
-// hc_post, hc_pre, the norm, act_quant and the Sinkhorn are bit-identical to attn's / dsk::act_quant;
-// the projection (bf16 MMA on the exact parts, fp32 sums per 64 columns of a copy) differs in summation
-// order. A CTA takes 32 rows: under ~1500 rows the grid leaves SMs idle.
+// Bit-identical to attn's and dsk::act_quant but for the
+// projection's summation order. A CTA takes 32 rows.
 struct HcBoundary {
   const uint16_t* sub = nullptr;      // [rows][5120] the sublayer's output
   const uint16_t* res = nullptr;      // [rows][4][5120] the stream before it
   const float *pre = nullptr, *post = nullptr, *comb = nullptr;  // [rows][4], [rows][4], [rows][16]
-  // The sublayer before that one, when its boundary did not write its y (y = null): its output and mixes, res then the stream before it. y is calculated again
-  // from them, rounded to bf16 as it would have been stored: the same bits, a write of 40 KB a row less. y may be res, post_out / comb_out may be post0 / comb0.
-  // 32 rows a CTA only. (ds41-fast's skip_h4b, MIT.)
+  // The sublayer before, when its boundary wrote no y. 32 rows
+  // a CTA only. (ds41-fast's skip_h4b, MIT.)
   const uint16_t* sub0 = nullptr;
   const float *post0 = nullptr, *comb0 = nullptr;
   const uint32_t* fn_parts = nullptr; // the next sublayer's hc_fn (hc_fn_parts), with its scale [3], base [24]

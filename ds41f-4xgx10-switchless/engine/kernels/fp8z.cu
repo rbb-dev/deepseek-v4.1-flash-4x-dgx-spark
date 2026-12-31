@@ -198,7 +198,6 @@ __device__ __forceinline__ void block_unpack(const uint4& sm, uint32_t p0, uint3
     } while (__any_sync(0xffffffffu, esc));
   }
 }
-// The fixed parts' loads: 256 bytes at a time into the L2, a block's 768 are asked for together
 __device__ __forceinline__ uint4 ldz128(const void* p) {
   uint4 r;
   asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
@@ -222,7 +221,7 @@ __device__ __forceinline__ uint32_t tail_word(uint32_t mine, const uint32_t* tl,
 }
 // A row tile's reader. issue: the loads of the next block
 struct Reader {
-  const uint8_t *fix, *len;  // the row tile's fixed parts; its blocks' lengths (read again and again: from the L1)
+  const uint8_t *fix, *len;  // the row tile's fixed parts; its blocks' lengths
   const uint32_t* tail;
   int blocks, lane, nb, nw;
   __device__ __forceinline__ void open(const Fp8z& z, int row, int K, int lane_) {

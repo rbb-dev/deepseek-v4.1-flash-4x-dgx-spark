@@ -252,7 +252,6 @@ int main() {
     eq(reclaim::pick_victim(sp, -1), 0, "red: an idle line whose conversation is fully split (40 slots = 10 numbers) is a victim; an empty one (older) is not");
   }
 
-  // ---- the loop: lines detach until the consumer is no longer short, one per pass, then it stops
   {
     std::vector<reclaim::Line> l;
     for (int i = 0; i < 32; ++i) l.push_back({i, (uint64_t)(100 + i), (uint64_t)(1000 - i), 100, true});  // slot 31 is the oldest
@@ -381,7 +380,7 @@ int main() {
     eq(reclaim::run_reach(32000, 0, 8, 1024), 2048, "red: a run with no step limit: two bookmarks' worth");
     eq(reclaim::run_reach(0, 3, 8, 1024), 0, "no tokens, no reach");
     {
-      int whole = 0, run = 0;  // 8 decoders at max_new 32,000, the measured load's shape
+      int whole = 0, run = 0;
       for (int k = 0; k < 8; ++k) {
         whole += reclaim::run_snaps(100000 + 300 * k, 32000, 1024, 9);
         run += reclaim::run_snaps(100000 + 300 * k, reclaim::run_reach(32000, 3, 8, 1024), 1024, 9);

@@ -28,10 +28,10 @@ enum Status { kOk = 0, kNoRoom, kBusy, kFailed };
 
 // ---- the groups out of the pool ----
 
-// The pool's numbers with `groups` groups out of a pool of `n0` numbers: n0 less 64 a group, so a lend of g groups removes exactly 64 g
-// usable numbers whatever the top (index 0 is the reserved null number, so n0 is one more than the usable count). The cut sits where the
-// chunks above it are whole for every array; a number kept above the last whole group stays mapped with the group below it. The old rules
-// cut at the last whole group boundary below n0, so the first lend took the numbers above it too (one more with the usual pool).
+// The pool's numbers with `groups` groups out of a pool of
+// `n0` numbers: 64 fewer a group, whatever the top (index 0 is
+// the null number). The cut sits where the chunks above it are
+// whole for every array.
 inline size_t cut_top(size_t n0, size_t groups) {
 #ifdef PICO_OLD_RULES
   return n0 / kGroupNums * kGroupNums - groups * kGroupNums;

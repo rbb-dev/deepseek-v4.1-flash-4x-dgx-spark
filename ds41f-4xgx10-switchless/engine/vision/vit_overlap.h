@@ -1,7 +1,7 @@
 // Two images in flight: one image's compute runs while the other's gathers do.
 //
-// An image through RankRun alternates compute and gather; a gather is bandwidth-bound and the GPU's compute units are
-// mostly idle during it. With two images in flight, image B's compute fills image A's gathers and the other way round.
+// With two images in flight, one's compute fills the other's
+// gathers.
 //
 // How it is ordered:
 //   - each image in flight has a slot: a compute stream that runs every kernel of the image, in RankRun's order;
@@ -11,16 +11,15 @@
 //     the same number;
 //   - a gather waits for its own image's compute (an event on the slot's stream), and the image's next compute waits
 //     for that gather (an event on the comm stream). Nothing else is ordered between the two images.
-// The order of the gathers: the slots take turns, slot 0 first, each turn one step of its image (its compute up to its
-// next gather, and that gather). An image that is complete hands its slot to the next image of the sequence, which
-// takes its first step in the same turn. So two images of g gathers each issue A0 B0 A1 B1 ... on every rank.
-// With OverlapSetup::lead = L, an image that enters a slot while the other slot holds an image waits (its turns pass)
-// until that image has issued L gathers: two images A, B of one sequence give A0 .. A(L-1) B0 A(L) B1 ... (L0 and L1 give
-// the same order). Why it matters (measured with vit_ring_test pairsweep on four GB10s): kernels launched on two streams
-// do not share the GPU evenly; the block scheduler dispatches the earlier kernel's blocks first, so two images in the same
-// phase run their attentions one after the other while the comm stream waits for both. Two gathers apart (an encoder
-// block is four gathers: o, x1, h, x2), one image's attention runs while the comm stream sends the other image's largest
-// gather (h), and the GPU never holds two attentions at once. L2 and L3 measured best at every size.
+// The order of the gathers: the slots take turns, slot 0
+// first, each turn one step of its image (compute, then its
+// gather); an image that is complete hands its slot to the
+// next. With OverlapSetup::lead = L an image that enters
+// beside another waits until that one has issued L gathers: A0
+// .. A(L-1) B0 A(L) B1 ... Two gathers apart one image's
+// attention runs while the comm stream sends the other's
+// largest gather, and the GPU never holds two attentions at
+// once.
 
 #pragma once
 #include <cuda_runtime.h>
@@ -48,10 +47,6 @@ struct OverlapImage {
 // and its size (checked). image: its index in the sequence; index: the gather's index within the image's range.
 using OverlapGather = std::function<void(int image, int index, const GatherPoint* gp, int nruns, cudaStream_t comm)>;
 
-// The measured best settings of the overlap (vit_ring_test pairsweep on four GB10s, real weights): the lead between the two
-// images (OverlapSetup::lead), and the all-gather's blocks for the gathers of overlapped images (comm::allgather_multi's
-// `blocks`), given to the gather by the caller. Blocks of 256 or 512 threads (so that a gather block fits on an SM beside three
-// attention blocks) measured no better at the large sizes and worse at 32 and 48 blocks.
 constexpr int kOverlapLead = 2;
 // The most row chunks one image may have in the driver: the
 // waits of a chunked image name a gather at most one
@@ -72,9 +67,9 @@ struct OverlapSetup {
   // collectives differ in size and the ring stops); the spans must then differ.
   bool swap_turns = false;
   std::vector<std::pair<int, int>>* order = nullptr;  // out: (image, index) of every gather, in issue order
-  // An image entering a slot while the other slot holds an image takes its first turn once that image has issued `lead`
-  // gathers (see above). Part of the turn order: every rank must use the same value. 0: in step. The default is the
-  // measured best (pairsweep: L2 or L3 at every size and pair, L0 = L1 5-8 % slower).
+  // How many gathers the other image has issued before an
+  // entering one starts (see above). The same on every rank. 0:
+  // in step.
   int lead = kOverlapLead;
   // The turns' pattern: "" (the default) takes the slots' turns A, B, A, B (A = slot 0, B = slot 1, swap_turns: B, A); a pattern
   // such as "ABBABAAB" takes them in that order, cyclically, a turn of a slot that is empty or held passing. Part of the turn
@@ -109,16 +104,12 @@ struct OverlapSetup {
 // records an event there). Each image's span (its configs' `span`) is written once `comm` passes that point.
 void run_overlapped(const std::vector<OverlapImage>& images, const OverlapGather& gather, const OverlapSetup& s);
 
-// Loads every kernel of the encoder now (cudaFuncGetAttributes on each). CUDA loads a kernel at its first launch by default
-// (lazy loading), and a load may serialize kernel execution (CUDA Programming Guide, "Lazy Loading", Impact on Concurrent
-// Kernel Execution: preload the kernels meant to run concurrently). run_overlapped calls it, and the encoder's worker beside decode
-// in its green context (model/vit_cmd.cu): the load is the current context's, each call; once loaded it costs the lookups. Returns
-// the kernels loaded; ms (when set) gets the call's host time. comm::load_kernels does the same for the collectives.
+// Loads every kernel of the encoder now; returns their number;
+// ms: the call's host time.
 //
-// Correctness never depends on two kernels running at once: a gather waits for the gathers before it on the comm stream,
-// for its own image's compute (queued before it), and for the other ranks' contributions to the same collective, which
-// every rank queues at the same place of the same order with only earlier work before it. So everything a gather waits
-// for is already queued on every rank, and a GPU that ran one kernel at a time would still finish. Overlap is for speed.
+// Correctness never depends on two kernels running at once:
+// everything a gather waits for is already queued on every
+// rank, at the same place of the same order.
 int load_kernels(double* ms = nullptr);
 
 }  // namespace vit

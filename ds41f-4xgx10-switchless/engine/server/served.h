@@ -1,11 +1,12 @@
-// The settings pico serves with, as the defaults of `--mode serve`. A start with no settings runs the measured configuration:
-// every flag and environment variable below that the command line (or the start's environment) does not name takes the value
-// here. Other modes (the golden checks, the benches) take none of them unless the start says --served: then they take every
-// variable below and the flags the table marks (see "--served"). Every one can still be set to another value, and
-// each switch is turned off with its off value (DSGB10_X=0, --no-draft-head4, --kv-split off, --pscan off, --engram-vram off).
-// What describes one machine is not here and stays in the settings file: the weights, abliteration and vision files, the
-// confidence network's file (DSGB10_CF_MLP; without it DSGB10_BATCH_CF and the one-session confidence gate stay idle), addresses.
-// Built with -DPICO_OLD_RULES the tables are empty: a start with no settings takes the engine's bare defaults, and
+// The settings pico serves with, the defaults of `--mode
+// serve`. Other modes take them only with --served: every
+// variable below and the flags the table marks. Each can be
+// set to another value or to its off value (DSGB10_X=0,
+// --no-draft-head4, --kv-split off, --pscan off, --engram-vram
+// off). What describes one machine stays in the settings file:
+// the weights, abliteration, vision and confidence network
+// files (DSGB10_CF_MLP; without it DSGB10_BATCH_CF stays
+// idle), addresses. -DPICO_OLD_RULES: empty tables, and
 // tests/served_test.cpp fails.
 #pragma once
 #include <cstring>
@@ -59,11 +60,10 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                            {"DSGB10_CERT", "1"},
     {"DSGB10_RING_DIRECT", "2"},   {"DSGB10_WIDE_SH", "1"},          {"DSGB10_WIDE_AR", "2"},
     {"DSGB10_HEADG", "2"},         {"DSGB10_COPY_ROWS", "128"},      {"DSGB10_REUSE_EXACT", "1"},
-    {"DSGB10_PF_DP", "1"},         // a prompt's attention by rows (model/row_attn_rule.h): the same bits, faster
+    {"DSGB10_PF_DP", "1"},
     // exact shared steps: a request's bits are the same alone and beside others (docs/batching.md)
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},      {"DSGB10_WIDE_EXACT_MT", "2"},
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "2"},    {"DSK_MOE_DOWN", "1"},
-    // the experts' down kernel of steps of 9..16 rows with one warp a tile (kernels/moe.cu k_moe_down_t16): the same bits, faster
     {"DSK_DOWN16", "1"},
     // steps of 97..128 rows (a build of -DDSK_WIDE_ROWS=128, the default): the down kernel in 7 warps a block there (kernels/moe.cu)
     {"DSK_DOWN128", "7"},
@@ -73,13 +73,12 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_SPIN_NAP", "1"},
     // the exact down kernel in steps of 17 rows and more: the shared expert's part first, a unit's raw scale groups in one batch (kernels/moe.cu)
     {"DSK_DOWN_F2", "1"},          {"DSK_DOWN_F3", "1"},
-    // steps of up to 8 rows read the attention's large 8-bit weights packed without loss, about 84 % of the bytes (kernels/fp8z.cu): the same bits, 0.74 GB more a Spark
     {"DSGB10_PACK8", "1"},
     // batch draft passes: the 4-bit head read once for all sessions (only drafts change)
     {"DSGB10_DRAFT_HEAD4_BATCH", "160"},
-    // a shared step's sessions hand their new rows to the drafter in one call (dspark.h AcceptAll): the same bytes, faster with every session more
     {"DSGB10_ACCEPT_ALL", "1"},
-    // sampled requests without a seed: the drafter guesses with the noise the sampler will draw with, so more guesses hold (docs/batching.md)
+    // sampled requests without a seed: the drafter guesses with
+    // the sampler's noise (docs/batching.md)
     {"DSGB10_GSAMPLE", "1"},       {"DSGB10_GCOUPLE", "0.8"},
     // prompt passes of 1,024 rows or more: the FFN's all-gather overlaps the shared expert (the same bits)
     {"DSGB10_PF_OVL_FFN", "1"},

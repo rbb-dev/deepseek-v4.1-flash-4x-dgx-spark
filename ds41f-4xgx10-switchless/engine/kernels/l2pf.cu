@@ -1,8 +1,9 @@
-// The decode step's L2 prefetch (model::Options::l2pf; docs/engine.md, "A paced L2 prefetch in the step's windows"):
-// while a collective, or the attention, leaves DRAM idle, one warp on a side stream issues
-// cp.async.bulk.prefetch.L2 of the weights the step reads next, 8 KiB chunks at a token bucket's pace
-// (TensorFold's paced one-block prefetch, as sudoingX/dgx-spark-deepseek-v41's exl3_l2pf.cu runs it;
-// Apache-2.0, this code is ours). It writes nothing the model reads, so no output changes.
+// The decode step's L2 prefetch (Options::l2pf;
+// docs/engine.md): one warp on a side stream issues
+// cp.async.bulk.prefetch.L2 of the weights read next, 8 KiB
+// chunks at a token bucket's pace (TensorFold's, as
+// sudoingX/dgx-spark-deepseek-v41 runs it; Apache-2.0, this
+// code is ours). It writes nothing.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -18,10 +19,8 @@ constexpr uint32_t kChunk = 8192;
 // chunks a request in steps of 9 to 32 rows
 constexpr uint32_t kAsk = 8;
 constexpr int kRanges = kL2pfRanges;
-// a draft-pass site's prefetch time (us): the pass runs 18 collectives with no weight kernel running for 0.57-0.59 ms of
-// a step (rank 0, one capture), about 32 us each
 constexpr float kDraftUs = 32;
-// the pace. Measured with 2 to 8 sessions: at 225 steps of 3 to 7 rows are 1.6 % shorter than at 200, of 8 to 12 0.4 %, larger ones level; 250 gains no more
+// the pace.
 constexpr float kGbps = 225;
 
 struct Queue {  // a layer's planned weights in the order the step reads them
@@ -118,9 +117,11 @@ __global__ void __launch_bounds__(32) k_l2pf_d(const __grid_constant__ Queue q, 
   }
 }
 
-// What the windows fetch, and for how long, in steps of 2 to 8 rows ([0]), of 9 to 16 ([1]), of 17 to 32 ([2]) and of more ([3]): targets, a bit each (kL2pfWqb ..), and the four budgets in us
-// (0: the formula of l2pf_plan). A collective's window ends with its arrival anyway; the attention's goes on under the output projections, whose own weights are
-// in the L2 by then; with 256 in the targets it starts with wq_b in place of the attention. DSGB10_L2PF_T=TARGETS,W1,W2,W3,W4 sets [1], DSGB10_L2PF_S [0] and DSGB10_L2PF_W [2] and [3], for measuring.
+// What the windows fetch, and how long, in steps of 2 to 8
+// rows ([0]), 9 to 16 ([1]), 17 to 32 ([2]), more ([3]):
+// targets, a bit each, and four budgets in us (0: l2pf_plan's
+// formula). DSGB10_L2PF_T=TARGETS,W1,W2,W3,W4 sets [1],
+// DSGB10_L2PF_S [0], DSGB10_L2PF_W [2] and [3].
 struct PfTune {
   unsigned targets;
   int w[5];
@@ -147,8 +148,6 @@ bool l2pf_early(int R) { return R > 1 && (pf_tune(R).targets & kPfEarly) != 0; }
 
 bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan* plan) {
   if (window < 1 || window > 4) die("l2pf_window: window %d", window);
-  // the plan: wo_a, wo_b and the router gate; at one row and from nine wq_b too, whose kernels there start once and gain from L2 (the
-  // one between starts a block for every eight weight rows and does not)
   const PfTune& pt = pf_tune(R);
   const unsigned targets = R == 1 ? kOut | 1u << kL2pfWqb : pt.targets;
   static const int kFrom[5] = {0, kL2pfWqa, kL2pfWqb, kL2pfWoa, kL2pfGate};  // a window's first target not read
@@ -169,8 +168,7 @@ bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan*
     if (i == kL2pfKeys ? window > 1 : i < kFrom[window]) first = c;
   }
   if (first >= c) return false;
-  // the budget: the window's time at the pace. The collectives' at about their 75th percentile on rank 0 of the
-  // engine's 1k decode (a stop ends them earlier); the attention's at about its 5th (nothing does).
+  // the budget: the window's time at the pace.
   const int r = std::min(R, 8);
   const bool idx = t[kL2pfWqb].n[2] > 0;
   const float us = R > 1 && pt.w[window] ? (float)pt.w[window]

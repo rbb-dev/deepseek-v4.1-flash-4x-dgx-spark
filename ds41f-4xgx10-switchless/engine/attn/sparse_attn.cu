@@ -72,10 +72,9 @@ __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const
   return finish_pair(x0, x1, rope, rope ? tb[(d - (kHead - kRope)) >> 1] : make_float2(0.f, 0.f));
 }
 
-// DSGB10_SPARSE_LB1 (the CMake option of that name, off by default; Adapted from tu95/tu95-dgx-ds4.1, MIT): attn_kernel is compiled with
-// __launch_bounds__(128, 1), which tells the compiler that one block an SM is enough. It changes the register budget and the schedule,
-// never a sum: no operation is added, removed or reordered at the PTX level. Whether it changes the register count or the spills is
-// not known until both builds are compared with `cuobjdump -res-usage`.
+// DSGB10_SPARSE_LB1 (a CMake option, off; adapted from
+// tu95/tu95-dgx-ds4.1, MIT): __launch_bounds__(128, 1). It
+// changes the registers and the schedule, never a sum.
 #ifdef DSGB10_SPARSE_LB1
 #define DSGB10_ATTN_BOUNDS __launch_bounds__(128, 1)
 #else
@@ -367,11 +366,11 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
 }
 
 // ---- a whole row in one block (steps of many rows) ----
-// attn_kernel gives each of a row's blocks of 64 keys a CTA of its own, whose partial sums (32 KB a CTA) go through memory to attn_combine_kernel. That is short at
-// one row; at many rows the CTAs take turns, one an SM (its shared memory holds no second one), and the partials are most of the traffic. Here one CTA does a row:
-// it scores the keys block by block first, which gives the maximum over the row that the combine starts from, and then adds the blocks' sums in the combine's
-// order, in registers. Every operation on a value is attn_kernel's (one block a CTA) and attn_combine_kernel's, in their order: the same bits. Blocks without a
-// key add exact zeros there and are left out here. The keys are read twice, the second time from L2.
+// attn_kernel gives each 64-key block of a row a CTA, merged
+// through memory by attn_combine_kernel. Here one CTA does a
+// row: it scores all blocks first, for the row's maximum, then
+// adds their sums in the combine's order, in registers: the
+// same bits. Blocks without a key are left out.
 // C: the CTAs of a row, a thread block cluster where SMs are left (row_attn_parts). Each scores every C-th block and gives the others its P, maxima and sums; then
 // each adds up its share of the output's dims, over all blocks, for which it reads that part of the keys only.
 #ifndef DSK_ROW_THREADS

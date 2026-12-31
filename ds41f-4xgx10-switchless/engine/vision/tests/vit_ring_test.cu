@@ -15,9 +15,9 @@
 //                  (the reference run's images are .png; convert them with the reference's image processor first)
 //   --cap / --direct  the ring's per-rank collective size (default 4 MiB, the engine's) and its direct mode (default 2,
 //                  as the engine runs the fleet)
-// Run it with the engine stopped on all four Sparks (it takes the ring's port and the whole GPU; about 0.5 GiB of device
-// memory a rank, 2 GiB more on rank 0 for the reference). Time (estimated, not measured): the load of the checkpoint's tower and
-// the ring's start dominate; about 3 to 5 minutes. Exit status 0 only when every check passed on every rank.
+// Run it with the engine stopped on all four Sparks (it takes
+// the ring's port and the whole GPU). Exit 0 only when every
+// check passed on every rank.
 #include <cuda_bf16.h>
 #include <unistd.h>
 

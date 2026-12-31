@@ -24,7 +24,7 @@
 #include "kernels/tests/npy.h"
 #include "kernels/tests/small_gemms.h"
 
-static const double kPeak = 235.0;  // GB/s, measured streaming read on rank 0's GB10
+static const double kPeak = 235.0;
 
 __global__ void k_fill(uint8_t* p, size_t n, uint32_t seed, uint8_t lo, uint8_t span) {
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
@@ -450,9 +450,10 @@ static void bench_step() {
   CUDA_CHECK(cudaMemset(ws, 0, dsk::moe_workspace_bytes()));
   const double head_bytes = 32320.0 * kD * 2, ix_bytes = 1024.0 * 1280 + 32 * 40;
 
-  // STEP_FUSE: the variants to time, interleaved, as bit sets (1: attn norm into wq_a+wkv, 2: ffn norm
-  // into the gate, 4: q norm into wq_b, 8: top-6 into the MoE; -1 all); default "0 2" (2 = what
-  // measured best). STEP_ROUNDS replays each (default 15).
+  // STEP_FUSE: the variants, as bit sets (1: attn norm into wq_a
+  // + wkv, 2: ffn norm into the gate, 4: q norm into wq_b, 8:
+  // top-6 into the MoE; -1 all); default "0 2". STEP_ROUNDS
+  // replays each (15).
   std::vector<int> fuses;
   {
     const char* fu = getenv("STEP_FUSE");
@@ -1190,14 +1191,12 @@ static void bench_moe_real() {
 }
 
 // ---- the experts' 1-bit scale code (docs/engine.md, "Compact expert scales"; bench only): moe() on the raw
-// scales against the same call reading scale_code's code, interleaved over MS_ROUNDS (default 15) replays a
-// case, with the outputs (y, and moe_up's in the workspace) compared bit for bit. The scales are real: the
-// first 96 experts of each layer in MS_LAYERS (default "20 39 -1"; -1: synth_scales) of MS_FILE (default rank
-// 0's file), read once with their pages dropped; the code's decode is checked against them on the host. The
-// weights are random, as in the moe bench. "projected": the raw call's time scaled by the bytes the code saves
-// on the call's experts (a group's 32 bytes against its code word, or the raw group when flagged, plus the
-// flags); "realised": the measured share of it. The engine's variants: up 0, down 2 at one row and 4 above,
-// up16 4 and down16 2 at 9..16 rows (the MoeCfg defaults).
+// scales against scale_code's code, interleaved over MS_ROUNDS
+// (15) replays, the outputs compared bit for bit. The scales
+// are real: the first 96 experts of the layers MS_LAYERS ("20
+// 39 -1"; -1: synth_scales) of MS_FILE (rank 0's file), the
+// decode checked on the host; the weights random. The engine's
+// variants (the MoeCfg defaults).
 
 // Synthetic scales for the decode's corners (MS_LAYERS entry -1): expert e's 32-scale groups raw (one scale off
 // the pair {120, 121}) with probability (e % 12) / 11, so tiles carry from none to all of their groups raw; the

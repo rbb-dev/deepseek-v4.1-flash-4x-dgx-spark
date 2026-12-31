@@ -14,8 +14,9 @@
 // rank; where the main stream issues one itself (an Engram layer's rows, the replay), it waits for the comm stream first. A step waits for the transfer it reads,
 // not for all of them.
 //
-// Every kernel gets the inputs it gets when the two passes run one after the other (B's attention at a layer reads the keys A wrote there before it), so the bits
-// are the same. Two passes that take turns, one read of the experts for both, the sums by bands: after ds41-fast (MIT).
+// Two passes that take turns, the sums by bands, after
+// ds41-fast (MIT). Every kernel's inputs are those of one pass
+// after the other: the same bits.
 #include "common/alloc_seal.h"
 #include <algorithm>
 #include <cstdio>
@@ -252,7 +253,6 @@ bool Model::Impl::pair_lookups(int a, int M) {
   return fits;
 }
 
-// Measured: 2,600 rows are 3 % slower as two passes, 3,700 3 % faster, 5,200 7 %
 int Model::pair_rows() {
   dsk::prefill_tune_poll();
   return dsk::prefill_from() ? dsk::prefill_from() : kPairFrom;
@@ -503,7 +503,7 @@ void Model::Impl::both_up(Half& A, Half& B, int L) {
   NVTX_RANGE("two up L%02d a=%d and %d", L, A.a, B.a);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
-  for (Half* h : {&A, &B}) {  // A's inputs have been here for long: its shared-expert rows run while B's arrive
+  for (Half* h : {&A, &B}) {  // A's shared-expert rows run while B's inputs arrive
     CUDA_CHECK(cudaStreamWaitEvent(st, h->routes, 0));
     const int end = h->r0 + h->n;
     dsk::moe_shared_rows(p.joint.yq, p.joint.ys, h->jr, std::min(h->r0, h->M), h->jm, kExperts, w.moe, p.joint.ws, st, true);

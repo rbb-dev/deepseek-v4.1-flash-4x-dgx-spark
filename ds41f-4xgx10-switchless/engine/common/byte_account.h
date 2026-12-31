@@ -1,5 +1,6 @@
-// The byte account of a Spark once ready: what the system says is in use, split into holders that do not overlap, and what CUDA's
-// own counter says beside it. Measured, never summed from the engine's own lines alone. Host only (tests/byte_account_test.cpp).
+// The byte account of a Spark once ready: what the system says
+// is in use, by holder, and CUDA's own counter beside it.
+// Host only (tests/byte_account_test.cpp).
 //
 //   used      = MemTotal - MemAvailable
 //   GPU       = MemTotal - (MemFree + Buffers + Cached + SwapCached + AnonPages + Slab + KernelStack + PageTables): on unified memory

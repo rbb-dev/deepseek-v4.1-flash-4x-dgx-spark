@@ -40,13 +40,12 @@ namespace detail {
 bool g_xbody = false;
 }
 
-// DSGB10_MIX_SPLIT (test control; unset or 1: on, 0: off, anything else ends the start): read once, every rank. Both forms run the same
-// collectives in the same order with the same bits; main.cpp still has the four agree on it, by a host call of its own, so the ranks
-// run one form and a rank whose binary lacks this setting makes another call there and the start stops naming both.
-// DSGB10_L2PF_SKIP=LO-HI[:WINDOWS] (a test control, measure-all item 6; unset: the prefetch runs in every step, as served): no L2
-// prefetch in steps of LO to HI rows, in the windows listed (digits 1-4: 1 the FFN's all-reduce, 2 the attention's all-gather, 3 the
-// attention, 4 its all-reduce; none listed: all four). E.g. 13-16 (the 13-16-row steps, where the prefetch measured a cost 12-07),
-// 17-96 (bonellisystems' rule, R > kDecodeRows), 9-16:3. A prefetch writes nothing the model reads, so no bit depends on it. Read once.
+// DSGB10_MIX_SPLIT (test control; unset or 1: on, 0: off): the
+// same collectives and bits; main.cpp has the ranks agree.
+// DSGB10_L2PF_SKIP=LO-HI[:WINDOWS] (test control): no L2
+// prefetch in steps of LO to HI rows, in the windows listed (1
+// the FFN's all-reduce, 2 the attention's all-gather, 3 the
+// attention, 4 its all-reduce; none: all). Read once.
 using L2pfSkip = l2pf::Skip;
 const L2pfSkip& l2pf_skip() {
   static const L2pfSkip v = [] {
@@ -113,9 +112,8 @@ __global__ void k_route_copy(const int* ridx, const ops::StepIn* in, int L, Rout
   }
 }
 
-// DSGB10_GATE_SEP=1: a kernel that does nothing, launched without PDL between the router gate's GEMV and the MoE (ffn). At 2-4
-// rows the gate's CTAs and the MoE's first grid otherwise share the SMs while the gate streams its rows; with the gate ended
-// first the step is shorter. No arithmetic changes.
+// DSGB10_GATE_SEP=1: an empty kernel without PDL between the
+// router gate and the MoE.
 __global__ void k_gate_sep(const float* gl, int* sink) {
   if (sink && gl[blockIdx.x * kExperts + threadIdx.x] > 3.0e38f) *sink = 1;
 }
@@ -142,9 +140,10 @@ bool wide_sh() {
   return u;
 }
 
-// The experts' up kernel in a step of 2 to 16 rows: past its first wave a block takes the next task when it is free (MoeCfg::dyn), so a
-// block that starts late (the FFN's mix exchange holds its SM until the other Sparks post) finds little left to do, where a fixed
-// share of the tasks would keep it busy after the others have ended. The same bits. DSGB10_MOE_QUEUE=0, a test control: fixed shares.
+// The experts' up kernel at 2 to 16 rows: past its first wave
+// a block takes the next task when it is free (MoeCfg::dyn).
+// The same bits. DSGB10_MOE_QUEUE=0, a test control: fixed
+// shares.
 bool moe_queue() {
   static const bool u = [] {
     const char* e = getenv("DSGB10_MOE_QUEUE");
@@ -158,9 +157,8 @@ bool moe_queue() {
 // comm::allreduce_bulk_* (each quarter reduced on one rank, then all-gathered) followed by the separate hc_post and
 // hc_pre kernels, instead of ops::allreduce_hc, in which every rank receives the other three partials whole. The same
 // sums in the same order and the same hc_post / hc_pre arithmetic (ops.h: allreduce_hc is bit-identical to this chain).
-// 2: the FFN's bulk all-reduce rounds each reduced quarter to bf16 on the rank that sums it, before the all-gather
-// (comm::allreduce_bulk_f32_bf16): the all-gather carries 2 bytes an element instead of 4 and the separate
-// f32_to_bf16 kernel goes; the fp32 sums and the one rounding are the same.
+// 2: the FFN's bulk all-reduce rounds each quarter to bf16
+// before the all-gather (allreduce_bulk_f32_bf16): same sums.
 int wide_ar_mode() {
   static const int u = [] {
     const int m = getenv("DSGB10_WIDE_AR") ? atoi(getenv("DSGB10_WIDE_AR")) : 0;
@@ -173,17 +171,15 @@ int wide_ar_mode() {
 }
 bool wide_ar() { return wide_ar_mode() >= 1; }
 
-// night (technique 5): at 9..16 rows the normed GEMVs' prologue (every CTA normalising all rows) made wq_b,
-// wq_a+wkv and the gate run at 50-150 GB/s; one rmsnorm launch, then the plain r16 GEMVs, gives the same bits
-// (test_kernels rows16 checks fused == unfused). DSGB10_FUSED16=1 restores the fused prologues.
+// DSGB10_FUSED16=1 uses the fused prologues.
 bool unfused16() {
   static const bool u = !(getenv("DSGB10_FUSED16") && atoi(getenv("DSGB10_FUSED16")));
   return u;
 }
-// DSGB10_RS_FEW: steps of up to 16 rows, wo_b (1), from 9 rows on wq_b too (2) or from 2 rows on (3, the default) on the slice-serial kernel, which starts 128 blocks where the other starts
-// one for each tile of 8 weight rows: the same bits, less time once the weights are in the L2. 0: neither
-// Whether a step of R rows reads the layer's packed copies (kernels/fp8z.h). Up to 8 rows such a step is 0.1 to 0.8 ms shorter for it; from 9 rows on the fetch ahead
-// has most of the weights in the L2 already, and unpacking costs more than the bytes it saves
+// DSGB10_RS_FEW, up to 16 rows on the slice-serial kernel:
+// wo_b (1), from 9 rows wq_b too (2), from 2 rows (3, the
+// default). packed: whether a step reads the packed copies
+// (fp8z.h).
 static bool packed(const LayerW& w, int R) { return w.z_wob.data && R <= dsk::kLowRows; }
 static int rs_few() {
   static const int v = [] {
@@ -206,14 +202,14 @@ static bool two_rounds(const comm::DevChannel& ch, bool ffn, int R) {
   return ffn ? v.ffn && R >= v.ffn : v.attn && R >= v.attn && R <= v.attn_to;
 }
 
-// Exact shared steps (docs/batching.md): a row of a 9..64-row step computes with the arithmetic of the 1..8-row kernels, so a
-// greedy or seeded request gets beside others the bits it gets alone. Every setting defaults to the kernels and bodies of
-// before; server/main.cpp has refused a value outside its range (model/exact_rule.h) by the time these read it.
-// DSGB10_WIDE_EXACT=bits runs parts of a wide step's body (17..64 rows) through the decode kernels in groups of kDecodeRows
-// rows, each row computing what it computes in a 16-row step (the weights are read once per group): 1 wq_a + wkv and wq_b,
-// 2 wo_a + wo_b, 4 the router gate, 8 the MoE, 16 the Engram's GEMV. Bit 64 runs the families selected by bits 1..16 through
-// the row-group kernels instead (dsk::gemv_fp8_rows, gemv_woa_rows, gemv_bf16_rows, moe_rows): the same bits, the weights
-// read once for all the rows. 95 = the whole exact wide body. 0 (default): the wide body.
+// Exact shared steps (docs/batching.md): a row of a wide step
+// computes as in the 1..8-row kernels, so a request gets the
+// bits it gets alone (ranges: exact_rule.h).
+// DSGB10_WIDE_EXACT=bits, above 16 rows in groups of
+// kDecodeRows: 1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the
+// router gate, 8 the MoE, 16 the Engram's GEMV; 64: these
+// through the row-group kernels. 95: the whole exact body. 0:
+// the wide one.
 int wide_exact() {
   if (g_xbody) return exact::kWideMax;
   static const int v = [] {
@@ -240,8 +236,7 @@ bool wide_exact_sh() {
   }();
   return u;
 }
-// DSGB10_WIDE_EXACT_MT (1, 2): wo_b's row-group kernel's tiles of 8 weight rows per warp (the same bits; 2 halves the
-// activation reads per output: 64 rows of wo_b's input no longer fit L1).
+// DSGB10_WIDE_EXACT_MT (1, 2): wo_b's tiles a warp.
 int wide_mt() {
   static const int v = std::max(1, exact::wide_mt(getenv("DSGB10_WIDE_EXACT_MT")));
   return v;
@@ -261,11 +256,10 @@ int wide_rs_mode() {
   }();
   return v;
 }
-// DSGB10_NORM_EXACT=1: the separate RMSNorm launches of a 9..64-row step (attn_norm, q_norm, ffn_norm) add each row's squares in
-// the order of the fused kernels a step of at most 8 rows runs (their thread count), so a row's normed input has the same bits
-// in a step of any size. 0 / unset: D / 8 threads, as before (the 1/rms may differ in its last bit, which flips a bf16 rounding
-// now and then). Steps of 9..16 rows, and wide steps when DSGB10_WIDE_EXACT is set: a plain wide step is not bit-equal whatever
-// its norm, and the fused order costs it about 2 % (64 CTAs of 256 threads instead of 640; pico-dgx-ds4's measure).
+// DSGB10_NORM_EXACT=1: the RMSNorm launches of a 9..128-row
+// step add the squares in the order of a step of at most 8
+// rows: the same bits in a step of any size. 0 / unset: D / 8
+// threads (the 1/rms may differ in its last bit).
 int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = [] {
     const bool x = exact::norm_exact(getenv("DSGB10_NORM_EXACT")) > 0;
@@ -274,9 +268,10 @@ int norm_nt(const dsk::GemvCfg& c, int R) {
   }();
   return (on || g_xbody) && (R <= kDecodeRows || wide_exact()) ? 32 * c.wn * c.wk : 0;
 }
-// DSGB10_R16_EXACT=bits (test only) runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
-// groups (the weights are read once per group): 1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the router gate, 8 the MoE, 16 the
-// Engram's GEMV, 32 the head. 0 (default): the 16-row kernels.
+// DSGB10_R16_EXACT=bits (test only): parts of a 9..16-row step
+// in two groups through the 8-row kernels: 1 wq_a + wkv and
+// wq_b, 2 wo_a + wo_b, 4 the router gate, 8 the MoE, 16 the
+// Engram's GEMV, 32 the head. 0: the 16-row kernels.
 int r16_exact() {
   static const int v = [] {
     const int x = std::max(0, exact::r16_exact(getenv("DSGB10_R16_EXACT")));
@@ -751,8 +746,6 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       w.ix_wproj = reinterpret_cast<const bf16*>(need(p + "attn.indexer.weights_proj.weight", DType::BF16, {kIdxHeads, kDim}));
     }
     {
-      // replicated: all 384 router logits on every rank cost 2.9 MB more reads per layer than this
-      // rank's 96 rows, less than their all-gather on the critical path (the tiles of 8 rows concatenate)
       uint8_t* g = need(p + "ffn.gate.weight", DType::BF16, {kGatePart, kDim});
       tile8(p + "ffn.gate.weight", g, kGatePart, kDim * 2, Layout::L2);
       w.gate = !pgw.empty() && pgw[L].gate ? pgw[L].gate : dalloc<uint8_t>((size_t)kExperts * kDim * 2);
@@ -1123,24 +1116,22 @@ void Model::Impl::indexer(int L, int R, int ctx) {
                      L == 20 ? attn::IndexSel{kPoolBlocks, pool, poolkey, kPoolBlocks} : attn::IndexSel{}, true, st, kRanks, scan_whole);
 }
 
-// A sublayer's mixes, sinkhorn(hc_fn . stream), are needed only by its own hc_post (post, comb) and
-// the next sublayer's collapse (pre), both in the all-reduce ending it: each rank projects its copy of
-// the stream (columns [5120 rank, +5120)) on the side stream, and the partial sums are summed across
-// the ranks there too, off the critical path: riding the attention's all-gather (ops::mix_ranks then
-// makes the mixes), or by a small collective of their own during the FFN (the FFN has no collective
-// before its all-reduce): at 1..kDecodeRows rows posted by hc_project's last block and finished by a
-// one-block kernel behind it (ops::hc_project_post, mix_finish; DSGB10_MIX_SPLIT=0: ops::mix_allreduce,
-// whose block posts only once it has an SM and so, on a rank whose experts' up kernel took them all,
-// only when an up block exits, docs/engine.md), at 17+ rows by ops::mix_allreduce.
+// A sublayer's mixes, sinkhorn(hc_fn . stream), are needed
+// only in the all-reduce ending it: each rank projects its
+// columns of the stream on the side stream, and the partial
+// sums ride the attention's all-gather (ops::mix_ranks) or go
+// in a small collective of their own during the FFN: up to
+// kDecodeRows rows ops::hc_project_post and mix_finish
+// (DSGB10_MIX_SPLIT=0: mix_allreduce), above mix_allreduce.
 void Model::Impl::project(const bf16* stream, int L, int h, int R) {
   fork(sa);
   attn::hc_project(U(stream), R, lw[L].hc_fn[h], kDim * rank, kDim * (rank + 1), hc_chunks, true, sa,
                   lw[L].hc_ld, exact::stream_keep(R));
 }
 
-// On entry yraw holds hc_pre(x, pre_mix) before attn_norm (the previous FFN's allreduce_hc made it).
-// The attention's mix partials ride its all-gather instead (allgather_attn_mix), which comes early enough
-// for the mixes to be worked out on the side stream (ops::mix_ranks) before its all-reduce needs them.
+// On entry yraw holds hc_pre(x, pre_mix) before attn_norm. The
+// mix partials ride the attention's all-gather
+// (allgather_attn_mix); the side stream makes the mixes.
 void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   project(x, L, 0, R);
@@ -1245,7 +1236,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
-  } else if ((R > dsk::kLowRows && unfused16()) || (R > 1 && rs_few() >= 3) || packed(w, R)) {  // night: wq_b's input normed once (oq/os are free until wo_a)
+  } else if ((R > dsk::kLowRows && unfused16()) || (R > 1 && rs_few() >= 3) || packed(w, R)) {  // wq_b's input normed once (oq/os are free until wo_a)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));  // o: scratch for the bf16 copy; one row: the fused kernel's order
     dsk::GemvCfg cq = c8k;
     if (packed(w, R)) {
@@ -1338,8 +1329,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
 }
 
-// Options::l2pf (kernels/l2pf.cu): while the window's collective (1, 2, 4) or the attention (3) leaves DRAM idle, a
-// paced prefetch into L2 of the weights layer L's step reads next, on sc. It writes nothing the model reads.
+// Options::l2pf (kernels/l2pf.cu): a paced prefetch of layer
+// L's next weights, on sc.
 void Model::Impl::l2pf(int win, int L, int R) {
   if (!sc || L > opt.n_layers || (L == opt.n_layers && win != 1)) return;
   if (const L2pfSkip& k = l2pf_skip(); R >= k.lo && R <= k.hi && ((k.wins >> win) & 1)) return;  // DSGB10_L2PF_SKIP (no fork: see sc_live)
@@ -1475,7 +1466,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     if (wsh) shared_side();  // the shared expert beside the gate and the router
     dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
-  } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
+  } else if (R > dsk::kLowRows && unfused16()) {  // the gate on the normed rows (y is free after the attention)
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
   } else {
@@ -1483,7 +1474,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   }
   if (!wide && gate_sep == 1 && R >= gate_sep_lo && R <= gate_sep_hi) k_gate_sep<<<R, 128, 0, st>>>(gl, nullptr);  // no PDL
   if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);  // bench only
-  if ((wx & 72) == 72) {  // exact wide: the decode MoE's sums over the whole step's union, every expert read once
+  if ((wx & 72) == 72) {  // exact wide: the MoE's sums over the whole step's union
     // the wide step's re-routing (lossy) when its setting is on (dsk::oea_dev, read when the step runs), as the plain wide body below
     if (xsh) {  // the routed tasks here, the shared expert's join, then the down
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, osess, &in_d->rows);
@@ -1956,7 +1947,7 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 }  // namespace
 
 constexpr float kAcceptUs = 75, kSampleUs = 25;  // the head's stages behind the scan; the sampler alone
-constexpr int kAcceptRows = 24;                  // a step's, at most, for the first
+constexpr int kAcceptRows = 24;                  // the largest step that prefetches for the accept
 void Model::Impl::cert_head(int R) {
   if (R > (cert.four.rows ? kCert4Rows : kCertRows)) die("model: a certified body of %d rows", R);
   // the exact head's own normed rows, bit for bit (its thread count): the bound is about one x
@@ -2123,8 +2114,8 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     ffn(L, R, dumps, sink, pos0);
   }
   if (tail) join(sr);  // a model of fewer than three layers
-  // sc is joined only when this forward forked it: a join of a stream with no captured work ends a graph capture (12-07, the build with
-  // DSGB10_L2PF_MAXR: "join(sc) on a stream with no captured work" at the start), and DSGB10_L2PF_SKIP can skip every window of a step
+  // sc is joined only when forked here: a join of a stream
+  // with no captured work ends a graph capture
   if (sc && sc_live) join(sc);
   sc_live = false;
   if (exact::stream_keep(R)) {  // beside the head

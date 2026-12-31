@@ -1,6 +1,7 @@
-// The rows of a prompt's lookups that the cache holds in the display reservation (display.h), copied out by helper threads. One fast core reads a row there in some
-// 440 ns, against 35 from ordinary memory; four of the small cores together in 40 to 100, the rows in the order of their slots. The store's worker collects the rows and
-// posts them in batches; a slot whose row waits to be copied is busy, and its next row may be written only after wait_slot().
+// A prompt's cached rows in the display reservation
+// (display.h), copied out by helper threads. The store's
+// worker posts them in batches; a slot whose row waits is busy
+// until wait_slot().
 #pragma once
 #include <linux/futex.h>
 #include <sched.h>

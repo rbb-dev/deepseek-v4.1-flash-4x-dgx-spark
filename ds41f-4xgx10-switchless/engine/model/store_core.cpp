@@ -339,7 +339,7 @@ void StoreCore::disk(const std::string& base, size_t bytes, size_t staging, bool
   }
   if (!s.dpool.open(file, used, BlockPool::kHeaderBlocks)) die("state: a kept image is not a block of the file");
   refresh_reserve();
-  unlink((base + ".index").c_str()), unlink((base + ".index.new").c_str());  // an index left by an earlier engine; nothing reads it
+  unlink((base + ".index").c_str()), unlink((base + ".index.new").c_str());
   if (reuse) {  // the kept sessions, every piece only on the disk: back on demand, each checked (state_unspill)
     dev.disk_keep();
     const Store::Kept* from = nullptr;
@@ -415,18 +415,14 @@ void StoreCore::disk(const std::string& base, size_t bytes, size_t staging, bool
     }
     s.res_found.clear();
     {
-      // The four ranks agree on the counters (one all-gather) and on whether any rank found an image missing. The cut of a conversation is the
-      // smallest of the four ranks' cuts (they all hold the same sessions, which the ranks chose together), so a file that lost an image
-      // on one rank costs the conversation on all four ranks, and the ranks never differ on what is saved.
+      // The ranks agree on the counters and on a missing image.
       const uint64_t mine[4] = {found.max_save, found.max_handle, s.scan.missing, found.failed};
       uint64_t all[16];
       dev.agree_words(mine, kSiteScan, all);
       uint64_t max_save = 0, max_handle = 0, any_missing = 0, any_failed = 0;
       for (int r = 0; r < 4; ++r)
         max_save = std::max(max_save, all[r * 4]), max_handle = std::max(max_handle, all[r * 4 + 1]), any_missing += all[r * 4 + 2], any_failed += all[r * 4 + 3];
-      // A block that could not be read, on any rank, may hold a number larger than any seen (it can be readable at the next start). The counters then
-      // start far above everything seen, so that no number is issued that an unreadable block may hold: 2^32 saves (a rank saves at most a few images per second,
-      // so this lasts for years) and 2^20 handles, the same on all four ranks.
+      // A block nobody could read may hold a larger number.
       s.scan.next_save = any_failed ? max_save + (1ull << 32) : max_save + 1;
       s.scan.next_handle = any_failed ? max_handle + (1ull << 20) : max_handle + 1;
       s.next_handle = s.scan.next_handle;
@@ -487,8 +483,7 @@ bool StoreCore::take_nums(int h, size_t n, Nums* out) {
   return true;
 }
 
-// Number c, named by a list entry that is about to change its content, no longer has its image as its own: a holder alone on
-// the number cuts the link (a shared number is never written in place). True when a link was cut.
+// True when a link was cut.
 bool StoreCore::dirty(Ref c) {
   if (!c.is_number()) return false;  // only on the disk tier, or a quarter slot (never written in place)
   Store& s = store_of();
@@ -503,7 +498,7 @@ bool StoreCore::dirty(Ref c) {
 // number, and the next save would adopt an image that is not the number's content. With PICO_OLD_IMAGE_LINK (or the rule set
 // PICO_OLD_RULES) the cut stays behind the entry's own image.
 void StoreCore::entry_dirty(int h, Ref c, size_t* dl) {
-  if (c.is_number() && refs[c.num()] == 1 && !rule(TestRule::kNoTwinCut)) cut_twin(c.num());  // written in place: no longer any slot's content, image or not
+  if (c.is_number() && refs[c.num()] == 1 && !rule(TestRule::kNoTwinCut)) cut_twin(c.num());
 #if defined(PICO_OLD_RULES) || defined(PICO_OLD_IMAGE_LINK)
   if (*dl == Pool::kNone) return;
   dirty(c);
@@ -530,7 +525,6 @@ void StoreCore::release(Ref c) {
   give_nums(one);
 }
 
-// number c's content no longer equals the content of the slot it was linked to (it was handed out, written in place or cut)
 void StoreCore::cut_twin(uint32_t c) {
   if (!store_s) return;
   Store& s = *store_s;
@@ -958,12 +952,12 @@ bool StoreCore::own_tail(int h, int pos) {
 #endif
 }
 
-// A bookmark is a restart point, not something a step needs: it takes only numbers that leave every line's reservation
-// covered (a reservation past what its lists hold may count on what evicting idle sessions gives back, serve.cpp mem_ok).
-// With none to spare the bookmark is not taken: a later restart starts at an earlier one.
-// `may_copy`: the cache at rest that has no SSD copy yet counts too, and the take copies what it evicts on the spot (evict_step's fallback,
-// image_now). Only for a take in a command between runs: the end bookmark's (a conversation put away without it re-reads its last reply on
-// its return; on a store full of uncopied cache the take was refused). A window bookmark taken inside a run never waits for a copy.
+// A bookmark is a restart point, not something a step needs:
+// it takes only numbers that leave every line's reservation
+// covered; with none to spare a later restart starts earlier.
+// `may_copy`: the cache at rest without an SSD copy counts too
+// and is copied on the spot: only for a command between runs
+// (the end bookmark's), never for a window bookmark in a run.
 bool StoreCore::take_extra(int h, size_t n, Nums* out, bool may_copy) {
   Store& s = store_of();
   const int64_t reserved = rules::unheld_sum(nslots, [&](int t) { return resv[t]; }, [&](int t) { return held(t); }, [&](int t) { return resv_img[t]; });
@@ -1862,7 +1856,6 @@ bool StoreCore::disk_resize(size_t bytes) {
       ++tier_loss.freed_for_room;
       free_session(h);
       s.evicted.push_back(h);
-      // a conversation the start's scan returned and the server has not taken yet (a cut right after the start): it is no longer the store's to hand over (take_kept)
       s.kept.erase(std::remove_if(s.kept.begin(), s.kept.end(), [h](const Store::Kept& k) { return k.h == h; }), s.kept.end());
     }
     for (const imgres::Key& k : s.res.beyond((uint32_t)(nb / BlockPool::kBlock))) {  // a stored image result with a block that the smaller file does not hold
@@ -2097,7 +2090,7 @@ void StoreCore::unspill(int h, size_t cap, int upto, int J) {
       break;
     }
     if (g.imager && x.dl[k][i] != Pool::kNone && !over_cap(1) && revive_piece(h, k, i, x.dl[k][i])) {
-      taken += 1;  // a ghost taken back: no read, no exchange, no device call, and it costs no J (it costs nothing)
+      taken += 1;
       continue;
     }
     Nums one;
@@ -2668,7 +2661,7 @@ int StoreCore::mark_conv(int h, const std::vector<int>& live_) {
         s.ndisk[c] = off, s.dnum[off] = c;  // a piece read back from its image: the block holds exactly those bytes
       }
       if (refs[c] > 1 && !live_.empty()) continue;  // a ride inside a run marks no piece several entries name: it stays clean, as ready as a ghost, and an idle
-                                                     // command marks it (the walk over every stored entry would cost a ride milliseconds)
+                                                    // command marks it
       bool all = true;
       if (refs[c] > 1) {  // every entry naming the block is marked together, or none
         for (auto& [hh, ss] : s.sess)
@@ -3400,9 +3393,6 @@ const Nums& StoreCore::end_get(int h, bool bounded) {
   return ss.end;
 }
 
-// What session h holds from position `from` on no longer belongs to its history: bookmarks above it, the end bookmark
-// if it is above, and saved positions from it on (the numbers past them go back unless a line holds the session: the
-// line writes over them as it goes on).
 void StoreCore::drop(int h, int from) {
   store_trace::Scope sc(store_trace::Kind::drop, this);
   sc.arg("h", h).arg("from", from);
@@ -3900,9 +3890,9 @@ bool StoreCore::make_room(size_t removed) {
   store_trace::Scope sc(store_trace::Kind::make_room, this);
   sc.arg_u("removed", removed);
   const int64_t unheld_n = unheld();
-  // The take may count cache at rest that has no SSD copy yet (the row set's policy does). What it lacks of free numbers and of cache that
-  // eviction gives without a write is copied first, in one pass with one wait of the image stream (clean_some), so the steps below evict by
-  // bookkeeping. Without it each plain piece is imaged and waited for by itself (evict_step's fallback): thousands of waits for a set of 23 groups.
+  // The take may count cache at rest without an SSD copy: what
+  // is lacking is copied first, in one pass with one wait
+  // (clean_some), so the steps below evict by bookkeeping.
   if (g.imager && store_s && store_s->has_disk && !rule(TestRule::kTakeCopiesByPiece)) {
     std::vector<int> keep = store_s->pinned;
     keep.insert(keep.end(), store_s->live.begin(), store_s->live.end());
@@ -4274,7 +4264,7 @@ uint64_t StoreCore::wide_digest(uint64_t today) const {
   for (const auto& [off, n] : s.drefs) x.mix(off), x.mix(n);
   x.mix(s.dnum.size());
   for (const auto& [off, c] : s.dnum) x.mix(off), x.mix(c);
-  x.mix(s.dpool.size()), x.mix(s.dpool.free_blocks()), x.mix(0), x.mix(s.dpool.fingerprint());  // the 0 was the retired blocks (none any more): it stays so that recorded traces replay
+  x.mix(s.dpool.size()), x.mix(s.dpool.free_blocks()), x.mix(0), x.mix(s.dpool.fingerprint());  // the 0 stays so that recorded traces replay
   x.mix(s.save_next), x.mix(s.dsave.size());
   for (const auto& [off, sv] : s.dsave) x.mix(off), x.mix(sv);
   for (const auto& [h, e] : s.sess)

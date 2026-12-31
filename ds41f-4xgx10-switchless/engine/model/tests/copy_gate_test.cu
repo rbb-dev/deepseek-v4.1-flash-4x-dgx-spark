@@ -11,8 +11,6 @@
 //  5. A draft pass beside other sessions (with_rows): the trim
 //     against every choice, and a control.
 //  4. Cost: both kernels with and without the learner, 2,000 launches each in a graph, per-launch microseconds (a measurement, no pass bar).
-// Settings it needs: none (the kernel's mode bits are passed in the step's input, as the engine passes copy::mode()); a GPU not in use by
-// a benchmark when the timing is read.
 #include <memory>
 #include <algorithm>
 #include <cmath>

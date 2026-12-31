@@ -552,8 +552,8 @@ struct Model::Impl {
   cudaEvent_t ev_pf[5];    // the last prefill chunk: begin, layers 0-19 done, replay done, head done, end
   cudaEvent_t ev_mark[4];  // Model::mark
 
-  // captured steps: one graph per (rows, context bucket), captured on first use (up to kMaxRows rows: a row
-  // count never used costs nothing); a row count runs eagerly once first
+  // captured steps: a graph per (rows, context bucket), on first
+  // use; a row count runs eagerly once first
   std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs;  // (rows, context bucket, window level as a factor: sf)
   bool warm[kMaxRows + 1] = {};
   // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb); the YaRN
@@ -561,7 +561,6 @@ struct Model::Impl {
   cudaStream_t sa = nullptr, sb = nullptr, sr = nullptr;
   cudaStream_t sx = nullptr;  // the indexer's head weights, beside sb's compressed entries
   cudaEvent_t ev_fork, ev_join[2], ev_keys;
-  // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
   bool sc_live = false;  // this forward forked sc (an l2pf window ran): the forward's end joins it only then (DSGB10_L2PF_SKIP)
   dsk::L2pfState* l2s = nullptr;
@@ -659,7 +658,7 @@ struct Model::Impl {
     bool on = false, check = false;
     bool samp = false;    // sampled rows too (DSGB10_CERT_SAMPLED=0: off): the bound on l / T - log(-log(u))
     int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
-    float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
+    float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
     float *B = nullptr, *clog = nullptr, *xn = nullptr, *logits2 = nullptr;
     comm::ArgMax *cand = nullptr, *gcand = nullptr;

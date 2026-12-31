@@ -1272,8 +1272,6 @@ int main(int argc, char** argv) {
   std::string only = argc > 2 ? argv[2] : "";
   auto want = [&](const char* s) { return only.empty() || only == s; };
   if (const char* r = getenv("PATTN_REPEATS")) g_repeats = std::max(1, std::atoi(r));
-  // the small shapes of the attn_p byte test alone, for compute-sanitizer (racecheck, synccheck): the tool runs the kernels
-  // hundreds of times slower, and a missed barrier shows on one row a CTA as on many
   if (only == "attnsmall") {
     check_late_object();
     test_attn_bits(37, 200, 512, 0, false, true);

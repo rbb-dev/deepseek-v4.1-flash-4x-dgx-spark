@@ -6,7 +6,6 @@
 //
 // The pool's side and the ranks' agreement are one class `E` (see Env below); the tenant is a body with six calls:
 //   plan(want, room_groups) -> BodyPlan   the size it can go to (bytes, its groups, cut when smaller than asked for)
-//   begin(bytes) -> bool                  start committing or dropping; returns at once; anything slower than an allocation
 //                                         runs on the body's own thread; false: this rank could not start
 //   state() -> BodyState                  Running | Done | Failed
 //   info() -> BodyInfo                    bytes held, resident bytes before and after the last change, huge share, ms

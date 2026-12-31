@@ -102,7 +102,7 @@ class Limiter {
     }
     cv_.notify_all();
   }
-  // From the lowest and highest each limit may stand at
+  // This rank's Applied, from where each limit may stand
   Applied applied_tenant() const {
     if (!on()) return {};
     std::lock_guard<std::mutex> l(mu_);

@@ -626,21 +626,22 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   }
 }
 
-// Output projections, by heads: wo_a on every row (this rank's heads); then wo_b on this rank's rows with every
-// rank's slice of it, whose inputs (every rank's wo_a outputs for these rows) an all-to-all brings on
-// the comm stream while this rank's own slice computes. The bf16 partials, added in rank order, are
-// the sums a reduce-scatter of every row's partials gives, for a fifth of its traffic.
+// Output projections, by heads: wo_a on every row; then wo_b
+// on this rank's rows with every rank's slice, whose inputs an
+// all-to-all brings while this rank's own computes. The bf16
+// partials are added in rank order.
 void Model::Impl::attn_out_p(int L, int M) {
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   dsk::gemm_woa_p(p.rs->o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.rs->oq, p.rs->os, st);
-  // DSGB10_PF_WOB_DIST (Adapted from tu95/tu95-dgx-ds4.1, MIT), passes of up to p.wob_dist rows: each rank multiplies EVERY row of its wo_a
-  // output by its own slice of wo_b (one read of 10.5 MB instead of the four slices' 42 MB), the bf16 partials travel in one all-to-all
-  // on the main stream (the queries' q buffer holds them, dead since wo_a; the rows a rank has past M are never summed), and the rank
-  // adds the four partials of its own rows in rank order: the partials are the served form's (one gemm_fp8_p output row depends only on
-  // its row, its slice and K, whatever the row count: test_kernels wobdist) and so is the sum.
+  // DSGB10_PF_WOB_DIST (adapted from tu95/tu95-dgx-ds4.1, MIT),
+  // up to p.wob_dist rows: each rank multiplies every row of its
+  // wo_a output by its own slice of wo_b, the bf16 partials go
+  // in one all-to-all (through the queries' q buffer), and the
+  // rank adds those of its rows in rank order: the served form's
+  // bits (test_kernels wobdist).
   if (p.wob_dist > 0 && M <= p.wob_dist && (size_t)4 * Q * kDim <= (size_t)p.rs->cap * kQ &&
       (size_t)Q * kDim * 2 * kRanks <= ch.cap) {
     const dsk::Fp8Seg mine{g.wob + (size_t)rank * kDim * kOPart, g.sob + (size_t)rank * (kDim / 32) * (kOPart / 32), p.rs->q, kDim};
@@ -734,7 +735,7 @@ void Model::Impl::ffn_p(int L, int M) {
                                {p.rs->ys + (size_t)r0 * (kDim / 32), p.rs->ys, (size_t)Q * (kDim / 32)},
                                {p.rs->ridx + (size_t)r0 * kTopK, p.rs->ridx, (size_t)Q * kTopK * 4},
                                {p.rs->rwts + (size_t)r0 * kTopK, p.rs->rwts, (size_t)Q * kTopK * 4}};
-    comm::allgather_multi(ch, ag, 4, st);  // one trip: short passes wait for the round trip, not for the bytes
+    comm::allgather_multi(ch, ag, 4, st);
   }
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
@@ -747,8 +748,9 @@ void Model::Impl::ffn_p(int L, int M) {
   mc.phases = ovl ? 1 | 4 : 1 | 2 | 4;  // the shared expert is done when the gather was overlapped
   dsk::moe_prefill(p.rs->yq, p.rs->ys, M, p.rs->ridx, p.rs->rwts, kExperts, w.moe, p.rs->moe_ws, p.ymoe, st, mc);
   const bool fuses = dsk::moe_prefill_fuses(M);
-  // The groups' columns. A group's sums travel under the next group's down, in about half its time: the last group is small, as nothing hides its trip. Where the
-  // combine goes with the sums it is the longer of the two: the first group is small, so that the chain starts early. Below some 1,200 rows a trip is all round trip and no
+  // The groups' columns. A group's sums travel under the next
+  // group's down: the last group is small. Where the combine
+  // goes with them, the first is. With few rows a trip has no
   // bytes: equal groups.
   static constexpr int kFused[kColGroups] = {2176, 1664, 896, 384}, kSplit[kColGroups] = {384, 1152, 1664, 1920};
   for (int c = 0, col = 0; c < kColGroups; col += mc.cols, ++c) {

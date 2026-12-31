@@ -96,8 +96,8 @@ class Rule {
 enum Gate { kThresh = 0, kRatio = 1, kMarginal = 2 };  // model::ops::kGate*
 
 struct Cost {
-  // the modelled ms of a step verifying n drafts, n = 0..7: server/cmd.h spec_row_ms (measured at 1k context) for 0..5,
-  // then model/spec.cu spec_fill's rule (the last difference again) for 6 and 7
+  // the modelled time of a step verifying n = 0..7 drafts
+  // (spec_row_ms, then spec_fill's rule)
   float step_ms[kMaxDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f};
   Cost() {
     for (int i = 6; i <= kMaxDrafts; ++i) step_ms[i] = step_ms[i - 1] + std::max(0.f, step_ms[i - 1] - step_ms[i - 2]);

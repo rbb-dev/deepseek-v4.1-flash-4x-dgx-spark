@@ -1,6 +1,5 @@
-// When the server demotes a conversation from L1 (whole) to L2 (quarter slots), and when it gives L2 back (host only:
-// tests/split_pace_test.cpp). Two factors decide a demotion: the conversation's idle age and the pool's pressure, read from the
-// spare numbers (Model::slot_spare) against two marks.
+// Two factors decide a demotion: the conversation's idle age
+// and the pool's spare numbers (slot_spare) against two marks.
 //   --kv-split off     nothing is split.
 //   --kv-split tiered  level 0, spare at or above `high`: nothing, whatever the age.
 //                      level 1, between the marks: pressure p = (high - spare) / (high - low); the idle age a conversation must
@@ -70,8 +69,9 @@ inline bool held(bool waits, bool can_open, double now, double retry_at) {
   return waits ? !(can_open || now >= retry_at) : now < retry_at;
 }
 
-// What the pass does next. `l2`: a conversation holds quarter slots. `cand_idle_s` < 0: no candidate to demote (the least recently
-// used listed conversation no request is in flight on); else its idle age in seconds. `held`: a deferral holds the list.
+// What the pass does next. `cand_idle_s`: the least recently
+// used idle conversation's age, < 0: none to demote. `held`: a
+// deferral holds the list.
 inline Act next(const Level& l, bool l2, double cand_idle_s, bool held) {
 #ifdef PICO_OLD_RULES
   (void)l, (void)l2, (void)cand_idle_s, (void)held;
@@ -183,12 +183,11 @@ constexpr double kRideMs = 250;   // --kv-split-ride-ms: the most often a ride i
 constexpr int kRidePieces = 4;    // --kv-split-ride-pieces: pieces a ride queues
 constexpr int kRideRaised = 64;   // pieces a ride queues under the low mark
 
-// Whether a decoding run carries work for the store between two of its steps: never. Before, the imager rode the runs (a host exchange of
-// the four ranks and the store's bookkeeping between two steps, the image kernels beside the next ones), in the served mode while `ready` was
-// under the high mark or a request waited: on the first real load a run's longest ride took 1.2 ms at the median and 90 ms at the 90th
-// percentile, and still left every stored conversation without its copy. Nothing is done during decode now: a conversation is written when its
-// request ends, inside the command that end already sends (rest_leftover below; Server::finish), and by the idle engine as before.
-// PICO_RIDES builds the gate of before (the red run of tests/split_pace_test.cpp).
+// Whether a decoding run carries work for the store between
+// two of its steps: never. A conversation is written by its
+// request's end (rest_leftover, Server::finish) and by the
+// idle engine. PICO_RIDES: the other gate, for
+// split_pace_test.
 inline bool ride_due(Mode mode, int64_t ready, const Marks& m, bool pending, double now, double last, bool pausing, bool flip_waiting,
                      double ride_ms = kRideMs, bool waiter = false) {
 #ifdef PICO_RIDES
@@ -223,8 +222,6 @@ inline bool gap_copy_due(bool decoders, bool prompt_computes, bool copied_this_g
 // did not need of it goes, in a second command of the same pause, to the least recently used other conversation at rest that still has units
 // without a copy (a long conversation's remainder is written over the following ends, and by the idle engine).
 constexpr int kRestUnits = 32;
-// The units the next copy in a gap may write, from the last one's: over 2.5 ms half as many (never under
-// 4); under 1.5 ms with the whole budget written, twice as many, up to 32.
 constexpr int kGapUnitsMin = 4;
 inline int gap_units(int units, int wrote, double ms) {
   if (ms > 2.5) return std::max(kGapUnitsMin, units / 2);
@@ -321,11 +318,11 @@ inline double run_window(bool pf_waits, bool reading, double owed_ms, double bur
   return std::min(owed_ms > 0 ? owed_ms : burst_max_ms, burst_max_ms);
 #endif
 }
-// Whether a decode run's window is over (serve.cpp burst_over). `window_ms` is the window il_pass gave the run (0: none: the loop's own run of
-// rot_, or a burst's step, both chosen while pfq_ was empty). A run with no window while a long prompt is queued and busy (`pf_busy`: being
-// read, or able to begin) is over at once: nothing else bounds it (pause_for_others returns this before any other term, an arrival's too), so a
-// resume that run()'s own pass queued (resumes in pieces) would wait for the run's own end (measured: 188 s, the decoder's reservation).
-// PICO_WINDOW_V1 (its RED): such a run is never over.
+// Whether a decode run's window is over (serve.cpp
+// burst_over). `window_ms`: the window il_pass gave it, 0:
+// none. A run with none while a long prompt is queued and busy
+// (`pf_busy`) is over at once: nothing else bounds it.
+// PICO_WINDOW_V1 (a test): such a run is never over.
 inline bool window_over(double window_ms, double elapsed_ms, bool pf, bool pf_busy) {
   if (!pf) return false;
 #ifndef PICO_WINDOW_V1
@@ -346,7 +343,6 @@ inline bool pf_waits_left(bool pf_waits, bool queue_empty) {
 #endif
   return pf_waits;
 }
-// The ask's pace: not within 50 ms of the last ask, not within 1 s of a miss.
 inline bool ask_due(double now, double last, double miss_until) { return now - last >= 0.05 && now >= miss_until; }
 // The run ended for a waiter (`id`, its request): when it is asked again and can begin again, the run that was ended for it was a miss,
 // unless it moved since (a unit of its return, its begin, its admission): then the grant is spent, and a later wait of the same

@@ -527,8 +527,8 @@ struct Bench {
     }
   }
 
-  // A row's 64-key blocks (2 window + kmax/64) are split over CTAs, one block each while rows x blocks fits
-  // the 48 SMs, else as many blocks per CTA as it takes (measured best for 1 and 6 rows).
+  // A row's 64-key blocks (2 window + kmax/64) over CTAs: one
+  // each while rows x blocks fits the 48 SMs, else more a CTA.
   void attention(int L, bool pdl) {
     AttnLayer& l = ly[L];
     int kmax = L < 2 ? 0 : kTopk, nblocks = 2 + kmax / 64, per = (M * nblocks + 47) / 48;

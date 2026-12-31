@@ -247,8 +247,7 @@ struct Sampler {
 };
 
 void serve(int fd, Sampler* s) {
-  // the small cores (Cortex-A725; cores 1-4 and 11-14 of a GB10), away from the cores the engine pins (5-8 comm
-  // proxies, 9 the Engram worker, 15 the main thread)
+  // the small cores the engine does not pin
   cpu_set_t set;
   CPU_ZERO(&set);
   for (int c : {1, 2, 3, 4, 11, 12, 13, 14}) CPU_SET(c, &set);

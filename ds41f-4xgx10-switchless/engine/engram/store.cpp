@@ -108,11 +108,12 @@ struct Store::Impl {
   }
   static constexpr int kSmall = 256;
   static constexpr size_t kKeep = 8192;
-  // A prompt's request is resolved in an order of its own, a slice a pass of the loop: until kAhead of its misses wait for a read, or kSlice cells are done
-  // (about 15 us: the drive answers some ten reads meanwhile). The order: by the rows' places in the table, one of each of kStrata equal parts in turn, so that the
-  // reads in flight are always spread over the whole table. A drive answers those evenly, whatever its state; read as asked, or strictly by place, it is slower
-  // in some (docs/findings.md). The slices: the first reads leave at once (all lookups of a full pass take some 20 ms), the tables in use stay small, and a
-  // step's lookups wait for a slice, not for the whole pass.
+  // A prompt's request is resolved a slice a pass of the loop:
+  // until kAhead misses wait for a read or kSlice cells are
+  // done, by the rows' places in the table, one of each of
+  // kStrata parts in turn: the reads are spread over the whole
+  // table, and a step's lookups wait for a slice, not for the
+  // whole pass.
   static constexpr uint32_t kAhead = 512, kSlice = 96, kFetch = 16;  // kFetch: cells ahead whose keys are loaded, and twice that whose table lines are
   static constexpr int kPromptRows = 16384;                          // the most positions a request of the engine has
   static constexpr uint32_t kStrata = 8192;
@@ -376,7 +377,7 @@ struct Store::Impl {
     return false;
   }
 
-  // The cells of a prompt's request, by place (a counting sort over a full pass: 1 to 2 ms)
+  // The cells of a prompt's request, by place
   void sort_cells(const Request& r) {
     const size_t most = size_t(r.n_pos) * kCols;
     if (cells.size() < most) cells.resize(most), sorted.resize(most);  // made for kPromptRows positions at the start

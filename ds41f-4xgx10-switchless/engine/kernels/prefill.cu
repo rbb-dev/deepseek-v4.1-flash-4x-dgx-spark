@@ -69,8 +69,6 @@ __device__ __forceinline__ void cp_async_wait() {
 // Fetch the 128-byte line holding p into L2 (no registers held).
 __device__ __forceinline__ void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 
-// L2 eviction priority per access (MoE): 0 normal (the default), 1 evict_first for weights that
-// stream once, 2 evict_last for data that later CTAs of the same launch read again.
 __device__ __forceinline__ uint64_t l2_policy(int pri) {
   uint64_t p;
   if (pri == 1)
@@ -138,7 +136,6 @@ __device__ __forceinline__ void stg128(void* p, uint4 v, uint64_t pol) {
   else
     *reinterpret_cast<uint4*>(p) = v;
 }
-// A running total that several blocks add to in turn: loads that never come from the L1, with the L2 policy, and the hand-over word.
 __device__ __forceinline__ float4 ldg_cg_f4(const void* p, uint64_t pol) {
   float4 r;
   asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
@@ -161,8 +158,8 @@ __device__ __forceinline__ uint32_t ld_relaxed(const uint32_t* p) {
   asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
-// An entry of k_moe_bucket's list. Before the wait: only where
-// each kernel since the bucket passes on
+// An entry of k_moe_bucket's list, read before the wait only
+// where every kernel since the bucket passes on
 __device__ __forceinline__ int4 ld_tile(const int4* p) {
   const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
   return make_int4(ld_relaxed(q), ld_relaxed(q + 1), ld_relaxed(q + 2), ld_relaxed(q + 3));
@@ -271,12 +268,12 @@ struct GemmArgs {
   int slab;  // SF: row tiles a slab (0: none)
 };
 
-// SF (the default tile, K a multiple of 128): the scales come ahead of their stage. A's: a row's scale bytes of two stages are one 4-byte
-// copy into a ring of two pairs after the stages' data, read from there when the stage is multiplied. B's: each lane loads the word of two
-// stages of the one or two 32-row blocks its columns are in, two stages ahead. The copies' sources are pointers that step on from stage to
-// stage. Without it each lane loads every scale by itself from global memory a stage ahead (12 loads and 40 registers), waits for them, and
-// the compiler, short of registers, works the copies' addresses out anew at every stage. The same bytes enter the same MMAs either way.
-// Two CTAs an SM: a CTA's shared memory and the driver's 1,024 bytes must fit half of the 102,400 the SM is set to, so the ring has 1,024.
+// SF (the default tile, K a multiple of 128): the scales come
+// ahead of their stage: A's two stages in one 4-byte copy into
+// a ring of two pairs, B's a word two stages ahead. The same
+// bytes in the same MMAs. Two CTAs an SM: a CTA's shared
+// memory must fit half of the SM's, so the ring has 1,024
+// bytes.
 template <int BM, int BN, int WM, int WN, int STAGES>
 constexpr bool kScalesAhead = STAGES == 3 && BM == BM / WM * (BN / WN) * 32 && 2 * (STAGES * (BM + BN) * 64 + 2 * BM * 4 + 1024) <= 102400;
 
@@ -291,8 +288,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
-  // n-tiles along x: the CTAs that read the same activation rows run together. With slabs (gemm_slab) the same tiles go slab by slab of row
-  // tiles, inside a slab n-tile by n-tile with the rows fastest.
+  // n-tiles along x: CTAs that read the same rows run together.
   int bx = blockIdx.x, by = blockIdx.y;
   if constexpr (SF)
     if (a.slab) {
@@ -531,9 +527,11 @@ void launch_gemm_fp8_sf(const GemmArgs& a, int ntiles, cudaStream_t st) {
 }
 
 // gemm_fp8_sum4_p: k_gemm_fp8's default tile with the scales ahead of their stage (SF above), run through four parts of K without a stop: the ring of stages
-// goes on into the next part while this one is multiplied. At a part's end the outputs are rounded to bf16 as k_gemm_fp8 rounds them, turned by
-// 4 x 4 shuffles so that a lane holds eight columns of a row, and added in fp32 to the tile's running total, which the same lane wrote at the
-// part before (64 KB a tile, in the L2 all the while); the last part writes the bf16 sum and drops the total's lines.
+// goes on into the next part while this one is multiplied. At
+// a part's end the outputs are rounded to bf16 as
+// k_gemm_fp8's, turned so that a lane holds eight columns of a
+// row, and added in fp32 to the tile's running total; the last
+// part writes the bf16 sum and drops the total's lines.
 struct Sum4Args {
   const uint8_t *xq, *xs, *W, *S;
   int M, K, N, slab;
@@ -549,7 +547,7 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sum4(Sum4Args a) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
   const int M = a.M, KP = a.K / 64, KT = NP * KP, KB = a.K / 32;  // stages a part, in all
-  int bx = blockIdx.x, by = blockIdx.y;  // slabs of row tiles, inside a slab n-tile by n-tile with the rows fastest (k_gemm_fp8)
+  int bx = blockIdx.x, by = blockIdx.y;
   {
     const int nx = gridDim.x, lin = by * nx + bx, s0 = lin / (a.slab * nx) * a.slab, w = lin - s0 * nx, h = min(a.slab, (int)gridDim.y - s0);
     by = s0 + w % h, bx = w / h;
@@ -839,10 +837,8 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
     }
     const uint8_t* sa0 = smem + (kt % STAGES) * STG;
     const uint8_t* sb0 = sa0 + SA;
-    // fp32 outputs (the gate's logits): a stage's 4 MMAs per output sum into a fresh accumulator
-    // that is then added with an fp32 add. One chain of tensor-core accumulations over K = 5120
-    // loses ~1e-5 relative (torch: ~2e-7); per-stage partials keep it at fp32 rounding level.
-    // bf16 outputs (wo_a) do not need it.
+    // fp32 outputs (the gate's logits): partial sums a stage, for
+    // fp32 rounding; bf16 outputs (wo_a) do not need it.
     float part[MI][NI][4];
 #pragma unroll
     for (int mi = 0; mi < MI; ++mi)
@@ -1012,10 +1008,7 @@ struct MoePArgs {
   float* y;                   // [M][5120]
   int* done;                  // [40][ceil(M / 64)] picks finished per (column block, row group): fused combine
   int cb0, ncb;               // down and combine: column blocks [cb0, cb0 + ncb) of 128
-  int l2;  // L2 priorities, bits: 1 up's weights evict_first for experts with one tile, 2 down's
-           // likewise (and the combine's single-use traffic evict_first), 4 x (up), h and the fused
-           // down's outputs evict_last;
-           // 8 alone: the hinted instructions with evict_normal everywhere; 0: no hints at all
+  int l2;
   int gcb;  // k_moe_down_g: column blocks per CTA
   int upf;  // k_moe_up_p: weights prefetched into L2 this many chunks past the registers' (0: none)
   void* room = nullptr;  // k_moe_up_pipe: pipe_room_bytes
@@ -1025,10 +1018,8 @@ enum { kEarlyUp = 1, kEarlyDown = 2 };
 
 constexpr int kColBlocks = kDimP / 128, kGroupRows = 64;
 
-// Where the i-th of nt tiles in descending order runs when k > 0: the order takes one tile from the
-// front (the experts with most picks, whose later tiles find the weights in L2 and compute) and then k
-// from the back (one-tile experts, which stream their weights), so that DRAM and the tensor cores work
-// side by side.
+// Where the i-th of nt tiles in descending order runs (k > 0):
+// one from the front, then k from the back (one-tile experts).
 __device__ __forceinline__ int tile_pos(int i, int nt, int k) {
   if (k <= 0) return i;
   const int f = (nt + k) / (k + 1);  // front tiles
@@ -1155,9 +1146,9 @@ __global__ void k_moe_sortpos(const int* __restrict__ idx, const int* __restrict
 // rows q*64 + 16w .. +15 (L3 layout: each lane loads its own 16 bytes per 64 k) straight from global
 // into registers, KU steps ahead, while the tile's gathered activation rows pass through shared
 // memory in chunks of 64*KU k (double-buffered cp.async). Activation fragments follow L3's k order.
-// CS: w1's and w3's scales from their 1-bit code (a.w.c1, c3): a step's word is its code word or, flagged
-// raw, the raw one (the decode's k_moe_up), into the same MMAs in the same order. The tiles' flags are read
-// first, in by the time the weights' loads go out (they wait for the tile's token ids).
+// CS: w1's and w3's scales from their 1-bit code (a.w.c1, c3)
+// or, flagged raw, the raw ones, into the same MMAs. The
+// tiles' flags are read first.
 template <int KU, bool H, bool CS = false>
 __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   constexpr int KC = 64 * KU, NCH = kDimP / KC;
@@ -1176,8 +1167,9 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   const int e = te.x, base = te.y, rows = te.z;
   const int q = blockIdx.x, nq = q * 4 + warp;  // this warp's n16 group of w1 / w3
   const int mt = (rows + 15) / 16;              // m16 tiles with rows
-  // CS: the tiles' code blocks (cbo: their word offset) and raw flags: sfl[warp][3 mat + j], steps 32j .. 32j + 31
-  // of w1 (mat 0) or w3, read beside the token ids (in shared memory: in registers they spill)
+  // CS: the tiles' code blocks (cbo) and raw flags:
+  // sfl[warp][3 mat + j], steps 32j .. 32j + 31 of w1 (mat 0),
+  // w3
   __shared__ uint32_t sfl[CS ? 4 : 1][8];
   const uint32_t cbo = CS ? ((uint32_t)e * kT13P + nq) * kB13P : 0u;
   uint32_t fword = 0;
@@ -1208,8 +1200,6 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   const uint8_t* w3p = a.w.w3 + (size_t)e * a.w.step13 + ((size_t)nq * kP1P * 32 + lane) * 16;
   const uint8_t* s1p = a.w.s1 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
   const uint8_t* s3p = a.w.s3 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
-  // the L2 prefetch of a chunk: lanes 0-15 the 16 lines of this warp's w1 rows, 16-31 of w3's, lanes 0
-  // and 1 the line of s1's and s3's
   const uint8_t* wpf = (lane < 16 ? a.w.w1 : a.w.w3) + (size_t)e * a.w.step13 + (size_t)nq * kP1P * 512 + (lane & 15) * 128;
   const uint8_t* spf = (lane & 1 ? a.w.s3 : a.w.s1) + (size_t)e * kS13P + (size_t)nq * kP1P * 32;
   uint4 wa[KU][2], wb[KU][2];
@@ -1344,7 +1334,6 @@ __device__ __forceinline__ void mbar_arrive_cp_async(uint32_t bar) {
   asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar) : "memory");
 }
 // mma_e4m3_e2m1_sel (whole scale words, the bytes picked by the MMA's selectors) is in common.cuh.
-// N (4, 8 or 16) bytes global -> shared, zero-filled when !pred, with the L2 policy when H.
 template <bool H, int N>
 __device__ __forceinline__ void cp_async_n(uint32_t dst, const void* src, bool pred, uint64_t pol) {
   static_assert(N == 4 || N == 8 || N == 16, "cp.async moves 4, 8 or 16 bytes");
@@ -1500,8 +1489,7 @@ __global__ void __launch_bounds__(32 * (C + 1), UpWs<C, KU, S>::kMinBlocks) k_mo
 #pragma unroll
       for (int j = 0; j < (KU + 1) / 2; ++j)
         sfaw[mi][j] = reinterpret_cast<const uint32_t*>(SA + (mi * 16 + g + 8 * (lane & 1)) * (KC / 32))[j];
-    // The chunk's MMAs; FULL (all 4 m16 tiles have rows: most tiles of a long chunk) without a branch between
-    // them, so that the compiler can interleave the next unit's loads and unpacking with this one's MMAs.
+    // The chunk's MMAs; FULL: no branch between them.
     auto chunk = [&](auto full) {
       constexpr bool FULL = decltype(full)::value;
 #pragma unroll
@@ -1575,9 +1563,9 @@ __global__ void __launch_bounds__(32 * (C + 1), UpWs<C, KU, S>::kMinBlocks) k_mo
 
 #include "kernels/up_pipe.cuh"
 
-// The fused combine for one (column block, row group) whose picks are all done: per row, the outputs
-// summed in ascending expert id in fp32, then the shared expert; 16 threads per row, 8 columns each.
-// The dout lines are dead afterwards and leave L2 without a write-back.
+// The fused combine of one (column block, row group): per row,
+// the outputs in ascending expert id in fp32, then the shared
+// expert; 16 threads a row.
 template <bool H>
 __device__ void combine_group(const MoePArgs& a, int cb, int grp) {
   const int sub = threadIdx.x & 15, c0 = cb * 128 + 8 * sub;
@@ -1622,9 +1610,9 @@ __device__ void combine_group(const MoePArgs& a, int cb, int grp) {
 
 // Down: CTA = (128 output columns, one 64-row tile of an expert), 4 warps of 2 n16 groups each; the
 // tile's h rows (all of K = 576) sit in shared memory, w2 streams from global into registers.
-// FUSED: column-block-major order (one column block of all picks' outputs, P x 256 B, stays in L2),
-// and each CTA counts its rows into their (column block, 64-row group); the CTA that completes a
-// group runs its combine. Otherwise k_moe_combine runs afterwards over outputs that went to DRAM.
+// FUSED: column-block-major; the CTA that completes a (column
+// block, 64-row group) runs its combine. Otherwise
+// k_moe_combine runs afterwards.
 // CS: w2's scales from their 1-bit code (a.w.c2), as in k_moe_up_p; the flags read before the h rows.
 template <bool FUSED, bool H, bool CS = false>
 __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
@@ -2493,7 +2481,7 @@ constexpr int kTileOrder = 0;   // tile_pos's k by default (0: descending count)
 constexpr int kUpPrefetch = 0;  // k_moe_up_p's L2 prefetch distance in chunks by default (0: none)
 constexpr int kUpKernel = 1;    // the up kernel by default: k_moe_up_ws's shape 1 (4 consumer warps, 2 stages of 128 k)
 constexpr int kDownKernel = 1;  // the down kernel for chunks of down_ws_rows() rows or more: k_moe_down_ws's shape (down_ws_shape)
-constexpr int kDownWsRows = 4096;  // below it k_moe_down_p: a short chunk has too few tiles for the mover's ring to pay
+constexpr int kDownWsRows = 4096;  // below it k_moe_down_p
 // DSGB10_PF_DWS: unset, the default (kDownWsRows); 0, k_moe_down_p at every size; N > 0, k_moe_down_ws from N rows a chunk
 int down_ws_rows() {
   static const int rows = [] {
@@ -2505,8 +2493,9 @@ int down_ws_rows() {
   return rows;
 }
 
-// DSGB10_PF_DOWN_CS=1: k_moe_down_g reads w2's scales from their 1-bit code when the weights carry it (k_moe_down_g_cs:
-// the same bits, fewer scale bytes); unset or anything else, the raw scales (k_moe_down_g). Read once.
+// DSGB10_PF_DOWN_CS=1: k_moe_down_g reads w2's scales from
+// their 1-bit code (k_moe_down_g_cs: the same bits). Read
+// once.
 bool pf_down_cs() {
   static const bool on = [] {
     const char* e = std::getenv("DSGB10_PF_DOWN_CS");
@@ -2560,7 +2549,7 @@ void launch_up_ws_shape(const MoePArgs& a, int maxt, bool h, bool cs, cudaStream
 
 // k_moe_up_pipe: its tiles, then one block an SM. room: pipe_room_bytes(P, E), 128-byte aligned
 constexpr int kUpPipe = 7;  // PrefillTuning::upk
-constexpr int kUpPipeRows = 4096;  // below, its one block an SM has too few pieces (level at 4,096 rows, 5 % faster at 8,192); a test of the kernels sets kUpPipe with fewer
+constexpr int kUpPipeRows = 4096;  // below, too few pieces for one block an SM
 void launch_up_pipe(const MoePArgs& a, void* room, bool cs, cudaStream_t st) {
   using K = void (*)(MoePArgs, PipeHead*, const int4*);
   static const K ks[2] = {k_moe_up_pipe<false>, k_moe_up_pipe<true>};
@@ -2624,16 +2613,11 @@ void launch_down_ws(const MoePArgs& a, int v, int maxt, bool h, bool cs, cudaStr
   }
 }
 
-// Where the scales ahead of their stage are faster (measured from 128 to 8,192 rows with the engine's widths, 9 and 14 tiles). K = 5120: 1 to 14 %,
-// but not at 140 and 144 tiles, a first wave of two tiles an SM and then about one for each: there the launch ends later than the other kernel's.
-// K = 1280 and 2048: up to 4 % from this much work on; below it the last wave decides, -5 to +4 %.
 bool scales_ahead_wins(int K, int tiles) {
   return (int64_t)tiles * K >= 960 * 2048 || (K >= 4096 && (tiles <= 136 || tiles > 144));
 }
 
-// Row tiles a slab. Weights larger than the L2 (24 MiB) are read from memory again for every row of tiles when the n-tiles go first; the Engram's
-// (4 x 6,400 columns, K = 6144, 150 MiB) ran at 55 TFLOPS, bound by memory. In slabs whose activations stay in the L2 every weight is read once
-// a slab: 170 to 180 TFLOPS with 9 MiB a slab, 12 row tiles (4 to 20 measured, from 1,024 to 8,192 rows).
+// Row tiles a slab.
 int gemm_slab(int K, int bm, int64_t weights) { return weights > 24 << 20 ? std::max(1, (9 << 20) / (bm * K)) : 0; }
 
 template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
@@ -2658,8 +2642,6 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
     if (segs[i].N % 64) die("gemm_fp8_p: segment %d N=%d not a multiple of 64", i, segs[i].N);
     all128 &= segs[i].N % 128 == 0;
   }
-  // Tiles (measured at M = 2048 / 4096, docs in README): 128x128 with 4 warps of 64x64 and 3 stages
-  // (48 KB, two CTAs per SM) beats 8-warp and 128x256 / 256x128 tiles by 5-25 %.
   const int v = g_tune.fp8;
   if (epi == kEpiSwiglu) {
     if (n_inter % 64) die("gemm_fp8_swiglu_p: N=%d", n_inter);
@@ -2708,7 +2690,7 @@ void gemm_fp8_sum4_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg& 
   constexpr size_t smem = 3 * 256 * 64 + 2 * 128 * 4;
   static const bool once = [] { set_smem(k_gemm_fp8_sum4, smem); return true; }();
   (void)once;
-  const int mt = (M + 127) / 128, slabs = std::max(1, (mt + 10) / 11);  // a slab's rows (128 x 4 K bytes a tile), the totals in flight and the weights' front in the L2
+  const int mt = (M + 127) / 128, slabs = std::max(1, (mt + 10) / 11);
   const Sum4Args a{xq, xs, seg.W, seg.S, M, K, seg.N, (mt + slabs - 1) / slabs, grp.x - K, grp.xs - K / 32, grp.W - (size_t)K * 8, grp.S - K / 32, seg.y, total};
   launch_pdl(k_gemm_fp8_sum4, dim3(seg.N / 128, mt), dim3(128), smem, st, true, a);
 }
@@ -2781,7 +2763,7 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
                      cudaStream_t st) {
   if (M < 1 || K % 64 || N % 64) die("gemm_fp8w_f32_p: M=%d N=%d K=%d", M, N, K);
   G16Args a{x, K, M, K, W, S, N, N, y, nullptr, nullptr, nullptr};
-  // one M tile of 128 rows: W read once
+  // one M tile of 128 rows
   launch_gemm16<128, 64, 64, 32, 3, true>(a, st);
 }
 
@@ -2994,7 +2976,8 @@ void moe_band_down(const comm::DevChannel& ch, BandRun& run, int which, int MA, 
     CUDA_CHECK(cudaFuncSetAttribute(k_band_rs<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     CUDA_CHECK(cudaFuncSetAttribute(k_band_arrive, cudaFuncAttributePreferredSharedMemoryCarveout, 100));  // it waits: its SM must not lose the shared memory the bands need
     CUDA_CHECK(cudaFuncSetAttribute(k_band_bell, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    // the running totals' lines belong to them alone, as ds41-fast's StreamL2PolicyGuard keeps them; from 17 MiB on the weights' own reuse goes
+    // the running totals' lines, as ds41-fast's
+    // StreamL2PolicyGuard keeps them
     CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, (size_t)kBandPinMiB << 20));
     return true;
   }();
@@ -3044,9 +3027,6 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   if (M < 1 || E < kTopK || E > 1024) die("moe_prefill: M=%d E=%d", M, E);
   const MoePWs b = carve(ws, M, E);
   const int P = M * kTopK, maxt = E + P / kTileRows + 1;
-  // L2 priorities (MoePArgs::l2): 7 = weights evict_first unless the expert has several tiles, the
-  // combine's single-use traffic evict_first, re-read activations evict_last. At M = 8192 that is
-  // 19.2 ms against 21.5 without hints (weights of multi-tile experts stay for their next tile).
   const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
   if (cfg.col0 % 128 || cfg.cols % 128 || cfg.col0 + cfg.cols > kDimP) die("moe_prefill: columns %d +%d", cfg.col0, cfg.cols);
   const int cb0 = cfg.col0 / 128, ncb = cfg.cols ? cfg.cols / 128 : kColBlocks - cb0;
@@ -3054,9 +3034,6 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
              b.pos_of, b.hq, b.hs, b.dout, b.shout, y, b.done, cb0, ncb, l2, 0,
              g_tune.upf >= 0 ? g_tune.upf : kUpPrefetch, b.room};
   const int ndone = kColBlocks * ((M + kGroupRows - 1) / kGroupRows);
-  // Fused combine while one column block of all picks' outputs plus the h rows it re-reads per column
-  // block (P x (256 + 576) B) fit L2 comfortably: up to M ~ 2.5k (saves ~0.7 ms at M = 2048); beyond,
-  // the re-read h rows thrash L2 and a separate combine over outputs in DRAM is faster.
   const bool fused = moe_prefill_fuses(M);
   // The shared expert (compute-bound) can run on a side stream while the routed experts stream
   // their weights; the combine joins both.
@@ -3088,7 +3065,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   // DSGB10_PF_DOWN_CS=1)
   const bool cs13 = w.c1.code && w.c3.code, cs2 = w.c2.code != nullptr;
   const int upk = g_tune.upk >= 0 ? g_tune.upk : M >= kUpPipeRows ? kUpPipe : kUpKernel;
-  if ((cfg.phases & 5) == 5 && upk > 0 && upk < kUpPipe) a.early = kEarlyUp;  // only the scatter and the positions since the bucket
+  if ((cfg.phases & 5) == 5 && upk > 0 && upk < kUpPipe) a.early = kEarlyUp;  // early: only scatter and positions ran since the bucket
   if ((cfg.phases & 12) == 12 && upk > 0 && upk < kUpPipe) a.early |= kEarlyDown;
   if ((cfg.phases & 4) && upk > 0) {
     launch_up_ws(a, upk, maxt, h, cs13, st);

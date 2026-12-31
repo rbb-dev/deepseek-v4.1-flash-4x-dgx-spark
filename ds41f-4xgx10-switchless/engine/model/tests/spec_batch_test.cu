@@ -100,10 +100,6 @@ int main() {
     for (int R = 65; R <= 96; ++R)  // the steps of 65 to 96 rows run the bodies they ran with ten buckets
       check(spec_body_rows(R) == (R <= 80 ? 80 : 96), "wide bodies: 65 to 96 rows run the same bodies as before", R);
   }
-  // the prices of the bodies past 96 rows (wide_step_price): a table of zeros gives the line at every row count and session count, the
-  // trims then choosing as without it; a measured table prices the 112- and 128-row bodies by the 96-row body's line price times its ratio
-  // at the step's sessions; and a step whose tokens' gain sits between the line's ratio and the table's goes wide with the table only
-  // (RED: without wide_step_price the gate has only the line)
   {
     const float wc[4] = {15.5f, 3.33f, 57.f, 1.1f};  // the served line (server/served.h DSGB10_WIDE_COST)
     // the equalities below on a line whose products and sums are exact in fp32 (eighths): whether the compiler fuses a multiply and an

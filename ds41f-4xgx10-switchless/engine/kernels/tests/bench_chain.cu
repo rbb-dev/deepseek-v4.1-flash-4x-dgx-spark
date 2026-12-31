@@ -1,13 +1,10 @@
-// The decode / verify step as engine/model's runner chains it (model.cu), on one rank with synthetic
-// weights: this directory's GEMVs and MoE and attn's compressor rows, indexer head weights and mHC
-// projections run for real; collectives, attention and the indexer are STAND-INs that hold the stream
-// as long as the 4-rank engine measured them (docs/engine.md, "Step times"). A stand-in waits for its
-// predecessor, lets the next kernel launch (PDL, as the fused collectives do once they have posted)
-// and holds for its time, so the weight kernels get the same windows to load ahead in as in the
-// engine. The side stream has the engine's mixes: hc_project of this rank's 5120 columns per
-// sublayer, the attention's partials riding its all-gather and summed by a one-block kernel
-// (mix_ranks; here hc_finish), the FFN's by a one-block collective that spins for as long as the
-// engine's (mix_allreduce; here a stand-in).
+// The decode / verify step as engine/model's runner chains it (model.cu), on one rank with synthetic weights.
+// A stand-in waits for its predecessor, lets the next kernel
+// launch (PDL) and holds for its time: the windows to load
+// ahead are the engine's. The side stream has the engine's
+// mixes: hc_project a sublayer, the attention's partials
+// summed by a one-block kernel, the FFN's by a spinning
+// stand-in.
 //
 //   bench_chain [--rows R (1..64; past 16: --experts U, variants wide/wmoe/wdense/hgemm)] [--experts U] [--routes FILE [--windows N]] [--scales L] [--head NPY]
 //               [--rounds N] [--variants a,b,...] [--ar-us 14] [--arf-us 18] [--ag-us 18] [--mix-us 49.5]

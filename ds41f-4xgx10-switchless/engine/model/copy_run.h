@@ -66,9 +66,10 @@ CPY_HD inline void run_drop(Run& r) { r.cur = 0, r.len = 0; }
 // A request's first spec step (a given step) starts the unit over.
 CPY_HD inline void run_reset(Run& r) { r = Run{}; }
 
-// The tokens the step emitted past its first row, then its bonus, walk the cursor while each equals the source's token. u: the
-// unit's mirror and the positions it holds (a source position the ring no longer holds drops the cursor); pos0: the step's first
-// row's position (= the bonus the cursor was left at); rows: the step's tokens (rows[0] is that bonus, rows[1 .. count) the
+// The step's tokens past its first row, then its bonus, walk
+// the cursor while each equals the source's. u: the unit's
+// mirror; pos0: the first row's position; rows: the step's
+// tokens (rows[0] the bonus before, rows[1 .. count) the
 // accepted drafts); count: the tokens it emitted.
 CPY_HD inline void run_walk(Run& r, const Unit& u, int pos0, const int32_t* rows, int count, int32_t bonus) {
   if (r.cur <= 0) return run_drop(r);
@@ -155,8 +156,9 @@ CPY_HD inline bool long_follows(Run r, const Unit& u, int pos0, int step_rows, i
 constexpr int kShareDrafts = 15;
 CPY_HD constexpr int share_ents(int sessions) { return sessions == 3 ? 3 : 2; }  // long copies a shared step may take
 constexpr float kShareHold = 0.985f, kShareTail = 0.6f;
-// What the trims take copied token j for: 0.985 of the one before it (one that failed ends the run, so they rarely do), but at most 0.6 past the seventh: the rows
-// beyond the usual ones are the first to go, and push out no draft of another session that is likelier than not
+// What the trims take copied token j for: a little less than
+// the one before, much less past the seventh: the rows beyond
+// the usual ones are the first to go
 CPY_HD inline float share_worth(int j) {
   float v = kShareHold;
   for (int i = 0; i < j; ++i) v = v * kShareHold;
@@ -208,9 +210,9 @@ inline int long_line(char* b, size_t n, const LongRows& l, int verify_rows) {
   return std::snprintf(b, n, ", long copy steps: rows past the first reject %d of %d, of %d verify rows", l.past, l.rows, verify_rows);
 }
 
-// The 7-draft block (DSGB10_DRAFT_MAX=7, DSGB10_DRAFT_DYN=L) runs after a step that accepted at least L drafts, but never
-// while a cursor is live at the bonus: a copy row costs a lookup and its chance is learned from our traffic; rows 6 and 7 of the block
-// cost two more rows of the draft pass and lie past the depths the confidence network covers.
+// The 7-draft block (DSGB10_DRAFT_MAX=7, DSGB10_DRAFT_DYN=L)
+// runs after a step that accepted at least L drafts, never
+// while a cursor is live at the bonus.
 CPY_HD inline bool block_runs(const Run& r, int accepted, int dyn) {
 #ifdef COPY_RUN_TEST_NO_BLOCK_RULE  // tests/copy_run_test.cpp: the block without the rule; no engine build defines it
   return accepted >= dyn;

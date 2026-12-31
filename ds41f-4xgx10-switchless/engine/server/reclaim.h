@@ -327,10 +327,10 @@ inline int run_snaps(int pos0, int max_new, int every, int slack) {
   return n > 0 ? (int)n : 0;
 }
 
-// The numbers a consumer's command copies first, of the cache at rest that has no copy on the SSD yet: what the consumer still lacks after
-// the spare numbers and the cache that is already copied (`clean`), never more than there is (`uncopied`). 0: nothing to copy, or nothing
-// lacking. The copy is made in the consumer's own pause and the numbers are then taken by bookkeeping (Server::give_back). The older rule:
-// 0 always (uncopied cache was not counted: lines were detached and the prefill's second set sent back instead).
+// The numbers a consumer's command copies first: what it lacks
+// after the spare numbers and the cache already copied
+// (`clean`), never more than there is (`uncopied`). The copy
+// is made in the consumer's own pause (Server::give_back).
 inline int64_t copy_need(int64_t want, int64_t spare, int64_t clean, int64_t uncopied) {
 #ifdef PICO_OLD_RULES
   (void)want, (void)spare, (void)clean, (void)uncopied;
@@ -353,10 +353,9 @@ inline std::vector<int> copy_pins(const std::vector<int>& own) {
 #endif
 }
 
-// How much one copy command is asked to free. A consumer that would otherwise wait or fail (`waits`) has exactly its lack copied. A bookmark's
-// room is asked before every decoding run and is best effort: copying only its few numbers would put a copy's pause before every run on a
-// store of uncopied cache, so a batch of kBookmarkBatch numbers is copied (never more than there is) and the next runs find copied cache:
-// at most one such pause per kBookmarkBatch numbers of bookmark room taken. The older rule: the lack, every time.
+// How much one copy command frees: a consumer that would wait
+// or fail (`waits`) has exactly its lack copied; a bookmark's
+// room is best effort, kBookmarkBatch numbers.
 constexpr int64_t kBookmarkBatch = 32;
 inline int64_t copy_batch(int64_t need, int64_t uncopied, bool waits) {
 #ifdef PICO_OLD_RULES
@@ -368,11 +367,10 @@ inline int64_t copy_batch(int64_t need, int64_t uncopied, bool waits) {
 #endif
 }
 
-// The positions of an entry a decoding run can write before it ends, for the room its bookmarks are asked: with a step limit (the turn rule's
-// turn_steps) the steps times the most positions a step accepts; with none, kRunHorizonSnaps bookmarks' worth (a run that goes on past them takes
-// its later bookmarks from the numbers that are free then, as a run whose room was refused does). Never more than the entry's max_new.
-// The older rule: max_new itself, the whole reply's bookmarks asked again at every run (measured under an agent load: 357 idle lines detached for them, and the
-// prefill's second set sent back 898 times).
+// The positions a run can write before it ends, for its
+// bookmarks' room: with a step limit the steps times the most
+// a step accepts, else kRunHorizonSnaps bookmarks' worth.
+// Never more than the entry's max_new.
 constexpr int kRunHorizonSnaps = 2;
 inline int run_reach(int max_new, int turn_steps, int per_step, int every) {
 #ifdef PICO_OLD_RULES
@@ -452,8 +450,8 @@ inline bool lend_pays(double rate, int64_t runway, int64_t left, double park_s) 
 }
 // The positions a lent line goes on before it needs room back: what it keeps (`kept`) beyond the read's position and kLendKeep pieces.
 inline int64_t lend_runway(int kept, int pos, int cap) { return std::max<int64_t>(0, (int64_t)kept - ((int64_t)pos + (int64_t)kLendKeep * cap)); }
-// What a park costs: the conversation's `bytes` at the rate parks have had (`bytes_per_s`; 0: none timed yet, and kParkBytesPerS is an ESTIMATE,
-// not a measurement), at least kParkMinS. PICO_OLD_RULES: nothing.
+// What a park costs: `bytes` at the parks' rate, at least
+// kParkMinS. PICO_OLD_RULES: nothing.
 constexpr double kParkMinS = 1.0, kParkBytesPerS = 1.0e9;
 inline double park_cost_s(double bytes, double bytes_per_s) {
 #ifdef PICO_OLD_RULES
@@ -538,8 +536,7 @@ inline int lend_tier_groups(int engram, int set, bool set_in_use) {
   return engram + (set_in_use ? 0 : set);
 #endif
 }
-// What a park's sample is worth as a rate (bytes a second): none when it wrote under kParkSampleMinBytes or took under 50 ms (a conversation that was
-// mostly imaged already is a fast park of little: it must not price the next one). PICO_OLD_RULES: any sample.
+// PICO_OLD_RULES: any sample.
 constexpr double kParkSampleMinBytes = 64.0 * 1048576;
 inline double park_rate_sample(double bytes, double dt) {
 #ifdef PICO_OLD_RULES

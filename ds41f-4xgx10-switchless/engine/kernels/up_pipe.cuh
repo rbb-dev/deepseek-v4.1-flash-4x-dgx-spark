@@ -5,7 +5,7 @@
 // Included by prefill.cu inside its anonymous namespace.
 constexpr int kPipeRows = 96, kPipeCols = 192, kPipeGrps = kPipeCols / 16, kPipePans = kInterP / kPipeCols;
 constexpr int kPipeStages = 4, kPipeLoad = 3, kPipeCalc = 12, kPipeThreads = 512;
-constexpr int kPipeRunSteps = 8, kPipeRunRing = 4;  // the look-ahead into the L2: runs of 512 k, at most four ahead of the loaders
+constexpr int kPipeRunSteps = 8, kPipeRunRing = 4;
 static_assert(kInterP % kPipeCols == 0 && kP1P % kPipeRunSteps == 0 && kP1P % 2 == 0 && kPipeStages % 2 == 0);
 struct PipeHead {
   int tiles;           // written by k_moe_pipe_tiles
@@ -23,13 +23,13 @@ struct alignas(128) PipeSmem {
   static_assert(sizeof(Stage) % 128 == 0);  // so that a place in a stage keeps its bits below 128 in every stage
   uint4 xsc[kPipeRunRing][kPipeRows];       // a run's scales: 16 bytes a row, the scout's one request for 512 k (a request a stage is eight times as many)
   uint32_t code[kPipeRunRing][2 * kPipeGrps][kPipeRunSteps];  // CS: the groups' code words
-  uint4 place[32 * kPipeCalc];  // a calculating lane's addresses, at_a, at_w, at_s, at_g: one load where their making is thirty instructions and four registers
+  uint4 place[32 * kPipeCalc];
   uint64_t full[kPipeStages], empty[kPipeStages], job_full[2], job_empty[2], run_full[kPipeRunRing], run_empty[kPipeRunRing];
   int tok[2][kPipeRows];
   float rw[2][kPipeRows];
   uint32_t raw[2][kPipeGrps * 8];           // CS: [group][3 mat + j]: steps 32 j .. 32 j + 31 whose scale word is raw
   int4 job[2];                              // expert (-1: no more), first n16 group, first bucket position, rows
-  int keep[2];                              // bit 0 the weights, bit 1 the activations stay in the L2 for the next piece
+  int keep[2];
 };
 constexpr int kPipeSmem = sizeof(PipeSmem);
 static_assert(kPipeSmem <= 99 * 1024);
@@ -57,9 +57,10 @@ __device__ __forceinline__ void cp_bulk_pol(uint32_t dst, const void* src, uint3
 }
 __device__ __forceinline__ void prefetch_l2_keep(const void* p) { asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(p)); }
 
-// The work queue, ds41-fast's emit_p43a (include/ds41_prefill_w1w3_tiled.cuh): waves of 48 pieces, one an SM, that mix experts with several tiles, whose weights are in the
-// L2 after the first, with experts of one tile, which stream theirs. Within a wave an expert's tiles of one panel stand side by side, and a tile's panels a short
-// way apart. One CTA of 1024 threads after k_moe_bucket; one prefix over (experts of one tile) << 16 | tiles of the others.
+// The work queue, ds41-fast's emit_p43a
+// (include/ds41_prefill_w1w3_tiled.cuh): waves of 48 pieces,
+// one an SM, that mix experts of several tiles with one-tile
+// ones. One CTA of 1024 threads after k_moe_bucket.
 __device__ __forceinline__ int pipe_count(int rows) { return rows > kPipeRows ? (rows + kPipeRows - 1) / kPipeRows : (int)(rows > 0) << 16; }
 __global__ void __launch_bounds__(1024) k_moe_pipe_tiles(const int* cnt, const int* off, int E, PipeHead* head, int4* out) {
   constexpr int NT = kPipePans, PER = 48 / NT;  // tiles a wave
@@ -118,7 +119,7 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
   // setmaxnreg: what does is saved to memory and read back in every stage (ds41-fast keeps such values in shared memory for the same reason).
   if (tid >= 32 * kPipeCalc) asm volatile("setmaxnreg.dec.sync.aligned.u32 56;");
 
-  if (tid >= 32 * (kPipeCalc + kPipeLoad)) {  // the scout: the next piece's rows, weights and flags ahead of everyone, and its lines into the L2
+  if (tid >= 32 * (kPipeCalc + kPipeLoad)) {
     const int lane = tid & 31, pieces = head->tiles * kPipePans;
     const uint32_t jfull0 = smem_addr(sm.job_full), jempty0 = smem_addr(sm.job_empty), rempty0 = smem_addr(sm.run_empty);
     uint32_t runs = 0;
@@ -315,7 +316,7 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
         rows16(std::integral_constant<int, 0>{}), rows16(std::integral_constant<int, 1>{}), rows16(std::integral_constant<int, 2>{});
         auto group = [&](auto it, auto mt) {
           constexpr int i = decltype(it)::value, mat = decltype(mt)::value;
-          const uint4 v = lds4<AT + i * 512 + mat * kPipeGrps * 512>(pw);  // read for each half: kept, the other half's words cost eight registers, and those spills
+          const uint4 v = lds4<AT + i * 512 + mat * kPipeGrps * 512>(pw);
           const uint32_t w[2] = {blk ? v.y : v.x, blk ? v.w : v.z}, sb = lds1<AT + i * 32 + mat * kPipeGrps * 32>(pg);
 #pragma unroll
           for (int h = 0; h < 2; ++h) {

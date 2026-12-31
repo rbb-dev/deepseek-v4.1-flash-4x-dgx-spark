@@ -51,10 +51,10 @@ inline Why sample_end(int32_t token, int32_t vocab) {
 }
 
 // The temperature the engine samples a request at: greedy at 0, else at least kRefMinTemperature, as DeepSeek's reference sampler
-// (deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py:1291-1293: `if temperature == 0: return logits.argmax`, then
-// `logits / max(temperature, 1e-5)`). The sampler, the certified head and the drafter all divide by this one value: below 1e-5 the
-// sampler's 1 / T overflowed (1e-38: every logit above 3.4 became +inf, the lowest such id won, the logprobs were NaN). Every
-// T >= 1e-5 is passed as it is. (T < 0 and NaN are refused before: check_start.)
+// (DeepSeek-V4.1-Flash-1017 inference/model.py: `if
+// temperature == 0: argmax`, else `logits / max(temperature,
+// 1e-5)`). The sampler, the certified head and the drafter all
+// divide by this one value. T < 0 and NaN are refused before.
 constexpr float kRefMinTemperature = 1e-5f;
 inline float temperature_floor(float t) { return t > 0.f && t < kRefMinTemperature ? kRefMinTemperature : t; }
 

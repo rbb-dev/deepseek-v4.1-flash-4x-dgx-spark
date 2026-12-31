@@ -1,7 +1,6 @@
 // The state operations a request's admission puts in the command that carries its prompt, as a function of what the server decided (host only; tested by
-// tests/admission_ops_test.cpp). The server saves the slot's own conversation first (its ops are `persist`), reserves the request's memory, attaches the slot to
-// the request's session, sets the factor, tells the store the conversation's id (a new session only), and then loads, restores and copies from the base. A command
-// holds kMaxOps operations; the most a request needs is kMostOps, and the test builds every combination.
+// tests/admission_ops_test.cpp). A command holds kMaxOps
+// operations; the most a request needs is kMostOps.
 #pragma once
 #include <algorithm>
 #include <cstdint>

@@ -22,17 +22,13 @@ __device__ __forceinline__ void launch_dependents() { asm volatile("griddepcontr
 // Before next_seq: the kernel before this one (and so every earlier collective) has finished.
 __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 
-// allreduce_hc's grid: block b takes columns [128 b, 128 b + 128) of every row, in items of 16 bytes of
-// each contribution (8 columns of bf16 partial sums, 4 of fp32), one item per thread from warp 1 on. So
-// the epilogue's 40 KB per row of hc_post and collapse is spread over 40 SMs (a kernel that waits may
-// have at most 48 blocks), and a warp reads contiguous host memory (fp32 items of 8 columns, two loads
-// 16 bytes apart, ran 2-4x slower). With the mixes riding along, warp w < R of block 0 works them out
-// for row w before the other blocks are let go (wait_all's hook): 40 blocks reading the same few lines
-// of host memory instead queue up for them (~11 µs at one row).
-// The block holds the rows (an item per thread), so the kernels whose block size depends on the rows come in
-// two instances by the row budget RB (ops.h row_budget): kLowRows, the kernels and launches of before B4, for
-// steps of at most 8 rows; kDecodeRows for 9..16. wide64: 17..kMaxRows rows (96 or 128 by the build) take k_allreduce_hc_wide (1024
-// threads, items in a loop): each item's arithmetic is the same, so every output has the same bits.
+// allreduce_hc's grid: block b takes columns [128 b, 128 b +
+// 128) of every row, a thread an item of 16 bytes: hc_post and
+// collapse are spread over 40 SMs. With the mixes riding
+// along, warp w < R of block 0 works them out for row w before
+// the other blocks are let go. Two instances by the row budget
+// RB: kLowRows (up to 8 rows) and kDecodeRows (9..16); above
+// that k_allreduce_hc_wide. The same bits in each.
 constexpr int kArGrid = 40;
 // a fixed grid-barrier grid, never clamped: the SMs outside the encoder's green context hold it whole (comm/grid_blocks.h)
 static_assert(kArGrid <= comm::kMainFixedGrid, "fused all-reduce grid within the SMs beside decode leaves");
@@ -45,7 +41,8 @@ template <bool kF32, int RB>
 struct ArShape {
   static constexpr int kCols = kF32 ? 4 : 8;      // columns per item
   static constexpr int kItems = kArCols / kCols;  // per row and block
-  // >= 8 warps (up to kLowRows rows: as before B4); past them a warp per row and one more, for the mixes' hook
+  // 8 warps up to kLowRows rows; past them one a row and one
+  // more
   static constexpr int kMin = RB <= kLowRows ? 256 : 32 * (RB + 1);
   static constexpr int kThreads = 32 + RB * kItems < kMin ? kMin : 32 + RB * kItems;
 };
@@ -277,14 +274,12 @@ __global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_allreduce(comm
   comm::finish_grid(ch, s);
 }
 
-// DSGB10_MIX_SPLIT (hc_project_post + mix_finish): the FFN's hc_project, whose last block to finish sums this rank's chunks in chunk
-// order and posts them as the next collective (k_mix_allreduce's first half), with no wait: every rank posts its mixes when its own
-// hc_project ends, never behind its experts' up kernel; k_mix_finish, right behind it on the side stream, is the second half, and its one
-// block still waits on its SM, but for the spread of the four ranks' hc_project ends, not for another rank's whole up kernel. Each block's
-// chunks are hc_project_kernel's (attn::hc_project_block): the same bits. Any grid: it never waits for another rank.
-// The ring's statistics (DSGB10_COMM_STATS) for this post's class: the time from this rank's hc_project to the slowest rank's.
-// ch.arrive is post_grid's counter: no other kernel of the channel runs beside this one (the all-reduce before it has ended, the one
-// after it is joined behind it: model.cu ffn).
+// DSGB10_MIX_SPLIT (hc_project_post + mix_finish): the FFN's
+// hc_project, whose last block sums this rank's chunks in
+// order and posts them, with no wait: never behind its
+// experts' up kernel. k_mix_finish, behind it on the side
+// stream, is the second half. The chunks are
+// hc_project_kernel's: the same bits. Any grid.
 __global__ void __launch_bounds__(256) k_hc_project_post(comm::DevChannel ch, const uint16_t* x, int rows, const float* fn, int ld,
                                                          int koff, int k0, float* chunks) {
   __shared__ __align__(16) float xs[attn::kHcRows][attn::kHcChunk];
@@ -315,10 +310,10 @@ __global__ void __launch_bounds__(256) k_hc_project_post(comm::DevChannel ch, co
   }
 }
 
-// k_mix_allreduce's second half, for the collective k_hc_project_post posted (no other collective in between, so next_seq is that
-// one's): every rank's sums waited for (the other ranks post from their hc_project as well, so the wait is the spread of the four
-// hc_projects' ends plus the ring's latency, not an experts' kernel), added in rank order, attn::hc_finish's arithmetic into pre, post
-// and comb, then the collective consumed. The same code as k_mix_allreduce after its post_grid: the same bits.
+// k_mix_allreduce's second half, for the collective
+// k_hc_project_post posted (none in between): every rank's
+// sums added in rank order, hc_finish's arithmetic into pre,
+// post and comb. The same bits.
 template <int RB>
 __global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_finish(comm::DevChannel ch, int R, const float* scale, const float* base,
                                                                         float* pre, float* post, float* comb) {
@@ -478,10 +473,11 @@ __global__ void __launch_bounds__(kWideThreads)
   comm::finish_grid(ch, s);
 }
 
-// allreduce_hc in two rounds, for steps of more rows: each rank adds up a quarter of the columns (a reduce-scatter), rounds it to bf16 and sends it to the others (an
-// all-gather), so a link carries 0.75 of the partial sums and 0.75 of the bf16 rows (fp32 partials: 1.125 times the rows' fp32 bytes in place of 3 times). The sum of an
-// element is the same: the four ranks' in rank order, in fp32, rounded once. Then k_allreduce_hc's hc_post and collapse: the same bits.
-// Block b has columns [128 b, 128 b + 128) of every row, ten blocks a quarter; a contribution lies by quarters, [4][R][1280]. This rank's quarter is added up by all blocks.
+// allreduce_hc in two rounds, for more rows: each rank adds up
+// a quarter of the columns, rounds it to bf16 and sends it to
+// the others; then hc_post and collapse: the same bits. Block
+// b has columns [128 b, 128 b + 128); a contribution lies by
+// quarters, [4][R][1280].
 // kT: 32 + a step's items (one a thread) up to 16 rows, a loop over the items above.
 __device__ unsigned long long g_round1_seen;  // the first round's arrival, block 0's to the others: ch.ready keeps to the second's, which ends the step's prefetch (kernels/l2pf.cu)
 template <bool kF32, int kT, bool kKeep = false>

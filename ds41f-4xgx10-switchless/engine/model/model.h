@@ -194,7 +194,6 @@ struct Options {
   int wave_probe_at = -1;  // at this position (wave_probe())
   bool draft_fp8 = false;   // DSpark's head GEMV on an FP8 copy of the vocab head (bind_spec; +165 MB): the
                             // drafts' arithmetic changes, the tokens cannot
-  // The draft pass's cheaper formats (docs/engine.md, "The draft pass's approximations"; bundle B), drafts only:
   bool draft_head4 = false;    // the head as MXFP4, made from the FP8 copy (dspark::head_fp4; +88 MB, the FP8
                                // copy freed): the study's simulated FP4 head bit for bit
   bool draft_markov8 = false;  // the Markov head as FP8 (dspark::markov_fp8; +8.3 MB)
@@ -213,7 +212,7 @@ struct Options {
   int ssd_sync_mib = 1024;
   int kv_split_mode = 0;    // splitpace::Mode (0 off, 1 tiered, 2 max): the riding of the image commands
   int kv_join_pieces = 64;  // --kv-join-pieces: the most pieces one join command takes
-  int bgraph_bodies = 0;    // DIAGNOSTICS (spec.cu, 2026-10-13): the batch spec graph's switch bodies (0: kMaxRows)
+  int bgraph_bodies = 0;    // DIAGNOSTICS: the batch graph's switch bodies (0: kMaxRows)
   bool bgraph_noif = false; // DIAGNOSTICS: the entries' accepts at the top level, without if nodes
   bool bgraph_check = false;  // DIAGNOSTICS (B3 phase 2a): after the batch step's draft pass over the entries, every
                               // entry's one-session draft too, and a count of the words of its drafts and
@@ -369,7 +368,6 @@ class Model {
   static constexpr size_t kVitStageBytes = 6u << 20;  // the largest image's pixels (588 B x 9,216 patches) in one piece
   void set_vision(const vit::DevWeights* w);
   // --leases: the work areas are taken when a read that reaches an image is admitted and given back after
-  // the last one may no longer encode: tenant 3 on demand instead of required (after set_vision, every rank)
   void vision_areas_on_demand();
   // The work area (tenant 3's one block): two areas of the largest image (vit::kMaxPatches, at most 1,024 rows) each, for two images
   // in flight (vision_unit), then the unit's vote sums. vision_area_mib() is the tenant's take, and the start's floor counts it.
@@ -658,7 +656,6 @@ class Model {
   // The part of a paused chunk in progress: its rows, and the layers of the part before it.
   int prefill_part_rows(int rows_set) const;
   int prefill_part_base(int rows_set) const;
-  // `f` is called about every 0.5 ms while wait() waits for a step, until it returns true; {}: nothing is called.
   void set_wait_hook(std::function<bool()> f);
   // The last prefill chunk's GPU time in ms by part (waits for the chunk): the encoder (layers 0-19; every
   // layer without ced), CED's projection, keep and replay, the head and the sampling, the draft module's windows
@@ -780,8 +777,6 @@ class Model {
   // The first save number the file's image-encoder number counts from: a conversation with images whose blocks are all below it was made by another encoder
   uint64_t state_image_from_save() const;
   std::vector<int> state_sessions() const;  // the sessions in the store
-  // the first handle that no valid head in any rank's file names (the start's scan of a reused file; 1 when there was none): a session handle the server gives
-  // must not be below it, or a head left in the file by a conversation the scan no longer gives back would be read as a new conversation's
   uint64_t state_next_handle() const;
   size_t state_disk_capacity() const;
   size_t state_disk_bytes() const;  // the file's bytes in spilled sessions

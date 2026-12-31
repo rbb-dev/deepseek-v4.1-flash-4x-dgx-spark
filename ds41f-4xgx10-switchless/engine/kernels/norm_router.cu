@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
                      cudaStream_t st, const int* sess, const int* rows, bool narrow) {
   if (E > 512) die("router_topk_oea: E=%d", E);  // k0 and kp are checked where the setting is made (oea_init)
-  if (narrow) {  // a warp a row: the one block leaves more of its SM to the up kernel that waits for it
+  if (narrow) {  // a warp a row
     if (M < 1 || M > kMaxRows) die("router_topk_oea: M=%d of a narrow step", M);
     launch_pdl(k_router_topk_oea<true>, dim3(1), dim3(32 * M), 0, st, true, logits, bias, E, M, idx, wts, route_scale, oea_dev(),
                sess, rows);

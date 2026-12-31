@@ -1,5 +1,3 @@
-// The draft pass's cheaper formats (docs/engine.md, "The draft pass's approximations": bundle B) against the
-// study's simulations of them, which they must reproduce bit for bit:
 //   gemv:   dsk::gemv_fp4w_f32 on head_fp4()'s copy of a random FP8 matrix of the head's shape (some rows with
 //           tiny values, so that groups' scales move) against dsk::gemv_fp8w_f32 (ch8) on sim_fp4's rounding of
 //           it, at 1, 5 and 8 rows, for every mt and wn the kernel takes (wk 8, as the pass);

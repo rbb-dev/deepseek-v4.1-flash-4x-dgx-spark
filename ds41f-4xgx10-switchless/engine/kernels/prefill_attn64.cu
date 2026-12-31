@@ -1,8 +1,9 @@
 // Sparse attention for prefill chunks whose rows are whole on this rank (the attention by rows): all 64 heads of a row in one pass.
 //
-// sparse_attn_p (prefill_attn.cu) computes 16 heads a call, so the attention by rows calls it four times and every row's 640 keys are read and
-// widened four times. Here one CTA takes a row's 64 heads with eight warps (four groups of 16 heads x two halves of the 512 dims); a key is
-// widened once, to f16 in shared memory, and every warp reads it through ldmatrix, for Q*K and for P*V.
+// sparse_attn_p computes 16 heads a call. Here one CTA takes a
+// row's 64 heads with eight warps (four groups of heads x two
+// halves of the dims); a key is widened once, to f16 in shared
+// memory, and read by every warp, for Q*K and for P*V.
 //
 // Two stages of 32 keys: while the warps multiply with one stage, the same warps fill the other between their MMAs (picks: e2m1 codes, copied
 // into shared memory a block ahead, widened here; window keys: widened for the whole pass beforehand by k_wide_keys, since neighbouring rows
@@ -142,9 +143,9 @@ __device__ __forceinline__ void fetch_window(const P64Args& a, uint8_t* sm, int 
   if (tid < kTile) sm[kOffVal + st * kTile + tid] = p - (kWindow - 1) + kTile * j + tid >= a.win_lo;
 }
 
-// Half h (32 keys) of the picks' block in shared memory, widened into stage h. A thread has one key, one half of its dims and four of the
-// half's k-steps (64 dims, 16 at each of the four t'); chunk(c) makes one k-step, so the work spreads between MMAs. Which one differs by thread: were it the same for
-// all, the eight threads of a key would write to one 16-byte column of the shared memory, and read one word of it by twos, each waiting for the others.
+// Half h (32 keys) of the picks' block, widened into stage h:
+// a thread has one key, one half of its dims, four k-steps;
+// chunk(c) makes one, so the work spreads between MMAs.
 struct Widen {
   const uint8_t* src;
   uint4* dst;
@@ -330,7 +331,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p64_kernel(P64Args a) {
       } else if (b + 1 < nb) {
         issue_picks(a, sm, b + 1);
       }
-      if (b == 1 && pn >= 0) {  // the next row: its rotation, and its queries into the L2
+      if (b == 1 && pn >= 0) {
         issue_tab(a, sm, pn, (ri + 1) & 1);
         const uint8_t* nq = reinterpret_cast<const uint8_t*>(a.q + (size_t)(tid >> 6) * a.q_stride + (size_t)rn * kHeads * kHead);
 #pragma unroll
@@ -431,12 +432,14 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p64_kernel(P64Args a) {
   }
 }
 
-// attn_p64_kernel's sums, bit for bit, 32 keys at a time: half of the scores are alive at once, and the registers they leave free are the ones attn_p64_kernel spills.
-// What a row's bits depend on is the maximum m that P = exp(s - m) is rounded against. attn_p64_kernel sets it from the first block of 64 keys and moves it only when a later
-// score beats it by kLazy. So the window's two blocks are scored whole here too (their first halves' scores wait in shared memory), every half of the picks is
-// multiplied out as soon as it is scored, and a row in which a pick's score does beat m by kLazy goes on a list: attn_p64_kernel does it again.
-// The half-steps i: keys 32 i .. 32 i + 31 in stage i & 1. While one runs, the next half's keys are made in the other stage, and the packed codes of the one after
-// are on their way into the half of kOffPk that the last half-step emptied.
+// attn_p64_kernel's sums, bit for bit, 32 keys at a time. A
+// row's bits depend on the maximum m of P = exp(s - m), set by
+// the first 64 keys and moved only past kLazy. So the window
+// is scored whole here too, picks are multiplied out as they
+// are scored, and a row whose pick beats m by kLazy goes on a
+// list for attn_p64_kernel. Half-step i: keys 32 i .. 32 i +
+// 31 in stage i & 1; the next half is made in the other stage
+// while the one after is on its way into kOffPk.
 __device__ __forceinline__ void issue_picks32(const P64Args& a, uint8_t* sm, int i) {
   const int h = i & 1, *tk = reinterpret_cast<const int*>(sm + kOffTk) + kTile * (i - 4);
   const int c = threadIdx.x & 15, k0 = threadIdx.x >> 4;
@@ -471,7 +474,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(P64Args a) {
   read_q(a.q + (size_t)hg * a.q_stride + (size_t)blockIdx.x * kHeads * kHead, dg, qraw);
   pa::cp_wait_all();
   __syncthreads();
-  // Q * K of stage h, its 32 keys' four tiles side by side (four sums on their way at once: none waits for its own last step), then the two halves of the dims trade
+  // Q * K of stage h, then the two halves of the dims trade
   // their scores, two tiles at a time
   auto qk = [&](auto H, float (&s)[4][4], bool fill, const Widen& wd) {
     constexpr int h = decltype(H)::value;
@@ -625,7 +628,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(P64Args a) {
       } else if (pn >= 0) {
         fetch_window(a, sm, pn, pos0, 0);
       }
-      if (b == 1 && pn >= 0) {  // the next row: its rotation, and its queries into the L2
+      if (b == 1 && pn >= 0) {
         issue_tab(a, sm, pn, (ri + 1) & 1);
         const uint8_t* nq = reinterpret_cast<const uint8_t*>(a.q + (size_t)(tid >> 6) * a.q_stride + (size_t)(r + G) * kHeads * kHead);
 #pragma unroll
@@ -659,7 +662,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(P64Args a) {
       pa::cp_wait_all();
       __syncthreads();
     }
-    read_q(a.q + at + (pn >= 0 ? (size_t)G * kHeads * kHead : 0), dg, qraw);  // always, as in attn_p64_kernel: conditional, it spills four times as much
+    read_q(a.q + at + (pn >= 0 ? (size_t)G * kHeads * kHead : 0), dg, qraw);  // always, as in attn_p64_kernel
     if (__syncthreads_or(bad)) {  // attn_p64_kernel does the row again: nothing of it is stored here
       if (tid == 0) a.redo[1 + atomicAdd(a.redo, 1)] = r;
       p = pn;

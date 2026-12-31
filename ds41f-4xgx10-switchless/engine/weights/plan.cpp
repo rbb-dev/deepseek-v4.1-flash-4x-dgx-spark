@@ -17,7 +17,7 @@ enum class Rule { Skip, Rep, Rows, Cols, RowsSeg5, RowsSeg3, RowsSeg2 };
 struct Entry {
   const char* name;
   Rule rule;
-  Layout layout = Layout::Natural;  // byte layout in the file (dsw.h); scales of L1/L2 tensors stay natural
+  Layout layout = Layout::Natural;
 };
 
 constexpr Layout L1 = Layout::L1, L2 = Layout::L2, L3 = Layout::L3;

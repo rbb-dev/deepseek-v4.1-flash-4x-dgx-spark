@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
   }
   size_t pos = warm;
   for (int k : {1, 6}) {
-    Pct l1, l14, hash, served[2];  // served: the slower layer, steps served from the cache [0] or not [1]
+    Pct l1, l14, hash, served[2];
     const StoreStats s0 = store.stats();
     for (int step = 0; step < 300; step++) {
       const uint64_t r0 = store.stats().reads;

@@ -100,7 +100,20 @@ the block's resident pages up by what was committed. A shrink: the block's resid
 pool's handle count rose by exactly the groups' chunks. The box's available memory is not part of a shrink's proof, because the pool releases and re-creates 2 MiB driver handles.
 A shrink whose proof fails is counted (`proof_failed`) and logged, and the change stands. A failed size is not tried again for
 five minutes unless the setting changes. A run that has to pause for a tenant's change, a setting or owed groups says so in the
-log (`serve: the run was paused for ...`), because every pause costs each decoder a whole step.
+log (`serve: the run was paused for ...`), because every pause costs each decoder a whole step. A change of image staging or of the
+encoder's work areas goes on between two steps of a run instead, on every Spark at the same step. It still ends the run when its room
+needs a command of its own; when it is refused, busy or failed; when the work areas go back while the encoder works; while a
+conversation's join is under way; when more requests are in flight than a command can name; and in a run without drafts or one that
+carries a prompt's layers. Every other tenant's change ends the run. The media workers' memory limits, and the front-end's line on rank 0's
+Spark, are gathered from the four Sparks in the same way, in every run with drafts: at once when a lease ends or waits for a higher limit,
+again 50 ms on and then ever less often until the limits stand where they should, else once a second while a lease is open or image staging
+holds groups. Each Spark hands its limiter thread the new target and reads what that thread last read back, so no reply waits for a helper.
+A lease is granted only when its W fits every Spark's worker limit, its F and E fit the front-end's line, and all of it fits the groups that
+stay with image staging, each beside what the other leases hold there. No limit is asked above the range in its helper's config: what does not
+fit under it waits its turn ([media.md](media.md#the-memory-limit-helper)). Groups go back only once no limit may still stand above what is
+left. A helper that is down holds no group back: a limit it left raised stands until it answers, and nothing uses it, because the leases it was
+raised for have ended. So an image request ends a run for its admission, and once when the pool has no room for its lease or for the encoder's
+work areas.
 
 ## The sizing rule
 

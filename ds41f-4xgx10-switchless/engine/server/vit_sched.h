@@ -8,8 +8,8 @@
 // alone is longer than the budget goes in ranges of blocks that fit it. Between its first block and its last an image owns the
 // work area: no other image of any request starts (Mark), and every way a request ends clears its mark.
 //
-// PICO_OLD_RULES (never defined by the engine) builds the rules as the container had them: the budget is ignored (every image a
-// piece reaches is one run, however long the others wait) and a request that ends leaves its mark.
+// PICO_OLD_RULES builds other rules for tests: the budget is
+// ignored, and a request that ends leaves its mark.
 #pragma once
 
 #include <algorithm>
@@ -21,17 +21,14 @@ namespace vitsched {
 
 constexpr int kBlocks = 32;  // the tower's blocks; a range of blocks costs its share of an image
 
-// The time of an image on the four ranks over the fabric: k x blocks / 32 x (a + b n + c n^2) ms for n patches. The constants are
-// the fit to five measured image sizes (32 blocks, engine stopped); k starts at 1 and follows
-// the measured pieces (observe), as the interleaver's Cost::k does.
-// NOTE: this prices an image at its UNCHUNKED in-place time. A lone image now runs in two row chunks (9-19
-// % faster at 5,476 patches and up), so a unit sized by this is on the safe side.
+// An image's time on the four ranks: k x blocks / 32 x (a + b
+// n + c n^2) for n patches, unchunked: a unit sized by it is
+// on the safe side.
 struct EncCost {
   static constexpr double kA = 4.24, kB = 0.021823, kC = 8.192e-7;
   double k = 1.0;
-  // A unit of two or more whole images runs them two in flight (model/vit_cmd.cu vit_unit, vision/vit_overlap.h): it takes kov of
-  // the images' times one after the other. 1 (the default): no overlap (one work area); the server sets kOverlapStart when the encoder
-  // has its two areas, and kov follows the measured units (observe_unit) as k follows the pieces.
+  // A unit of two or more images runs them two in flight
+  // (vit_overlap.h): kov of their times one after the other.
   double kov = 1.0;
   double image_ms(int patches) const { return k * (kA + kB * patches + kC * (double)patches * patches); }
   double ms(int patches, int blocks) const { return image_ms(patches) * blocks / kBlocks; }
@@ -42,22 +39,16 @@ struct EncCost {
     const double fit = ms(patches, blocks) / k;
     if (fit > 0 && measured_ms > 0) k = 0.8 * k + 0.2 * measured_ms / fit;
   }
-  // a unit of two or more whole images that took measured_ms, whose images one after the other the cost puts at sum_ms
-  // kov 1 means one work area (no unit is ever overlapped) and stays; a measured kov is kept under 1 (at most 0.99) and over 0.3, so it
-  // can never read as "one area" and a unit's fit stays sane whatever one odd measurement says.
   void observe_unit(double measured_ms, double sum_ms) {
     if (kov == 1.0 || measured_ms <= 0 || sum_ms <= 0) return;
     kov = std::min(0.99, std::max(0.3, 0.8 * kov + 0.2 * measured_ms / sum_ms));
   }
 };
-// The measured start of kov (vit_ring_test pairsweep, the four Sparks, real weights, two equal images at lead 2 and 8 gather blocks:
-// 0.73 / 0.76 / 0.78 at 5,625 / 8,649 / 9,189 patches; 0.91 for a 93x93 + 39x39 pair): the larger of the equal pairs', which the units'
-// own measurements then correct.
 constexpr double kOverlapStart = 0.80;
 // The most whole images one unit runs (model::Model::kVitUnitMax: the unit's command carries them and their vote sums).
 constexpr int kUnitMax = 64;
-// The longest an overlapped unit runs, by its cost (unit_ms), however large the budget: a unit is one command and a cancel is taken
-// only between commands, so this bounds the cancel's wait (one image alone, at most 274 ms, is never cut by it).
+// The longest an overlapped unit runs (unit_ms): a cancel is
+// taken only between commands.
 constexpr double kUnitMaxMs = 600;
 
 // One image of a request: its span (first position, rows), its patches, and whether its rows are written.

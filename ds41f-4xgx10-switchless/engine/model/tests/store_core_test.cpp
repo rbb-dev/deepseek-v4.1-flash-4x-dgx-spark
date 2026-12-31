@@ -2963,8 +2963,8 @@ void add_imager_rows(std::vector<Row>& v) {
                  x->inv("the end bookmark from the conversation's own bookmarks");
                },
                400, false});
-  // the same store with the running request reserved two numbers more than are free: the bookmarks that leave must cover that too, or they
-  // leave for nothing (the take is measured against the free numbers less the reservations). The wrong rule frees the bookmark's own count only.
+  // the running request reserved two numbers more than are free:
+  // the bookmarks that leave must cover that too
   v.push_back({"imager: the conversation's own window bookmarks leave until the end bookmark fits beside the reservations, not only for its own count", Rule::kOwnOutCountsFree,
                [](World& w, const std::string& dir) {
                  int n = 0;
@@ -3195,7 +3195,6 @@ void h9_time(World&, const std::string& dir) {
     World& w = *sv->w;
     const uint32_t top = w.alloc.numbers() - 13 * 64;
     std::printf("  H9 shape: %zu stored numbers, %zu on lines, %zu ssd-only (%zu entries), free %u of %u\n", sv->stored_numbers, sv->line_numbers, sv->ssd_only, sv->ssd_entries, w.alloc.free(), w.alloc.total());
-    // the premises: the shape is the one measured on the serving day
     NEED(sv->ssd_only == 1083 && sv->ssd_entries > 30000, "1,083 conversations only on the disk tier, their lists whole");
     NEED(sv->stored_numbers > 6435 * 0.95 && sv->stored_numbers < 6435 * 1.05, "the stored conversations hold about 6,435 numbers");
     NEED(sv->line_numbers > 2450 * 0.95 && sv->line_numbers < 2450 * 1.05, "the conversations on lines hold about 2,450 numbers");
@@ -3263,8 +3262,6 @@ void live_named_keeps_pieces(World& w, const std::string&) {
   }
 }
 
-// H2a: a holder of a number in the cut that used to block it (a unit's own session, a conversation on an idle line, a pinned one, a
-// running one) is moved: vacate answers 0, every tag is as it was, the unit's rows equal its lists, two cores given the same commands agree
 void h2a_blockers(World& w, const std::string&) {
   const uint32_t top = 60;
   const auto make = [&](World& x, int kind) -> int {

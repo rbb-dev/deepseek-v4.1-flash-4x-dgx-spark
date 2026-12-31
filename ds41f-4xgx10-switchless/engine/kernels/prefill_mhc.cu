@@ -1,21 +1,14 @@
 // mHC for prefill chunks (M5): the residual stream's work at a sublayer boundary in one pass.
 //
-// Between two sublayers model.py's Block.forward does, per row: y = hc_post(sub, res, post, comb) (the
-// sublayer output back into the 4-copy stream), x = norm(hc_pre(y, pre)) (the next sublayer's input) and
-// the next coefficients, Sinkhorn(hc_fn . y * rsqrt(mean(y^2) + eps)). Single-pass mHC takes pre, post and
-// comb from the previous boundary, so all three need only y and one pass over the stream does them all.
-// A CTA owns R rows (32, or 16, 8, 4 for small chunks, whose few 32-row CTAs leave most SMs idle) and
-// streams sub and res through shared memory in blocks of 64 columns (of each copy), 96 / R blocks deep
-// (at most 12): it writes y and the unnormalised x, sums x^2 in attn::hc_pre's order and projects y on
-// tensor cores, hc_fn's fp32 weights split into three bf16 parts (exact), bf16 MMA with fresh fp32 partial
-// sums per block. Every CTA reads all 2.9 MB of parts from L2, which costs (16-row CTAs: +20 % on the
-// boundary at 8192 rows), and each warp loads its parts for the next block into registers while the
-// current one streams. Then the Sinkhorn per row (4 lanes per row) and the norm of x, re-read by the warp
-// that wrote it, act_quant optional. A row's thread roles and sums are the same for every R: the same bits.
-// Optionally the CTA prefetches into L2 the parts and its rows of the block pfd blocks ahead: a chunk of few
-// CTAs pulls hc_fn's parts (cold: each boundary has its own) and res from DRAM only a block or two ahead.
-// hc_post, hc_pre, the norm and the Sinkhorn are attn's op for op (bit-identical); the projection
-// differs from attn::hc_partial (and cuBLAS) in summation order only.
+// Between two sublayers, per row: y = hc_post(sub, res, post,
+// comb), x = norm(hc_pre(y, pre)) and the next coefficients,
+// Sinkhorn(hc_fn . y * rsqrt(mean(y^2) + eps)): one pass over
+// the stream does all three. A CTA owns R rows (4 to 32) and
+// streams sub and res through shared memory in blocks of 64
+// columns, 96 / R deep (at most 12). hc_fn's fp32 weights are
+// split into three bf16 parts (exact). The same bits for every
+// R. pfd: blocks prefetched ahead into L2. All but the
+// projection's summation order is attn's op for op.
 #include "attn/attn_common.cuh"
 #include "common/check.h"
 #include "kernels/common.cuh"
@@ -51,8 +44,6 @@ struct BSmem {
   static_assert(sizeof(float) * 8 * 16 * MT * 24 <= sizeof(stage), "partials alias");
 };
 
-// The stream is read and written once: evict_first, so that x (re-read at the end) and hc_fn's parts (read
-// by every CTA) stay in L2.
 __device__ __forceinline__ uint64_t policy_evict_first() {
   uint64_t p;
   asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
@@ -753,9 +744,6 @@ void hc_fn_parts(const float* fn, uint32_t* parts, cudaStream_t s) {
 }
 
 namespace {
-// Rows per CTA by the chunk's rows (<= 128: 4, <= 768: 16, else 32) and the L2 prefetch distance in blocks:
-// off (32 rows, no prefetch): with the MoE picks, the turns gained too little for a default (docs/engine.md);
-// hc_boundary_tuning overrides both.
 int g_hc_rows = 0, g_hc_pf = -1;  // hc_boundary_tuning: 0 / -1 by hc_form
 
 template <int R>

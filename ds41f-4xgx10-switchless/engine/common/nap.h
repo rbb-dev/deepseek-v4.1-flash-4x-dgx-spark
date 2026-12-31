@@ -1,10 +1,12 @@
 #pragma once
-// A wait for another agent's store (the GPU's, the NIC's, another thread's) with the core's clock stopped instead of a read in a loop:
-// DSGB10_SPIN_NAP=1, set by the served defaults, off elsewhere. The word is loaded with the exclusive monitor armed on its line (LDAXR); if it still holds what the
-// caller saw, WFET sleeps the core until a store to the line, an event, an interrupt or the deadline. The kernel does not deschedule the
-// thread, so none of an idle state's wake-up time is paid. A nap may end at any time: the caller reads all its conditions again after it,
-// and a condition the nap does not watch is seen at most kMaxUs late.
-// A CPU without WFET (FEAT_WFxT), or any other architecture, reads in a loop as before.
+// A wait for another agent's store with the core's clock
+// stopped: DSGB10_SPIN_NAP=1, set by the served defaults. The
+// word is loaded with the exclusive monitor armed (LDAXR);
+// WFET sleeps until a store to the line, an event, an
+// interrupt or the deadline. The thread stays scheduled. A nap
+// may end at any time: the caller reads all its conditions
+// again; one not watched is seen at most kMaxUs late. Without
+// WFET (FEAT_WFxT) it reads in a loop.
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>

@@ -1,7 +1,4 @@
-// interleave.h's decisions against a table of cases (host only, no GPU): piece sizes from the measured cost, decode
-// windows from the share, whole or long prompts by rows to compute, the second reader, the CED tail and alignment rule,
-// the scheduler's next action, and a timeline of decoders beside an image request (the longest silence). Exit 0 when
-// every case passes.
+// Exit 0 when every case passes.
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -133,7 +130,7 @@ static Timeline timeline(const il::Settings& st, const il::Cost& c, double step_
     for (double at = now + step_ms; at - step_ms < until - 1e-9; at += step_ms)
       t.silence_ms = std::max(t.silence_ms, at - last_step), last_step = at, now = at;
   };
-  const double edge = il::Edge{}.value(step_ms);  // the run's edge before any unit is measured (2.5 steps)
+  const double edge = il::Edge{}.value(step_ms);
   // an image's line here is one step, as the image cases below were written; a text prompt's the edge (the gap rule, il::read_edge_ms)
   t.whole = il::read_whole(st, rows, il::whole_read_ms(c, rows, decoders, image),
                            decoders ? (image ? step_ms : il::read_edge_ms(false, step_ms, edge)) : 0.0);
@@ -163,9 +160,9 @@ struct TimelineE {
   int units = 0;
   bool whole = false;
 };
-// `edge_extra_ms`: a run's edge beyond one step: a paused run's last step emits no token and the next run's first token comes one step
-// after its start, so the decoders are silent for the unit's time, this extra and one step. The server's budget for a unit is the gap less
-// il::Edge (measured from those silences); the old rules count one step.
+// `edge_extra_ms`: a run's edge beyond one step: the decoders
+// are silent for the unit, this extra and one step. A unit's
+// budget is the gap less il::Edge; the old rules: one step.
 static TimelineE timeline_enc(const il::Settings& st, const il::Cost& c, const vitsched::EncCost& ec, double step_ms, int n, int patches, int rows_each,
                               bool decoders = true, double edge_extra_ms = 0) {
   TimelineE t;
@@ -266,15 +263,15 @@ static TwoE timeline_two(const il::Settings& st, const il::Cost& c, const vitsch
   return t;
 }
 
-// A measured sequence, in the loop's own order with the scheduler's pure rules (serve.cpp loop, run, pause_wanted, il_pass): a
-// request crosses its window while one other decodes. The run that follows has no window (the loop's run of rot_, serve.cpp:810, or
-// il_pass's Decode at window 0 because the front waits for the pool); run()'s pass queues the crossing's resume in pfq_ ("resumes in
-// pieces", PauseIn::queued_here for that run) and takes the other live, alone; each step asks pause_for_others with burst_over =
-// window_over(no window). Returns the steps of that run (the horizon: the decoder's reservation, 7,300 steps ~ 188 s at 25.77 ms a
-// step), the scheduler's next two actions, and the steps of a later run with no window that queued nothing (no thrash).
-// `front_waits`: an older long prompt is pfq_'s front and waits for the pool (pf_waits_), the resume queued behind it.
-// `resume_waits`: the resume itself cannot begin (the pool). `arrival`: a submit that can be admitted waits from the first step.
-// pause_wanted's can_begin_ask is not modelled: it asks only the front, and it is never reached when pf && pf_busy.
+// The run that follows has no window; run()'s pass queues the
+// crossing's resume in pfq_ and takes the other live, alone;
+// each step asks pause_for_others with no window. Returns the
+// steps of that run, the scheduler's next two actions, and the
+// steps of a later run that queued nothing (no thrash).
+// `front_waits`: an older long prompt at the front waits for
+// the pool. `resume_waits`: the resume itself cannot begin.
+// `arrival`: a submit that can be admitted waits from the
+// first step.
 struct CrossSeq {
   int run_steps = 0, run2_steps = 0;
   il::Next next1 = il::Next::Idle, next2 = il::Next::Idle;
@@ -720,7 +717,7 @@ int main() {
   st.prefill_rows = 8192;
   {  // every piece beside decoders is sized with the run's edge, a long prompt's too: the decoders are silent for the piece and the edge
      // (their last step before it and the one-row step after it), so a piece sized with one step breaks the gap whenever the edge is longer
-    const double step = 100, edge = 250;  // a slow step and its measured edge of 2.5 steps
+    const double step = 100, edge = 250;
     const int long_piece = il::piece_rows(st, c, il::sizing_step_ms(false, step, edge), true);
     const int brief_piece = il::piece_rows(st, c, il::sizing_step_ms(true, step, edge), true);
     check(c.piece_ms(long_piece) + edge <= st.gap_ms, "red: a long prompt's piece and the run's edge fit the gap (step 100 ms, edge 250 ms)");
@@ -900,7 +897,6 @@ int main() {
     k.gap_ms = 300;
     const TimelineE tight = timeline_enc(k, cost, ec, step, 32, 3025, 382);
     check(tight.silence_ms <= 300, "encode: a gap of 300: smaller encode pieces, still within it (red on the old rules)");
-    // a measured run edge: 1.4 steps beyond the one the budget counts (units of 389 ms in a 462.9 ms budget, silences of 0.64 to 0.70 s)
     k.gap_ms = 600;
     {
       const double s130 = 130.0;
@@ -943,7 +939,6 @@ int main() {
   }
   // ---- units by the per-command bound, not by the gap; a unit that found no number waits
   {
-    // 8 decoders: a step of 137 ms, the gap 600; a join estimated at 463 ms went out whole by the old rule, where the bound allows 250 ms over
     check(il::join_in_units(300.0, 250, 137.0, 600, true), "red: a join of 300 ms beside decoders is units with --kv-join-whole-ms 250 (the gap rule let it go whole)");
     check(!il::join_in_units(250.0, 250, 137.0, 600, true), "a join of exactly 250 ms goes back to back");
     check(!il::join_in_units(900.0, 250, 137.0, 600, false), "nobody decoding: back to back whatever it costs");
@@ -1001,15 +996,15 @@ int main() {
     eq(il::piece_rows(s0, c, turns::decoders_step_ms(16, 260.0, 16), true), 2048, "a run measured at 260 ms (a long context) keeps 2,048-row pieces");
   }
   {
-    // the gap rule: beside decoders a text prompt is read whole only when its read plus the run's edge fits the gap, as an image request is;
-    // with nobody decoding the rows rule (whole_rows) as before. The measured case: a 40,000-token prompt whose
-    // fork point leaves 26,688 rows to read, beside four decoders: read in one run, their longest wait was 2.43 s (MEASURED).
+    // the gap rule: beside decoders a text prompt is read whole
+    // only when its read and the run's edge fit the gap; with
+    // nobody decoding by the rows rule
     il::Settings st;
     st.share = 40;  // this case's share
     st.prefill_rows = 16384;
     const il::Cost c0;
     const double step4 = turns::decoders_step_ms(4, 0, 0);  // 63 ms: four decoders, the scheduler's median
-    const double edge4 = il::Edge{}.value(step4);           // 157.5 ms: 2.5 steps, before any unit is measured
+    const double edge4 = il::Edge{}.value(step4);
     const double e4 = il::read_edge_ms(false, step4, edge4);
     near(e4, 2.5 * step4, "red: a text prompt's read is judged with the run's edge, as an image request's (the old rule: one step)");
     check(il::whole_read_ms(c0, 26688, true, false) > 0.0, "red: a text prompt's read beside decoders has a time");
@@ -1147,7 +1142,6 @@ int main() {
     // when nobody reads, the first queued prompt that can begin begins
     eq(il::first_that_begins({false, true, true}), 1, "red: a front that finds no line does not hold back the one behind it that can begin");
     eq(il::first_that_begins({true, true}), 0, "the front first when it can");
-    // requests that start together: the second waits for the first's read when that is no longer than what they share
     check(!il::waits_for_base(30000, 0, 30200) && il::waits_for_base(30000, 0, 30000), "the base has more left to read than they share: no wait");
     check(il::waits_for_base(30000, 25000, 30000) && !il::waits_for_base(8191, 0, 100), "a short common start is read again");
     check(!il::waits_for_base(100000, 150000, 180000) && !il::waits_for_base(30000, 30000, 40000) && il::waits_for_base(30000, 29999, 40000), "the base has read what they share: the fork begins");
@@ -1156,8 +1150,6 @@ int main() {
     check(il::third_reader(false, false), "red: beside a second reader of up to 131,072 rows a brief one begins (a 6K prompt does not wait ~20 s)");
     check(!il::third_reader(true, false), "not beside a brief second reader (one brief reader at a time)");
     check(!il::third_reader(false, true), "not when a third reads already");
-    // the timeline of the measured case (the fit's cost, k 1): whole, 2,531 ms of silence; brief, 9 pieces of at most 3,072 rows within the
-    // gap and the first token at 4,651 ms; a long prompt's handling (4,096-row pieces, the share's windows) would take 4,877 ms
     const Timeline whole = timeline(st, c0, step4, 26688, false, false);
     const Timeline brief = timeline(st, c0, step4, 26688, false);
     const Timeline share = timeline(st, c0, step4, 26688, false, true, true);
@@ -1948,7 +1940,7 @@ int main() {
     check(gc.ms(c, n + 1, 150 * (n + 1), 128 * (n + 1)) + edge > st.gap_ms, "red: and one more would break it");
     check(take(many(16, 150), il::room_ms(st, edge, 200.0)) < n, "red: time already spent in this gap leaves room for fewer");
     {  // eight at once: the first alone, the others together
-      const double e1 = il::Edge{}.value(30.0, 75.0, true), room = il::room_ms(st, e1, 20.0);  // no edge measured yet
+      const double e1 = il::Edge{}.value(30.0, 75.0, true), room = il::room_ms(st, e1, 20.0);
       eq(take(many(7, 150), room, &g), 7, "red: seven prompts of 150 rows beside one decoder go in one pass");
       const double silence = gc.ms(c, g.prompts, g.rows, g.last_rows) + e1 + 20.0;
       check(silence <= st.gap_ms, "and the decoder's silence stays within the gap");

@@ -41,7 +41,7 @@ struct Watchdog {
   const std::atomic<double>* unit_started = nullptr;
   std::vector<pthread_t> unit_threads;
   comm::Ring* unit_ring = nullptr;
-  static constexpr int kUnitDeadlineS = 60;  // a unit is ~0.2-0.6 s; one 60 s long is stuck
+  static constexpr int kUnitDeadlineS = 60;  // a unit this long is stuck
   std::thread th;
   Watchdog(int timeout_s, comm::Ring& ring);
   ~Watchdog();
@@ -65,8 +65,7 @@ struct MemWatchView {
 };
 MemWatchView mem_watch_view();
 
-// What rank 0 tells every rank to do next (Ring::allgather_host on the bootstrap sockets, ~0.1-2 ms:
-// once per request or chunk, never per decode step).
+// What rank 0 tells every rank to do next.
 constexpr int kMaxStop = 32;
 constexpr int kMaxSnaps = model::kChunkSnaps;
 enum : int32_t {
@@ -119,7 +118,7 @@ enum : int32_t {
   kCmdDigest = 31,
   // the first token of a prompt that ends at pos0, from its kept end
   kCmdPromptEnd = 32,
-  // run_drafts: n BatchEntry's follow as a payload; rows: most
+  // run_drafts: n BatchEntry follow as a payload; rows: most
   // together; pos0, spec_tok: the other replies' rows and tokens
   kCmdDrafts = 33,
 };
@@ -137,7 +136,7 @@ struct Cmd {
   // the store's handles of the sessions live in the slots (0: none): pinned like the command's own, so
   // that no allocation evicts the stored part of a session whose working state a slot holds
   int32_t live[model::kMaxSlots] = {};
-  int32_t tokens[model::kMaxRows] = {};  // kCmdDecode: the first step's token, the kept drafts behind
+  int32_t tokens[model::kMaxRows] = {};  // kCmdDecode: the first step's token, kept drafts behind it
   model::Sampling sp{};
   int32_t max_new = 0;  // kCmdDecode: tokens to sample (the loop may compute one more position)
   int32_t limit = 0;    // kCmdDecode: positions below this may be computed
@@ -163,8 +162,8 @@ struct Cmd {
   float spec_cost[3] = {16.06f, 2.77f, 2.73f};  // ms: a step of one row, each further row (dC), a draft pass
   int32_t spec_force = -1;   // kCmdRows: draft from this token, not the sampled one (teacher-forced checks)
   int32_t spec_probe[model::ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // kCmdRows, EXPERIMENT: SpecCfg::probe
-  // the gate (model::ops kGate*): kGateThresh uses spec_thresh / spec_cost, the others spec_row_ms, the
-  // ms of a step verifying 0..5 drafts with its draft pass (measured at 1k of context, docs/engine.md)
+  // the gate (model::ops kGate*): kGateThresh uses spec_thresh /
+  // spec_cost, the others spec_row_ms (a step's ms by drafts)
   int32_t spec_gate = model::ops::kGateThresh;
   float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
   // kCmdDecode: the drafts' rate (SpecRate) to start from: a request decoded in slices goes on with the

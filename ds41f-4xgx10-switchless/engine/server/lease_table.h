@@ -4,10 +4,8 @@
 // with the reason the front-end maps to its HTTP status). Host only: no engine, no socket. The server applies the effects it returns
 // (frames to send, the reader's E, a request's charge-bug error) and keeps its waiting requests; it asks admit() for each.
 //
-// A lease's states: Asked (staged, waiting) -> Granted -> FinalAsked -> FinalHeld -> Admitted (its SUBMIT admitted) -> Ended(why). A lease
-// with no SUBMIT ends kNoRequestS after its first kStage or the last reconcile list that named it; a connection that dies ends its leases
-// with no frame; a reconcile from the front-end ends the leases it no longer holds; a helper that is down ends the waiting asks with
-// kStagedRefused (unavailable, 503).
+// A lease's states: Asked (staged, waiting) -> Granted ->
+// FinalAsked -> FinalHeld -> Admitted -> Ended(why).
 #pragma once
 #include <cstdint>
 #include <deque>

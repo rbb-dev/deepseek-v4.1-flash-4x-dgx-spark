@@ -47,8 +47,7 @@ int spec_wide_rows() {
   return w;
 }
 int spec_row_cap() { return spec_wide_rows() ? spec_wide_rows() : kDecodeRows; }
-// DSGB10_WIDE_PRICE: the measured prices of the bodies past 96 rows (R112/R96 and R128/R96 at 24 sessions, then at 32; zeros: off, the
-// default: the step table then reads the 96-row figures for the limits of 112 and 128, as measured). Read once.
+// Read once.
 struct BatchTrim {
   int trim16;
   float tc0, tc1;
@@ -974,7 +973,6 @@ std::vector<PfGroup> pf_groups(int a, int M, int rq, std::vector<int> snaps, int
   return g;
 }
 
-// ---- EXPERIMENT, measurement only (the draft pass study): host references of dspark::sim_fp4 and sim_fp8_l2 on
 // one 32x32 block, so a run says whether the rounded weights are what the format would hold
 float e4m3_host(uint8_t b) {
   const int e = (b >> 3) & 15, m = b & 7;
@@ -1225,8 +1223,8 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   Spec& sp = *spec;
   sp.comm = std::make_unique<RingComm>(ch);
   if (sc && dsk::hide2_on(dsk::kHide2Draft, 0)) sp.comm->set_pf(sc);  // DSK_HIDE2 bit 8 (on unless DSK_HIDE2=0 or 2)
-  // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
-  // in each draft, the same bits
+  // the drafter's mHC projections and router rows whole on every
+  // rank (dspark.h BlockW)
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});
   float* hc_tmp = dalloc<float>((size_t)kMix * kHcDim);
   for (dspark::BlockW& b : dw.b) {
@@ -1239,7 +1237,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       (h ? b.ffn_fn_all : b.attn_fn_all) = all;
       sp.whole.push_back(all);
     }
-    uint8_t* g = dalloc<uint8_t>((size_t)dspark::kExperts * kDim * 2);  // the L2 tiles of 8 rows concatenate
+    uint8_t* g = dalloc<uint8_t>((size_t)dspark::kExperts * kDim * 2);
     comm::allgather(ch, b.gate, g, (size_t)dspark::kExperts / kRanks * kDim * 2, st);
     b.gate_all = g;
     sp.whole.push_back(g);
@@ -1285,10 +1283,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     dw.markov8 = q, dw.markov8_s = s;
     sp.whole.push_back(q), sp.whole.push_back(s);
   }
-  // EXPERIMENT, measurement only (the draft pass study): DSPARK_SIM, a comma list of fp4blocks (the blocks' e4m3
-  // matrices and main_proj), fp4head (the FP8 head copy) and fp8markov (the Markov head), rounds those weights of
-  // the drafter in place to the cheaper format's values (dspark::sim_fp4, sim_fp8_l2). Drafts only: the tokens
-  // cannot change.
+  // Drafts only: the tokens cannot change.
   if (const char* sim = getenv("DSPARK_SIM")) {
     const std::string s = std::string(",") + sim + ",";
     auto has = [&](const char* k) { return s.find(std::string(",") + k + ",") != std::string::npos; };
@@ -1426,8 +1421,9 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.next_h = halloc<ops::SpecState>(ops::kMaxSess);
   sp.pass_h = halloc<int32_t>((size_t)ops::kMaxSess * (2 + ops::kBatchDrafts));
   sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: every line served, up to 32
-  // DSGB10_DRAFT_SHORT=A,B: the time of drafts 4 and 5 of a pass over n entries, A + B n ms (measured); 0: never three.
-  // DSGB10_DRAFT_LONG=A,B[,N]: that of drafts 6 and 7, for passes over up to N entries; 0: never seven
+  // DSGB10_DRAFT_SHORT=A,B: drafts 4 and 5 of n entries take A +
+  // B n ms; 0: never more than three. DSGB10_DRAFT_LONG=A,B[,N]: drafts 6
+  // and 7, up to N entries; 0: never seven
   sp.pbod = ops::PassBodies{ops::pass_bodies(sp.bents), 0, 0};
   {
     const char* e = getenv("DSGB10_DRAFT_SHORT");
@@ -1480,9 +1476,8 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   // Needs DSGB10_CF_MLP; the same on every rank (a collective).
   if (sp.bents >= 2 && sp.draft->cf_raw() && getenv("DSGB10_BATCH_CF") && atoi(getenv("DSGB10_BATCH_CF")) > 0)
     sp.draft->enable_cf_batch();
-  // the prefill's seed rows, sized for a 4096-row chunk with snapshots every 1024 (768 rows in 96
-  // groups, 384 on the last rank), so that a prefill rarely has to grow them (which synchronises)
-  // copy drafting (copy.h): every unit's token history and table, in one arena cut before the chunk pool is sized
+  // copy drafting (copy.h): every unit's token history and
+  // table, in one arena cut before the chunk pool is sized
   if (copy::mode() && opt.copy_mib > 0) {
     if (copy::mode() & copy::kAdapt)  // a relaxed accept takes drafts the sampler's token is not: the outcome the learner reads would run low
       for (const char* name : {"DSGB10_RELAX", "DSGB10_RELAX_P"})
@@ -1804,15 +1799,12 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   return e;
 }
 
-// B3 (docs/batching.md): the batch spec step of a context bucket, drafts across sessions. The one-session
-// step's shape, with the rows laid out on the device (k_spec_in_batch), the verdicts per entry (k_sample);
-// then the accepts under if nodes, one per entry (from its rows (row0) into its slot's windows (its slot
-// table), its anchor into the draft module's batch_start()[k]); then one draft pass over the entries on
-// (phase 2a: a switch over their number S, body S - 1 running passes of at most dspark::kBatchEnts entries
-// over the compact list, each pass draft_batch with the weights read once); then one gate kernel over the
-// entries and the publication. The passes run one after the other (they share the draft module's batch
-// buffers, and the ring's collectives run in one order on every rank). Captured only with Options::slots
-// > 1; the one-session graph above is not touched.
+// The batch spec step of a context bucket (docs/batching.md,
+// B3): the rows laid out on the device (k_spec_in_batch), the
+// verdicts per entry (k_sample), the accepts under if nodes,
+// one per entry, one draft pass over the entries on (a switch
+// over their number S, passes of at most kBatchEnts), one gate
+// kernel, the publication. Captured only with slots > 1.
 cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   Spec& sp = *spec;
   const auto it = sp.bgraphs.find({ctx, sf});
@@ -1827,11 +1819,12 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   cudaGraphConditionalHandle hsw, hpass;
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hsw, g, 0, 0));
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hpass, g, 0, 0));
-  // DIAGNOSTICS (the batch graph's first instantiation failed on the ring, 2026-10-13): --bgraph-bodies N
-  // captures N switch bodies only; --bgraph-noif runs the entries' accepts without if nodes (every entry's,
-  // on or not: a check of the graph's structure, not of the outputs); --bgraph-check runs every entry's
-  // one-session draft after the pass and counts the words that differ (k_spec_draft_check)
-  // wide64 (DSGB10_WIDE=W, W > kDecodeRows): after the bodies of 1..16 rows, one per wide bucket up to W rows
+  // DIAGNOSTICS: --bgraph-bodies N: N switch bodies only;
+  // --bgraph-noif: accepts without if nodes (the structure, not
+  // the outputs); --bgraph-check: every entry's one-session
+  // draft too, counting the words that differ
+  // (k_spec_draft_check) wide64: after the bodies of 1..16 rows
+  // one per wide bucket
   const int wide = spec_wide_rows();
   const int nwide = wide > kDecodeRows ? ops::spec_body(wide) - kDecodeRows + 1 : 0;
   const int bodies = opt.bgraph_bodies > 0 ? std::min(kDecodeRows, opt.bgraph_bodies) : kDecodeRows + nwide;
@@ -2230,7 +2223,6 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
   in.wsmin = wide_smin();
   const std::array<float, 4>& wc = wide_cost();
   for (int i = 0; i < 4; ++i) in.wcost[i] = wc[i];
-  // the bodies past 96 rows priced by the measured table (ops::wide_step_price): R112/R96 and R128/R96 at 24 sessions, then at 32
   const std::array<float, 4>& wb = wide_price();
   for (int i = 0; i < 4; ++i) in.wbig[i] = wb[i];
   std::copy(b.price, b.price + ops::kPriceBodies, in.price);

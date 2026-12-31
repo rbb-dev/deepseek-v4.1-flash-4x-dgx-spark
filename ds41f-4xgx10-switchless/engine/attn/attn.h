@@ -36,9 +36,9 @@ inline constexpr float kHcEps = 1e-6f;
 // compressed=true: theta 1.6e5 with YaRN (factor 16, original 65536, beta 32/1), every ratio>0 layer.
 void rope_table_build(float2* table, int max_pos, bool compressed, cudaStream_t s);
 
-// The same recipe at a YaRN factor (16, 32 or 64: windows 1M, 2M, 4M over the original 65536); the factor enters only
-// as 1/factor, exact for a power of two. Factor 16 equals the call above bit for bit. compressed=false ignores the
-// factor. A table costs max_pos * 256 B.
+// The same recipe at a YaRN factor (16, 32 or 64: windows 1M,
+// 2M, 4M over 65536). Factor 16: the call above, bit for bit.
+// compressed=false ignores it. A table is max_pos * 256 B.
 void rope_table_build(float2* table, int max_pos, bool compressed, int factor, cudaStream_t s);
 
 // Rows of the table a factor-16 session reads: its 1M window plus a margin (kRopeTableCap), whatever max_ctx is;
@@ -169,8 +169,10 @@ struct CompressorCarry {     // ratio 2: the last 16 positions' projections, slo
   const int* slot = nullptr;  // session slots (above), stride in floats (kv and score alike)
   size_t stride = 0;
 };
-// The entries e0 .. e0 + n - 1 (n a multiple of 4) as one piece of n * kCompEntryBytes: out of the pool (pack) or into it. A rank that made its own rows' entries
-// sends those, not its rows' projections (4 KB a row), as ds41-fast does (MIT). compressor_carry: compressor_emit's carry by itself.
+// The entries e0 .. e0 + n - 1 (n a multiple of 4) as one
+// piece of n * kCompEntryBytes, out of the pool (pack) or into
+// it: a rank sends its rows' entries, as ds41-fast does (MIT).
+// compressor_carry: compressor_emit's carry by itself.
 inline constexpr int kCompEntryBytes = 256 + 32 + 64 + 4;
 void compressor_piece(const Compressed& ckv, const IndexKeys& ik, uint32_t e0, int n, void* piece, bool pack, cudaStream_t s);
 void compressor_carry(const float* kv, const float* score, const int* pos, int rows, const CompressorCarry& carry, cudaStream_t s,
@@ -250,13 +252,14 @@ struct WinBounds {
   const int* lo = nullptr;
   const int* hi = nullptr;
 };
-// One layer's attention for `rows` query rows on this rank's 16 heads. Row r attends to its window,
-// positions max(0, lo)..hi of `win` (above), and to the compressed entries topk[r][0..kmax) of `ckv`
-// (-1 = none; kmax a multiple of 64, 0 for layers without compression). q_pre is wq_b's output
-// [rows][16][512] (RoPE at pos is applied on load); attn_sink [16]; out [rows][16][512] bf16 gets o with
-// the inverse RoPE applied, ready for wo_a. `splits` CTAs share a row's 64-key blocks (decode: 2 window
-// blocks + kmax/64), merged by a second kernel; prefill uses 1. pdl: both are PDL launches (see the decode
-// path). (Merging in the main launch, by each row's last CTA, measured slower: one CTA reads every split.)
+// One layer's attention for `rows` query rows on 16 heads. Row
+// r attends to positions max(0, lo)..hi of `win` and to the
+// compressed entries topk[r][0..kmax) of `ckv` (-1: none; kmax
+// a multiple of 64). q_pre: wq_b's output [rows][16][512],
+// RoPE applied on load; attn_sink [16]; out [rows][16][512]
+// bf16: o with the inverse RoPE, ready for wo_a. `splits` CTAs
+// share a row's blocks, merged by a second kernel (prefill:
+// 1). pdl: both are PDL launches.
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, Rope table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
                  AttnScratch scratch, cudaStream_t s, bool pdl = false, int old = 0);

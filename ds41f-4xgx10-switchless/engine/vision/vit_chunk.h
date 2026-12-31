@@ -92,7 +92,7 @@ struct PhaseTimes {
   double a = 0.346, b = 0.813, c = 0.116, d = 0.555, e = 0.243;
   double o = 0.484, x1 = 0.475, h = 1.152, x2 = 0.454;
   double fixed = 0.024;    // a gather's fixed latency, ms
-  int n = 5476;            // patches these were measured at
+  int n = 5476;
 };
 // The block part of one image's time, ms: one compute stream, one wire; a chunk of fraction f costs f of a
 // stage and fixed + f * (gather - fixed) of a gather.

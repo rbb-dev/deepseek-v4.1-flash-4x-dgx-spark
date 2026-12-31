@@ -317,9 +317,8 @@ int main() {
     check(!lg.empty() && writes(sv, "work_goal_mib_ = ") == writes(lg, "work_goal_mib_ = ") && writes(sv, "media_goal_mib_ = ") == writes(lg, "media_goal_mib_ = "),
           "the goals are written in lease_goals only (one rule, run from both places)");
   }
-  // the DONE line's decode time ends at the request's DONE: a request that ends inside a batch is sent its DONE then (done_sent), and
-  // finish() runs only when the run ends (measured to the run's end, an image request's 8 tokens 70-90 ms apart would log the other
-  // decoders' 40 s run as its decode time, while its DONE frame's decode_us is right)
+  // the DONE line's decode time ends at the request's DONE, not
+  // at the run's end
   {
     const std::string sv = read("server/serve.cpp");
     size_t sent = 0, stamped = 0;

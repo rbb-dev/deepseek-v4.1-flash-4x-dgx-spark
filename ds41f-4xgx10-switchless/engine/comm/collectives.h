@@ -31,10 +31,9 @@ void allreduce_bulk_bf16(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfl
                          int blocks = 16);
 void allreduce_bulk_f32(const DevChannel& ch, const float* in, float* out, size_t n, cudaStream_t st, int blocks = 16);
 
-// The same sums as allreduce_bulk_f32, rounded to bf16 (round to nearest even, as __float2bfloat16_rn) on the rank
-// that reduces each quarter, BEFORE the all-gather: out gets what allreduce_bulk_f32 followed by a conversion of every
-// element gives, bit for bit, but the all-gather carries 2 bytes an element instead of 4 and nothing converts
-// afterwards. n * 4 must be a multiple of 128; in and out must not overlap.
+// allreduce_bulk_f32's sums, rounded to bf16 on the rank that
+// reduces each quarter, before the all-gather: the bits of
+// allreduce_bulk_f32 and a conversion after it.
 void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat16* out, size_t n, cudaStream_t st,
                              int blocks = 16);
 
@@ -78,12 +77,10 @@ enum class AgShape { Wide, Thin, ThinCarve };
 void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks = 16, uint32_t chunk_bytes = 0, AgShape shape = AgShape::Wide);
 // allgather_multi unless *skip is 1 on every rank alike
 void allgather_multi_unless(const DevChannel& ch, const AgSeg* segs, int nseg, const uint32_t* skip, cudaStream_t st);
-// comm::grid_blocks (grid_blocks.h): the blocks of a grid-barrier collective on a given number of SMs
-// The same collective (the same posts, the same bytes) for gathers that run beside other streams' kernels on the same SMs: its
-// blocks ask for the largest shared-memory split (an SM runs blocks of one split at a time, and a waiting block under a small
-// split keeps a kernel that needs a large one, such as a GEMM, off its SM), and they wait for the contributions with relaxed
-// loads and __nanosleep(sleep_ns) between polls, then one acquire fence, instead of wait_all's acquire load every turn (measured
-// to make no difference: the split is what matters). Every other collective is unchanged.
+// The same collective for gathers beside other streams'
+// kernels: its blocks ask for the largest shared-memory split
+// and poll with relaxed loads and __nanosleep(sleep_ns), then
+// one acquire fence. Every other collective is unchanged.
 void allgather_multi_quiet(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks, uint32_t sleep_ns);
 
 // All-to-all by rows: quarter k of each segment (rows [k rows, (k + 1) rows) of in, row stride ld_in

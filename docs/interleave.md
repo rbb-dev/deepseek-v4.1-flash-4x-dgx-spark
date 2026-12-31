@@ -13,10 +13,12 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
 - **Rows to compute, not prompt length.** What counts is a prompt's rows to compute (its length minus what its
   session or base gives back, the SSD tier included). A 650K-token turn of a conversation whose first 640K are cached
   computes 10K rows.
-- **Beside decoding sessions, the gap decides.** A prompt (text or images) is processed whole only when its processing
-  plus the run's edge (the decoders' measured silence beyond a unit) fits
+- **Beside decoding sessions, a prompt's last pass goes in parts.** It pauses between layers and goes on in front of the decoders' next steps,
+  whatever its size ([below](#the-last-pass-in-parts)), so even a short prompt does not stop the replies for its whole processing.
+- **The gap is the bound.** A prompt that cannot pause (images, log-probabilities asked for, an engine without drafts) is processed whole only when its processing plus the run's edge (the decoders' measured silence beyond a unit) fits
   `--interleave-gap-ms` (600). Anything
-  larger is processed in pieces, so nobody decoding waits longer than the gap for any prompt.
+  larger is processed in pieces, so nobody decoding waits longer than the gap for any prompt. A prompt whose log-probabilities are asked for runs every
+  layer over every row, and the output head; its pieces are planned with that price and are smaller, 128 to 1,024 rows where others have several thousand.
 - **Brief readers.** A text prompt that would have been processed whole with nobody decoding (at most
   `--interleave-whole-rows`) but is cut because sessions decode is a brief reader: its pieces are sized with the run's edge
   like its whole read (so it is at least two pieces, each within the gap), after each piece the decoders get the run's edge
@@ -36,12 +38,14 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   `--wait-bound-ms`), so the decode runs stay narrow, but a member's own reply pauses after its first token for up to that bound. A prompt that only waits (for an image's pixels, the image encoder or
   memory) is not a burst: nobody is held for it. `=0`: a burst is read whole.
 - **Short prompts that wait together are read together** (`model/prefill_group.cu`), each with exactly the bits it gets alone: at most 16 prompts and 2,400
-  rows a pass, text only. Beside decoding sessions the pass keeps the gap. Nobody waits for a request that has not come.
+  rows a pass, text only. Beside decoding sessions the pass keeps the gap. Nobody waits for a request that has not come. Such a pass does not pause: one
+  prompt after another in parts would make the last of them wait half as long again or more, and read the weights once for each.
 - **The run's edge (on by default, both bits, `DSGB10_RUN_EDGE=3`; `--setenv DSGB10_RUN_EDGE=1`, `=2` or `=0` are test controls; the start line says which runs).** Bit 1 charges what is measured: the runs' first step or
   the measured edge, whichever is longer, plus the largest overrun of the last eight units, measured against the session longest
   silent among the sessions the next run can take (one parked, waiting for the pool or held out of the runs is not counted); before any
   unit, the first step and one step. Bit 2 makes the decoders' window between a reader's units a count of steps
-  (the first step and the steps that fit the rest of the window, at least two) that the run ends by itself. The run's end is labelled
+  (the first step and the steps that fit the rest of the window) that the run ends by itself: at least two, or one when its first step takes the drafts
+  the replies kept from their last run. The window is planned with that step's own price, and a run takes the drafts only where the gap still holds. The run's end is labelled
   paused; with the turn rule, which the count needs, a pause and a turn's end both put the sessions back by their gap. The pause word
   still ends a run for an arrival. A run of one session is counted too: it launches no step past the count and ends with every token
   of its last step sent (as does one the pause word ends: nothing more is launched, and every token of the steps already launched is kept).
@@ -76,12 +80,16 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
 ## Full passes that pause between layers
 
 A pass of few rows is slow for its size: the weights of nearly every expert are read for it all the same. So beside decoding sessions a text
-prompt with 8,192 rows or more to process, read on the lent set of buffers, keeps its full passes (up to 32,768 rows) and pauses
-*between two layers* of the encoder (`DSGB10_PF_SLICE=0` turns this off: pieces, as below).
+prompt keeps its full passes and pauses *between two layers* (`DSGB10_PF_SLICE=0` turns this off: pieces, as below): a long one's passes on the
+lent set of buffers (8,192 rows or more left, up to 32,768 a pass), and the last pass of any prompt, on whichever set it is read.
 
 - **The pass is a call that pauses.** `Model::prefill_slice` runs the pass on a stack of its own (`model/coroutine.h`); before the layer the
-  command names it returns to the command loop, and `Model::prefill_resume` goes on from that line. Its rows stay in the lent set, where no
-  other pass runs while it is paused; a short prompt that arrives is read on the standing set.
+  command names it returns to the command loop, and `Model::prefill_resume` goes on from that line. Its rows stay in its set, where no
+  other pass runs while it is paused. Each of the two sets can hold a paused pass: a short prompt that arrives while a long one's stands on the lent set
+  goes in parts on the standing one, before it. A prompt whose set is taken waits for that pass's end.
+- **A long prompt keeps its turn.** The one with the fewest rows left goes first, but a longer one has half a millisecond of its layers due for every
+  millisecond a short prompt's pass took before it, and gets them before the next short one begins. So short prompts without a break take at most
+  twice its own time from it, and the steps between.
 - **Its layers run inside the decoders' own run.** The run's command carries a rate, layers per step (`Cmd::weave_rate`, from the share, the
   measured time of a step on the device and of a layer; learned while the prompt is read, and never more layers at a time than the gap leaves): before step k the pass is brought to rate x k layers past where the run found it, queued
   ahead of the step. The count of steps decides, never a clock, so every rank queues the same layers before the same step. The run ends with
@@ -91,6 +99,27 @@ prompt with 8,192 rows or more to process, read on the lent set of buffers, keep
   layers as the gap leaves.
 - **The lookups of a step go first.** A pass asks the Engram table for tens of thousands of rows; a step's few hundred are read before
   them (`engram/store.cpp`).
+
+### The last pass in parts
+
+Each further part makes the replies' silence shorter and the prompt wait one step more, and that step costs the replies a little too. So the pass goes in as
+many parts as make the silence + the prompt's delay smallest: k parts where k (k - 1) is at most the read's time over a step's. The part of a silence above half
+of `--interleave-gap-ms` counts twice more, so a long read or long steps give more parts, and a tighter limit never makes a silence longer. A read of a few
+milliseconds stays whole; a prompt of up to some 2,000 rows goes in two parts, one of 5,000 in three or four. There is nothing to set, and
+`--interleave-gap-ms` bounds each part.
+
+- **The first part is read at once**, then a run carries the parts in the middle in front of its steps, and the last part, with the prompt's first
+  token, is read behind that run. With two parts the run is one step. Those runs start from the drafts the replies kept
+  (`DSGB10_KEEP_ROWS=0` turns that off).
+- **What a layer costs** is planned from its rows and a fixed part, the weights: a line up to 5,120 rows, another to 8,192, from there on by the
+  rows alone. Each is corrected by the slices the engine times, and inside a run by its silences.
+- **The replay pauses too** (layers 20 to 39 over the last 128 rows), but not between its last three layers: they fill the rows of the
+  draft module's windows, which every pass shares. A prompt of fewer than 128 rows has no replay; its pass runs all 40 layers and pauses in the same places.
+- **What ends a run ends it here too**: an arrival, a cancel of another request, a reply's end or a change of the pool's memory for images. The pass goes on
+  afterwards. When no reply is left the rest is read at once.
+- **The log** has one line for each prompt read beside replies, as soon as every reply has gone on behind it: `serve: req N beside replies: R rows in P parts, W windows, K from kept
+  drafts, the longest silence S ms`. W are the decode runs between its begin and its first token, K those that started from the replies' kept drafts, S is the
+  longest time any reply went without a token during the read.
 
 The bits are those of the prompt read alone. The method is ds41-fast's (MIT), which stops its decoders' loop at every slice.
 

@@ -106,8 +106,7 @@
 //                pieces a command), and for a consumer that is short (what it lacks, in its own pause); never during a decoding run and
 //                never between a prompt's chunks. --kv-split-high (default the room off keeps between requests) and --kv-split-low
 //                (default half of it) pace the split without the SSD tier; with the tier nothing reads them. --kv-split-after-s S (0): the idle age before the idle engine images a conversation, not asked while a request waits for clean blocks;
-//                --kv-split-pass-ms N (50): the longest a pass of split commands runs before the loop goes on, with requests in flight at the
-//                highest pressure (down to a fifth of it as the pressure falls; with nothing in flight, 250 ms);
+//                --kv-split-pass-ms N (50): the longest a pass of split commands runs before the loop goes on;
 //                --kv-join-pieces J (64): the pieces one return command brings back;
 //                --kv-join-whole-ms M (250): a return estimated at most M ms (or with nobody decoding) goes back to back, above it the
 //                request's first units are its return's commands, each followed by the decoders' window (0: always units beside decoders).
@@ -160,8 +159,7 @@
 //     step per position after the first --prompt - 1, drafting from the golden next token), its leading
 //     drafts that equal the golden tokens against engine/dspark's reference; with --big the prompt goes
 //     through the prefill path and its seeding of the windows; --draft-fp8: the drafter's head GEMV on an
-//     FP8 copy of the vocab head, 0.75 ms less per step (the drafts' arithmetic changes, never the tokens;
-//     serve's default, --draft-bf16 opts out); --draft-head4: that head as MXFP4 instead (made from the FP8
+//     FP8 copy of the vocab head (serve's default, --draft-bf16 opts out); --draft-head4: that head as MXFP4 instead (made from the FP8
 //     copy, which goes unless DSGB10_HEAD4_C1=1), --draft-markov8: the Markov head as FP8 (docs/engine.md, "The draft pass's
 //     approximations": bundle B's formats, the study's simulated drafts bit for bit; off by default)
 //   --node-stats-port N (serve; 9760): the dashboard's node sampler (server/node_stats.h) on this rank's first link
@@ -176,8 +174,8 @@
 //     the golden rows i + 2 .. i + 5 (one eager step, a chain's rows), a JSON line each
 //   --head-raw: the vocab head's GEMVs on the bf16 head as loaded, rather than on its exact coding (every
 //     tile's exponents as 4-bit offsets, 3/4 of the bytes: model::Model::code_head; the same bits)
-//   --no-l2pf: no L2 prefetch in the decode step's windows (model::Options::l2pf, kernels/l2pf.cu: while a
-//     collective or the attention leaves DRAM idle, a side stream prefetches the next weights; the same bits)
+//   --no-l2pf: no L2 prefetch in the decode step's windows
+//     (Options::l2pf, kernels/l2pf.cu; the same bits)
 //   --setenv NAME=VALUE: set in every rank's environment before anything else (experiments' knobs)
 //   --served: a test mode takes the served settings too (every DSGB10_* variable of served.h that the start's environment or a
 //     --setenv has not set, and the flags its table marks for the test modes: --engram-vram, --engram-cache-mib, --pscan,
@@ -198,8 +196,7 @@
 //     Images are served only with both: a start with --vision-weights and without --leases or without the helper is refused
 //   --vit-beside-sms N (serve, with --vision-weights; 8): while sessions decode, a read in pieces encodes its images whole on a
 //     green context of N SMs (the driver's granule: 8 on GB10) at the lowest priority, its collectives on a ring of its own (port +
-//     2, proxy on core 7), and reads their rows once written; the decoders never stop for it (measured: decode steps up to 6.9 % slower while it runs,
-//     decode's and the encoder's bits equal). 0: every image in place, in units, a mode a start with images refuses
+//     2, proxy on core 7); decode's and the encoder's bits equal. 0: every image in place, in units, a mode a start with images refuses
 //   --wave-probe MASK --wave-probe-at POS (with --big): in the prefill chunk at POS, for each layer L of
 //     bit L, time layer L's FFN beside a second attention side (model/wave_probe.cu); a second ring on
 //     the next port, its proxy on core 6. The run's outputs are not the model's.
@@ -467,13 +464,12 @@ struct Args {
   int front_mib = 0;            // serve, rank 0: what the front-end process may hold (dsfront's --front-mib: PICO_FRONT_MIB), a line outside the store; 0 refuses the start
   int front_now_mib = 0;        // serve, rank 0: what it holds at the start (its cgroup's memory.current); 0: unread, the whole cap comes off the store
   bool encoder_mib_given = false;  // --encoder-mib, --encoder-now-mib: retired (no image encoder runs outside the engine); said at the start and ignored
-  // serve, every rank, with --vision-weights: the media worker's container cap on that Spark, a line outside the store. 2048: two decodes
-  // at once of DeepSeek's largest image (8,192 x 8,192: RGBA 268 MB + RGB 268 MB while it converts, ESTIMATED); the real peak of that
-  // decode, measured on a deployment, sets this (and MEDIA_MEMORY in deploy/pico-media.service)
+  // the media worker's container cap on each Spark, outside the
+  // store: two decodes at once of DeepSeek's largest image. Goes
+  // with MEDIA_MEMORY in deploy/pico-media.service
   int media_mib = 2048;
-  // serve, with --vision-weights: the largest image lease (dsfront's bytes, rank 0's frames and the media workers' calls of one request):
-  // a request that needs more is answered 413. 1,434: the
-  // largest request DeepSeek's limits allow (a progressive 8K JPEG's pixel call; ESTIMATED), said to the front-end in kCaps
+  // the largest image lease of one request; more is answered
+  // 413. The largest request DeepSeek's limits allow (kCaps)
   int lease_max_mib = 1434;
   bool leases = false;  // --leases (serve, with --vision-weights): image memory lent per request (protocol 9); a front-end below 9 gets its images refused
   std::string memlimit_socket;  // --memlimit-socket PATH (with --leases): this Spark's helper pico-memlimit
@@ -812,7 +808,7 @@ Args parse(int argc, char** argv) {
     refuse_start("--small-rows must be 0..%d (a small turn runs as one step of one session)", model::kMaxSessRows);
   if (a.batch_rows < 1 || a.batch_rows > (getenv("DSGB10_TF_SESSROWS") ? model::kMaxRows : model::kMaxSessRows))
     refuse_start("--batch-rows must be 1..%d (one session's rows in a step)", model::kMaxSessRows);
-  if (a.mode == "serve") a.spec = !a.no_spec;  // the drafts change the speed, never the tokens
+  if (a.mode == "serve") a.spec = !a.no_spec;
   if (a.mode == "serve") a.draft_fp8 = !a.draft_bf16;  // nor does the drafter's FP8 head
   if (a.draft_fp8 && a.draft_bf16) refuse_start("--draft-fp8 or --draft-bf16");
   if (a.draft_head4 && a.draft_bf16) refuse_start("--draft-head4 or --draft-bf16");
@@ -1058,7 +1054,7 @@ int main(int argc, char** argv) {
   m.bind(wf, ring);
   if (ring2) m.bind_ring2(*ring2);
   // --draft-weights: another drafter's mtp.* (same shapes and formats) from its own rank file; embed and head
-  // stay the model's. Drafts change the speed, never the tokens.
+  // stay the model's.
   std::unique_ptr<dsw::WeightFile> dwf;
   if (a.spec && !a.draft_weights.empty()) {
     dwf = std::make_unique<dsw::WeightFile>(a.draft_weights, a.rank, comm::kRanks);
@@ -1133,11 +1129,10 @@ int main(int argc, char** argv) {
       std::printf("model: in steps of 1..16 rows the FFN's mixes %s (DSGB10_MIX_SPLIT=%d)\n",
                   mine ? "are posted by hc_project and finished beside it (mix_finish)" : "take a collective of their own", (int)mine);
   }
-  // 3a''''. the settings of the steps' rows, gates and drafts alike on the four ranks (exact::wide_disagree: the build's row limit, the
-  // limit in force, the prices, costs and trim, exact::kAgreeEnv, the confidence network's file, the abliteration variants' files): a
-  // rank that differs captures other
-  // bodies or chooses other rows or drafts, and the first step
-  // past its limit waits for a collective the others never make: the start ends here instead. Then this rank's sampler of the widest
+  // 3a''''. the steps' rows, gates and drafts alike on the
+  // ranks: with a difference the first step past its limit waits
+  // for a collective the others never make. Then this rank's
+  // sampler of the widest
   // steps: a kernel that waits for all its blocks, so all of them must be resident at once (ops::sample_check_resident). Every rank
   // makes both.
   {

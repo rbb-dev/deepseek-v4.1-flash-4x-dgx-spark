@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""No instruction reads a uniform register that nothing in its kernel writes (ptxas 13.0 did this to cp.async.L2::cache_hint).
+"""No instruction reads a uniform register that nothing in its kernel writes.
 
   sass_ur_check.py OBJECT_OR_SASS... [--cuobjdump PATH]   exit 0 clean, 1 an unwritten register is read, 2 no kernel found
 """

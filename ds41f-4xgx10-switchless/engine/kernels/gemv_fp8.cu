@@ -25,9 +25,8 @@ struct Segs {
   int n;
 };
 
-// Activations and their scales are read through L1 (they are tiny and every warp reuses them);
-// weights stream past L1. Shared memory holds the cross-warp (split-K) partial sums and, with NORM,
-// the activations: each CTA computes RMSNorm + act_quant of x itself, while its first weights load.
+// Shared memory holds the split-K partial sums and, with
+// NORM, the activations.
 // RB: the rows it is built for, 8 (k_gemv_fp8) or 16 (k_gemv_fp8_r16: rows 8..15 in the MMAs' upper
 // half, lane group g has rows g and g + 8, the odd lanes give row g + 8's scales; the same weight loads
 // and MMAs, the activations of half a batch of steps at a time).
@@ -447,9 +446,9 @@ __global__ void __launch_bounds__(256) k_atile_fp8(const uint8_t* __restrict__ x
 }
 
 #if DSK_WIDE_ROWS > 64
-// k_atile_fp8 for 5 to 8 groups (a call of 65 to 128 rows): the same activation entries, and the scales of groups 4..7 as a second
-// [p][16][4][2] block of 2 K bytes behind the first (a scale entry j of the second block is group 4 + (j & 3)'s). Its own kernel, so
-// that the 4-group tile kernel is the one it was.
+// k_atile_fp8 for 5 to 8 groups (65 to 128 rows): the scales
+// of groups 4..7 as a second [p][16][4][2] block behind the
+// first (its entry j: group 4 + (j & 3)).
 __global__ void __launch_bounds__(256) k_atile_fp8w(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, int M, int K,
                                                      int G, uint8_t* __restrict__ at, uint8_t* __restrict__ sc) {
   pdl_wait();  // xq / xs are the previous kernel's output; at / sc the previous GEMV's input
@@ -918,16 +917,13 @@ static void dispatch_rs8(const uint8_t* at, const uint8_t* sc, int M, const Segs
 }
 #endif
 
-// Persistent version: k_gemv_fp8's arithmetic for mt = wn = 1 (tiles of 8 weight rows, wk warps along
-// K) with tiled weights, on a grid of about one CTA per SM, each taking a contiguous run of tiles.
-// Warp w streams slice w of every tile of its run through a ring of S 512-byte stages in shared
-// memory, filled by cp.async: lane l copies (and later reads) bytes 16l..16l+15 of each 64-byte step
-// of the 8 rows, the bytes k_gemv_fp8's lane l loads, so no lane waits on another's copies; lane 0
-// also copies the step's two block scales, which the warp reads after a __syncwarp. The ring holds
-// no registers, so a CTA requests S stages per warp before waiting on the previous kernel (PDL: during
-// a collective, while the DRAM has nothing else to do) and keeps S in flight until its run ends,
-// with no waves. Per tile the slices' partial sums meet in shared memory (two buffers, one barrier
-// per tile) and are added in slice order: the outputs are k_gemv_fp8's with the same wk, bit for bit.
+// Persistent version: k_gemv_fp8's arithmetic for mt = wn = 1
+// on about one CTA per SM, each a contiguous run of tiles.
+// Warp w streams slice w through a ring of S 512-byte stages
+// by cp.async: a lane copies the bytes it reads; lane 0 also
+// the two block scales. A CTA asks for S stages before waiting
+// (PDL). A tile's slices meet in shared memory and are added
+// in slice order: k_gemv_fp8's bits.
 constexpr int kRingS[] = {16, 12, 8, 4};  // ring depths instantiated, deepest first
 constexpr size_t kRingBudget = 80 * 1024;  // the auto ring's shared memory per CTA: hc_project's 16 KB
                                            // still fits beside it on the SM
@@ -1203,7 +1199,7 @@ void dispatch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
     segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
     aligned = aligned && reinterpret_cast<uintptr_t>(seg[i].S) % 4 == 0 && reinterpret_cast<uintptr_t>(seg[i].W) % 16 == 0;
   }
-  if (M > kLowRows) {  // 9..16 rows: one tile per warp (the same bits as any mt; mt 2 and 4 would spill)
+  if (M > kLowRows) {  // 9..16 rows: one tile per warp (the same bits as any mt)
     if (cfg.tiled) launch_fp8<1, true, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st);
     else launch_fp8<1, false, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st);
     return;

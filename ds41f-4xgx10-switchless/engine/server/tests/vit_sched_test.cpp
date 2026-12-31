@@ -84,7 +84,6 @@ double longest(const Walk& w) {
 int main() {
   const EncCost c;
 
-  // ---- EncCost: the fit to F3a's five measured sizes ----
   check(near(c.image_ms(kPatches768), 77.75, 0.1), "EncCost: a 768 x 768 image (3,025 patches) takes 77.75 ms");
   check(near(c.image_ms(kPatchesBig), 273.9, 0.2), "EncCost: the largest image (9,189 patches) takes 273.9 ms");
   check(near(c.ms(kPatches768, 16), c.image_ms(kPatches768) / 2, 1e-9) && near(c.ms(kPatches768, 1) * 32, c.image_ms(kPatches768), 1e-9),
@@ -257,7 +256,6 @@ int main() {
     check(!idle.active(), "an end with nothing in progress changes nothing");
   }
 
-  // ---- il::Edge: the run edge, measured ----
   {
     il::Edge e;
     check(near(e.value(100), 250, 1e-9), "Edge: unset it is 2.5 x the step (red on the old rules: one step)");

@@ -1,13 +1,15 @@
-// The experts' second half as ds41-fast's rt_prefill_moe_w2_p24a_kernel runs it (include/ds41_prefill_w2_l2reuse.cuh, MIT): one block an SM, tiles of 128 rows x
-// 256 columns, one launch a band of 512 columns, over half of a pass's rows at a time, so that the band's running totals fit the L2 and never leave it. The
-// picks of a row add in ascending expert id, each when the row's turn has come; the last one adds the shared expert and stores the sum in the ring's send
-// buffer. No kernel waits for another rank: a band's launch waits on the stream for the band before the last to be received (moe_band_down).
-// This file keeps their schedule and this engine's formats and arithmetic: an expert's output is rounded to bf16 before it is added, the shared one comes last.
-// Included by prefill.cu inside its anonymous namespace.
-constexpr int kBandPinMiB = 13;  // of the L2: the running totals' lines alone
+// The experts' second half as ds41-fast runs it
+// (include/ds41_prefill_w2_l2reuse.cuh, MIT): one block an SM,
+// tiles of 128 rows x 256 columns, a launch a band of 512
+// columns. A row's picks add in ascending expert id, each when
+// the row's turn has come; the last adds the shared expert and
+// stores the sum in the ring's send buffer. A band's launch
+// waits for the band before the last (moe_band_down). Their
+// schedule, this engine's formats and arithmetic. Included by
+// prefill.cu in its anonymous namespace.
+constexpr int kBandPinMiB = 13;
 constexpr int kBandRows = 128, kBandTile = 256, kBandCols = 512, kBands = kDimP / kBandCols, kBandClasses = 4, kBandThreads = 512;
 constexpr int kBandLdo = kBandTile + 8;
-// A 128-byte line whose content nobody reads again: it leaves the L2 without being written back.
 __device__ __forceinline__ void discard_l2(const void* p) { asm volatile("discard.global.L2 [%0], 128;" ::"l"(p) : "memory"); }
 struct BandSmem {
   union {
@@ -37,8 +39,6 @@ struct BandHead {
 };
 size_t band_room_bytes(int M, int E) { return sizeof(BandHead) + kBandClasses * (E + (size_t)M * kTopK / kBandRows + 1) * sizeof(int4); }
 int band_tiles_max(int M, int E) { return E + (int)((size_t)M * kTopK / kBandRows) + 1; }
-// A chunk of more than 8,192 rows goes through its bands in two groups, the first and the second half of every rank's rows: 8,192 rows x 512 columns of running
-// totals are what the L2 holds.
 __host__ __device__ inline int band_groups(int Q) { return Q > kBandGroup ? 2 : 1; }
 struct BandShape {
   int MA, QA, QB;  // chunk 0's rows; rows a rank owns of chunk 0, of chunk 1
@@ -366,7 +366,6 @@ __global__ void __launch_bounds__(kBandThreads, 1) k_moe_down_band(const __grid_
       }
       fence_gpu();
       __syncwarp();
-      // a finished row's totals: their lines go (every lane has read them), or they would hold the L2 against the kernels after the bands
       if (lane < 8)
 #pragma unroll
         for (int i = 0; i < 8; ++i)

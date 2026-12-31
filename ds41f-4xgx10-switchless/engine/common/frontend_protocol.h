@@ -47,7 +47,7 @@ enum MsgType : uint16_t {
   kDone = 0x83,         // DoneHeader, [DoneTail], char error[error_len]
   kProgress = 0x84,     // Progress: after each prefill chunk of a request
   kStats = 0x85,        // StatsFrame: the answer to a StatsReq
-  kWait = 0x86,         // Wait, char text[text_len]: a request waits for memory, or no longer does (connections of kVersionWait only)
+  kWait = 0x86,
   kPull = 0x87,         // Pull: send image `image` of a kFlagPixelsPull request in a kPixels frame (connections of kVersionPull only)
   kCaps = 0x88,         // Caps: what this engine takes, sent once right after the second HELLO (connections of kVersionPull only)
   kStaged = 0x89,       // Staged: a lease granted, closed or refused (connections of kVersionLease only)
@@ -363,7 +363,7 @@ struct Config {
   int64_t engram_mib;    // the Engram row cache's slots in MiB, the display reservation's included (0 off; applied at a run boundary)
   int64_t engram_mib_spark[4];  // reserved: the Engram cache's size of Spark 0-3 (-1 keeps it); not read by this engine
   int64_t test_tenant_groups;   // fault builds only (DSGB10_TEST_FAULTS): the groups of the dummy tenant 15; a normal build never reads it
-  int64_t lossy;                // the expert re-route (lossy, faster with several users): 0 off, 1 on; applied between two steps, requests in flight or not
+  int64_t lossy;                // the expert re-route: 0 off, 1 on; applied between two steps
   int64_t test_loan_gate;       // fault builds only (DSGB10_TEST_FAULTS), rank 0's policy: 0 the build's rule for the prefill loan's gate, 1 the loan is not asked for, 2 it is asked by the old gate (no taken number in the top groups)
 };
 
@@ -456,7 +456,7 @@ struct StatsFrame {
   uint64_t split_age_now_s;        // the idle age a conversation must have for a demotion now, seconds
   uint64_t split_demote_pps;       // pieces demoted a second over the last 10 s
   uint64_t l2_numbers;             // chunk numbers that hold quarter slots
-  uint64_t l2_dropped_total;       // conversations given back from L2 to the SSD since the start
+  uint64_t l2_dropped_total;
   // the imager (model/store_core.h)
   uint64_t clean_numbers;          // held numbers whose quarter image is on the SSD (an eviction gives them back writing nothing)
   uint64_t image_pending;          // image jobs queued, not yet settled
@@ -494,8 +494,8 @@ struct StatsFrame {
   // a standstill parks a request on the SSD and continues it
   uint64_t park_total;           // requests parked since the start
   uint64_t park_return_total;    // parked requests that went on from the SSD
-  uint64_t ids_held_bytes;       // the server's token ids' buffers in memory, bytes (their capacity: the figure the ids cap holds;
-                                 // ids_host_bytes stays the positions held x 4, comparable with earlier builds)
+  uint64_t ids_held_bytes;       // the token ids' buffers, their capacity (ids_host_bytes: the
+                                 // positions held x 4)
   // the image encoder on rank 0 since the start: its commands' own time (each block range's run, never a wait for pixels) and the
   // images it finished
   uint64_t encode_us_total;

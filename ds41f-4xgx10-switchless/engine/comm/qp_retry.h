@@ -1,24 +1,24 @@
 // How long the ring's RC queue pairs keep resending an unacknowledged packet before they give up (comm/ring.cpp
 // connect_link), without a device: the rule alone, so that comm/tests/qp_retry_test.cpp holds it on the host.
 //
-// The transport timer's interval is Ttr = 4.096 us * 2^t (IBA 1.2 C9-140); a timeout is detected between Ttr and 4 Ttr
-// after it starts (C9-141). Each expiry uses up one of retry_cnt retries; an expiry with none left completes the work
-// request with IBV_WC_RETRY_EXC_ERR (C9-142/143), so with no acknowledgement at all that is retry_cnt + 1 expiries. A
-// CA may also raise t to its own minimum (C9-140). The adapter's adaptive retransmission, when a profile with
-// qp_total_timeout is set, ends the queue pair after QP.ack_timeout * retry_count without forward progress (NVIDIA DOCA
-// "Adaptive Retransmission: Parameters Control"); what the firmware's default profile does is not documented there.
-// So the time without an acknowledgement before the error is a range, not a number: retry_budget_s() is the least of
-// the documented totals (Ttr * retry_cnt), retry_budget_max_s() the most (4 Ttr * (retry_cnt + 1)), both for the t
-// set here. While a link is down nothing is acknowledged, so a link may be gone with traffic in flight for at least the
-// lower bound. t = 0 means no timeout at all (a lost packet is never resent), so it is never used; retry_cnt is a
-// 3-bit field and 7 its largest value (unlike rnr_retry, 7 is not "infinite" here).
+// Each expiry uses up one of retry_cnt retries; the next one
+// ends the work request with IBV_WC_RETRY_EXC_ERR
+// (C9-142/143). A CA may raise t to its own minimum (C9-140),
+// and adaptive retransmission may end the queue pair earlier.
+// So the time before the error is a range: retry_budget_s()
+// the least of the documented totals (Ttr * retry_cnt),
+// retry_budget_max_s() the most (4 Ttr * (retry_cnt + 1)),
+// both for the t set here. A link may be gone with traffic in
+// flight for at least the lower bound. t = 0 means no timeout
+// and is never used; retry_cnt is a 3-bit field, 7 its largest
+// value.
 #pragma once
 #include <cmath>
 #include <cstdlib>
 
 namespace comm {
 
-constexpr int kAckTimeoutDefault = 14;  // 67.1 ms a try, 0.47 s in all
+constexpr int kAckTimeoutDefault = 14;
 constexpr int kAckTimeoutMin = 1, kAckTimeoutMax = 31;
 constexpr int kRetryCnt = 7;
 

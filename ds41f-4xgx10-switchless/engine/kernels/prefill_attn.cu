@@ -1,20 +1,19 @@
 // Sparse attention for prefill chunks (M5): attn::sparse_attn's math for thousands of rows.
 //
-// Each row is 16 heads (MMA M = 16) against its own 640 keys (2 window blocks of 64, fp8 + ue8m0/32,
-// then kmax/64 blocks of selected entries, e2m1 + e4m3/16). With M = 16 the tensor cores starve on
-// operand traffic if keys are widened to bf16 in shared memory (the decode kernel's 3 x 64 KB per block),
-// so here a block's keys stay packed in shared memory (cp.async, two stages) and every warp widens just
-// the operands it needs to f16 in registers (cvt e4m3x2 / e2m1x2 -> f16x2, times the scale in f16: exact
-// for these formats; q and P are bf16 values, exact in f16 too). The 8 warps split a 64-key block twice:
+// Each row: 16 heads (MMA M = 16) against its own 640 keys (2
+// window blocks of 64 in fp8, then kmax/64 blocks of entries
+// in e2m1 + e4m3). The keys stay packed in shared memory (two
+// stages); a warp widens what it needs to f16, exact. The 8
+// warps split a 64-key block twice:
 //   QK  warp w = (kg = w>>1, dg = w&1): keys 16kg..+15 over dims 256dg..+255, q in registers (64 regs,
 //       k-dims permuted so each lane reads 64 contiguous code bits per key); the two dim halves add their
 //       partial scores through shared memory (a pair barrier, not the whole CTA).
 //   PV  warp w: output dims 64w..+63 for all 64 keys, P (bf16-rounded) from shared memory.
-// Online softmax as the reference (fp32 sums, P rounded to bf16, sink in the denominator) with a lazy
-// running max: P is taken against the current reference max m and only when a block's max exceeds
-// m + 8 does the CTA agree on a new max (one extra barrier), so most blocks need two CTA barriers.
-// One CTA (99 KB of shared memory) per SM walks its rows; the next block's keys and the next row's q and
-// topk are prefetched while the current block computes.
+// Online softmax as the reference, with a lazy running max: P
+// is taken against m, and only a block's max above m + 8 makes
+// the CTA agree on a new one. One CTA per SM walks its rows;
+// the next block's keys and the next row's q and topk are
+// fetched while the current block computes.
 #include <algorithm>
 #include <cmath>
 
@@ -34,8 +33,8 @@ using attn::kWindow;
 constexpr int kThreads = 256;
 constexpr int kBlk = 64;      // keys per block
 constexpr int kMaxK = 512;    // compressed entries per row
-// Whether fp4 blocks load their first key operands before the copy issue, as the fp8 blocks do (true), or at the point
-// of use (false: fewer registers live across the issue). This object's setting. CMakeLists.txt, with
+// Whether fp4 blocks load their first key operands before the
+// copy issue, as fp8 blocks do. CMakeLists.txt, with
 // -DDSK_PATTN_LATE=ON, builds the file a second time for test_pattn and bench_pattn with PATTN_EARLY_FP4=0, the entry
 // point sparse_attn_p_late, the kernel attn_p_kernel_late and a function reporting the setting (tests/pattn_late.h), so
 // one test run compares both settings byte for byte and one bench run times them. The engine's object keeps its entry
@@ -323,7 +322,7 @@ __device__ __forceinline__ void attn_p_body(const PArgs& a) {
   uint16_t* ps = reinterpret_cast<uint16_t*>(sm + kOffP);
   const int G = gridDim.x;
   const int nrows = a.rows > (int)blockIdx.x ? (a.rows - 1 - (int)blockIdx.x) / G + 1 : 0;
-  const int nb = a.nb, kmax = a.kmax;  // kept in registers, not re-read from the arguments each item
+  const int nb = a.nb, kmax = a.kmax;  // kept in registers
   const int nitems = nrows * nb;
   if (nitems == 0) return;
   // positions of this row and the next (read a row ahead: the window loads and the q / table prefetch
@@ -449,7 +448,7 @@ __device__ __forceinline__ void attn_p_body(const PArgs& a) {
       }
     };
     if (b > 0) make_p(m0, m1);
-    if (__syncthreads_or(b == 0 || mx0 > m0 + kLazy || mx1 > m1 + kLazy)) {  // rare after block 0: move the max
+    if (__syncthreads_or(b == 0 || mx0 > m0 + kLazy || mx1 > m1 + kLazy)) {  // move the max
       float bm0 = red_m[g], bm1 = red_m[g + 8];
 #pragma unroll
       for (int q = 1; q < 4; ++q) {
@@ -495,9 +494,9 @@ __device__ __forceinline__ void attn_p_body(const PArgs& a) {
           wv[4 + i] = finish_pair(__fdiv_rn(o[2 * i][2 * hh + 1], dd), __fdiv_rn(o[2 * i + 1][2 * hh + 1], dd),
                                   dbase + 8 + 2 * i, tb);
         }
-        // A lane owns 32 contiguous bytes (dims dbase..+15), written as two 16-byte halves; stored as they are, each
-        // store instruction would touch half of every 32-byte sector. The lane pair (t even, t odd) trades halves so
-        // that in the first store the two lanes fill the even lane's 32 bytes and in the second the odd lane's.
+        // A lane owns 32 contiguous bytes, written as two halves: the
+        // lane pair (t even, t odd) trades them, so that each store
+        // fills one lane's 32 bytes.
         const bool odd = t & 1;
         uint32_t send[4], got[4];
 #pragma unroll

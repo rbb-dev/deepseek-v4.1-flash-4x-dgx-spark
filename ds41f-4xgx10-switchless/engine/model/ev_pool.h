@@ -1,7 +1,5 @@
-// CUDA events made once and reused. Creating (and destroying) an event takes the CUDA driver's lock, which other threads' driver work
-// can hold for a long time while kernels run (the image encoder's beside decode); a request's end or a step must never wait for that.
-// Measured on four GB10s: cudaEventCreate on the SSD copy's path at a request's end took 72-215 ms while image requests ran.
-// get() hands out a made event (making one more only when all are in use); put() takes it back once nothing waits on it any more.
+// CUDA events made once and reused: creating one takes the
+// driver's lock, and no step or request's end may wait for it.
 #pragma once
 #include <cuda_runtime.h>
 

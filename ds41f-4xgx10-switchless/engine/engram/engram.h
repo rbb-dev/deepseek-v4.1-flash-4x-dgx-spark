@@ -116,18 +116,10 @@ struct StoreConfig {
   uint8_t* display_region = nullptr;     // the cache's first slots live here (display.h's mapping), the rest in
   size_t display_bytes = 0;              //   ordinary memory; the caller keeps it mapped until the store is gone
   int copy_threads = 4;                  // helpers on the small cores that copy a prompt's rows out of display_region (copier.h); 0: the worker does
-  int queue_depth = 192;              // reads in flight: a new prompt waits for some 6 a token and layer. A GB10's drive: 549k
-                                      // reads a second at 128, 635k at 192, no more and longer tails from 256 on
-  int spin_us = 1000000;              // the worker busy-polls this long after its last work before it
-                                      // sleeps (-1: never sleeps); waking a sleeping worker costs the
-                                      // CPU's idle-exit latency (up to ~430 us on GB10)
-  int keepalive_ms = 5;               // with no read for this long, read one record anyway, so the SSD
-                                      // never idles into a slower state (ESL01TBTLCZ: +50 us after
-                                      // ~10 ms; APST after 100 ms: 1.1 ms on the ESL01TBTLCZ, 9.5 ms on
-                                      // the PM9C1a; after 2 s: 10-20 ms); 0: off
-  int read_batch = 1;                 // submit reads in multiples of this, padded with discarded reads:
-                                      // 8 where the SSD coalesces interrupts (the Samsung PM9C1a signals
-                                      // a completion once 8 are pending or after 200 us). The engine takes
+  int queue_depth = 192;              // reads in flight
+  int spin_us = 1000000;
+  int keepalive_ms = 5;
+  int read_batch = 1;                 // reads go out in multiples of this, padded; the engine takes
                                       // it from the fleet file's RANK<r>_ENGRAM_READ_BATCH
   int cpu = -1;                       // pin the worker to this CPU (best: an otherwise idle X925 core)
 };
@@ -164,7 +156,7 @@ class Store {
     }
   }
   StoreStats stats() const;  // approximate while requests are in flight
-  void clear_cache();        // drop every cached row (between benchmarks); call when idle
+  void clear_cache();        // drop every cached row; call when idle
   const Split& split() const;
   size_t cache_display_bytes() const;  // bytes of the cache slots held in the display region (whole slots)
 

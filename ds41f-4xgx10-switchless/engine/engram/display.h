@@ -1,7 +1,7 @@
-// The GB10's display reservation as CPU memory for the hot-row cache: a DRM dumb buffer made on the card, mapped
-// write-combined through MAP_DUMB + mmap (writes are fast, reads are uncached and slow, so only a row store written
-// often and read rarely belongs in it: RowCache's slot array). The buffer lives while the process holds the card's
-// fd; destroy() releases munmap, GEM_CLOSE, close.
+// The GB10's display reservation as CPU memory for the hot-row
+// cache: a DRM dumb buffer, mapped write-combined (reads are
+// uncached). It lives while the process holds the card's fd;
+// destroy() releases it.
 #pragma once
 #include <cstddef>
 #include <cstdint>

@@ -115,7 +115,7 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-// Streaming loads that skip L1 allocation: weights are read once per step.
+// Streaming loads that skip L1 allocation.
 __device__ __forceinline__ uint2 ldg_stream64(const void* p) {
   uint2 r;
   asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
@@ -170,7 +170,6 @@ __device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
 __device__ __forceinline__ void mbar_arrive(uint32_t bar) {
   asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared.b64 st, [%0];\n}" ::"r"(bar) : "memory");
 }
-// try_wait sleeps in the barrier until the phase completes; the suspend-time hint bounds a sleep at 10 ms (0x989680 ns).
 // A spinning loop would take issue slots from the computing warps.
 __device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
   uint32_t done;
@@ -187,11 +186,11 @@ __device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
 __device__ __forceinline__ void mbar_expect_tx(uint32_t bar, uint32_t bytes) {
   asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
 }
-// One bulk copy global -> this CTA's shared memory, completed on bar (PTX ISA 8.6, sm_90: the .shared::cta destination;
-// the .shared::cluster form is the older one, and has the slower code on sm_120 per NVIDIA/cccl#6302). dst and src are
-// 16-byte aligned and bytes is a multiple of 16 (the ISA's rule; the instruction does not check it). The copy reads the
-// source through L2 and writes shared memory in the async proxy; its bytes are visible to the threads that waited on bar.
-// A stage's earlier readers must be done with it (a __syncwarp after their reads) before the next copy into it.
+// One bulk copy global -> shared memory, completed on bar:
+// dst, src and bytes in 16s (the ISA's rule, not checked). Its
+// bytes are there for threads that waited on bar. A stage's
+// earlier readers end (a __syncwarp) before the next copy into
+// it.
 __device__ __forceinline__ void cp_bulk(uint32_t dst, const void* src, uint32_t bytes, uint32_t bar) {
   asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(dst), "l"(src),
                "r"(bytes), "r"(bar)
@@ -357,8 +356,8 @@ __device__ __forceinline__ uint4 rmsnorm8(const uint4& xv, const uint4& wv, floa
 // The router's selection for one row, by one warp: scores sqrt(softplus(l)) (torch's softplus:
 // l > 20 ? l : log1p(exp(l))), top-6 of scores + bias in descending order (ties: lower id), weights
 // = scores / (sum + 1e-20) * route_scale. Results in lanes 0..5 (id, weight); E <= 512. The logits
-// come from an earlier kernel and are read through L2. Every load goes out before any math: one
-// round trip, not one per group of 32 experts (that was 10 us of moe_up's start at one row).
+// come from an earlier kernel. Every load goes out
+// before any math.
 __device__ __forceinline__ void router_row(const float* logits, const float* bias, int E, float route_scale, int& id_out,
                                            float& w_out) {
   constexpr int kPer = 16;

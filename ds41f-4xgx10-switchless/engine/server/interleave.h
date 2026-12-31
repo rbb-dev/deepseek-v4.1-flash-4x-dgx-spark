@@ -35,12 +35,10 @@ struct Cost {
   double fixed_ms = 76.0;
   double per_row_ms = 0.092;
   double k = 1.0;
-  // what an image row costs beyond a text row (its quarters gathered into the row): learned from the pieces that read image rows
-  // (observe_piece); starts at 0.006 ms, an estimate from an image read's pieces of 525-530 ms where text's take 502 at the same size
   double img_row_ms = 0.006;
   // A CED prompt's last piece also runs the replay and the head; learned from pieces read beside decoders.
   double replay_ms = 89.0;
-  bool halves = false;  // pieces under kAlign
+  bool halves = false;  // pieces may be under kAlign
   double piece_ms(int rows, int img_rows = 0) const { return k * (fixed_ms + per_row_ms * rows) + img_row_ms * img_rows; }
   double last_extra_ms() const {
 #ifdef PICO_OLD_RULES
@@ -51,7 +49,7 @@ struct Cost {
   }
   double last_ms(int rows, int img_rows = 0) const { return piece_ms(rows, img_rows) + last_extra_ms(); }
 };
-// A pass that scores its prompt.
+// The cost of a pass that scores its prompt.
 inline Cost scored_cost() {
   Cost c;
 #ifndef PICO_SCORE_PLAIN  // test only
@@ -60,13 +58,11 @@ inline Cost scored_cost() {
   return c;
 }
 
-// The edge of a decode run, measured: a run that is paused ends with a step whose tokens are not emitted, and the next run's first
-// tokens come after a one-row step, so the decoders are silent for a unit's own time plus the edge (about 1.4 steps more than the one
-// step "the unit plus one step fits the gap" counts). `ms` is the moving average of (the silence across a unit - the unit's time), like
-// Cost::k; unset it is 2.5 steps, and it is never under one step. An encode unit's budget is the gap less value(). PICO_OLD_RULES
-// counts one step.
+// `ms`: the moving average of a unit's silence less its time;
+// unset 2.5 steps, never under one. An encode unit's budget is
+// the gap less value(). PICO_OLD_RULES counts one step.
 struct Edge {
-  double ms = 0;  // 0: no unit measured yet
+  double ms = 0;
   double over[8] = {};  // the last eight overruns
   int n_over = 0, at = 0;
   double value(double step_ms) const {
@@ -76,7 +72,6 @@ struct Edge {
     return std::max(step_ms, ms > 0 ? ms : 2.5 * step_ms);
 #endif
   }
-  // The silence after a unit: the longer of the measured mean and the first step, plus the worst overrun.
   double value(double step_ms, double first_ms, bool measured) const {
 #ifdef PICO_EDGE_V1
     (void)first_ms, (void)measured;
@@ -105,7 +100,6 @@ struct Edge {
 #endif
   }
 };
-// The decoders' silence across a unit, in s, from the oldest last token when the edge is measured.
 inline double edge_silence_ms(bool measured, double first_after_s, double last_any_s, double oldest_s) {
 #ifdef PICO_EDGE_V1
   measured = false;
@@ -146,7 +140,7 @@ struct Silence {
     return learn;
   }
 };
-// What a run's first step takes longer with more replies
+// How much longer a first step takes with more replies
 inline double longer_first(double price, double learned) {
 #ifdef PICO_FIRST_ALIKE  // test only
   return 0.0;
@@ -242,9 +236,9 @@ inline int last_rows(int n, int last_fit) {
   return t >= kReplay ? t : last_fit;
 }
 
-// An image request's piece size beside decoders: the text size (piece_rows), smaller by kAlign while the piece's image rows
-// (img_of(R): the image rows in its first R rows) would take it past what a text piece of that size takes, so its decoders' silence is a
-// text piece's (an image piece takes 525-530 ms where a text piece of the same size takes 502). Never under kAlign.
+// An image request's piece beside decoders: the text size,
+// smaller by kAlign while its image rows (img_of) would take
+// it past a text piece's time. Never under kAlign.
 template <class ImgRows>
 inline int piece_rows_img(const Settings& st, const Cost& c, double step_ms, bool decoders, ImgRows img_of) {
   int r = piece_rows(st, c, step_ms, decoders);
@@ -289,8 +283,8 @@ inline double img_read_ms(const Cost& c, int rows, double encode_ms = 0.0) { ret
 // rows rule alone decides). A text prompt counts as an image request always did: its rows as one piece cost, plus the time ahead of
 // them (an image's encode). So beside decoders every request is read whole only when that time plus one decode step fits the gap, and
 // --interleave-whole-rows is the rule for a prompt read with nobody decoding (and the bound above which any request is a long prompt).
-// PICO_OLD_RULES: image requests only: a text prompt of up to whole_rows rows was read in one run beside decoders (about 3.1 s at
-// 32,768 rows; MEASURED: a 26,688-row remainder beside four decoders, their longest wait 2.43 s).
+// PICO_OLD_RULES: image requests only; a text prompt of up to
+// whole_rows rows is read in one run beside decoders.
 inline double whole_read_ms(const Cost& c, int rows, bool decoders, bool image, double ahead_ms = 0.0) {
 #ifdef PICO_OLD_RULES
   if (!image) return 0.0;
@@ -300,9 +294,9 @@ inline double whole_read_ms(const Cost& c, int rows, bool decoders, bool image, 
   return decoders ? img_read_ms(c, rows, ahead_ms) : 0.0;
 }
 
-// The gap rule: what a read adds to the decoders' silence past its own time, for read_whole: the run's edge (Edge, measured: the unit plus
-// about 2.5 steps) for every request. PICO_OLD_RULES: the edge for a request with pixels, one step for any other, so a text prompt
-// at the line was read whole with a silence past the gap (5,010 rows beside four decoders: 537 ms + 2.5 steps, about 694 ms).
+// The gap rule: what a read adds to the decoders' silence past
+// its own time: the run's edge. PICO_OLD_RULES: that only for
+// requests with pixels, one step for others.
 inline double read_edge_ms(bool pixels, double step_ms, double edge_ms) {
 #ifdef PICO_OLD_RULES
   return pixels ? edge_ms : step_ms;
@@ -312,13 +306,13 @@ inline double read_edge_ms(bool pixels, double step_ms, double edge_ms) {
 #endif
 }
 
-// The gap rule: a brief reader is a text prompt the rows rule alone would read whole (at most whole_rows rows to compute) that is read in pieces
-// because sessions decode beside it. Its pieces are sized as its whole read was judged, with the run's edge in place of one step
-// (sizing_step_ms), so whatever is not read whole is at least two pieces and each piece's silence fits the gap; a long prompt's pieces
-// are sized the same way. After each piece its decoders get the run's edge, the least window that gives every one of them tokens
-// (a run of one step can give a session none: Edge), or the share's window when that is shorter (at the default share it nearly always
-// is), never under one step: nobody waits longer than the gap, and the prompt's first token comes as soon as that
-// allows. A long prompt, and any image request, keeps the share. PICO_OLD_RULES: no brief readers (such a prompt was read whole).
+// The gap rule: a brief reader is a text prompt of at most
+// whole_rows rows that is read in pieces beside decoders. Its
+// pieces are sized with the run's edge (sizing_step_ms), so
+// each one's silence fits the gap. After each piece the
+// decoders get the run's edge, the least window that gives all
+// of them tokens, or the share's window when shorter, never
+// under one step. PICO_OLD_RULES: no brief readers.
 inline bool brief_reader(const Settings& st, int rows, bool image, bool encoder_beside = false) {
 #ifdef PICO_OLD_RULES
   (void)st, (void)rows, (void)image, (void)encoder_beside;
@@ -329,9 +323,9 @@ inline bool brief_reader(const Settings& st, int rows, bool image, bool encoder_
   return (!image || encoder_beside) && rows <= st.whole_rows;
 #endif
 }
-// Every piece beside decoders, a long prompt's too, is sized with the run's edge: the decoders are silent for the piece and the edge,
-// so a piece sized with one step breaks the gap whenever the edge is longer (measured on a real agent load: pauses beside a long
-// prompt's read of median 0.55 s, 27 % over 0.7 s, at a gap of 600 ms). PICO_OLD_RULES: a long prompt's pieces count one step.
+// Every piece beside decoders is sized with the run's edge:
+// the decoders are silent for both. PICO_OLD_RULES: a long
+// prompt's pieces count one step.
 inline double sizing_step_ms(bool brief, double step_ms, double edge_ms) {
 #ifdef PICO_OLD_RULES
   return brief ? std::max(step_ms, edge_ms) : step_ms;
@@ -358,12 +352,13 @@ inline bool one_piece(const Settings& st, const Cost& c, int rows, bool image, d
 #endif
 }
 
-// The burst rule: a burst is not cut. Prompts arriving together are read whole by the rows rule (each one's whole read is a silence
-// for the decoders, up to about 3 s at whole_rows), so they join the batch together and the wide steps form: cut into brief readers,
-// 32 texts arriving at once never passed 39 rows a step (128 read whole; measured). Only a lone prompt beside decoders that
-// stream is cut. `arrivals`: requests waiting to be admitted (besides the one being judged); `briefs`: brief readers queued, not
-// begun. For an arrival a burst is any other arrival or a brief reader already waiting; for the queued brief readers themselves (read
-// whole when a burst comes: `queued`), any arrival or two of them. PICO_NO_BURST (the RED of this rule: the gap rule alone): never.
+// The burst rule: prompts arriving together are read whole, so
+// they join the batch together and the wide steps form; only a
+// lone prompt beside decoders is cut. `arrivals`: requests
+// waiting to be admitted; `briefs`: brief readers not begun.
+// For an arrival a burst is any other arrival or a waiting
+// brief reader; for queued brief readers (`queued`) any
+// arrival or two of them. PICO_NO_BURST (a test): never.
 inline bool burst(int arrivals, int briefs, bool queued) {
 #if defined(PICO_NO_BURST) || defined(PICO_OLD_RULES)
   (void)arrivals, (void)briefs, (void)queued;
@@ -517,10 +512,11 @@ inline bool read_whole(const Settings& st, int rows_to_compute, double img_ms = 
 }
 #endif
 
-// What a conversation's return costs before its first row (a split conversation's join): per-piece times kept as moving averages,
-// one for a piece taken back from its ghost (or shared), one for an exchanged piece, one for a piece read from the SSD; start values
-// 0.06 / 0.2 / 0.9 ms (0.5 under PICO_OLD_RULES). The estimate is the time ahead of the rows, the argument read_whole takes for an
-// image's encode: when it plus a decode step fits the gap the commands go out back to back, else the request is read as a long prompt
+// What a conversation's return costs before its first row (a
+// join): moving averages for a piece taken back from its ghost
+// (or shared), an exchanged one, one read from the SSD. When
+// the estimate and a decode step fit the gap the commands go
+// out back to back, else the request is read as a long prompt
 // whose first units are its join commands, each followed by the decoders' window.
 struct JoinCost {
 #ifdef PICO_OLD_RULES
@@ -604,15 +600,14 @@ struct JoinWait {
   bool may_try(double now) const { return now >= retry_at; }
 };
 
-// A return while the pool is short. The return's units take numbers the pool gives without a running request's line; when it gives too
-// few (a unit found no number, or the SSD's lists do not fit) the return waits for the pool as a queued prompt waits for its begin: the
-// decoders run meanwhile, the imager's rides make room, arrivals are held back (return_holds), and the run is ended for the return only
-// when its next unit can have its numbers (unit_fits) or its wait has passed the bound (return_wait_over: then it is read at the
-// request's begin). Nobody decoding (no flight in the turns that decodes): the return is read at the request's begin, back to back
-// (it stops nobody).
-// PICO_OLD_JOIN_WAIT (and PICO_OLD_RULES) build the rules before: a joining request was the reader of every pass, so a unit that found no
-// number was asked again at each retry time with no decode run between (the decoders silent until the pool gave the number), and SSD
-// lists the pool did not give were read at the begin, back to back beside the decoders (their silence: every list's read, ~0.9 ms each).
+// A return while the pool is short: its units take numbers the
+// pool gives without a running request's line, else it waits
+// as a queued prompt does: the decoders run on, arrivals are
+// held back (return_holds), and the run is ended for it only
+// when its next unit can have its numbers (unit_fits) or its
+// wait passes the bound (return_wait_over). Nobody decoding:
+// it is read at the request's begin, back to back.
+// PICO_OLD_JOIN_WAIT, PICO_OLD_RULES: another rule, for tests.
 #if defined(PICO_OLD_JOIN_WAIT) || defined(PICO_OLD_RULES)
 #define IL_OLD_JOIN_WAIT 1
 #endif
@@ -647,8 +642,8 @@ inline bool short_return_waits(bool decoders) {
   return decoders;
 #endif
 }
-// Whether a return judged for units (join_in_units) is units when its SSD lists do not fit the pool now (`fits`, return_fits): it is, and
-// its units wait for the room. The old rule read such a return back to back at the admission.
+// A return judged for units (join_in_units) stays units when
+// its SSD lists do not fit the pool now: they wait for room.
 inline bool return_deferred(int disk, bool fits) {
 #ifdef IL_OLD_JOIN_WAIT
   return disk == 0 || fits;
@@ -710,10 +705,12 @@ inline bool decodes(bool parked, bool waits) {
 #endif
 }
 
-// Requests that start together on the same text (Adapted from knapcio/ds41-fast's single-flight prefix sharing, MIT): a queued prompt whose base
-// is still being read, or queued before it, waits for the shared part when that is at least kShareMin ids, the base has not read them all yet (base_at: how
-// far it has) and has no more left to read than that: then waiting costs no more than reading the shared part again. It then forks as from any running
-// conversation. A base was named before the fork existed, so waits never form a circle.
+// Requests that start together on the same text (adapted from
+// knapcio/ds41-fast's single-flight prefix sharing, MIT): a
+// queued prompt waits for the part it shares with a base still
+// being read when that is at least kShareMin ids, not yet
+// read, and the base has no more left than that; then it
+// forks. Waits never form a circle.
 inline constexpr int kShareMin = 8192;
 inline bool waits_for_base(int shared, int base_at, int base_n) { return shared >= kShareMin && base_at < shared && base_n - base_at <= shared; }
 
@@ -799,11 +796,12 @@ inline int adjust_piece(int R, int pos, int n, bool ced, int prefill_rows, int l
 }
 
 // ---- a prompt's pass in slices of layers (DSGB10_PF_SLICE=0: off) ----
-// Beside decoders a pass keeps its full size and pauses between encoder layers, where a piece of few rows would keep the gap by reading slowly. The idea and
-// the rule (as many layers as the gap leaves, planned again at every resume) are ds41-fast's (include/ds41_prefill_slice.hpp, MIT).
+// Beside decoders a pass keeps its size and pauses between
+// encoder layers, as many as the gap leaves (ds41-fast's rule,
+// include/ds41_prefill_slice.hpp, MIT).
 constexpr int kSliceLayers = 20;     // the encoder's
 constexpr int kReplayLayers = 20;    // the replay's
-constexpr int kReplayEnd = 3;        // behind the last cut
+constexpr int kReplayEnd = 3;        // no cut in the last layers
 constexpr int kSliceMinRows = 8192;  // a large pass
 constexpr int kFewRows = 5120;       // a small one
 constexpr double kSliceMs = 110.0;   // a slice between two runs, when the runs carry slices themselves
@@ -856,17 +854,17 @@ inline int weave_layers(int rate, int steps) { return (int)((int64_t)rate * step
 inline int weave_steps(int rate, int layers) { return (int)((1024 * (int64_t)layers + rate - 1) / rate); }
 // The layers of a slice between two runs: about `ms`, at least one.
 inline int slice_layers(const SliceCost& c, int rows, double ms) { return std::clamp((int)std::lround(ms / std::max(1.0, c.layers_ms(rows, 1))), 1, kSliceLayers - 1); }
-constexpr double kPartOver = 0.15;  // of a part
+constexpr double kPartOver = 0.15;  // a part may run this much over
 // The part in progress of a chunk that pauses.
 struct Part {
   int rows = 0;            // its rows
   int base = 0;            // the layers of the part before it
   int all = kSliceLayers;  // the chunk's encoder layers
-  int replay = 0;          // its replay's
+  int replay = 0;          // its replay's layers
   int end() const { return base + kSliceLayers; }
   int total() const { return all + replay; }
 };
-// Layers [from, to), the replay's too.
+// The time of layers [from, to), the replay's too.
 inline double span_ms(const SliceCost& c, const Part& p, int from, int to) {
   return c.layers_ms(p.rows, std::max(0, std::min(to, p.end()) - from)) + c.end_ms * std::max(0, to - std::max(from, p.end())) / kReplayLayers;
 }
@@ -892,13 +890,13 @@ inline int next_cut(const SliceCost& c, const Part& p, int from, bool last, doub
 inline int weave_end(const Part& p, bool last) { return std::min(p.end(), p.all - (last ? 1 : 0)); }
 
 // ---- a prompt's last pass in parts ----
-constexpr double kPlanOver = 0.34;  // of a silence
+constexpr double kPlanOver = 0.34;  // margin over a part's planned time
 // The replies' silence and the prompt's wait, in k parts.
 inline double felt_ms(double read_ms, double step_ms, int k, double gap_ms = 0) {
   const double part = read_ms / k, over = gap_ms > 0 ? std::max(0.0, (1.0 + kPlanOver) * part + step_ms - 0.5 * gap_ms) : 0.0;
   return part + (k - 1) * step_ms + 2.0 * over;
 }
-// The parts of a read.
+// How many parts a read takes.
 inline int read_parts(double read_ms, double step_ms, double gap_ms = 0) {
   int k = 1;
 #ifdef PICO_SHORT_WHOLE  // test only
@@ -940,7 +938,7 @@ struct Reading {
   bool in_parts = false;  // its last pass is paused
   bool kept = false;      // a kept end: no row to read
 };
-// Who goes on: a kept end; else first (the fewest rows left) or who is due.
+// Who goes on: a kept end; else first (fewest rows), or one due.
 inline int next_read(const std::vector<Reading>& v, int first) {
   for (int i = 0; i < (int)v.size(); ++i)
     if (v[(size_t)i].kept) return i;
@@ -1253,7 +1251,8 @@ struct GroupCost {
   }
   double ms(const Cost& c, int prompts, int rows, int last_rows) const { return k * base_ms(c, each_ms, prompts, rows, last_rows); }
   static constexpr double kRise = 1.25;  // a pass's, at most
-  // ms: the pass and what follows it, until its replies can go on. k rises at once and falls slowly. replay: the pass had one, as base_ms has.
+  // ms: the pass and what follows it, until its replies go on.
+  // replay: the pass had one. k rises at once, falls slowly.
   void observe(const Cost& c, int prompts, int rows, int last_rows, double ms, bool replay) {
     if (!replay) return;
     const double x = std::clamp(ms / base_ms(c, each_ms, prompts, rows, last_rows), 0.3, 3.0);
@@ -1327,7 +1326,8 @@ inline int rows_left(int n, int pos, int chunk, int part, int base, int layer) {
   if (chunk <= 0) return n - pos;
   return std::max(1, n - pos - (base > 0 ? chunk - part : 0) - (int)((int64_t)part * std::min(layer - base, kSliceLayers) / kSliceLayers));
 }
-// Of two long prompts being read the one with fewer rows left goes first (both first tokens come sooner than in turns); the front one when they are level.
+// Of two long prompts the one with fewer rows left goes first;
+// the front one when level.
 inline bool second_first(int second_left, int front_left) { return second_left < front_left; }
 // Whether this pass holds a burst's members out of the decoders' run: only while some reader reads.
 inline bool hold_members(bool burst_on, const State& s) { return burst_on && s.reader && !s.pending; }

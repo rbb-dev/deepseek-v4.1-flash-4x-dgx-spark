@@ -1,8 +1,6 @@
-// A prompt sent again (a regenerate: the same prompt, rewinding into the session's own reply): the restart a window snapshot gives a
-// prompt, and the snapshot a prompt of even length leaves at its end so that the same prompt sent again restarts late. Pure, host only:
-// tests/resend_point_test.cpp. Built with -DPICO_OLD_RESEND a prompt that ran every layer (a turn of fewer than 128 new positions under CED)
-// leaves only the encoder's snapshot at n - 128, which its working ring no longer holds after a restart from a snapshot, and the test
-// fails.
+// A prompt sent again (a regenerate): the restart a window
+// snapshot gives it, and the snapshot a prompt of even length
+// leaves at its end. Host only: tests/resend_point_test.cpp.
 #pragma once
 
 #include <algorithm>
@@ -54,13 +52,12 @@ inline Point point(int n, int q, bool ced_run, bool ced_on, int lo, int w, int d
   return {};
 }
 
-// A fork that takes its base's line (serve.cpp admit, src_live) first saves the base's state, in the command that then restores the
-// fork's. The store holds one end bookmark a conversation, and the save moves it to the base's history's end E (kStSnapEnd) when it is
+// The store holds one end bookmark a conversation; the save
+// moves it to the base's end E (kStSnapEnd) when it is
 // elsewhere: right, unless the fork's plan restores the end bookmark (kEnd) that choose() found at end_pos < E. The restore runs after
 // the save, so it would put E's rings and carries (and S->lo/clo/w = the base's end_*, overwritten too) over a cache cut at
 // q <= end_pos: a state no read gives. Then the base keeps its bookmark; its live state past it is not kept (its next turn restarts
 // from the bookmark or a window snapshot, exact, reading again what follows).
-// mid_pass: a pass of the conversation is paused between two layers: the rings are no longer those of E in the layers it has done.
 inline bool save_moves_end(int end_pos, int E, bool fork_restores_end, bool mid_pass = false) { return end_pos != E && !fork_restores_end && !mid_pass; }
 // The end bookmark the fork's kStRestoreEnd finds after the base's save (the store's one bookmark through the command)
 inline int restored_end(int end_pos, int E, bool fork_restores_end) { return save_moves_end(end_pos, E, fork_restores_end) ? E : end_pos; }

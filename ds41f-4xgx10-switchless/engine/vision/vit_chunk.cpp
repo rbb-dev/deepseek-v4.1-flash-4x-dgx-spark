@@ -10,8 +10,7 @@
 namespace vit {
 namespace {
 
-// The waves a chunk of `rows` takes in the three large kernels, at the CTAs they put on an SM (read from
-// the launch shapes, not measured): what a boundary is chosen by.
+// The waves of `rows` in the three large kernels.
 int waves(int ctas, int per_wave) { return (ctas + per_wave - 1) / per_wave; }
 int chunk_cost(int rows) {
   return waves((rows + 63) / 64 * 4, 48 * 3) + waves((rows + 127) / 128 * 12, 48 * 2) + waves((rows + 127) / 128 * 22, 48 * 2);
@@ -122,7 +121,6 @@ int window_wait_for(int issued, int window) { return window > 0 && issued >= win
 
 GatherDefaults gather_defaults(int patches, int images_in_flight, bool today) {
   if (today) return {1, 0};
-  // under kChunkMinPatches nothing was measured: one chunk and the ring's own piece; from there 1 MiB pieces
   const uint32_t piece = patches >= kChunkMinPatches ? kGatherPiece : 0;
   const int chunks = images_in_flight >= 2 ? 1 : chunk_plan(patches).chunks();
   return {chunks, piece};

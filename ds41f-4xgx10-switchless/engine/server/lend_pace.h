@@ -156,10 +156,12 @@ inline bool publish_due(double now, double last, bool forced, bool in_run) {
 #endif
 }
 
-// Whether the expert re-route the dashboard asked for is applied now, from the top of the main loop, where no command runs on any rank: the run
-// that the waiting CONFIG paused (config_waiting) has ended after its step, and its flights go on in the next run with the new setting.
-// `differs`: the setting asked for is not the one in force; `idle`: the loop's idle branch; `running`: a request is in flight or paused between
-// turns, or a long prompt is queued. PICO_OLD_RULES: only from the idle branch with nothing running (the switch waited for an idle engine).
+// Whether the expert re-route the dashboard asked for is
+// applied now, at the top of the main loop, where no command
+// runs: the run the waiting CONFIG paused has ended.
+// `differs`: it is not the one in force; `idle`: the loop's
+// idle branch; `running`: a request is in flight, paused or a
+// long prompt queued. PICO_OLD_RULES: only when idle.
 inline bool setting_now(bool differs, bool idle, bool running) {
 #ifdef PICO_OLD_RULES
   return differs && idle && !running;
@@ -188,7 +190,8 @@ inline bool ssd_in_force(int64_t asked, uint64_t cap_bytes) {
 // The disk tier's size waiting for a moment with no request in flight, after a CONFIG asks for `asked` GiB: `pending` the size already waiting
 // (0: none), `cap_bytes` the size in force (0: no disk tier). A field outside 1..131071 (not sent) changes nothing; a size other than the one in
 // force waits; the size in force takes back the one waiting, so the last size asked for is the one the tier ends at.
-// PICO_OLD_RULES: the size in force was ignored, and the size waiting was applied later all the same.
+// PICO_OLD_RULES: the size in force is ignored, and the size
+// waiting is applied later all the same.
 inline int64_t ssd_pending_after(int64_t asked, uint64_t cap_bytes, int64_t pending) {
   if (asked < 1 || asked > 131071 || cap_bytes == 0) return pending;
   if (!ssd_in_force(asked, cap_bytes)) return asked;

@@ -173,8 +173,8 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
           }
         }
   };
-  // a lane's 16 bytes of bf16 of the warp's tile (i, p), as kBF16 loads them: kBF16X decodes a coded tile
-  // in place (the header read again rather than kept: 16 registers fewer)
+  // a lane's 16 bytes of the warp's tile (i, p) as bf16; kBF16X
+  // decodes a coded tile in place
   auto w16 = [&](uint4& b, int i, int p) -> const uint4& {
     if constexpr (FMT == kBF16X) {
       const uint32_t h = __ldg(hrow[i] + p);
@@ -368,7 +368,7 @@ __global__ void __launch_bounds__(512) k_gemv16(const __nv_bfloat16* __restrict_
   gemv16_body<FMT, MT, CC, NORM, kLowRows, PRE>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
 }
 
-// 9..16 rows. (512, 1): ptxas would otherwise hold some at 64 registers and spill.
+// 9..16 rows.
 template <int FMT, int MT, bool NORM>
 __global__ void __launch_bounds__(512, 1) k_gemv16_r16(const __nv_bfloat16* __restrict__ x, int M,
                                                         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
@@ -969,7 +969,7 @@ void dispatch16(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* 
                 __nv_bfloat16* yb, uint8_t* q, uint8_t* qs, GemvCfg cfg, bool cc, cudaStream_t st) {
   if (M < 1 || M > kMaxRows || cfg.wn * cfg.wk > 16 || (FMT != kWOA ? 2 * K : K) % 64)
     die("gemv16: unsupported call M=%d K=%d", M, K);
-  if (M > kLowRows) {  // 9..16 rows: tensor cores, mt 1 or 2 (4 spills at 8 rows already)
+  if (M > kLowRows) {  // 9..16 rows: tensor cores, mt 1 or 2
     if (cc) die("gemv16: CUDA cores take up to %d rows, not %d", kLowRows, M);
     switch (cfg.mt) {
       case 1: launch16<FMT, 1, false, false, kMaxRows>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;

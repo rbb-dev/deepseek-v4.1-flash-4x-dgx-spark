@@ -27,10 +27,10 @@ namespace dspark {
 
 inline constexpr int kBlocks = 3;   // mtp.0 .. mtp.2
 inline constexpr int kDraft = 7;    // block rows a one-session pass can run AT MOST (buffers, ids [8], conf [16], a session's 8 rows)
-// The rows a one-session pass really runs are set at start: draft_rows() (DSGB10_DRAFT_MAX). It defaults to kDraftModel,
-// the checkpoint's dspark_block_size (5: the pass as without the variable), and may go up to kDraft: the block then holds
-// more noise rows than the drafter was trained with (every draft is verified, so only the speed can change). The passes over
-// several entries (draft_batch) always run kDraftModel rows.
+// draft_rows() (DSGB10_DRAFT_MAX) sets a one-session pass's
+// rows at start: kDraftModel, the checkpoint's block size, up
+// to kDraft (more noise rows than trained with). Passes over
+// several entries always run kDraftModel rows.
 inline constexpr int kDraftModel = 5;
 inline constexpr int kDraftShort = 3;  // a batch pass's short block
 int draft_rows();  // kDraftModel..kDraft
@@ -43,9 +43,9 @@ inline constexpr int kMaxHidden = dsk::kWideRows;  // rows of a main_hidden buff
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
 inline constexpr int kBatchEnts = 3, kBatchRows = kDraftModel * kBatchEnts, kMaxEnts = 32;
-// wide64 (one-pass drafter): a pass of more than kBatchEnts entries (up to kWideEnts, kWideRows rows) runs its dense
-// projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
-// 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
+// wide64: above kBatchEnts entries a pass runs its projections
+// as prefill GEMMs and its MoE as moe_prefill: the drafts may
+// differ, never the tokens. kCandStride: candidates a step.
 inline constexpr int kWideEnts = 32, kWideRows = kDraftModel * kWideEnts, kCandStride = kWideEnts;
 inline constexpr int kRanks = 4;
 inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
@@ -121,13 +121,6 @@ void head_fp8_bound(const uint8_t* head, const uint8_t* q, const uint8_t* s, dou
 // i = 0..7), the scales [N/32][8]. q: kVocabRank * kMarkov bytes, s: their / 1024.
 void markov_fp8(const uint8_t* markov_head, uint8_t* q, uint8_t* s, cudaStream_t st);
 
-// EXPERIMENT, measurement only (the draft pass study, docs/engine.md "The draft pass's approximations"): the
-// drafter's weights rounded in place to the values a cheaper format holds, so that spectf measures the drafts
-// under it with today's kernels. sim_fp4: an e4m3 matrix [N][K] (L1 tiles or natural) with ue8m0 scales
-// [N/32][K/32]; each row's groups of 32 to MXFP4's values (e2m1 under a power-of-two scale per group, amax / 6
-// rounded up), kept as e4m3 under the block's scale doubled (an e2m1 value rounded up may pass 448).
-// sim_fp8_l2: a bf16 matrix [N][K] in L2 tiles to e4m3's values under a power-of-two scale per 32x32 block
-// (amax / 448 rounded up, head_fp8's rule).
 void sim_fp4(uint8_t* w, uint8_t* s, int N, int K, bool l1, cudaStream_t st);
 void sim_fp8_l2(uint8_t* w, int N, int K, cudaStream_t st);
 
@@ -223,10 +216,11 @@ class Comm {
   // where carries_rows(); the others exchange the rows with all_reduce.
   virtual bool carries_rows() const { return false; }
   virtual void argmax_rows_row(const Cand*, Cand*, int, const uint16_t*, int, uint16_t*, cudaStream_t) {}
-  // The one-session draft pass's L2 prefetch (dsk::l2pf_draft; DSK_HIDE2 bit 8). At `site` the pass names the weights
-  // it reads next; the runner may prefetch them on a side stream that starts when the kernels launched on s so far
-  // have ended, while the pass's collective and mHC front leave DRAM idle. It writes nothing the pass reads.
-  // `us`: the site's time, 0 a one-session pass's. prefetch_join(s): s waits for that stream (the pass's end). Default: nothing.
+  // The one-session draft pass's L2 prefetch (dsk::l2pf_draft;
+  // DSK_HIDE2 bit 8): at `site` the pass names the weights it
+  // reads next, for a side stream behind the kernels on s so
+  // far. `us`: the site's time, 0 a one-session pass's.
+  // prefetch_join(s): s waits for that stream. Default: nothing.
   virtual void prefetch(int site, const void* const* p, const size_t* n, int count, cudaStream_t s, float us = 0, dsk::L2pfWhen when = {}) {}
   virtual void prefetch_join(cudaStream_t s) {}
 };
@@ -316,9 +310,10 @@ class Draft {
   // draft()'s (a batch step's entry k: batch_start() + k, which draft_batch() reads).
   void accept(const uint16_t* mh, const int* count, const int* pos0, cudaStream_t s, const int* slot = nullptr,
               const int* row0 = nullptr, int* start_out = nullptr);
-  // DSGB10_ACCEPT_ALL (model/spec.cu; idea from ajclark/pico-dgx-ds4, Draft::accept_wide): a batch step's accepts in one
-  // go, their rows packed (a step of eight sessions accepts about 16 rows, not 8 x kMaxAcc), main_proj read once for up to dsk::kMidWideRows rows, a few gathers in
-  // place of two an entry. Entry k = ent[q] (q < n) gets, byte for byte, what
+  // DSGB10_ACCEPT_ALL (idea from ajclark/pico-dgx-ds4): a batch
+  // step's accepts in one go, their rows packed, main_proj read
+  // once for up to dsk::kMidWideRows rows. Entry k = ent[q]
+  // (q < n) gets, byte for byte, what
   //   accept(mh, count + k * stride, pos0 + k * stride, s, slot + k * kMaxAcc, row0 + k, batch_start() + k)
   // gives it: its rows' window entries and its anchor. Each row's arithmetic is that call's: the same act_quant, the main_proj
   // GEMV at the same split (gemv_fp8_rows_live: an 8-row call's bits), the norm with that call's threads and the wkv GEMV at its split, the same window writes (kv_write_sets with each row's position). An entry with
@@ -354,16 +349,15 @@ class Draft {
   void use_slot(int s);
   void use_factor(int f);
 
-  // B3 phase 2a (docs/batching.md): one pass over the drafts of several entries (sessions), their rows side by
-  // side, the weights read once. Rows [kDraft q, kDraft q + kDraft) are entry ent[q]'s, q < n <= kBatchEnts: its
-  // token tok[ent[q] * tok_stride] (the token at its anchor + 1), its anchor batch_start()[ent[q]] (accept() with
-  // start_out wrote it this step), its rows' slots slot[kDraft q + j] (the rows' session slots, as accept()'s
-  // tables; required). The results of entry k: batch_ids(k) [6] (the token, then d1..d5), batch_tokens(k) [5],
-  // batch_confidence(k) [5], batch_survival(k) [5], the same bits on every rank. Every row computes, bit for
-  // bit, what draft() computes for it alone: the kernels take the rows as they take draft()'s (an activation
-  // row per MMA lane group, its own k order, warp and split-K folds; the attention over its own window; its
-  // own Markov chain and confidence), and nothing of one row enters another's (the MoE runs the union of the
-  // rows' experts, each row summing its own picks in expert-id order). Buffers of its own, sized for kBatchRows
+  // One pass over the drafts of several entries
+  // (docs/batching.md, B3). Rows [kDraft q, kDraft q + kDraft)
+  // are entry ent[q]'s, q < n <= kBatchEnts: its token
+  // tok[ent[q] * tok_stride], its anchor batch_start()[ent[q]]
+  // (accept() with start_out), its rows' slots slot[kDraft q +
+  // j]. Entry k's results: batch_ids(k) [6], batch_tokens(k),
+  // batch_confidence(k), batch_survival(k) [5], the same bits on
+  // every rank, and each what draft() computes for it alone, bit
+  // for bit. Buffers of its own, sized for kBatchRows
   // rows: enable_batch() once, before any capture; draft() and accept() keep theirs.
   struct BatchPass {
     const int* ent;    // device [n]: the entries, in row order
@@ -384,11 +378,12 @@ class Draft {
   // Weights::head_coded from now on (the runner's head coded in place after the module was made); before any
   // draft() a graph captures.
   void set_head_coded(const uint8_t* hc) { w_.head_coded = hc; }
-  // stack4: a learned confidence gate for one-session drafts (draft() only; batch passes keep the shipped head).
-  // After the Markov chain every rank reduces each depth's biased logits to (max, second max, sum of exp(v - max)), one
-  // all-gather brings the ranks' records together, and a small MLP on [shipped logit, top-1 margin, top-1 log p] of
-  // the 5 depths replaces confidence() / survival(). w: kCfWords floats (mu, sd, w1, b1, w2, b2, a), copied. Before any
-  // capture of draft(). dbg 1 / 2: survival() carries the margins / the log p instead (measurement only).
+  // stack4: a learned confidence gate for one-session drafts:
+  // every rank reduces each depth's logits to (max, second max,
+  // sum of exp(v - max)), one all-gather joins them, a small MLP
+  // replaces confidence() / survival(). w: kCfWords floats (mu,
+  // sd, w1, b1, w2, b2, a), copied. Before any capture of
+  // draft(). dbg 1 / 2: survival() carries margins / log p.
   void enable_cf(const float* w, int dbg);
   // Coupled drafts from now on (before any capture of draft() / draft_batch()): samp the device array of the step's sessions'
   // sampling (entry k's at samp[k]), td [kDraft] the drafter temperature factor per depth (> 0), cf_a / cf_b: a coupled entry's

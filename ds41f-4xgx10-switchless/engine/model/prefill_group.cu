@@ -1,6 +1,6 @@
-// Several short prompts read by one pass (Model::prefill_group), each with the bits it gets alone.
-// What is calculated a row at a time runs once over all rows; what belongs to one conversation runs a launch a prompt.
-// Layers 0-19 read every row, layers 20-39 the last 128 of each prompt.
+// Several short prompts read by one pass (prefill_group), each
+// with the bits it gets alone. Layers 0-19 read every row,
+// layers 20-39 the last 128 of each prompt.
 #include <algorithm>
 #include <array>
 #include <cstring>

@@ -1,5 +1,5 @@
-// The abliteration variants' fingerprint (model/ablit_print.h), on the host, no GPU. The engine sends it in CAPS so that the front end
-// forgets the conversations made under a variant that is no longer the one loaded at its place. Holds:
+// The abliteration variants' fingerprint (ablit_print.h), on
+// the host. Holds:
 //  P1  fnv1a64 is FNV-1a 64: the empty input gives the offset basis, "a" gives 0xaf63dc4c8601ec8c, and two calls over the halves of a
 //      buffer chained through the seed give the hash of the whole buffer
 //  P2  one byte changed anywhere in a file changes its print

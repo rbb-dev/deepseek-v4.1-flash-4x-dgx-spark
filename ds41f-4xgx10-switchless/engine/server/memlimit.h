@@ -166,12 +166,12 @@ struct DownClock {
   }
 };
 // Rank 0's view of the limits. `held`: tenant 2's bytes less a
-// give-back in flight; `fits(room)`: the first waiting ask's
+// give-back in flight; `fits(room)`: the first waiting ask fits
 struct Pace {
   double next_at = 0;
   uint64_t w = ~0ull, fe = ~0ull;    // covered on every rank
   uint64_t hold = 0;                 // the most any rank's limits may stand at
-  bool down = false;                 // a rank's helper is
+  bool down = false;                 // a rank's helper is down
   int down_rank = -1;
   double down_since = 0;
   uint64_t w_top = ~0ull, fe_top = ~0ull;

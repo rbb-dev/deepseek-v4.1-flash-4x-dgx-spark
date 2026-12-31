@@ -35,18 +35,17 @@ enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
 //   being the tokens per ms of the steps so far.
 enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
-// Sessions (entries) in a step, at most: the lines the engine serves (docs/batching.md, B2; wide64: no longer kMaxRows). Every decoder is an entry
-// of one run, so up to this many requests decode with no turns; each step takes as many of them as the cost table says (server/turns.h). A
-// step of up to 16 entries runs the bodies it always ran. The control word has a cancel bit for each (server/ctl_word.h: bit 32 + k).
+// Sessions in a step, at most: up to this many requests decode
+// with no turns; a step takes as many as the cost table says
+// (server/turns.h). Each has a cancel bit (ctl_word.h).
 constexpr int kMaxSess = 32;
 constexpr int kPriceBodies = 28;  // spec_batch.h's switch bodies: 1 to 16 rows, then the 12 wide buckets
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for the step's budget past them (row_budget below, as dsk's):
 // a step of at most 8 rows runs the kernels and launches it ran.
 constexpr int kLowRows = 8;
-// 17 to 64 rows keep the instance of the 64-row step (kStdWideRows), a step of 65 to 96 rows the 96-row one (kMidWideRows), a step of 97
-// to 128 rows the 128-row one: a 96 build runs every step of 64 rows or fewer on the sampler and the collectives it had, a 128 build every
-// step of 96 rows or fewer, and a 64 build has no other.
+// 17 to 64 rows: the 64-row instance (kStdWideRows), to 96 the
+// 96-row one (kMidWideRows), to 128 the 128-row one.
 constexpr int row_budget(int R) {
   return R <= kLowRows ? kLowRows : R <= kDecodeRows ? kDecodeRows : R <= kStdWideRows ? kStdWideRows : R <= kMidWideRows ? kMidWideRows : kMaxRows;
 }
@@ -101,16 +100,14 @@ struct StepIn {
   // keeps the drafts with the highest survival across the entries (lossless: only which drafts are verified)
   int32_t rbudget;
   // wide64: with rbudget > kDecodeRows, rows past kDecodeRows keep only drafts whose survival is at least this
-  // (DSGB10_WIDE_SMIN; a row past 16 costs ~2.4 ms against ~3.7 ms a row at 16, so a draft must pay for it)
   float wsmin;
-  // wide64: the gate's step-cost model (ms) by the rows R a step runs: R <= kDecodeRows: wcost[0] + wcost[1] R; a
-  // wide bucket of Rb rows: wcost[2] + wcost[3] Rb (DSGB10_WIDE_COST; fit to serve's GPU ms by rows, 2026-11-05: 26, 2.1, 56, 1.6)
+  // wide64: the gate's step cost (ms): R <= kDecodeRows:
+  // wcost[0] + wcost[1] R; a bucket of Rb rows: wcost[2] +
+  // wcost[3] Rb
   float wcost[4];
   // copy drafting (copy.h): copy::mode()'s bits and the shortest match a proposal needs; 0: the step is as without it
   int32_t copy;
   int32_t copy_min;
-  // the measured prices of the bodies past 96 rows (DSGB10_WIDE_PRICE, spec_batch.h wide_step_price): the full step's ms in the 112- and
-  // the 128-row body over its ms in the 96-row body, at 24 sessions (wbig[0], [1]) and at 32 (wbig[2], [3]); zeros: the line of wcost
   float wbig[4];
   // the switch bodies' prices learned from the steps' own GPU times (server/step_prices.h): [spec_body(R)], ms; price[0] 0: the lines above
   float price[kPriceBodies];
@@ -286,40 +283,38 @@ void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStre
 // bytes that engram_partial of every rank and engram_combine give
 void engram_rows(bf16* x, const bf16* kv, size_t ld, const float* w, const int* row, int R, cudaStream_t s);
 
-// allreduce_hc in two rounds (a reduce-scatter of the partials, an all-gather of the summed bf16 quarters): two collectives, about a third of the bytes with fp32
-// partials, one more trip. For steps of many rows. The same bits.
+// allreduce_hc in two rounds, two collectives, for many rows.
+// The same bits.
 void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post, const float* comb, const float* pre,
                      bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s, bool keep = false);  // keep: attn.h hc_pre
 
 // ---- collectives fused with their neighbours (fused.cu) ----
-// Each is a PDL launch: it waits (griddepcontrol.wait) for the kernel before it, posts its
-// contribution, lets the next launch start loading weights, then waits for the other ranks.
-// A sublayer's all-reduce and what follows it: sub = bf16(sum of the four partials in rank order)
-// (part: bf16 [R][5120], or fp32 with f32 = true, as allreduce_bf16 / allreduce_f32 + f32_to_bf16);
-// stream = attn::hc_post(sub, res, post, comb) [R][20480]; then optionally the next sublayer's input
-// before its norm, yraw = attn::hc_pre(stream, pre) without norm_w, and sub itself. Bit-identical to
-// the separate kernels.
-// hide (one row only): the launch asks for the large-shared carveout and has 32 + one item a thread (64
-// threads) instead of the 8-row block, so the next weight kernel's CTAs fit beside it and its ring
-// fills while the contributions travel (DSK_AMOE). Each item's arithmetic is the same: the same bits.
+// A PDL launch: it waits for the kernel before it, posts, lets
+// the next launch start loading, then waits for the other
+// ranks. sub = bf16(sum of the partials in rank order) (part:
+// bf16 [R][5120], or fp32 with f32); stream = hc_post(sub,
+// res, post, comb) [R][20480]; optionally yraw =
+// hc_pre(stream, pre) without norm_w, and sub. Bit-identical
+// to the separate kernels. hide (one row): the large-shared
+// carveout and 64 threads (DSK_AMOE).
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
                   const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s,
                   bool hide = false);
-// allreduce_hc's outputs (stream, yraw and sub, all three written) by the bulk chain, for a wide step (DSGB10_WIDE_AR):
-// comm::allreduce_bulk_bf16 / allreduce_bulk_f32 (each quarter reduced on one rank, then all-gathered: 1.5 times the payload
-// instead of 3) and the separate attn::hc_post and attn::hc_pre. The same sums in the same order and the same arithmetic,
-// so the same bits as allreduce_hc. mode 1: fp32 partials are all-reduced into sums (fp32 [R][5120]; may be part itself)
-// and rounded to bf16 by f32_to_bf16; mode 2: each reduced quarter is rounded to bf16 on the rank that sums it, before the
-// all-gather (comm::allreduce_bulk_f32_bf16: 2 bytes an element on the wire, sums unused, part and sub must not overlap).
-// bf16 partials ignore mode and sums. R * 5120 elements must make a multiple of 128 bytes.
+// allreduce_hc's outputs by the bulk chain, for a wide step
+// (DSGB10_WIDE_AR): allreduce_bulk_bf16 / _f32, then
+// attn::hc_post and hc_pre: the same bits. mode 1: fp32
+// partials into sums ([R][5120]; may be part), then bf16; mode
+// 2: each quarter rounded before the all-gather (sums unused,
+// part and sub apart). bf16 partials ignore both. R * 5120
+// elements must make a multiple of 128 bytes.
 void allreduce_hc_bulk(const comm::DevChannel& ch, const void* part, bool f32, int mode, int R, const bf16* res,
                        const float* post, const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub,
                        float* sums, cudaStream_t s, bool keep = false);
-// allreduce_hc with the sublayer's mixes riding along (single-pass mHC needs them only here): chunks
-// [nchunks][R][25] is attn::hc_project of this rank's copy (columns [5120 rank, 5120 rank + 5120) of
-// res); their sum in chunk order is sent with part, the four ranks' sums are added in rank order, and
-// attn::hc_finish's arithmetic (scale [3], base [24]) gives pre, post and comb [R][4|4|16], written out
-// and used as allreduce_hc uses its inputs. 128 bytes more per row; fixed order, so bit-identical on
+// allreduce_hc with the sublayer's mixes riding along: chunks
+// [nchunks][R][25] is attn::hc_project of this rank's columns
+// of res; their sum goes with part, the ranks' sums are added
+// in rank order, and hc_finish's arithmetic (scale [3], base
+// [24]) gives pre, post and comb [R][4|4|16]. Bit-identical on
 // every rank.
 void allreduce_hc_mix(const comm::DevChannel& ch, const void* part, bool f32, int R, const float* chunks, int nchunks,
                       const float* scale, const float* base, const bf16* res, float* pre, float* post, float* comb,

@@ -251,7 +251,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStPin: break;  // apply_ops pinned its session
     case kStAttach: m.slot_attach(o.a, o.h, attach_bound(o.b)); break;
     case kStFlush: m.state_flush(o.h); break;
-    case kStDiskSize:  // a size chosen while serving (the dashboard's): there is no longer a size to grow back to, on any rank, whether or not it differs from the size in force
+    case kStDiskSize:
       m.state_disk_resize((size_t)(uint32_t)o.a << 16);
       if (!m.state_disk_path().empty()) model::diskwant::clear(model::diskwant::base_of_spill(m.state_disk_path()));
       break;
@@ -679,7 +679,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       std::fwrite(hd, 4, 4, mhf);
       std::fwrite(m.mh_dump(first + i), 2 * 15360, (size_t)std::max(0, std::min(o.step_rows, 8)), mhf);
     }
-    if (slog) {  // DSGB10_STEP_LOG, measurement only:: every row's sample, the rejected rows' too
+    if (slog) {
       std::fprintf(slog, "{\"i\":%d,\"p\":%d,\"R\":%d,\"n\":%d,\"in\":[", i, o.pos0, o.step_rows, o.rows);
       for (size_t j = 0; j < slog_in.size(); ++j) std::fprintf(slog, "%s%d", j ? "," : "", slog_in[j]);
       std::fprintf(slog, "],\"out\":[");

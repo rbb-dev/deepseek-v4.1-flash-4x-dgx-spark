@@ -95,9 +95,10 @@ Reference: [vision.md](vision.md), [media.md](media.md), [protocol.md](protocol.
 
 **Alongside other users.** A long prompt is processed in passes that pause, so the other requests keep generating.
 
-- A text prompt with 8,192 rows or more left runs in passes of up to 32,768 rows. A pass stops between two of the model's layers, the other requests
-  take a step, and the pass continues.
-- Other prompts run in pieces. A piece and one decoding step fit into `--interleave-gap-ms` (600).
+- A text prompt runs in passes of up to 32,768 rows. A pass stops between two of the model's layers, the other requests
+  take a step, and the pass continues. A short prompt is one pass, in a few parts.
+- Prompts with images, and long ones while the second set of buffers is not there, run in pieces. A piece and one decoding step fit into
+  `--interleave-gap-ms` (600).
 - `--interleave-share` (10) is the share of the time, in percent, that the generating requests keep.
 - At most two long prompts run at once. A prompt of up to `--interleave-push-rows` (131,072) does not wait behind a longer one.
 - The switch, the share, the gap and both row limits can be changed on the dashboard.

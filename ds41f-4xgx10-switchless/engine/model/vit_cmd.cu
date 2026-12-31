@@ -336,8 +336,9 @@ int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, cons
   CUDA_CHECK(cudaEventRecord(env.join, env.comm));  // the run is joined into vcomm (run_overlapped); st follows it
   CUDA_CHECK(cudaStreamWaitEvent(env.base, env.join, 0));
   std::vector<uint64_t> mine((size_t)n, 0);
-  // the run first, then the copy: a copy into pageable memory queued behind the run waits for it inside the driver, holding the driver's
-  // lock for the whole run (150-250 ms an image), and every other thread's CUDA call waits as long (the engine thread at a request's end)
+  // the run first, then the copy: one queued behind the run
+  // would hold the driver's lock, and every thread's CUDA call,
+  // for the whole run
   CUDA_CHECK(cudaStreamSynchronize(env.base));
   CUDA_CHECK(cudaMemcpyAsync(mine.data(), sums, (size_t)n * 8, cudaMemcpyDeviceToHost, env.base));  // the stream is idle: done at once
 #ifdef DSGB10_TEST_FAULTS
@@ -388,7 +389,7 @@ int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, cons
   return first_bad < 0 ? Model::kVitOk : Model::kVitVote;
 }
 
-// ---- the encoder beside decode (measured at 8 SMs: decode steps up to 6.9 % slower, decode's and the encoder's bits equal) ----
+// ---- the encoder beside decode ----
 
 #define VIT_CU_CHECK(x)                                                                     \
   do {                                                                                      \
@@ -651,9 +652,10 @@ uint8_t* Model::Impl::out_place(int slot, size_t off) {
 }
 static_assert(Model::kVitOutSlotBytes == 2 * 1024 * imgrows::kQuarterBytes, "an output slot holds two images of 1,024 quarter rows");
 
-// kCmdVitCopy on every rank, in order: the job whose first image is (key, span) is done on rank 0, so its collectives ended on every
-// rank; what is left of it here is local (a few ms at most). Its rows go from its slot into the flight's numbers as they are NOW (a move
-// since it was queued changed nothing for it), on the engine's stream ahead of any later read; the slot is free once that copy ran
+// kCmdVitCopy on every rank, in order: the job whose first
+// image is (key, span) is done. Its rows go from its slot into
+// the flight's numbers as they are now, on the engine's stream
+// ahead of any later read; then the slot is free
 void Model::Impl::vit_copy(int key, int span) {
   Vit::OutJob oj;
   {
@@ -865,12 +867,12 @@ int Model::Impl::vit_load_on(const Vit::Job& j) {
   return all_ok ? Model::kVitOk : Model::kVitLoadBad;
 }
 
-// A flight's rows freed (img_free; key 0: every flight's): its jobs never reach the store, and their slots are free now (one still queued
-// or running writes only its slot, before any later job of that slot: the queue's order); nothing waits for the encoder. A job the worker has
-// not ended is told to the book (vit_drops.h): its end is not recorded; a stored image's load keeps its entry pinned until the worker has ended
-// it (the worker may be reading the entry's blocks), and rank 0 then issues the command that releases it (vision_orphans, kCmdVitCopy). The pin
-// lasts until the server loop's next pass after the worker ended the job (orphan_sweep runs once a pass, and not inside a decoding run): it only
-// keeps the entry out of the victims, so a longer hold costs nothing but that
+// A flight's rows freed (img_free; key 0: every flight's): its
+// jobs never reach the store, their slots are free now;
+// nothing waits for the encoder. A job not ended is told to
+// the book (vit_drops.h); a stored image's load keeps its
+// entry pinned until the worker has ended it (vision_orphans,
+// kCmdVitCopy).
 void Model::Impl::vit_out_drop(int key) {
   {
     std::lock_guard<std::mutex> l(vit.mu);

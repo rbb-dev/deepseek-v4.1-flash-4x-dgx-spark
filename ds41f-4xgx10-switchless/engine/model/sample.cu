@@ -96,7 +96,7 @@ __device__ __forceinline__ int bin_of(float m, float l) { return cand_bin(m, l);
 
 // The candidates of a row whose bin 0 alone holds more than kCand logits (more than kCand within 0.25 of this rank's max m): bin 0's
 // kCand best into mine, one block argmax each below the one before (samp_rule.h cand_select); returns the largest logit left out;
-// *n (shared memory) is their count; both stand when it returns. Such a row is rare: a function of its own, so that it takes no
+// *n (shared memory) is their count. A function of its own: no
 // register of the rows that are not.
 __device__ __noinline__ float flat_cands(const float4* l4, float m, int vocab0, RowCand* mine, int* n, float* sv, int* si) {
   const int t = threadIdx.x;
@@ -130,7 +130,7 @@ __device__ __noinline__ float flat_cands(const float4* l4, float m, int vocab0, 
 }
 
 // ---- a row the candidates do not settle (samp_whole.h) ----------------------------------------------------------------
-// Such a row is rare. What follows is functions of their own, as flat_cands is, so that the other rows take no register of it.
+// In functions of their own, as flat_cands is.
 
 // The token of a truncated row whose cut lies past the known candidates, as an index into the union; -1: only the whole row tells.
 // One thread. Z: the row's sum of exp((l - its best) / T); gi: the Gumbel-max winner over the vocabulary.
@@ -176,7 +176,7 @@ struct GatheredRow {
     if (threadIdx.x < kWholeBins) bins[threadIdx.x] = 0;
     __syncthreads();
   }
-  // two 32-bit adds, the carry by the thread whose add wrapped: a 64-bit add in shared memory is a retry loop, four times as slow here
+  // two 32-bit adds, the carry by the thread whose add wrapped
   __device__ __forceinline__ void add(int b, uint64_t w) const {
     uint32_t* p = reinterpret_cast<uint32_t*>(&bins[b]);
     const uint32_t lo = (uint32_t)w, was = atomicAdd(p, lo), hi = (uint32_t)(w >> 32) + (was + lo < was ? 1u : 0u);

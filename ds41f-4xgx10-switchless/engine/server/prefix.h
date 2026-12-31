@@ -110,9 +110,7 @@ struct KeptImg {
   bool operator==(const KeptImg& o) const { return start == o.start && rows == o.rows && hash == o.hash; }
 };
 
-// What write_index stores and load_kept reads for each kept conversation (serve.cpp's Session fields). The history is not in it:
-// ids_n and ids_sum say what the conversation's ids file must hold (ids_file.h's count and FNV), and the epoch and the size the
-// DONEs reported are, so that a restart costs no conversation its prefix.
+// What write_index stores and load_kept reads, a conversation.
 struct KeptRec {
   uint64_t id = 0;
   int32_t h = 0, pe_snap = 0, end_lo = 0, end_clo = 0, end_w = 0, end_dec_lo = 0;

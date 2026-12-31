@@ -1,7 +1,7 @@
-// What a start finds in the disk tier's file: the head of every block, read as page 1 of its zone, 4 KiB each, with O_DIRECT and many reads in
-// flight (measured on a GB10 node's drive: 699,050 blocks in 2.2 s with 32 in flight). Block 0 is the file header's and is not read here.
-// A head counts when it is valid (block_head.h: magic, check, kind, ranges); a block that was never written, or whose head is torn, is not a head.
-// Host only.
+// What a start finds in the disk tier's file: every block's
+// head (page 1 of its zone), with O_DIRECT, many reads at
+// once. Block 0 is the file header's. A head that was never
+// written or is torn does not count (block_head.h). Host only.
 #pragma once
 #include <cstddef>
 #include <cstdint>

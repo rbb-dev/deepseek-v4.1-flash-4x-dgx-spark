@@ -1,9 +1,8 @@
-// server/rows_loan.h: when the lent prefill row set is asked for and when it is left alone. Tables of cases, and a simulation of the first
-// real agent load (measured on four GB10: the store full, 2,243 numbers free with the set out, a decoding run every 0.3 s whose
-// bookmark room is asked of give_back, a take landing 1.40 s after its ask, a return 0.83 s after it is forced).
+// server/rows_loan.h: when the lent row set is asked for:
+// cases and a simulation of an agent load.
 //   rows_loan_test          the policy: every row ok, the simulation takes the set 0 times after it went back
 //   rows_loan_test --old    the policy before it (free groups against two marks, the set first to give way, nothing remembered after a
-//                           return): the RED run. The simulation shows the cycle that was measured (897 takes in 40.4 min) and the rows
+//                           return): the RED run.
 //                           that name the old faults fail.
 // Host only.
 #include <array>
@@ -47,8 +46,9 @@ State base() {
   return s;
 }
 
-// The measured load. `ask`: what each run asks of give_back (its bookmarks' numbers and the margin); `gaps`: no run is in flight at the policy's
-// tick (the worst case for the count: nothing but the count keeps the set out). Returns takes after the start.
+// `ask`: what each run asks of give_back; `gaps`: no run is in
+// flight at the policy's tick (the worst case). Returns takes
+// after the start.
 struct SimOut {
   int takes = 0, returns = 0;
 };
@@ -199,7 +199,6 @@ int main(int argc, char** argv) {
     check("ask peak: nothing asked for ten minutes: 0", p.peak(1300) == 0);
     check("keep: the larger of the store's high mark and the peak", rowsloan::keep_of(556, 0) == 556 && rowsloan::keep_of(556, 1300) == 1300);
   }
-  // ---- the simulation of the measured load: 40 minutes
   {
     const SimOut a = simulate(1300, false, 2400);
     std::printf("     the measured load, runs back to back, each asking 1,300 numbers: %d takes after the start, %d returns\n", a.takes, a.returns);

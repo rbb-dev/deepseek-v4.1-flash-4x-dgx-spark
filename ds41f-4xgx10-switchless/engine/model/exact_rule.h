@@ -148,26 +148,16 @@ inline int narrow_moe(const char* e) {
   return v == 0 || (v <= 63 && (v & 31) >= 2 && (v & 31) <= 16) ? v : -1;
 }
 
-// The wide steps' settings the four ranks must share (server/main.cpp compares them at the start): the build's row limit (kMaxRows:
-// 64, 96 or 128), the limit in force (DSGB10_WIDE after the build's clamp) and the measured prices of the bodies past 96 rows
-// (DSGB10_WIDE_PRICE; zeros: off). A rank built for 96 beside ranks built for 128 captures other bodies and another StepIn, and a step
-// past 96 rows then waits for a collective the other rank never makes: a hang, not an error. So a difference ends the start.
-// The gate's other per-rank inputs: DSGB10_WIDE_COST (cost), DSGB10_WIDE_SMIN (smin), DSGB10_BATCH_TRIM (trim16)
-// and DSGB10_BATCH_TRIM_COST (tc): each rank fills its own StepIn / gate graph from them, and the gate chooses the rows from them.
-// The other inputs of a step's rows, its gates and its draft pass that each rank reads from its own environment (a DSGB10_
-// line in rank 0's pico.env reaches no other rank, and a rank that chooses other rows or drafts waits at the first step where the
-// choices part). DSGB10_PF_OVL_FFN is one of them: a rank without it issues the FFN's all-gather as one collective of four segments where
-// the others issue two, and the ring waits for the missing one. DSGB10_PF_WOB_DIST is another: a rank whose limit is lower (or 0, off) takes
-// the form that exchanges wo_a's outputs for a pass where the others exchange wo_b's partials, so the byte counts of the two all-to-alls
-// differ. The ranks compare its effective value (unset, empty and 128 are the same), not its text.
-// DSGB10_OEA and DSGB10_WIDE_OEA choose a row's experts: a rank with another setting adds the outputs of other experts than the rest.
-// DSGB10_NORM_EXACT, DSGB10_WIDE_EXACT and DSGB10_R16_EXACT choose the order of a step's sums: a rank with another setting rounds its part
-// otherwise, and a reply then depends on the size of its steps with nothing said. DSGB10_CERT_SAMPLED chooses the head of a sampled row: a rank
-// with another setting makes other collectives than the rest, and the ring waits.
-// Not in it: DSGB10_PF_DEEPSELECT (kernels/deepselect_rule.h). It changes how a rank's own rows are selected, but the picks are
-// the same bit for bit and no collective depends on it, so ranks that differ still agree on every byte they exchange.
-// Compared by their texts as each rank sees them, one hash per name (agree_env_hash: DSGB10_PF_WOB_DIST by its effective value); the
-// confidence network's file by its content.
+// What each rank reads from its own environment and all must
+// hold alike: a rank that differs captures other bodies,
+// chooses other rows, drafts or experts, rounds otherwise or
+// makes other collectives, and the ring waits: a hang, not an
+// error. So a difference ends the start.
+// Compared by their texts, one hash per name (agree_env_hash);
+// DSGB10_PF_WOB_DIST by its effective value (unset, empty and
+// 128 are the same), the confidence network's file by its
+// content. Not in it: DSGB10_PF_DEEPSELECT, whose picks are
+// the same and on which no collective depends.
 inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S",  "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",  "DSGB10_CF_ALPHA",
                                             "DSGB10_RELAX_THRESH", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN",
                                             "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
@@ -276,9 +266,9 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
   return 0;
 }
 inline bool stream_keep(int R) { return R > 16; }
-// DSGB10_ROUNDS2=F,A,B: steps of at least F rows add up the experts' partial sums in two rounds, steps of A to B rows the attention's (ops.h allreduce_hc_rs; 0:
-// never). Measured back to back on four Sparks (coll_tests rounds), us: fp32 at 8 rows 35.8 in one round, 31.2 in two; 16: 60.1, 42.5; 40: 83.3 with the bulk
-// kernels, 73.1; bf16 at 12: 30.8, 31.7; 16: 37.0, 35.4; 24: 51.9, 48.8 (bulk 56.0); 40: bulk 67.5, 71.2
+// DSGB10_ROUNDS2=F,A,B: steps of F rows or more sum the
+// experts' partials in two rounds, steps of A to B rows the
+// attention's (allreduce_hc_rs; 0: never).
 struct Rounds2 {
   int ffn = 8, attn = 16, attn_to = 32;
 };

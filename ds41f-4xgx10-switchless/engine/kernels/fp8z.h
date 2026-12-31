@@ -1,7 +1,10 @@
-// The 8-bit weights of a dense step, packed without loss (about 6.75 bits a weight) and unpacked by the thread that multiplies with them. After Aldrise's FP8H
-// (aldrise-dsv41-spark-quant, include/v2_fp8h.cuh, Apache-2.0): a weight's sign and mantissa stay 4 bits; its exponent has a prefix code by the matrix's seven commonest
-// exponents. Theirs too: the bits put in their places by a parallel deposit. Ours: the bytes lie as this engine's MMAs take them (the outputs are the
-// unpacked kernel's bit for bit), every block of columns has a warp of its own whatever the slices of the sum are, and the variable part's words are handed round between the threads.
+// The 8-bit weights of a dense step, packed without loss,
+// after Aldrise's FP8H (aldrise-dsv41-spark-quant,
+// include/v2_fp8h.cuh, Apache-2.0): sign and mantissa 4 bits,
+// the exponent a prefix code; the bits placed by a parallel
+// deposit. Ours: the bytes lie as this engine's MMAs take them
+// (the unpacked kernel's bits), a warp a block of columns, the
+// variable part's words handed round between the threads.
 //
 //   exponent's rank   0    1    2      3      4       5       6       other
 //   (p1, p0)          00   01   10     10     11      11      11      11
@@ -10,7 +13,8 @@
 //
 // A matrix [N][K], N % 8 == 0, K % 128 == 0, K <= 3584. Blocks of 8 rows x 128 columns. Lane l = 4 g + t of a block has row g's weights of the columns
 // 32 j + off(t) + k, j 0..3, k 0..7, off(t) = 16 (t & 1) + 8 (t >> 1).
-//   the data             all blocks' fixed parts, 768 bytes each, a row tile (8 rows) after the other: their places need no table, so their loads wait for nothing; then all variable parts, whole words each
+//   the data all blocks' fixed parts, 768 bytes each, a row
+//   tile (8 rows) after the other; then all variable parts
 //   fixed part           words [4 l + j]: weight (j, k)'s sign and mantissa in bits 4 (2 (k & 3) + (k >> 2)); words [128 + 2 l], [129 + 2 l]: p0, p1, weight (j, k) in bit 8 j + k
 //   variable part        the b1 bits, lane after lane; the b2 bits; from the next multiple of 4 bits on the exponents of rank "other"
 //   the table            [N / 8][8] words: [0] the first word of the row tile's variable parts, bytes 4.. its blocks' variable words (at most 193)

@@ -1,6 +1,4 @@
-// The prefill's timings by part, as the model reports them and the server sums and logs them. One struct each, with named fields, shared by the three
-// places that used to agree on a raw float array's order: the model's report (Model::prefill_split, prefill_joins), the server's per-request sum
-// (Turn::add_split) and the log lines that print them. Host only: no CUDA.
+// The prefill's timings by part. Host only: no CUDA.
 #pragma once
 
 namespace model {

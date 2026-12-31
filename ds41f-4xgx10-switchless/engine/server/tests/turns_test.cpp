@@ -480,10 +480,10 @@ int main() {
     check(turns::kv_end_unfed(10, 12) == 11 && turns::kv_end_unfed(13, 12) == 13, "the history ends before the last token: H + 1 when H <= F, else F + 1");
   }
   {
-    // serve.cpp's loop around an arrival while others decode: burst_step_due (BurstStep::due) forces one decode step, else io_.pop takes
-    // the arrival (arrival_taken). A step brings the age of the decoders it ran down to `after` ms (0: all ran; the turns: the group that
-    // did not run). Returns the forced steps before the arrival is taken, or -1 when it is not taken in 10,000 passes (it waits until the
-    // last decoder ends, as measured: requests 2 and 3 after the ~1M lead).
+    // serve.cpp's loop around an arrival while others decode: one
+    // decode step is forced (BurstStep::due), else the arrival is
+    // taken. `after`: the age of the decoders a step ran. Returns
+    // the forced steps before it is taken; -1: never.
     auto steps_before_taken = [](double age, double prompt_ms, double first_ms, double G, double step_ms, double after) {
       turns::BurstStep b;
       for (int k = 0; k < 10000; ++k) {

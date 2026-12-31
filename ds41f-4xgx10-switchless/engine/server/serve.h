@@ -25,7 +25,8 @@ struct ServeOptions {
   bool snap_thin = true;           // keep them dense near a session's end only (win_snaps.h); false
                                    // (--snap-all): every one kept
   bool ced = true;                 // CED prefill (docs/ced.md) for turns of at least 128 new positions
-  bool turn_rule = true;           // the turn rule (turns.h): the request longest without a token first, a turn of steps from wait_bound_ms, a freed seat refilled when it pays. false (--slice N given): the older rule, below
+  bool turn_rule = true;           // the request longest without a token first (turns.h); a seat
+                                   // refilled when it pays. false (--slice N): time-slicing
   int wait_bound_ms = 2000;        // --wait-bound-ms: the longest a request may go without a token while others decode (the turn rule's one setting; 0: no turns)
   int slice = 64;                  // time-slicing (docs/batching.md): a new request pauses the requests
                                    // decoding and is prefilled; while more of them decode than there are
@@ -41,7 +42,7 @@ struct ServeOptions {
   int kv_split_budget = 16;        // pieces one image command queues when nothing is in flight
   bool imager = false;             // the disk tier is written in the background as each Spark's own quarter (every mode)
   int kv_join_pieces = 64;         // the pieces one join command brings back (a unit's give_back asks for this many numbers at most)
-  int kv_join_whole_ms = 250;      // a return estimated at most this long (or with nobody decoding) goes back to back; above it, units
+  int kv_join_whole_ms = 250;
   int grow_ahead = 131072;         // growth (the chunk pool): a response's reservation reaches this many positions past
                                    // where it is, and goes further at its next run (serve.cpp need_now)
   // Kept sessions (docs/engine.md): a planned stop (SIGTERM) writes every conversation to the disk tier and syncs its file; the next start
