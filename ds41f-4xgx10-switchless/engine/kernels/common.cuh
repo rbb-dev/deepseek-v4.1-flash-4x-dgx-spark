@@ -198,6 +198,13 @@ __device__ __forceinline__ void cp_bulk(uint32_t dst, const void* src, uint32_t 
                : "memory");
 }
 
+// cp_bulk with the L2 policy pol
+__device__ __forceinline__ void cp_bulk_hint(uint32_t dst, const void* src, uint32_t bytes, uint32_t bar, uint64_t pol) {
+  asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;" ::"r"(dst), "l"(src),
+               "r"(bytes), "r"(bar), "l"(pol)
+               : "memory");
+}
+
 // Orders this thread's generic-proxy accesses to this CTA's shared memory (its ld.shared reads) before the async-proxy accesses it or
 // another thread then requests (a cp_bulk into the same bytes). PTX ISA: `fence.proxy.async` is the bi-directional proxy fence between
 // the generic and the async proxy (PTX ISA 8.0, sm_90; the .shared::cta form limits it to this CTA's shared memory); it acts inside one
@@ -218,6 +225,14 @@ __device__ __forceinline__ bool elect_one_sync() {
 // a kernel launched without the PDL attribute.
 __device__ __forceinline__ void pdl_launch_dependents() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+// Wait, fence, then let the next kernel start: it may read
+// before its own wait what earlier kernels wrote
+__device__ __forceinline__ void pdl_pass_on() { asm volatile("griddepcontrol.wait;\nfence.acq_rel.gpu;\ngriddepcontrol.launch_dependents;" ::: "memory"); }
+// The same behind a wait already done, in a 1-D grid
+__device__ __forceinline__ void pdl_sign_fenced() {
+  if (blockIdx.x == gridDim.x - 1) asm volatile("fence.acq_rel.gpu;" ::: "memory");
+  pdl_launch_dependents();
+}
 
 // Input and outputs of a GEMV's RMSNorm prologue (the NORM kernels).
 struct NormIn {

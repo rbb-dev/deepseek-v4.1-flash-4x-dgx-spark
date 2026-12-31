@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(32 * (kFC + 1), UpWs<kFC, kFKU, kFS>::kMinBloc
 #pragma unroll
         for (int j = 0; j < C * 2 * KU; ++j) {  // j = (w * 2 + mat) * KU + u
           const int w = j / (2 * KU), mat = j / KU % 2, u = j % KU;
-          const uint8_t* src = (mat ? a.w.w3 : a.w.w1) + (size_t)ew * kW13P + ((size_t)(q * C + w) * kP1P + c * KU + u) * 512;
+          const uint8_t* src = (mat ? a.w.w3 : a.w.w1) + (size_t)ew * a.w.step13 + ((size_t)(q * C + w) * kP1P + c * KU + u) * 512;
           cp_async16<true>(sW + j * 512 + lane * 16, src + lane * 16, true, pol_w);
         }
         for (int i = lane; i < C * 2 * KU * 2; i += 32) {  // the scale words' 16-byte halves
@@ -591,7 +591,7 @@ struct Case {
 Case f_make(int M, int E, bool skewed) {
   Case c{};
   c.M = M, c.E = E, c.skewed = skewed, c.P = M * kTopK, c.maxt = E + c.P / kTileRows + 1;
-  const size_t w13 = kW13P, s13 = kS13P, w2 = kW2P, s2 = kS2P;
+  const size_t w13 = dsk::kExpertBytes13, s13 = kS13P, w2 = kW2P, s2 = kS2P;
   c.mw.w1 = f_dev(E * w13, 1, 0, 0, 0x88), c.mw.w3 = f_dev(E * w13, 3, 0, 0, 0x88), c.mw.w2 = f_dev(E * w2, 5, 0, 0, 0x88);
   c.mw.s1 = f_dev(E * s13, 21, 118, 16), c.mw.s3 = f_dev(E * s13, 22, 118, 16), c.mw.s2 = f_dev(E * s2, 23, 118, 16);
   c.xq = f_dev((size_t)M * kDimP, 13, 0, 0, 0x80), c.xs = f_dev((size_t)M * kKB1P, 14, 119, 4);
@@ -653,7 +653,7 @@ void f_prepare(Case& c) {
 // ---- host-side sums of every byte the memory arms must read
 uint32_t f_expect_up(Case& c, bool redir = false) {  // redir: arm 6's view (expert 0's weights, tokens 0..rows-1)
   if (c.w13sum.empty()) {
-    auto a = f_expert_sums(c.mw.w1, c.E, kW13P), b = f_expert_sums(c.mw.w3, c.E, kW13P);
+    auto a = f_expert_sums(c.mw.w1, c.E, dsk::kExpertBytes13), b = f_expert_sums(c.mw.w3, c.E, dsk::kExpertBytes13);
     auto s = f_expert_sums(c.mw.s1, c.E, kS13P), t = f_expert_sums(c.mw.s3, c.E, kS13P);
     c.w13sum.resize(c.E);
     for (int e = 0; e < c.E; ++e) c.w13sum[e] = a[e] + b[e] + s[e] + t[e];
@@ -801,7 +801,7 @@ void f_checks(Case& c, bool deep) {
   {
     Case d = c;
     uint8_t* r[6];
-    const size_t sz[6] = {kW13P, kW13P, kS13P, kS13P, kW2P, kS2P};
+    const size_t sz[6] = {dsk::kExpertBytes13, dsk::kExpertBytes13, kS13P, kS13P, kW2P, kS2P};
     const uint8_t* src[6] = {c.mw.w1, c.mw.w3, c.mw.s1, c.mw.s3, c.mw.w2, c.mw.s2};
     for (int i = 0; i < 6; ++i) {
       CUDA_CHECK(cudaMalloc(&r[i], c.E * sz[i]));

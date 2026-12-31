@@ -439,6 +439,33 @@ int main() {
     check(has(serve, "if (weaving_) woven_.step(1e3 * (tn - t_hook));\n      t_hook = tn;") && has(serve, "if (weaving_) woven_.step(L);\n      ran.step(L,"), "W15 serve.cpp: every step of one reply's run and of a shared one tells its silence");
     check(has(serve, "if (weaving_ && woven_.k <= e.vsteps) woven_.step(1e3 * (f.t_tok - t_hook));") && has(serve, "weave_shut_ = weave_to_ == part.end() && part.end() < part.all;"), "W15 serve.cpp: the last step of a run counts");
   }
+  {  // W19: a large step's stream stays in the L2
+    const std::string m = read("model/model.cu");
+    check(has(m, "lw[L].hc_ld, exact::stream_keep(R));"), "W19 model.cu: the mixing projection's reads");
+    check(has(m, "a_pre, mid, yraw, dumps ? sub : nullptr, st, keep);") && has(m, "a_pre, mid, yraw, sub, nullptr, st, keep);"), "W19 model.cu: the attention's two ends");
+    check(has(m, "next_pm, x, yraw, dumps ? sub : nullptr, st, keep);") && has(m, "next_pm, x, yraw, sub, ymoe, st, keep);"), "W19 model.cu: the experts' two ends");
+    check(has(region(m, "sc_live = false;\n  if (exact::stream_keep(R)) {", "if (exact::stream_keep(R)) join(sa);"), "attn::stream_release(U(x), U(mid), R, sa);"), "W19 model.cu: let go behind the last layer");
+    const std::string o = read("model/ops.cu");
+    check(has(o, "W(stream), s, false, keep);") && has(o, "W(yraw), nullptr, s, false, keep);"), "W19 ops.cu: the bulk form's two kernels");
+  }
+  {  // W29: what is read before the wait stands behind a fence
+    const std::string m = read("model/model.cu"), p = read("attn/prep.cu"), c = read("attn/compressor.cu");
+    check(has(m, "    window();\n    CUDA_CHECK(cudaEventRecord(ev_keys, sb));\n") && has(m, "sb, real, 0, false);\n    if (keys_first) {\n      CUDA_CHECK(cudaEventRecord(ev_keys, sb));") && has(m, "\n  CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));"), "W29 model.cu: the first search and the attention");
+    check(has(m, "if (r0) CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));"), "W29 model.cu: a large step's later searches");
+    check(has(m, "    indexer(L, R, ctx);\n    join(sb);"), "W29 model.cu: the attention behind a search");
+    check(has(p, "  kv_write_kernel<<<") && has(region(p, "void kv_write_kernel(", "\n}\n"), "  pdl_done();"), "W29 prep.cu: the window's writer");
+    check(has(c, "  emit_kernel<<<") && has(region(c, "emit_kernel(const float* kv", "\n}\n"), "  pdl_done();"), "W29 compressor.cu: the entries' writer");
+    check(has(c, "  carry_kernel<<<") && has(region(c, "void carry_kernel(", "\n}\n"), "  pdl_done();"), "W29 compressor.cu: the carry");
+  }
+  {  // W28: each projection asks the rule as itself
+    const std::string m = read("model/model.cu");
+    check(has(m, "exact::use_form(ce, exact::fp8_form(wide_rs_mode(), exact::kRsEngram, R));\n    dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, ce, st);"), "W28 model.cu: the Engram's");
+    check(has(m, "exact::use_form(ca, exact::fp8_form(wide_rs_mode(), exact::kRsWqaWkv, R));\n    dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, ca, st);"), "W28 model.cu: wq_a + wkv");
+    check(has(m, "exact::use_form(cq, exact::fp8_form(wide_rs_mode(), idx_src(L) ? exact::kRsWqbIx : exact::kRsWqb, R));\n    dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);"), "W28 model.cu: wq_b");
+    check(has(m, "exact::use_form(cb, exact::fp8_form(wide_rs_mode(), exact::kRsWob, R));\n    dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);"), "W28 model.cu: wo_b");
+    check(has(m, "cq.rs = rs_few() < 2 ? 0 : idx_src(L) ? 16 : 8;\n      dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);"), "W28 model.cu: wq_b up to 16 rows");
+    check(has(m, "} else if ((R == 1 || R > dsk::kLowRows) && unfused16()) {") && has(m, "y, yq, ys, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));\n    dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);"), "W28 model.cu: wq_a + wkv at one row and at 9 to 16, the norm's order the fused kernel's");
+  }
   {  // W17: the start's sieve counts the memory the GPU can have at once
     const std::string m = read("server/main.cpp");
     check(has(m, "sieve::blocks(std::min({dev_free, meminfo(\"MemFree\"), mem_available()}), weights)"), "W17 main.cpp: free pages, not the page cache");
@@ -483,6 +510,31 @@ int main() {
     check(has(ask, "restartplan::read_upto("), "W18: the read-back reaches either plan");
     check(has(serve, "if (!sliced && ok && r.pos > before && r.end < 0) il::observe_piece("), "W18: a kept end teaches no piece cost");
     check(has(rest, "keep_end(r, &c, m_.state_info(S->h).snaps)"), "W18: an end is kept with its snapshot only");
+  }
+  {  // W30: the fetches behind the last layer, each waited for
+    const std::string spec = read("model/spec.cu"), mod = read("model/model.cu"), draft = read("dspark/dspark.cu");
+    const auto parts = [](const std::string& s, const std::string& from, const std::string& first, const std::string& then) {  // each `from` .. the capture's end holds first, then `then`
+      int n = 0;
+      for (size_t i = s.find(from); i != std::string::npos; i = s.find(from, i + 1)) {
+        const size_t e = s.find("cudaStreamEndCapture(", i), a = s.find(first, i), b = s.find(then, i);
+        if (a == std::string::npos || b == std::string::npos || !(a < b && b < e)) return -1;
+        ++n;
+      }
+      return n;
+    };
+    check(parts(spec, "    forward_rows(R, ctx, 0, nullptr, 0);", "ops::sample(", "    tail_join();\n") == 2, "W30: every body waits for its fetch behind the sampler");
+    check(parts(spec, "  k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss,", "cudaGetLastError()", "  tail_join();\n") == 1, "W30: one session's choice of rows");
+    const std::string gate = region(spec, "void Model::Impl::spec_gate_entries(", "\n}\n"), head = region(mod, "void Model::Impl::cert_head(", "\n}\n"), pass = region(draft, "void Draft::draft_batch(", "\n}\n"),
+                      wide = region(draft, "void Draft::draft_batch_wide(", "\n}\n"), one = region(draft, "void Draft::draft(", "\n}\n");
+    const auto order = [](const std::string& s, const std::string& a, const std::string& b) { return s.find(a) != std::string::npos && s.find(b, s.find(a)) != std::string::npos; };
+    const std::string early = "accept_fetch(kAcceptUs, {f.state, 1, 1});\n", late = "    accept_fetch(kSampleUs, R <= kAcceptRows ? dsk::L2pfWhen{f.state, 0, 0} : dsk::L2pfWhen{});";
+    check(order(head, "cert4_scan(", "    if (R <= kAcceptRows) " + early) && order(head, early, "comm::argmax_rows("), "W30: the drafter's first projection behind the head's scan, in a step the certificate serves");
+    check(order(head, "gemv_bf16x_norm_masked(", late) && head.find(late) < head.find("    return;\n"), "W30: behind the whole head in any other");
+    check(has(spec, "  mh_on = true, accept_near = xl;\n") && has(mod, "  if (!accept_near) return;\n"), "W30: only in a part that holds the sampler");
+    const std::string next = region(mod, "void Model::Impl::next_weights(", "\n}\n");
+    check(has(next, "put(0, w.z_wqb.data, w.zn_wqb, {&in_d->rows, 1, dsk::kLowRows})") && has(next, "put(1, w.wqb, plain, {&in_d->rows, dsk::kLowRows + 1, kMaxRows})"), "W30: wq_b in the form the step's rows read");
+    check(order(pass, "draft_batch_head(p, R, s);", "\n  comm_->prefetch_join(s);") && order(wide, "draft_batch_head(p, R, s);", "\n  comm_->prefetch_join(s);") && order(one, "  pf_next(s);\n", "\n  comm_->prefetch_join(s);"),
+          "W30: every kind of pass waits for its fetches");
   }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

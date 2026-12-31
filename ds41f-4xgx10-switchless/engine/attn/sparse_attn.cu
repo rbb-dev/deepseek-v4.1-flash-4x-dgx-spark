@@ -57,6 +57,7 @@ struct AttnArgs {
   uint16_t* out;
   float* po;
   float* pml;
+  int old;             // kOldPicks, kOldWindow (attn.h)
 };
 
 // o (bf16) of heads h, dims (d, d+1), with the inverse RoPE on dims 448..511 applied to the bf16 values
@@ -89,7 +90,7 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
   __shared__ float e2m1_lut[16];  // e2m1_to_f by table: the compressed blocks' decode is ALU-bound otherwise
   pdl_trigger();
   if (threadIdx.x < 16) e2m1_lut[threadIdx.x] = e2m1_to_f(threadIdx.x);
-  pdl_wait();
+  if (!a.old) pdl_wait();
   uint16_t* qs = reinterpret_cast<uint16_t*>(smem_raw);  // [16][kRowS]
   uint16_t* ks = qs + kHeads * kRowS;                    // [64][kRowS]
   uint16_t* ps = ks + kBlk * kRowS;                      // [16][kPS]
@@ -102,25 +103,6 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
   const Compressed ckv = ckv_at(a.ckv, r);
   int whi = a.wb.hi ? a.wb.hi[r] : p, wlo = max(0, a.wb.lo ? a.wb.lo[r] : whi - (kWindow - 1));
   const RopeRow tb{a.table, p, rope_off(a.table, r)};
-  const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
-#pragma unroll
-  for (int it = 0; it < kHeads * kHead / 8 / 128; ++it) {  // every load in flight at once
-    int i = threadIdx.x + 128 * it;
-    int h = i >> 6, c = (i & 63) * 8;
-    uint4 v = *reinterpret_cast<const uint4*>(qrow + h * kHead + c);
-    if (c >= kHead - kRope) {
-      uint32_t w[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float x0 = __uint_as_float(w[j] << 16), x1 = __uint_as_float(w[j] & 0xffff0000u);
-        float2 cs = tb[((c - (kHead - kRope)) >> 1) + j];
-        rope_pair(x0, x1, cs.x, cs.y, false);
-        w[j] = pack_bf16(x0, x1);
-      }
-      v = make_uint4(w[0], w[1], w[2], w[3]);
-    }
-    *reinterpret_cast<uint4*>(qs + h * kRowS + c) = v;
-  }
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;  // heads g and g+8 (every warp keeps the same copy)
   float o[16][4];
 #pragma unroll
@@ -170,7 +152,29 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
     }
   };
   int blk = first_live(b0);
+  const bool ahead = blk < b1 && (blk < a.nwin ? blk == 0 && wlo == p - (kWindow - 1) && (a.old & kOldWindow) : (a.old & kOldPicks) != 0);  // the first block is an old one
+  if (a.old && !ahead) pdl_wait();
   if (blk < b1) fetch(blk);
+  if (ahead) pdl_wait();
+  const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
+#pragma unroll
+  for (int it = 0; it < kHeads * kHead / 8 / 128; ++it) {  // every load in flight at once
+    int i = threadIdx.x + 128 * it;
+    int h = i >> 6, c = (i & 63) * 8;
+    uint4 v = *reinterpret_cast<const uint4*>(qrow + h * kHead + c);
+    if (c >= kHead - kRope) {
+      uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float x0 = __uint_as_float(w[j] << 16), x1 = __uint_as_float(w[j] & 0xffff0000u);
+        float2 cs = tb[((c - (kHead - kRope)) >> 1) + j];
+        rope_pair(x0, x1, cs.x, cs.y, false);
+        w[j] = pack_bf16(x0, x1);
+      }
+      v = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+    *reinterpret_cast<uint4*>(qs + h * kRowS + c) = v;
+  }
   while (blk < b1) {
     __syncthreads();  // the previous block's ks/ps are consumed (and qs is ready)
     if (lane < 16) kvalid[warp * 16 + lane] = my_kp >= 0;
@@ -461,7 +465,15 @@ __global__ void __launch_bounds__(kRowThreads, 1) attn_row_kernel(AttnArgs a) {
     if (tid < 256) sm.lut[tid] = make_uint4(w[0], w[1], w[2], w[3]);
   }
   const float sk0 = a.sink[g], sk1 = a.sink[g + 8];
-  pdl_wait();
+  constexpr int kQ = kHeads * kHead / 8 / kRowThreads;
+  uint4 qv[kQ];
+  auto wait_q = [&] {  // the kernel before is done: its q
+    pdl_wait();
+#pragma unroll
+    for (int it = 0; it < kQ; ++it) qv[it] = reinterpret_cast<const uint4*>(a.q + (size_t)r * kHeads * kHead)[tid + kRowThreads * it];
+  };
+  const bool old = a.old & kOldPicks;
+  if (!old) wait_q();
   const int p = a.pos[r], whi = a.wb.hi ? a.wb.hi[r] : p, wlo = max(0, a.wb.lo ? a.wb.lo[r] : whi - (kWindow - 1));
   const Window win = win_at(a.win, r);  // the row's session's
   const Compressed ckv = ckv_at(a.ckv, r);
@@ -471,27 +483,6 @@ __global__ void __launch_bounds__(kRowThreads, 1) attn_row_kernel(AttnArgs a) {
   }
   for (int i = tid; i < a.nblocks * kBlk; i += kRowThreads)
     sm.kp[i / kBlk][i % kBlk] = i < a.nwin * kBlk ? (wlo + i <= whi ? wlo + i : -1) : a.topk[(size_t)r * a.kmax + i - a.nwin * kBlk];
-  const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
-  uint4 qv[kHeads * kHead / 8 / kRowThreads];
-#pragma unroll
-  for (int it = 0; it < kHeads * kHead / 8 / kRowThreads; ++it) qv[it] = reinterpret_cast<const uint4*>(qrow)[tid + kRowThreads * it];
-  __syncthreads();  // the rotation
-#pragma unroll
-  for (int it = 0; it < kHeads * kHead / 8 / kRowThreads; ++it) {
-    const int i = tid + kRowThreads * it, h = i >> 6, c = (i & 63) * 8;
-    if (c >= kHead - kRope) {
-      uint32_t w[4] = {qv[it].x, qv[it].y, qv[it].z, qv[it].w};
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float x0 = __uint_as_float(w[j] << 16), x1 = __uint_as_float(w[j] & 0xffff0000u);
-        const float2 cs = sm.rope[((c - (kHead - kRope)) >> 1) + j];
-        rope_pair(x0, x1, cs.x, cs.y, false);
-        w[j] = pack_bf16(x0, x1);
-      }
-      qv[it] = make_uint4(w[0], w[1], w[2], w[3]);
-    }
-    *reinterpret_cast<uint4*>(&sm.a.q[h][c]) = qv[it];
-  }
   __syncthreads();
   for (int b = warp; b < a.nblocks; b += kRowWarps) {
     const bool any = __any_sync(~0u, sm.kp[b][lane] >= 0 || sm.kp[b][lane + 32] >= 0);
@@ -550,12 +541,33 @@ __global__ void __launch_bounds__(kRowThreads, 1) attn_row_kernel(AttnArgs a) {
   const int hd = warp + 8 * (lane >> 4), k0 = 16 * ((lane >> 2) & 3) + 2 * t;  // of the scores: a warp heads warp and warp + 8, a lane four keys of a head
   uint2 pk[kRowBlocks];
   const int last = n - 1 - part < 0 ? -1 : (n - 1 - part) / C * C + part;  // this CTA's blocks: part, part + C, ..
+  const bool ahead = old && last >= C && sm.list[last - C] >= a.nwin;  // the first two blocks are picks
+  if (old && !ahead) wait_q();
   if (last >= 0) fetch.template operator()<1>(last);
   for (int i = last; i >= 0; i -= C) {
     __syncthreads();  // the block before is read
     decode.template operator()<1>(i);
     if (i >= C) fetch.template operator()<1>(i - C);
     else if (C == 1 && n > 1) fetch.template operator()<1>(1);
+    if (i == last) {
+      if (ahead) wait_q();
+#pragma unroll
+      for (int it = 0; it < kQ; ++it) {
+        const int i = tid + kRowThreads * it, h = i >> 6, c = (i & 63) * 8;
+        if (c >= kHead - kRope) {
+          uint32_t w[4] = {qv[it].x, qv[it].y, qv[it].z, qv[it].w};
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float x0 = __uint_as_float(w[j] << 16), x1 = __uint_as_float(w[j] & 0xffff0000u);
+            const float2 cs = sm.rope[((c - (kHead - kRope)) >> 1) + j];
+            rope_pair(x0, x1, cs.x, cs.y, false);
+            w[j] = pack_bf16(x0, x1);
+          }
+          qv[it] = make_uint4(w[0], w[1], w[2], w[3]);
+        }
+        *reinterpret_cast<uint4*>(&sm.a.q[h][c]) = qv[it];
+      }
+    }
     __syncthreads();
     if (warp < 8) {  // an MMA scores eight keys
     float s[4] = {0.f, 0.f, 0.f, 0.f};
@@ -902,7 +914,7 @@ static int row_attn_parts(int rows) { return rows <= 12 ? 4 : rows <= 24 ? 2 : 1
 
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, Rope table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl) {
+                 AttnScratch scratch, cudaStream_t s, bool pdl, int old) {
   static bool once = [] {
     CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
     CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
@@ -937,6 +949,8 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
   a.out = out;
   a.po = scratch.o;
   a.pml = scratch.ml;
+  a.old = pdl && !wb.lo && !wb.hi ? old : 0;
+  if ((a.old & kOldWindow) && rows > 64) die("sparse_attn: the window's first block is not old at %d rows", rows);
   if (row_attn_min() && rows >= row_attn_min() && (a.per_split == 1 || wb.lo) && a.nblocks > 1 && a.nblocks <= kRowBlocks) {  // wb.lo: the drafter's, where the bits are free
     const int c = row_attn_parts(rows);
     cudaLaunchConfig_t cfg{};

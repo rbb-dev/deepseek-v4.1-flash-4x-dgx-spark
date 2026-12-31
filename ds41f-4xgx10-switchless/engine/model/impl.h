@@ -740,7 +740,18 @@ struct Model::Impl {
     return (opt.pscan == PScan::All || (opt.pscan == PScan::Ext && sf > 16)) && R <= kDecodeRows;
   }
   void ffn(int L, int R, bool dumps, Sink* sink, int pos0);
-  void l2pf(int w, int L, int R);  // Options::l2pf: window w's prefetch of layer L's weights, on sc
+  void l2pf(int w, int L, int R);  // window w's prefetch for layer L, on sc; n_layers: the head
+  void tail_fetch(const void* const* p, const size_t* n, int count, int site, float us, dsk::L2pfWhen when = {});  // on sc, joined by tail_join()
+  void accept_fetch(float us, dsk::L2pfWhen when = {});
+  bool accept_near = false;  // the graph part being captured holds the sampler too
+  void tail_join();
+  void next_weights();
+  void next_fetch();
+  struct {
+    const void* p[3];
+    size_t n[3];
+    dsk::L2pfWhen when;
+  } sp_next[2] = {};
   // The step's device work, from the StepIn ring onwards: eager (flags: dumps, injection, logits) or captured.
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // its rows through the model: the embedding to this rank's logits (and kFlagLogits' gather)

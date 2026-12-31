@@ -803,7 +803,7 @@ struct Test {
   void couple_batch() {
     const int L = (int)tokens.shape[0];
     const int i = (int)steps.i(0);
-    for (int r = 0; r < kRanks; ++r) drafts[r]->enable_batch();
+    for (int r = 0; r < kRanks; ++r) drafts[r]->enable_batch(), drafts[r]->one_chain(true);
     // each slot's window: the prompt's positions, then the anchor's
     const int n_seed = (int)main_x_seed.shape[0];
     for (int e = 0; e < kCoupleSlots; ++e) {
@@ -867,6 +867,7 @@ struct Test {
       std::printf("  D4 n=%d: %d entries, %ld differ from their own draft(), %ld of the Gumbel-path entries changed by coupling\n", n, n, differ,
                   flagged_changed);
     }
+    for (int r = 0; r < kRanks; ++r) drafts[r]->one_chain(false);
   }
 
   // --synthetic SEED: the tensors accept() and accept_all() read, generated (the header's A1); every other pointer null (the

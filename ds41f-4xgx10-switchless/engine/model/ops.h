@@ -289,7 +289,7 @@ void engram_rows(bf16* x, const bf16* kv, size_t ld, const float* w, const int* 
 // allreduce_hc in two rounds (a reduce-scatter of the partials, an all-gather of the summed bf16 quarters): two collectives, about a third of the bytes with fp32
 // partials, one more trip. For steps of many rows. The same bits.
 void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post, const float* comb, const float* pre,
-                     bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
+                     bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s, bool keep = false);  // keep: attn.h hc_pre
 
 // ---- collectives fused with their neighbours (fused.cu) ----
 // Each is a PDL launch: it waits (griddepcontrol.wait) for the kernel before it, posts its
@@ -314,7 +314,7 @@ void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R,
 // bf16 partials ignore mode and sums. R * 5120 elements must make a multiple of 128 bytes.
 void allreduce_hc_bulk(const comm::DevChannel& ch, const void* part, bool f32, int mode, int R, const bf16* res,
                        const float* post, const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub,
-                       float* sums, cudaStream_t s);
+                       float* sums, cudaStream_t s, bool keep = false);
 // allreduce_hc with the sublayer's mixes riding along (single-pass mHC needs them only here): chunks
 // [nchunks][R][25] is attn::hc_project of this rank's copy (columns [5120 rank, 5120 rank + 5120) of
 // res); their sum in chunk order is sent with part, the four ranks' sums are added in rank order, and

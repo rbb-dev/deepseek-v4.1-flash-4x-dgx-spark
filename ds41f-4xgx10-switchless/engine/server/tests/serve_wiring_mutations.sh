@@ -42,6 +42,21 @@ for j in JUDGES:
 
 # (name, file, old, new): `old` must occur exactly once; new '' deletes it
 MUTS = [
+    # W29: what is read before the wait
+    ("the first search starts behind the projection alone", 'model/model.cu', '\n  CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));', '\n  if (!keys_first) join(sb);'),
+    ("a large step's later searches start behind the first alone", 'model/model.cu', '    if (r0) CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));', '    '),
+    ("the attention starts behind the search alone", 'model/model.cu', '    indexer(L, R, ctx);\n    join(sb);', '    indexer(L, R, ctx);\n    if (keys_first) join(sb);'),
+    ("the window's writer ends without its fence", 'attn/prep.cu', '  }\n  pdl_done();\n', '  }\n'),
+    ("the entries' writer ends without its fence", 'attn/compressor.cu', 'dbg_latent, dbg_base);\n  pdl_done();\n', 'dbg_latent, dbg_base);\n'),
+    ("the carry ends without its fence", 'attn/compressor.cu', 'carry_at(carry, r));\n  pdl_done();\n', 'carry_at(carry, r));\n'),
+    # W30: the fetches behind the last layer
+    ("a body ends before its fetch", 'model/spec.cu', 'ops::row_budget(R));\n    tail_join();\n', 'ops::row_budget(R));\n'),
+    ("the drafter's first projection is not fetched", 'model/model.cu', '    if (R <= kAcceptRows) accept_fetch(kAcceptUs, {f.state, 1, 1});\n', ''),
+    ("it is fetched before a whole head", 'model/model.cu', 'accept_fetch(kAcceptUs, {f.state, 1, 1});', 'accept_fetch(kAcceptUs);'),
+    ("it is not fetched behind a whole head", 'model/model.cu', '    accept_fetch(kSampleUs, R <= kAcceptRows ? dsk::L2pfWhen{f.state, 0, 0} : dsk::L2pfWhen{});', '    ;'),
+    ("a part without the sampler waits for it", 'model/spec.cu', 'accept_near = xl;', 'accept_near = true;'),
+    ("a small step fetches the plain wq_b", 'model/model.cu', 'put(0, w.z_wqb.data, w.zn_wqb, {&in_d->rows', 'put(0, w.wqb, plain, {&in_d->rows'),
+    ("a small shared pass ends before its fetch", 'dspark/dspark.cu', '  draft_batch_head(p, R, s);\n  comm_->prefetch_join(s);\n}\n\n// The head', '  draft_batch_head(p, R, s);\n}\n\n// The head'),
     # W15: a paused chunk beside other readers
     ("a whole read takes the set a pass is paused in", 'server/serve.cpp', 'turns::whole_on_standing(r.rows_set, true)', 'turns::whole_on_standing(r.rows_set, false)'),
     ("a paused chunk counts as unread", 'server/serve.cpp', 'il::second_first(rows_left(push_->r), rows_left(L.r))', 'il::second_first(push_->r.n - push_->r.pos, L.r.n - L.r.pos)'),
@@ -51,6 +66,16 @@ MUTS = [
     ("a run's slices go past the part's end", 'server/serve.cpp', 'weave_to_ = il::weave_end(part, r.pos + r.mid_rows >= r.n)', 'weave_to_ = m_.prefill_layers()'),
     ("a shared run does not tell its silences", 'server/serve.cpp', '      if (weaving_) woven_.step(L);\n', ''),
     ("a run of one tells the whole run's time at each step", 'server/serve.cpp', '      t_hook = tn;\n      if (step_hook(word, ctl))', '      if (step_hook(word, ctl))'),
+    ("the Engram asks as wq_a + wkv", 'model/model.cu', 'exact::use_form(ce, exact::fp8_form(wide_rs_mode(), exact::kRsEngram, R));', 'exact::use_form(ce, exact::fp8_form(wide_rs_mode(), exact::kRsWqaWkv, R));'),
+    ("wq_a + wkv asks as the Engram", 'model/model.cu', 'exact::use_form(ca, exact::fp8_form(wide_rs_mode(), exact::kRsWqaWkv, R));', 'exact::use_form(ca, exact::fp8_form(wide_rs_mode(), exact::kRsEngram, R));'),
+    ("wq_b asks as one with the indexer's in every layer", 'model/model.cu', 'idx_src(L) ? exact::kRsWqbIx : exact::kRsWqb, R));', 'exact::kRsWqbIx, R));'),
+    ("wo_b asks as wq_b", 'model/model.cu', 'exact::fp8_form(wide_rs_mode(), exact::kRsWob, R));', 'exact::fp8_form(wide_rs_mode(), exact::kRsWqb, R));'),
+    ("the mixing projection lets go of the stream", 'model/model.cu', 'lw[L].hc_ld, exact::stream_keep(R));', 'lw[L].hc_ld);'),
+    ("nobody lets go of the stream", 'model/model.cu', '    attn::stream_release(U(x), U(mid), R, sa);\n', ''),
+    ("the attention's end lets go of the stream", 'model/model.cu', 'a_pre, mid, yraw, dumps ? sub : nullptr, st, keep);', 'a_pre, mid, yraw, dumps ? sub : nullptr, st);'),
+    ("the attention's bulk end lets go of the stream", 'model/model.cu', 'a_pre, mid, yraw, sub, nullptr, st, keep);', 'a_pre, mid, yraw, sub, nullptr, st);'),
+    ("the experts' end lets go of the stream", 'model/model.cu', 'next_pm, x, yraw, dumps ? sub : nullptr, st, keep);', 'next_pm, x, yraw, dumps ? sub : nullptr, st);'),
+    ("the experts' bulk end lets go of the stream", 'model/model.cu', 'next_pm, x, yraw, sub, ymoe, st, keep);', 'next_pm, x, yraw, sub, ymoe, st);'),
     ("the last step of a run of one tells nothing", 'server/serve.cpp', '      if (weaving_ && woven_.k <= e.vsteps) woven_.step(', '      if (false) woven_.step('),
     ("a run does not know that a part of the pass ends in it", 'server/serve.cpp', 'm_.spec_batch_rows()) : 1, weave_shut_);', 'm_.spec_batch_rows()) : 1);'),
     ("a run's step time is asked for when its replies have left the turns: 0 ms", 'server/serve.cpp', 'weave_to_ - weave_from_, weave_step_ms_, weave_shut_};', 'weave_to_ - weave_from_, step_ms(), weave_shut_};'),

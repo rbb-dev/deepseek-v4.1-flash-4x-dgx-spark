@@ -128,6 +128,12 @@ __device__ __forceinline__ void rope_pair(float& x0, float& x1, float c, float s
 // completes, so completion stays transitive. Both are no-ops in a kernel launched without the attribute.
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+// The end of a kernel without PDL: its writes are there for
+// a kernel behind it that reads before its wait
+__device__ __forceinline__ void pdl_done() {
+  __syncthreads();
+  asm volatile("fence.acq_rel.gpu;\ngriddepcontrol.launch_dependents;" ::: "memory");
+}
 // a hint: the 128-byte line at p into L2 (e.g. weights while a kernel waits for its predecessor)
 __device__ __forceinline__ void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 

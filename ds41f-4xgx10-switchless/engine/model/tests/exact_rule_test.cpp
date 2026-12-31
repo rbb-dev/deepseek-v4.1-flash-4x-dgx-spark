@@ -3,8 +3,7 @@
 //  H2  DSGB10_WIDE_EXACT: every value 0..95 without bit 32 is a value (and returns itself); 32..63 with bit 32, 96 and up, signs
 //      and text are refused; 95 is the whole exact wide body
 //  H3  DSGB10_WIDE_EXACT_MT: 1 and 2 only, default 1; GQ: 0, 2, 4 and each plus 16, default 0; R16_EXACT: 0..63
-//  H3b DSGB10_WIDE_EXACT_RS: 0, 1 and 2 only, default 0; rs_runs: mode 2 puts wq_a + wkv on the row-group kernel up to 80 rows and
-//      wq_b with the indexer's head up to 32, every other site and row count on the slice-serial kernel (RED with -DPICO_OLD_RULES)
+//  H3b DSGB10_WIDE_EXACT_RS: 0, 1, 2 only, default 0; fp8_form
 //  H4  env_error names the first setting outside its range, with its text, and says 0 for a good set; unset settings are good
 //  H5  the defaults are the present behaviour: every parser of an unset setting returns 0 (MT: 1)
 //  H6  DSGB10_WIDE_EXACT_SH: 0 and 1 are values; unset / empty follow DSGB10_WIDE_SH (the second argument); 2, -1, "01", "on" are refused;
@@ -35,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <tuple>
 
 #include "kernels/moe_rsv_rule.h"
 #include "kernels/moe_v2_rule.h"
@@ -122,16 +122,25 @@ int main() {
   // H3b DSGB10_WIDE_EXACT_RS: 0, 1 and 2 only, default 0; env_error(msg, n) names it
   check(wide_rs(nullptr) == 0 && wide_rs("") == 0 && wide_rs("0") == 0 && wide_rs("1") == 1 && wide_rs("2") == 2, "H3b rs values");
   for (const char* bad : {"3", "-1", "x", "10", "01 "}) check(wide_rs(bad) == -1, bad);
-  // the slice-serial kernel by site and rows (mode 2), every site at every row count (1), none (0)
-  check(!rs_runs(2, kRsWqaWkv, 17) && !rs_runs(2, kRsWqaWkv, 64) && !rs_runs(2, kRsWqaWkv, 80) && rs_runs(2, kRsWqaWkv, 81) &&
-            rs_runs(2, kRsWqaWkv, 128),
-        "RED: wq_a + wkv runs the row-group kernel up to 80 rows (faster or equal), the slice-serial one above");
-  check(!rs_runs(2, kRsWqbIx, 17) && !rs_runs(2, kRsWqbIx, 32) && rs_runs(2, kRsWqbIx, 33) && rs_runs(2, kRsWqbIx, 128),
-        "RED: wq_b with the indexer's head runs the row-group kernel up to 32 rows");
-  check(rs_runs(2, kRsWqb, 17) && rs_runs(2, kRsWob, 17) && rs_runs(2, kRsEngram, 17) && rs_runs(2, kRsWob, 128),
-        "wq_b alone, wo_b and the Engram's GEMV keep the slice-serial kernel at every row count");
+  // the forms by site at the wide steps' row counts (mode 2)
+  struct { int rows; Fp8Form wqa, wqb, engram; } forms[] = {
+      {17, kPairs, kSerial4, kRowGroup}, {20, kPairs, kSerial4, kRowGroup}, {24, kPairs, kSerial4, kRowGroup}, {28, kPairs, kSerial4, kRowGroup},
+      {32, kSplit, kSerial4, kRowGroup}, {40, kSplit, kSerial4, kSplit},    {48, kSplit, kSerial4, kSplit},    {56, kSplit, kSerial4, kShared},
+      {64, kSplit, kSerial4, kShared},   {80, kSplit, kSerial4, kShared},   {96, kSplit, kSerial4, kShared},   {112, kSplit, kSerial4, kShared},
+      {128, kSplit, kSerial4, kShared}};
+  for (const auto& f : forms)
+    check(fp8_form(2, kRsWqaWkv, f.rows) == f.wqa && fp8_form(2, kRsWqb, f.rows) == f.wqb && fp8_form(2, kRsWqbIx, f.rows) == f.wqb &&
+              fp8_form(2, kRsWob, f.rows) == f.wqb && fp8_form(2, kRsEngram, f.rows) == f.engram, "RED: the forms of mode 2", f.rows);
   for (int site = 0; site <= kRsEngram; ++site)
-    for (int r : {17, 32, 64, 96, 128}) check(rs_runs(1, site, r) && !rs_runs(0, site, r), "modes 1 and 0: every site, every row count");
+    for (int r : {17, 32, 64, 96, 128})
+      check(fp8_form(1, site, r) == (site == kRsWqaWkv ? kSerial4 : kSerial16) && fp8_form(0, site, r) == kRowGroup, "modes 1 and 0: every site, every row count");
+  struct Cfg { int wn = 1, rs = -1; bool rp = true, rm = true; };
+  for (const auto& [f, wn, rs, rp] : {std::tuple(kRowGroup, 1, 0, false), std::tuple(kPairs, 2, 0, false), std::tuple(kSerial4, 1, 4, false), std::tuple(kSerial8, 1, 8, false),
+                                      std::tuple(kSerial16, 1, 16, false), std::tuple(kSplit, 1, 0, true), std::tuple(kShared, 1, 0, false)}) {
+    Cfg c;
+    use_form(c, f);
+    check(c.wn == wn && c.rs == rs && c.rp == rp && c.rm == (f == kShared), "a form's settings", (int)f);
+  }
   setenv("DSGB10_WIDE_EXACT_RS", "3", 1);
   check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_EXACT_RS=3"), "H3b env_error names RS=3", 0, 0);
   setenv("DSGB10_WIDE_EXACT_RS", "2", 1);
@@ -295,6 +304,7 @@ int main() {
   // H11 DSGB10_ROUNDS2
   {
     Rounds2 v;
+    check(!stream_keep(1) && !stream_keep(16) && stream_keep(17) && stream_keep(128), "H12 the stream is kept from 17 rows on");
     check(rounds2(nullptr, &v) && v.ffn == 8 && v.attn == 16 && v.attn_to == 32, "H11 unset: the defaults");
     check(rounds2("", &v) && v.ffn == 8, "H11 empty: the defaults");
     check(rounds2("0,0,0", &v) && v.ffn == 0 && v.attn == 0 && v.attn_to == 0, "H11 none");

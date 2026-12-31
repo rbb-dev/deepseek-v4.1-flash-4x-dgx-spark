@@ -1404,7 +1404,8 @@ void rounds_ring(comm::Ring& ring, const std::vector<int>& rows) {
       Outs got(R);
       const unsigned long long s0 = seq_of(ch);
       ring.barrier();
-      model::ops::allreduce_hc_rs(ch, in.part(rank, f32), f32, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(got.stream.p), B(got.yraw.p), B(got.sub.p), g_s);
+      model::ops::allreduce_hc_rs(ch, in.part(rank, f32), f32, R, B(in.x.p), in.post.p, in.comb.p, in.pre.p, B(got.stream.p), B(got.yraw.p), B(got.sub.p), g_s,
+                                  round >= 4);  // the last two keep the stream in the L2
       sync();
       ++g_checks;
       if (seq_of(ch) != s0 + 2) ++g_fail, std::printf("  %scollectives %llu\n", t.c_str(), seq_of(ch) - s0);

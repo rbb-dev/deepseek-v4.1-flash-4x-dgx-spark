@@ -29,6 +29,10 @@ target_link_libraries(fp8z_test dsk_kernels)
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)
 
+# one idle GPU, built on request only
+add_executable(moe_dirty_test EXCLUDE_FROM_ALL tests/moe_dirty_test.cu)
+target_link_libraries(moe_dirty_test dsk_kernels)
+
 # k_moe_down_ra's NCH 1 (one bulk copy a unit, ...) against NCH 3 and k_moe_down_rg: bits, the controls that must differ, TIME-A (tests/test_moedown.cu);
 # moe.cu built a second time with its test hooks (DSK_DOWNFIX_TEST) into this binary only; the engine's moe.cu object is the library's, unchanged.
 # Built on request only.
@@ -58,6 +62,7 @@ target_link_libraries(mma_pad_probe dsk_kernels)
 # what feeds the expert kernels' tensor cores (memory, MMA or unpack: arms of the up and down kernels beside the unchanged ones);
 # it includes prefill.cu itself, so it links nothing of ours; built on request only
 add_executable(bench_feed EXCLUDE_FROM_ALL tests/bench_feed.cu)
+add_executable(moe_late_test EXCLUDE_FROM_ALL tests/moe_late_test.cu)
 
 # the prefill attention side (M5, part 2), checked against engine/attn's kernels and reference cases
 # -DDSK_PATTN_LATE=ON: prefill_attn.cu a second time (an OBJECT library, the pattern of dsk_moe_down), with the early fp4 key load
@@ -97,5 +102,8 @@ target_link_libraries(rope_kernels_test dsk_kernels dsattn)
 # the L2 prefetch's plan on known inputs (l2pf_plan, l2pf_draft_plan); host only, no GPU
 add_executable(l2pf_plan_test tests/l2pf_plan_test.cu)
 target_link_libraries(l2pf_plan_test dsk_kernels)
+# tests/gemv_fills.sh
 add_executable(wq_time EXCLUDE_FROM_ALL tests/wq_time.cu)
 target_link_libraries(wq_time dsk_kernels)
+add_executable(moe_fills EXCLUDE_FROM_ALL tests/moe_fills.cu)
+target_link_libraries(moe_fills dsk_kernels)

@@ -93,7 +93,9 @@ __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, in
 // The draft pass's prefetch (l2pf_draft): one warp, the ranges in the order the pass reads them, budget chunks at the
 // pace from the launch. No stop: a site's window holds no single collective's arrival to end on, and the next site
 // starts only after this one's kernel (one stream).
-__global__ void __launch_bounds__(32) k_l2pf_d(const __grid_constant__ Queue q, uint32_t budget, uint32_t ns_chunk) {
+__global__ void __launch_bounds__(32) k_l2pf_d(const __grid_constant__ Queue q, uint32_t budget, uint32_t ns_chunk, L2pfWhen when) {
+  if (when.v)
+    if (const int v = *(const volatile int*)when.v; v < when.lo || v > when.hi) return;
   const int lane = threadIdx.x;
   const uint32_t total = q.count ? q.end[q.count - 1] : 0, last = min(total, budget);
   const unsigned long long t0 = __shfl_sync(~0u, gtimer(), 0);
@@ -218,13 +220,13 @@ bool l2pf_draft_plan(const void* const* p, const size_t* n, int count, int site,
   return true;
 }
 
-bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s, float us) {
+bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s, float us, L2pfWhen when) {
   L2pfPlan pl;
   if (!l2pf_draft_plan(p, n, count, site, &pl, us)) return false;
   Queue q{};
   q.count = pl.count;
   for (int i = 0; i < pl.count; ++i) q.p[i] = pl.p[i], q.n[i] = pl.n[i], q.end[i] = pl.end[i];
-  k_l2pf_d<<<1, 32, 0, s>>>(q, pl.budget, pl.ns_chunk);
+  k_l2pf_d<<<1, 32, 0, s>>>(q, pl.budget, pl.ns_chunk, when);
   CUDA_CHECK(cudaGetLastError());
   return true;
 }

@@ -10,6 +10,7 @@
 // sessions runs their accepts, then one draft_batch() over their blocks side by side (B3 phase 2a).
 #pragma once
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <cuda_runtime.h>
@@ -100,6 +101,8 @@ struct Weights {
 // This rank's tensors from loaded weight files (the first file holding a loaded tensor of a name wins): the
 // runner's rank file, or a test's subsets. Dies on a missing tensor or an unexpected size.
 Weights weights_from(std::initializer_list<const dsw::WeightFile*> files);
+// A drafter block's experts from the same files
+dsk::MoeWeights experts_from(std::initializer_list<const dsw::WeightFile*> files, int block);
 // Weights::head8 from the bf16 head slice: e4m3 with a power-of-two scale per 32x32 block (amax / 448 rounded
 // up, as act_quant), in the layouts dsk::gemv_fp8w_f32 reads. q: kVocabRank * kDim bytes, s: their / 1024.
 void head_fp8(const uint8_t* head, uint8_t* q, uint8_t* s, cudaStream_t st);
@@ -160,6 +163,35 @@ struct Cand {
   float v;
   int id;
 };
+// Step j of a pass's Markov chain: n entries, nd rows each
+// all: every entry in one block, else a block an entry
+struct MarkovStep {
+  int j, n, nd, vrows, vbase;
+  const uint16_t* rows;     // [n][256], the embeddings of the tokens before
+  const uint8_t *head8, *scale8;  // Weights::markov8, or null:
+  const uint8_t* head;      // the bf16 Markov head
+  const float* logits;      // [n nd][kVocabRank]
+  float* dl;                // the biased logits
+  uint16_t* emb;            // [n nd][256]
+  Cand *cta, *cand;         // scratch [n][kVocabRank / 64]; [kDraft][stride]
+  unsigned* counter;        // [n], zero
+  const int* ent;           // or null: 0 .. n - 1
+  const NoiseSamp* samp;    // or null
+  const int* start;
+  CoupleTd td;
+  int stride = kCandStride;
+};
+void markov_step(const MarkovStep& m, bool all, cudaStream_t s);
+// A pass's confidence network: records to out, raw (stride 16)
+struct ConfStep {
+  int n, nd, rows;
+  const float *rec, *w, *conf;
+  float *out, *raw;
+  const int* ent;
+  const NoiseSamp* samp;    // or null: no entry's logit takes ca, cb
+  float ca, cb, tail_a, tail_b;
+};
+void conf_step(const ConfStep& c, cudaStream_t s);
 // Several matrices gathered in one collective: every rank's rows of src (width bytes each) side by side in rank
 // order, dst + r * dst_ld + q * width <- rank q's src + r * src_ld (bytes; rows of the same r on every rank).
 struct GatherSeg {
@@ -195,7 +227,7 @@ class Comm {
   // it reads next; the runner may prefetch them on a side stream that starts when the kernels launched on s so far
   // have ended, while the pass's collective and mHC front leave DRAM idle. It writes nothing the pass reads.
   // `us`: the site's time, 0 a one-session pass's. prefetch_join(s): s waits for that stream (the pass's end). Default: nothing.
-  virtual void prefetch(int site, const void* const* p, const size_t* n, int count, cudaStream_t s, float us = 0) {}
+  virtual void prefetch(int site, const void* const* p, const size_t* n, int count, cudaStream_t s, float us = 0, dsk::L2pfWhen when = {}) {}
   virtual void prefetch_join(cudaStream_t s) {}
 };
 // STAND-INs for timing one rank alone: every collective is one local PDL kernel that puts this rank's data where
@@ -261,6 +293,18 @@ class Draft {
   ~Draft();
   Draft(const Draft&) = delete;
   Draft& operator=(const Draft&) = delete;
+  // Tests: one entry by the program of several too
+  void one_chain(bool on) { one_chain_ = on; }
+  // accept()'s and accept_all()'s first weights, to prefetch
+  void accept_weights(const void* (&p)[2], size_t (&n)[2]) const { p[0] = w_.main_proj, p[1] = w_.main_proj_s, n[0] = (size_t)1280 * kMainK, n[1] = 40 * 480; }
+  // Prefetched behind the word chains: the next step's weights
+  static constexpr int kNext = 5;
+  struct Next {
+    const void* p[kNext];
+    size_t n[kNext];
+    dsk::L2pfWhen when;
+  };
+  void set_next(const Next (&x)[2]) { std::copy(x, x + 2, next_); }  // p[0] null: none
 
   // Newly accepted positions: rows [0, *count) of main_hidden (bf16 [kMaxAcc][15360], from main_hidden()) at
   // positions *pos0 + r, 1 <= *count <= 8 (a prompt: its last 128 positions, 8 per call). Their main_kv goes
@@ -405,7 +449,10 @@ class Draft {
   int slots_ = 1, cur_ = 0;
   // EXPERIMENT, bench only (the draft pass study): DSPARK_VROWS, the vocabulary rows the FP8 head GEMV and the
   // Markov chain cover (a multiple of 64; the pass's time with a vocabulary subset of 4x that, not its drafts)
+  Next next_[2] = {};
+  void pf_next(cudaStream_t s) const;
   int vrows_ = kVocabRank;
+  bool one_chain_ = false;
   float *cf_w_ = nullptr, *cf_rec_ = nullptr, *cf_grec_ = nullptr, *cf_raw_ = nullptr;  // stack4: the confidence MLP (enable_cf)
   int cf_dbg_ = 0;
   int nd_cur_ = 0;                 // the rows of the draft() being captured (mix())

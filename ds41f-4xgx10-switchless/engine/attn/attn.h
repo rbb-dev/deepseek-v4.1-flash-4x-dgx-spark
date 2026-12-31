@@ -259,7 +259,11 @@ struct WinBounds {
 // path). (Merging in the main launch, by each row's last CTA, measured slower: one CTA reads every split.)
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, Rope table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl = false);
+                 AttnScratch scratch, cudaStream_t s, bool pdl = false, int old = 0);
+// old: with pdl, read before the wait; nothing may write it
+// kOldPicks: topk and its entries
+// kOldWindow: the window but its last 64 positions
+enum { kOldPicks = 1, kOldWindow = 2 };
 // Decode steps of at least row_attn_min() rows (DSGB10_ATTN_ROW, 0: none) do each row in one CTA, without the partials and the second kernel: the same bits as with
 // a CTA a block. The setter is for tests.
 inline constexpr int kRowAttnMin = 9;
@@ -279,14 +283,14 @@ void hc_partial(const uint16_t* x, int rows, const float* fn, int k0, int k1, fl
 // Summed partials -> pre [rows][4], post [rows][4], comb [rows][4][4] (torchref hc_split_sinkhorn, 20 iters).
 void hc_finish(const float* partial, int rows, const float* scale, const float* base, float* pre, float* post,
                float* comb, cudaStream_t s);
-// y = bf16(sum_c pre[c] x[c]) [rows][5120], then RMSNorm(5120) with norm_w (attn_norm / ffn_norm) when
-// given; y_raw (optional) gets the value before the norm.
 void hc_pre(const uint16_t* x, const float* pre, int rows, const uint16_t* norm_w, uint16_t* y, uint16_t* y_raw,
-            cudaStream_t s, bool pdl = false);
+            cudaStream_t s, bool pdl = false, bool keep = false);
+// Behind a kept stream: its two buffers' rows are let go of
+void stream_release(const uint16_t* a, const uint16_t* b, int rows, cudaStream_t s);
 // y[j] = bf16(post[j] sub + sum_i comb[i][j] res[i]): the sublayer output sub [rows][5120] back into the stream.
 // pdl: a PDL launch (the decode path; the layer runner fuses this with the sublayer's all-reduce).
 void hc_post(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, int rows, uint16_t* y,
-             cudaStream_t s, bool pdl = false);
+             cudaStream_t s, bool pdl = false, bool keep = false);
 
 // ---- the fused decode path ----------------------------------------------------------------------
 // A decode or verify step (rows <= kMaxDecodeRows) in few launches, each bit-identical to the kernels above
@@ -307,7 +311,7 @@ inline constexpr int kDecodeGroup = 8;
 // [k0, k1) (multiples of 512; one rank's share or all), not summed. fn: the whole [24][20480] (fn_ld 0), or
 // only columns [k0, k1) as [24][fn_ld] (a rank's slice in the weight files: fn_ld = 5120).
 void hc_project(const uint16_t* x, int rows, const float* fn, int k0, int k1, float* chunks, bool pdl,
-                cudaStream_t s, int fn_ld = 0);
+                cudaStream_t s, int fn_ld = 0, bool keep = false);
 // mHC, kernel 2: the sum of nchunks partials (hc_partial's order; 1 when summed already, e.g. all-reduced),
 // hc_finish, hc_pre with the norm into y [rows][5120], and when q is given its act_quant: q [rows][5120]
 // e4m3, qs [rows][160] ue8m0 (the FP8 GEMVs' input). pre_in: the pre-mix y collapses the stream with.

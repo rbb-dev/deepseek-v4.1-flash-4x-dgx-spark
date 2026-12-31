@@ -14,9 +14,10 @@ __global__ void __launch_bounds__(128) emit_kernel(const float* kv, const float*
                                                    Compressed ckv, IndexKeys ik, uint16_t* dbg_latent, int dbg_base,
                                                    const int* nrows, int row_base) {
   const int r = blockIdx.x;
-  if (nrows && r >= *nrows - row_base) return;  // wide64: a pad row
-  emit_row(r, r > 0 && same_session(carry.slot, r - 1, r), kv, score, pos, w, carry_at(carry, r), table, rope_off(table, r),
-           ckv_at(ckv, r), ik_at(ik, r), dbg_latent, dbg_base);
+  if (!(nrows && r >= *nrows - row_base))  // wide64: a pad row
+    emit_row(r, r > 0 && same_session(carry.slot, r - 1, r), kv, score, pos, w, carry_at(carry, r), table, rope_off(table, r),
+             ckv_at(ckv, r), ik_at(ik, r), dbg_latent, dbg_base);
+  pdl_done();
 }
 
 // keep the last (up to) 16 rows' ratio-2 projections, by position; with session slots each session's last 16 (a block a row)
@@ -24,9 +25,9 @@ __global__ void carry_kernel(const float* kv, const float* score, const int* pos
                              const int* nrows, int row_base) {
   if (nrows) rows = min(rows, *nrows - row_base);  // wide64: the real rows only (the last 16 of them)
   int r = rows - 1 - blockIdx.x;
-  if (r < 0) return;
-  if (carry.slot && r + 16 < rows && same_session(carry.slot, r, r + 16)) return;  // a session's rows are consecutive: row r + 16 takes this slot
-  carry_row(r, kv, score, pos, carry_at(carry, r));
+  if (r >= 0 && !(carry.slot && r + 16 < rows && same_session(carry.slot, r, r + 16)))  // a session's rows are consecutive: row r + 16 takes this slot
+    carry_row(r, kv, score, pos, carry_at(carry, r));
+  pdl_done();
 }
 
 // Entries e0 .. e0 + n - 1 of a pool out of or into one piece [n][256] kv, [n][32] sc, [n][64] key, [n][4] key scale

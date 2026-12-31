@@ -1662,6 +1662,102 @@ static uint8_t* dev_fill16(size_t n, uint32_t seed, int lo = 0, int span = 0) {
   return p;
 }
 
+// w1 and w3 side by side against two arrays: every kernel that
+// reads them, bit for bit. Control: the old stride
+static void test_moe_side() {
+  constexpr int E = 384, I = 576, D = 5120, M = 256;
+  constexpr size_t w13 = dsk::kExpertBytes13, w2b = (size_t)D * I / 2, s13 = (size_t)I * D / 32, s2b = (size_t)D * I / 32;
+  printf("moe: w1 and w3 side by side against two arrays, bit for bit (%d random experts)\n", E);
+  dsk::MoeWeights w{};
+  w.w1 = dev_fill16(E * w13, 101), w.w3 = dev_fill16(E * w13, 103), w.w2 = dev_fill16(E * w2b, 105);
+  w.s1 = dev_fill16(E * s13, 107, 120, 2), w.s3 = dev_fill16(E * s13, 109, 120, 2), w.s2 = dev_fill16(E * s2b, 111, 120, 2);
+  w.sh_w1 = dev_fill16((size_t)I * D, 113, 0x20, 0x20), w.sh_w3 = dev_fill16((size_t)I * D, 115, 0x20, 0x20);
+  w.sh_w2 = dev_fill16((size_t)D * I, 117, 0x20, 0x20);
+  w.sh_s1 = dev_fill16(s13, 119, 120, 2), w.sh_s3 = dev_fill16(s13, 121, 120, 2), w.sh_s2 = dev_fill16(s2b, 123, 120, 2);
+  const size_t n13 = dsk::scale_code_words(E, I, D / 32), n2 = dsk::scale_code_words(E, D, I / 32);
+  uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
+  int b1, b3, b2;
+  dsk::scale_code(w.s1, E, I, D / 32, code, &b1, 0);
+  dsk::scale_code(w.s3, E, I, D / 32, code + n13, &b3, 0);
+  dsk::scale_code(w.s2, E, D, I / 32, code + 2 * n13, &b2, 0);
+  w.c1 = {code, (uint32_t)b1 * 0x01010101u};
+  w.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
+  w.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+  uint8_t* side = dev_alloc<uint8_t>(2 * E * w13);
+  CUDA_CHECK(cudaMemcpy2D(side, 2 * w13, w.w1, w13, w13, E, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy2D(side + w13, 2 * w13, w.w3, w13, w13, E, cudaMemcpyDeviceToDevice));
+  dsk::MoeWeights beside = w;
+  beside.w1 = side, beside.w3 = side + w13, beside.step13 = 2 * w13;
+  dsk::MoeWeights stale = beside;
+  stale.step13 = w13;
+
+  std::vector<uint16_t> hx((size_t)M * D);  // bf16 in about [-2, 2]
+  uint32_t r = 7;
+  for (auto& v : hx) r = r * 1664525u + 1013904223u, v = (uint16_t)(0x3c00 + (r >> 9 & 0x03FF) + (r & 0x8000));
+  auto* dx = dev_alloc<__nv_bfloat16>((size_t)M * D);
+  CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+  uint8_t *dq = dev_alloc<uint8_t>((size_t)M * D), *dqs = dev_alloc<uint8_t>((size_t)M * D / 32);
+  dsk::act_quant(dx, M, D, dq, dqs, 0);
+  std::vector<int> hi((size_t)M * 6);
+  std::vector<float> hw((size_t)M * 6);
+  for (int m = 0; m < M; ++m)
+    for (int k = 0; k < 6; ++k) hi[m * 6 + k] = (m * 61 + k * 67) % E, hw[m * 6 + k] = 0.05f + (float)((m * 6 + k) * 7919 % 101) / 640.f;
+  int* didx = dev_alloc<int>(hi.size());
+  float* dwts = dev_alloc<float>(hw.size());
+  CUDA_CHECK(cudaMemcpy(didx, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dwts, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+  float* y = dev_alloc<float>((size_t)M * D);
+  uint8_t* ws = dev_alloc<uint8_t>(dsk::moe_workspace_bytes());
+  uint8_t* wsr = dev_alloc<uint8_t>(dsk::moe_rows_workspace_bytes());
+  uint8_t* wsp = dev_alloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, E));
+
+  auto compare = [&](const char* what, int m, const std::function<void(const dsk::MoeWeights&)>& run) {
+    auto out = [&](const dsk::MoeWeights& mw) {
+      CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)M * D * 4));
+      run(mw);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      return host(y, (size_t)m * D);
+    };
+    const std::vector<float> a = out(w), b = out(beside), c = out(stale);
+    const bool same = memcmp(a.data(), b.data(), a.size() * 4) == 0, seen = memcmp(a.data(), c.data(), a.size() * 4) != 0;
+    g_fail += !same || !seen;
+    printf("  %-34s M=%3d  %s\n", what, m, same && seen ? "ok  " : !same ? "FAIL: differs side by side" : "FAIL: the old stride does not show");
+  };
+  auto decode = [&](const char* what, int m) {
+    compare(what, m, [&](const dsk::MoeWeights& mw) { dsk::moe(dq, dqs, m, didx, dwts, mw, ws, y, dsk::MoeCfg{}, 0); });
+  };
+  for (int m : {1, 4, 8, 9, 12, 16}) decode("moe()", m);
+  const size_t v2 = dsk::moe_v2_up_launches(), fused = dsk::moe_fused16_launches();
+  dsk::moe_v2_set(1);
+  for (int m : {1, 8}) decode("moe(), k_moe_up_v2", m);
+  dsk::moe_v2_set(0);
+  dsk::moe_alt_set(4);
+  for (int m : {12, 16}) decode("moe(), k_moe_fused_r16", m);
+  dsk::moe_alt_set(0);
+  const bool ran = dsk::moe_v2_up_launches() > v2 && dsk::moe_fused16_launches() > fused;
+  g_fail += !ran;
+  printf("  %-34s %s\n", "the second and third forms ran", ran ? "ok  " : "FAIL");
+  const int was[4] = {dsk::moe_down_async(), dsk::moe_down_nch(), dsk::moe_down_f(), dsk::moe_up_form()};
+  dsk::set_moe_down_async(1), dsk::set_moe_down_nch(4), dsk::set_moe_down_f(3), dsk::set_moe_up_form(3);
+  for (int m : {17, 40, 64})
+    compare("moe_rows()", m, [&](const dsk::MoeWeights& mw) { dsk::moe_rows(dq, dqs, m, didx, dwts, mw, wsr, y, 0, 0, 7); });
+  dsk::set_moe_down_async(was[0]), dsk::set_moe_down_nch(was[1]), dsk::set_moe_down_f(was[2]), dsk::set_moe_up_form(was[3]);
+  for (int upk : {0, 1, 7}) {  // k_moe_up_p, k_moe_up_ws, k_moe_up_pipe
+    dsk::PrefillTuning t;
+    t.upk = upk;
+    dsk::prefill_tuning(t);
+    char what[40];
+    snprintf(what, sizeof what, "moe_prefill(), upk %d", upk);
+    compare(what, M, [&](const dsk::MoeWeights& mw) { dsk::moe_prefill(dq, dqs, M, didx, dwts, E, mw, wsp, y, 0); });
+  }
+  dsk::prefill_tuning(dsk::PrefillTuning{});
+  for (const void* p : {(const void*)w.w1, (const void*)w.w3, (const void*)w.w2, (const void*)w.s1, (const void*)w.s3, (const void*)w.s2,
+                        (const void*)w.sh_w1, (const void*)w.sh_w3, (const void*)w.sh_w2, (const void*)w.sh_s1, (const void*)w.sh_s3,
+                        (const void*)w.sh_s2, (const void*)code, (const void*)side, (const void*)dx, (const void*)dq, (const void*)dqs,
+                        (const void*)didx, (const void*)dwts, (const void*)y, (const void*)ws, (const void*)wsr, (const void*)wsp})
+    CUDA_CHECK(cudaFree(const_cast<void*>(p)));
+}
+
 // moe_routed (steps of 9 to 16 rows) with the re-route's setting read when it runs: one captured graph at 16 rows (no session table:
 // every call of 9 rows or more is re-routed when on) replayed off (the direct call's selection and outputs, bit for bit), on (the
 // selection must differ; equal to a direct call with it on), off again. Random weights for every expert and the shared one (random
@@ -3114,14 +3210,14 @@ static void test_rg() {
         uint8_t *dat = dev_alloc<uint8_t>(dsk::atile_bytes(K, kRgMax / 16)), *dsc = dev_alloc<uint8_t>(dsk::atile_scale_bytes(K));
         // past 96 rows (7 and 8 groups) both pass forms: DSK_RS_PASS 3 and 4
         const int pass0 = dsk::rs_pass();
-        for (int w : {4, 8, 16})
+        for (int w : {4, 8, 16, 0, -1})  // 0: k_gemv_fp8_rp, -1: k_gemv_fp8_rm
           for (int m : {17, 24, 32, 33, 48, 49, 63, 64, 65, 80, 81, 96, 97, 112, 113, 128})
            for (int pq : {3, 4}) {
-            if (!rg_on(m) || (m <= 96 && pq == 4)) continue;
+            if (!rg_on(m) || ((m <= 96 || w < 1) && pq == 4) || (w < 0 && m <= 48)) continue;
             if (m > 96) dsk::set_rs_pass(pq);
             for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)kRgMax * seg[i].N * 2));
             dsk::GemvCfg cm = cfg;
-            cm.rs = w;
+            cm.rs = std::max(w, 0), cm.rp = !w, cm.rm = w < 0;
             dsk::atile_fp8(dq, dqs, m, K, dat, dsc, false, 0);
             dsk::gemv_fp8_rs(dat, dsc, m, seg, nseg, K, cm, 0);
             size_t d = 0, past = 0;
@@ -3132,7 +3228,8 @@ static void test_rg() {
               for (size_t k = (size_t)m * seg[i].N; k < hy.size(); ++k) past += hy[k] != 0xFFFF;
             }
             char what[64];
-            if (m > 96) snprintf(what, sizeof what, "%s rs W=%d pass %d", sh.name, w, pq);
+            if (w < 1) snprintf(what, sizeof what, "%s %s", sh.name, w ? "rm" : "rp");
+            else if (m > 96) snprintf(what, sizeof what, "%s rs W=%d pass %d", sh.name, w, pq);
             else snprintf(what, sizeof what, "%s rs W=%d", sh.name, w);
             rg_verdict(what, m, d + past);
             if (w == 16 && (m == 64 || m == kRgMax)) {  // the same through gemv_fp8_rows (the tile in the scratch)
@@ -3171,7 +3268,7 @@ static void test_rg() {
           const double tnew = time_ms([&] { dsk::gemv_fp8_rows(dq, dqs, m, seg, nseg, K, cm, 0); });
           const double tker = time_ms([&] { dsk::gemv_fp8_rs(dat, dsc, m, seg, nseg, K, cr, 0); });
           if (m > 96)
-            printf("  TIME %-12s M=%2d pass %d: row-group kernel (two calls) %.3f | rs path (tile + kernel, W=%d) %.3f | rs kernel alone %.3f\n", sh.name,
+            printf("  TIME %-12s M=%2d pass %d: row-group kernel %.3f | rs path (tile + kernel, W=%d) %.3f | rs kernel alone %.3f\n", sh.name,
                    m, pq, told, wrs, tnew, tker);
           else
             printf("  TIME %-12s M=%2d: row-group kernel %.3f | rs path (tile + kernel, W=%d) %.3f | rs kernel alone %.3f\n", sh.name, m, told, wrs, tnew, tker);
@@ -3731,7 +3828,7 @@ static void test_rg() {
                 const size_t dold = diffd(y2, y3, (size_t)m * D);
                 g_fail += dold != 0;
                 if (dold) printf("  %-44s M=%2d FAIL %zu outputs differ from k_moe_down_rg\n", what, m, dold);
-                if (cs) {  // NCH 1 (DSGB10_DOWN_NCH=1: one bulk copy a unit, the code words a unit ahead, the pass's operands in form 3) and NCH 3 + D2 (DSGB10_DOWN_NCH=4: today's three copies, the pass's operands in form 3) against the 8-row calls, k_moe_down_rg and NCH 3, over the whole y
+                if (cs) {  // NCH 1 and 4 against the 8-row calls, k_moe_down_rg, NCH 3
                   for (int nch : {1, 4}) {
                     dsk::set_moe_down_async(1);
                     dsk::set_moe_down_nch(nch);
@@ -5314,6 +5411,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "moe" || only == "moev2") test_moe_v2();
   if (only.empty() || only == "moe" || only == "moersv") test_moe_rsv();
   if (only.empty() || only == "moe" || only == "moealt") test_moe_alt();
+  if (only.empty() || only == "moe" || only == "side") test_moe_side();
   if (only.empty() || only == "woa") test_woa();
   if (only.empty() || only == "head") test_head();
   if (only.empty() || only == "head4") test_head4();

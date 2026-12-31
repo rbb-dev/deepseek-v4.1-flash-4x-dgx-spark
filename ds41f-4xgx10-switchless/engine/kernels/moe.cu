@@ -29,7 +29,8 @@ constexpr int kDim = 5120, kInter = 576;  // per rank
 constexpr int kJB = kInter / 32;          // 18 blocks of 32 intermediate rows
 constexpr int kKB1 = kDim / 32, kKB2 = kInter / 32;
 constexpr int kP1 = kDim / 64, kP2 = kInter / 64;  // steps of two k-blocks: 80 (w1/w3), 9 (w2)
-constexpr size_t kW13 = (size_t)kInter * kDim / 2, kS13 = (size_t)kInter * kKB1;  // bytes per expert
+constexpr size_t kS13 = (size_t)kInter * kKB1;  // scale bytes an expert (w1, w3: step13 apart)
+static_assert(kExpertBytes13 == (size_t)kInter * kDim / 2, "an expert's w1 (dsk.h)");
 constexpr size_t kW2 = (size_t)kDim * kInter / 2, kS2 = (size_t)kDim * kKB2;
 constexpr int kT13 = kInter / 16, kT2 = kDim / 16;  // 16-row tiles a matrix: 36 (w1/w3), 320 (w2)
 constexpr int kB13 = code_block_words(kP1), kB2 = code_block_words(kP2);  // scale_code's words a tile: 84, 12
@@ -580,7 +581,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
     }
     ntask = kJB * (1 + U.n);
   };
-  pdl_launch_dependents();
+  pdl_sign_fenced();  // the routes, to the down kernel
 
   // The first wave is static (CTA b: task b, so the shared expert's tasks can load before the wait);
   // then each CTA claims the next task in order when it starts one, so a CTA that starts late (its SM
@@ -622,7 +623,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
         const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * a.w.step13 + (size_t)tile * (kP1 * 512) + lane * 16;
         sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
       }
       uint4 ba[KU][NT], bb[KU][NT];
@@ -910,7 +911,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up_v2(Params a) {
   build_union(U, a, M);
   if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
     a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
-  pdl_launch_dependents();
+  pdl_sign_fenced();  // the routes, to the down kernel
   const int ntask = kJB * (1 + U.n);
 
   __shared__ int s_next[2];
@@ -945,7 +946,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up_v2(Params a) {
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
         const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * a.w.step13 + (size_t)tile * (kP1 * 512) + lane * 16;
         sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
         const ScaleCode& k = ti < 2 ? a.w.c1 : a.w.c3;
         const uint32_t* cwp = k.code + ((size_t)e * kT13 + tile) * kB13;
@@ -1155,7 +1156,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
     }
     ntask = kJB * (1 + U.n);
   };
-  pdl_launch_dependents();
+  pdl_sign_fenced();  // the routes, to the down kernel
 
   __shared__ int s_next[2];  // k_moe_up's schedule
 #pragma unroll 1
@@ -1197,7 +1198,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
             continue;
           }
         }
-        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * a.w.step13 + (size_t)tile * (kP1 * 512) + lane * 16;
         sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
       }
       uint4 ba[KU][NT], bb[KU][NT];
@@ -2113,8 +2114,9 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
 // moe_down for 9..16 rows with one warp a tile (DSK_DOWN16=1; the scale code only): k_moe_down_r16's units, operands, MMAs and adds.
 // Warp w of a block makes one tile of 16 output columns: the routed experts in id order, then the shared expert's two halves. A lane's
 // MMA result is then always the same rows (g and g + 8) and columns, so the lane keeps those eight sums itself: no outputs in shared
-// memory, no fold, no block barrier, and two blocks an SM hold the whole grid at once. The first two units are asked for before the wait,
-// each later one while the unit before it computes. CTL 1, a test control: no bf16 rounding of an expert's output (other bits).
+// memory, no fold, no block barrier, and two blocks an SM hold the whole grid at once. A unit's weights and code words come by bulk
+// copies into one of the warp's two stages: the first two units are asked for before the wait, each later one once the unit two before it
+// has been read from its stage. CTL 1, a test control: no bf16 rounding of an expert's output (other bits).
 // KACT: the steps whose activations are asked for together: all nine (down16 5), or 3 (down16 8: fewer registers, if 5 spills).
 // (its MMAs are mma4h's with the scale words handed whole, the byte selectors picking.)
 // HAND: a unit starts when its own tasks of moe_up are done (hand_wait), not when all are.
@@ -2123,6 +2125,9 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
   static_assert(KACT == kP2 || KACT == 3, "k_moe_down_t16: KACT 9 or 3");
   constexpr int RB = kMaxRows;
   constexpr int kAct = KACT;
+  constexpr int kStg = kP2 * 512 + kB2 * 4;  // a stage: a unit's weights, then its code words
+  static_assert(kP2 * 512 == 8 * kInter && kStg % 16 == 0 && kB2 * 4 % 16 == 0,
+                "a unit is a tile of w2 or sh_w2; bulk copies move multiples of 16 bytes to 16-byte aligned places");
   // one MMA of a routed unit's step: block h of the activations' 16-bit scale word sw, byte bb of the weights' scale word sc
   auto mma = [](float* c, uint2 a, uint2 a2, uint32_t word, uint32_t sw, uint16_t h, uint32_t sc, uint16_t bb) {
     uint32_t lo, hi;
@@ -2131,6 +2136,9 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
   };
   __shared__ Union<RB> U;
   __shared__ uint32_t sfl[4][RB * kTopK];  // k_moe_down's flags
+  __shared__ __align__(16) uint8_t stg[4][2][kStg];
+  __shared__ uint64_t bars[4][2];
+  static_assert(2 * (sizeof(Union<RB>) + 4 * RB * kTopK * 4 + 4 * 2 * kStg + 64 + 1024) <= 99 * 1024, "two blocks an SM");
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M, tile = blockIdx.x * 4 + warp;
   const bool lo = t < 2;
@@ -2141,19 +2149,18 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
   for (int u = lane; u < n; u += 32) sfl[warp][u] = __ldg(a.w.c2.code + ((size_t)U.id[u] * kT2 + tile) * kB2 + kP2);
   __syncwarp();
 
-  auto load = [&](uint4 (&b)[kP2], uint32_t& x, uint32_t& y, int u) {
-    if (u < n) {
-      const size_t e = U.id[u];
-      const uint8_t* w = a.w.w2 + e * kW2 + (size_t)tile * (kP2 * 512) + lane * 16;
-#pragma unroll
-      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[warp][u], lane, x, y);
-    } else {
-      const uint8_t* w = a.w.sh_w2 + (size_t)(2 * tile + (u - n)) * 8 * kInter + g * 64 + 16 * t;
-#pragma unroll
-      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
-      x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
-    }
+  uint64_t once;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(once));
+  const uint32_t stg0 = (uint32_t)__cvta_generic_to_shared(&stg[warp][0][0]), bar0 = (uint32_t)__cvta_generic_to_shared(&bars[warp][0]);
+  auto fetch = [&](int u) {  // lane 0: unit u into stage u & 1
+    const uint32_t dst = stg0 + (u & 1) * kStg, bar = bar0 + 8 * (u & 1);
+    const uint8_t* w = u < n ? a.w.w2 + (size_t)U.id[u] * kW2 + (size_t)tile * (kP2 * 512)
+                             : a.w.sh_w2 + (size_t)(2 * tile + (u - n)) * 8 * kInter;
+    const uint32_t codes = u < n ? kB2 * 4 : 0;
+    mbar_expect_tx(bar, kP2 * 512 + codes);
+    cp_bulk_hint(dst, w, kP2 * 512, bar, once);
+    if (codes) cp_bulk_hint(dst + kP2 * 512, a.w.c2.code + ((size_t)U.id[u] * kT2 + tile) * kB2, codes, bar, once);
+    mbar_arrive(bar);
   };
   // the sums: columns 2t, 2t + 1 (va) and 8 + 2t, 9 + 2t (vb) of rows g ([0], [1]) and g + 8 ([2], [3])
   float va[4] = {}, vb[4] = {};
@@ -2213,20 +2220,38 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
     }
   };
 
-  uint4 ba[kP2], bb[kP2];
-  uint32_t xa = 0, ya = 0, xb = 0, yb = 0;
-  load(ba, xa, ya, 0);
-  load(bb, xb, yb, 1);  // a union holds six experts at least
+  if (lane == 0) {
+    mbar_init(bar0, 1), mbar_init(bar0 + 8, 1);
+    fetch(0), fetch(1);  // a union holds six experts at least
+  }
+  __syncwarp();
   if constexpr (!HAND) pdl_wait();
   pdl_launch_dependents();
 #pragma unroll 1
-  for (int u = 0;; u += 2) {
-    comp(ba, xa, ya, u);
-    if (u + 1 >= nu) break;
-    if (u + 2 < nu) load(ba, xa, ya, u + 2);
-    comp(bb, xb, yb, u + 1);
-    if (u + 2 >= nu) break;
-    if (u + 3 < nu) load(bb, xb, yb, u + 3);
+  for (int u = 0; u < nu; ++u) {
+    const uint8_t* const from = &stg[warp][u & 1][0];
+    mbar_wait(bar0 + 8 * (u & 1), (uint32_t)(u >> 1) & 1u);
+    uint4 b[kP2];
+    uint32_t x = 0, y = 0;
+#pragma unroll
+    for (int p = 0; p < kP2; ++p) b[p] = *reinterpret_cast<const uint4*>(from + p * 512 + lane * 16);
+    if (u < n) {  // as code_load_down, the code word from the stage
+      x = *reinterpret_cast<const uint32_t*>(from + kP2 * 512 + 4 * min(lane, kP2 - 1));
+      uint32_t f = sfl[warp][u];
+      if (f) {
+        const int r = lane >> 3;
+        if (r > 0) f &= f - 1;
+        if (r > 1) f &= f - 1;
+        if (r > 2) f &= f - 1;
+        if (f) y = ldg_stream32(a.w.s2 + (size_t)U.id[u] * kS2 + (size_t)tile * (kP2 * 32) + (__ffs(f) - 1) * 32 + (lane & 7) * 4);
+      }
+    } else {
+      x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
+    }
+    fence_proxy_async_smem();  // every lane has read the stage
+    __syncwarp();
+    if (lane == 0 && u + 2 < nu) fetch(u + 2);
+    comp(b, x, y, u);
   }
   float* yt = a.y + 16 * tile + 2 * t;
   auto put = [&](int m, int col, float v0, float v1) { *reinterpret_cast<float2*>(yt + (size_t)m * kDim + col) = make_float2(v0, v1); };
@@ -2512,7 +2537,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
     if constexpr (HAND) union_put_w(U, a.hand, M);
     ntask = kJB * (1 + U.n);
   };
-  pdl_launch_dependents();
+  pdl_sign_fenced();  // the routes, to the down kernel
   const int first = (a.part & 2) ? 0 : kJB;  // the tasks below kJB are the shared expert's
   __shared__ int s_next[HAND ? 2 : 1];
 #pragma unroll 1
@@ -2602,7 +2627,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-          w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+          w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * a.w.step13 + (size_t)tile * (kP1 * 512) + lane * 16;
           sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
         }
         uint4 ba[KU][NT], bb[KU][NT];
@@ -2968,40 +2993,25 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   }
 }
 
-// moe_down, weights through shared memory (DSK_MOE_DOWN=1): k_moe_down_rg's units, rows, MMAs and sums, with a tile's work in ONE warp.
-// A block is 4 warps and owns the 4 tiles (16 output columns each) that k_moe_down_rg's block owns; warp w walks its tile's units alone:
-// the routed experts of the union in ascending order, then the tile's two shared half-units. So no fold and no block barrier: the
-// warp adds each unit's bf16-rounded outputs into its own fp32 sums in shared memory, the same adds in the same order as the fold's
-// (every output starts at 0.f, takes its tile's routed units in expert order for the rows that picked them, then its shared half-unit).
-// A unit's weights (9 steps x 512 B, contiguous) arrive by bulk copies into a ring of NCH stages a warp: lane 0 issues one cp_bulk a
-// stage (a chunk of 3 steps) and one for the stage's scales (the unit's 48-byte code block with chunk 0 in the CS build, the chunk's 96
-// bytes of raw scales otherwise), the stage's mbarrier counts the bytes; the warp drains a unit's three stages into the registers the
-// MMAs use (`b`, the scale words) and refills them with the next unit before computing. NCH 3 = one unit: the ring holds the next unit
-// whole while this one computes. CTL: test controls (1: the routed units in descending order, 2: no bf16 rounding of a unit's output).
-// The 2 % of scale groups that the code build keeps raw, and the shared half-units' 18 bytes of scales, keep their plain loads.
-// NCH 1 (DSGB10_DOWN_NCH=1, code scales only; CTL 0): the unit's 9 steps (4,608 contiguous bytes) are ONE stage and one bulk copy, as the
-// copy instruction's guide advises (as few, as large as possible; the 48-byte code copy cost a stop as long as a 1,536-byte one), and the
-// unit's code words leave the ring: lane l loads word min(l, 9) of the NEXT routed unit's code block with a plain load (code_load_down's
-// form) right after it asks for that unit's weights, a unit before their use. The union is built in two parts and the first unit is asked for
-// between them (its expert is the bitmap's lowest id), so the build's later passes run under the first fetch (build_union_d1 / d2). Only a
-// warp's lane elected by elect.sync issues the copy. FX: bit 0 the pass's operand forms of k_moe_up_rg's form 3 (a pass's 9 steps' activation
-// loads, the scale bytes as one 16-bit word a step, issued before its first MMA, the MMAs' byte selectors picking each scale byte: the same
-// operand bits); the other bits are test controls (DSK_DOWNFIX_TEST builds only) that must give different bits: 2 the code words of the
-// unit in place of its next one, 4 a copy 16 bytes short, 8 the activation scale selectors swapped. Every output bit is NCH 3's.
-// NCH 3 takes FX 1 as well (DSGB10_DOWN_NCH=4: today's three copies and ring, with the pass's operand forms; FX 9 is its control, the
-// selectors swapped): the unit's weights and code words arrive as in NCH 3, only the passes change.
-// On that form (NCH 3, FX 1) two more bits, each the same output bits (DSK_DOWN_F2 / DSK_DOWN_F3, moe_down_f):
-// FX 32, F2: a tile's two shared half-units are its FIRST two units and the routed experts follow, so their eight passes run while the
-// next unit's copies are in flight and the last unit computed is a routed one (one pass) where today it is a shared half-unit (four
-// passes with nothing in flight). The add order stays: a shared half-unit's bf16-rounded outputs go to their own cells of y (each cell
-// of the tile's rows below M takes exactly one), and the end adds them to the routed sums, y = sum + shared, the add add2 makes last
-// today. The union is built in two parts (build_union_d1 / d2, as NCH 1) and shared half-unit 0, whose address needs no union, is asked
-// for between them. y: 16-byte aligned (moe_rows checks). A warp's stores to y and its lanes' later reads of them are ordered by the
-// __syncwarp that ends every unit.
-// FX 64, F3: a flagged unit's raw scale groups past its first four are loaded with the first four (z: groups 4..7, v: the ninth), right
-// after the next unit's request, where code_steps_down loads each one inside the MMA sequence, the MMA after it waiting for it.
-// Test controls (engine build; set_moe_down_f only) that must give other bits: FX 128 (on F2) the shared outputs never added; FX 256
-// (on F3) z holds the group after the right one.
+// moe_down with the weights through shared memory: a tile's
+// work in one warp. A block is 4 warps and owns the 4 tiles of
+// k_moe_down_rg's block; a warp walks its tile's units: the
+// union's routed experts in ascending order, then the two
+// shared half-units. It adds what the fold adds, in the same
+// order: the same bits.
+// A ring of bulk copies: the next unit arrives while this one
+// computes; one lane issues, an mbarrier counts.
+// NCH 3: a unit's weights in one copy, its scales in another
+// (DSGB10_DOWN_NCH=4: NCH 3 with FX 1)
+// NCH 1: one copy; code words by a plain load a unit ahead,
+// the union built in two parts under the first fetch
+// FX, bits: 1 the operands of k_moe_up_rg's form 3; 32 (F2)
+// the shared half-units first, added last; 64 (F3) raw scale
+// groups past the fourth with the first four
+// Controls that must differ: CTL 1 descending order, 2 no bf16
+// rounding; FX 2 own code words, 4 a short copy, 8 selectors
+// swapped, 128 no shared outputs, 256 a wrong scale group
+// y: 16-byte aligned (moe_rows checks)
 // RW: the rows the sums hold (the build's widest call; a 128 build also keeps the 96-row form for the calls of up to 96 rows). A 128
 // build's WB: the warps of a block (4; 7 in the 128-row form 2), each with its ring, sums and barriers.
 #if DSK_WIDE_ROWS > 96
@@ -3016,7 +3026,7 @@ struct DownRaSmem {
   static constexpr int kW = 4;
 #endif
   static constexpr int kChunk = NCH == 1 ? kP2 * 512 : 3 * 512, kEx = NCH == 1 ? 0 : CS ? kB2 * 4 : 3 * 32, kStage = kChunk + kEx;
-  static_assert(NCH == 3 || (NCH == 1 && CS && CTL == 0), "k_moe_down_ra: NCH 3 (one unit: three chunks of three steps), or NCH 1 (one chunk, code scales, CTL 0)");
+  static_assert(NCH == 3 || (NCH == 1 && CS && CTL == 0), "k_moe_down_ra: NCH 3 (one unit in one copy), or NCH 1 (one chunk, code scales, CTL 0)");
   static_assert(kStage % 16 == 0 && kChunk % 16 == 0 && kEx % 16 == 0, "bulk copies move multiples of 16 bytes to 16-byte aligned places");
   alignas(16) uint8_t ring[kW][NCH][kStage];
   alignas(16) float ys[kW][RW][16];
@@ -3147,6 +3157,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     mbar_arrive(bar0);
   };
   // one lane: unit ui's stages requested
+  uint64_t once;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(once));
   auto issue = [&](int ui) {
     const bool sh = is_sh(ui);
     const uint8_t *wp, *ep = nullptr;
@@ -3160,15 +3172,12 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     if constexpr (NCH == 1) {
       issue1(wp);
     } else {
-#pragma unroll
-      for (int c = 0; c < NCH; ++c) {
-        const uint32_t bar = bar0 + 8 * c, st = stg0 + c * S::kStage;
-        const uint32_t ex = sh ? 0u : CS ? (c == 0 ? (uint32_t)S::kEx : 0u) : (uint32_t)S::kEx;
-        mbar_expect_tx(bar, S::kChunk + ex);
-        cp_bulk(st, wp + c * S::kChunk, S::kChunk, bar);
-        if (ex) cp_bulk(st + S::kChunk, ep + (CS ? 0 : c * S::kEx), ex, bar);
-        mbar_arrive(bar);
-      }
+      // the unit's nine steps in one copy, its scales behind them
+      const uint32_t ex = sh ? 0u : (uint32_t)(CS ? S::kEx : NCH * S::kEx);
+      mbar_expect_tx(bar0, NCH * S::kChunk + ex);
+      cp_bulk_hint(stg0, wp, NCH * S::kChunk, bar0, once);
+      if (ex) cp_bulk_hint(stg0 + NCH * S::kChunk, ep, ex, bar0, once);
+      mbar_arrive(bar0);
     }
   };
   if constexpr (NCH == 1) {
@@ -3214,22 +3223,20 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     uint4 b[kP2];
     uint32_t s[kP2] = {}, x = 0, y = 0, fi = 0;
     [[maybe_unused]] uint32_t z = 0, v = 0;  // F3: the unit's raw groups 4..7 (as y: group lane / 8, word lane % 8) and its ninth
-#pragma unroll
-    for (int c = 0; c < NCH; ++c) mbar_wait(bar0 + 8 * c, (uint32_t)ui & 1u);
+    mbar_wait(bar0, (uint32_t)ui & 1u);
 #pragma unroll
     for (int p = 0; p < kP2; ++p) {
-      if constexpr (NCH == 1) b[p] = *reinterpret_cast<const uint4*>(stg + p * 512 + lane * 16);
-      else b[p] = *reinterpret_cast<const uint4*>(stg + (p / 3) * S::kStage + (p % 3) * 512 + lane * 16);
+      b[p] = *reinterpret_cast<const uint4*>(stg + p * 512 + lane * 16);
     }
     if (!sh) {
       if constexpr (NCH == 1) {
         // the unit's code words are in `cw` (loaded a unit ahead); they are read below the next unit's request
       } else if constexpr (CS) {
-        x = *reinterpret_cast<const uint32_t*>(stg + S::kChunk + 4 * min(lane, kP2 - 1));
-        fi = *reinterpret_cast<const uint32_t*>(stg + S::kChunk + 4 * kP2);
+        x = *reinterpret_cast<const uint32_t*>(stg + NCH * S::kChunk + 4 * min(lane, kP2 - 1));
+        fi = *reinterpret_cast<const uint32_t*>(stg + NCH * S::kChunk + 4 * kP2);
       } else {
 #pragma unroll
-        for (int p = 0; p < kP2; ++p) s[p] = *reinterpret_cast<const uint32_t*>(stg + (p / 3) * S::kStage + S::kChunk + (p % 3) * 32 + g * 4);
+        for (int p = 0; p < kP2; ++p) s[p] = *reinterpret_cast<const uint32_t*>(stg + NCH * S::kChunk + p * 32 + g * 4);
       }
     }
     // every lane's reads of the stages are in registers: fence them against the async proxy, then lane 0 refills the stages
@@ -3946,7 +3953,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_fused_r16(Params a) {
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-          w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+          w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * a.w.step13 + (size_t)tile * (kP1 * 512) + lane * 16;
           sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
         }
         uint4 ba[KU][NT], bb[KU][NT];
@@ -4475,7 +4482,7 @@ int moe_down_nch() {
     else if (!strcmp(e, "3")) g_down_nch = 3;
     else if (!strcmp(e, "1")) g_down_nch = 1;
     else if (!strcmp(e, "4")) g_down_nch = 4;
-    else die("DSGB10_DOWN_NCH=%s: 3 (a unit's weights in three bulk copies, today's), 1 (one copy) or 4 (three copies, the pass's operand forms)", e);
+    else die("DSGB10_DOWN_NCH=%s: 3, 4 (3 with the pass's operand forms) or 1 (those forms, the code words by plain loads)", e);
   }
   return g_down_nch;
 }
@@ -4515,14 +4522,15 @@ size_t moe_up16_sel_launches() { return g_up16_sel_launches; }
 static int g_downfix_fx = 1;
 // FX of the NCH 1 launch: 0 one copy and the code words a unit ahead (step 1), 1 and the pass's operand forms (the engine's NCH 1), the
 // controls that must give other bits: 2 / 3 the code words of the unit in place of its next one (on 0 / 1), 4 / 5 a copy 16 bytes short,
-// 9 the activation scale selectors swapped (on 1). With DSGB10_DOWN_NCH=4 (three copies and the pass's operand forms) only 1 and 9 count:
+// 9 the activation scale selectors swapped (on 1). With
+// DSGB10_DOWN_NCH=4 only 1 and 9 count:
 // 9 is its control, any other value launches 1.
 void moedown_set_fx(int fx) {
   if (fx != 0 && fx != 1 && fx != 2 && fx != 3 && fx != 4 && fx != 5 && fx != 9) die("moedown_set_fx(%d): 0 1 2 3 4 5 or 9", fx);
   g_downfix_fx = fx;
 }
 // k_moe_down_ra<true, nch, 0, fx>'s registers a thread, static shared bytes a block, local (stack) bytes a thread, and blocks an SM
-// (nch 1: fx 0 or 1; nch 3: fx 1, the pass's operand forms on today's three copies)
+// (nch 1: fx 0 or 1; nch 3: fx 1, the pass's operand forms)
 int moedown_attrs(int nch, int fx, int* regs, size_t* smem_bytes, size_t* local_bytes) {
   int occ = 0;
   cudaFuncAttributes fa{};
@@ -4700,7 +4708,7 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
         case 1: LAUNCH_DOWN_RA(false, 3, 1); break;
         case 2: LAUNCH_DOWN_RA(false, 3, 2); break;
         case 3:
-          if (moe_down_nch() == 4) {  // three bulk copies and the pass's operand forms (DSGB10_DOWN_NCH=4)
+          if (moe_down_nch() == 4) {  // NCH 3 with the pass's operand forms (DSGB10_DOWN_NCH=4)
             const int f = moe_down_f();
             if ((f & 1) && ((uintptr_t)y & 15)) die("moe_rows: DSK_DOWN_F2 needs y 16-byte aligned (%p)", (void*)y);
             ++g_down_f_launches[f & 3];

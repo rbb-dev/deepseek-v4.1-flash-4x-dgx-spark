@@ -88,6 +88,12 @@ constexpr int kv_source(int L) { return L < 2 ? -1 : L < 8 ? 2 : L < 14 ? 8 : L 
 constexpr bool idx_src(int L) { return kv_src(L) || (L >= 24 && L % 4 == 0); }
 // The index layer whose top-k this layer attends with (itself when it is one).
 constexpr int index_source(int L) { return L < 2 ? -1 : L < 20 ? kv_source(L) : 20 + (L - 20) / 4 * 4; }
+constexpr bool picks_old(int L) { return L >= 2 && index_source(L) != L; }  // the attention's list and entries come from a layer before
+static_assert([] {
+  for (int L = 0; L < kLayers; ++L)
+    if (picks_old(L) != (L >= 2 && !idx_src(L)) || (picks_old(L) && (index_source(L) >= L || kv_source(L) >= L))) return false;
+  return true;
+}());
 constexpr bool reindex(int L) { return L > 20 && idx_src(L); }  // scores only layer 20's pool
 constexpr bool engram_layer(int L) { return L == 1 || L == 14; }
 constexpr int engram_index(int L) { return L == 1 ? 0 : 1; }

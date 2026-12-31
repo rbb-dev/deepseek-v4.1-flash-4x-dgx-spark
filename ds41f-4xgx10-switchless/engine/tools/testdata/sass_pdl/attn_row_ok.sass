@@ -1,0 +1,12 @@
+Function : _ZN4attn_15attn_row_kernelILi2EEEvNS0_8AttnArgsE   (hand-made: two waits, q right behind each; the positions before: must pass)
+        /*0000*/                   LDC.64 R2, c[0x0][0x388] ;
+        /*0010*/                   LDG.E R6, desc[UR4][R2.64] ;
+        /*0020*/              @!P0 BRA 0x60 ;
+        /*0030*/                   LDC.64 R4, c[0x0][0x380] ;
+        /*0040*/                   ACQBULK ;
+        /*0050*/                   LDG.E.128 R8, desc[UR4][R4.64] ;
+        /*0060*/              @P0  BRA 0xa0 ;
+        /*0070*/                   LDC.64 R4, c[0x0][0x380] ;
+        /*0080*/                   ACQBULK ;
+        /*0090*/                   LDG.E.128 R8, desc[UR4][R4.64] ;
+        /*00a0*/                   EXIT ;

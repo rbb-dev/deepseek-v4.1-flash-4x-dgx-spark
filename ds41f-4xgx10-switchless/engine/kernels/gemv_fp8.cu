@@ -235,17 +235,22 @@ constexpr auto gemv_fp8_kernel() {
   else return k_gemv_fp8_r16<TILED, NORM>;
 }
 
-// exact wide: the row-group GEMV for wide steps (17..64 rows). k_gemv_fp8_r16 (one tile per warp) for G groups of 16
-// activation rows in one launch: every weight step is loaded once (the 16-row kernel's loads), then each group's MMAs
-// run on it. A row keeps the 16-row kernel's arithmetic: its warp's k slice, the MMAs in step order, the fixed-order
-// sum over the slices, one bf16 rounding. So the outputs are those of G calls of at most 16 rows (and of 8-row calls),
-// bit for bit, for 1/G of the weight bytes.
+// one lane a line
+__device__ __forceinline__ void l2_mark(const uint8_t* p) {
+  if (!(threadIdx.x & 7)) asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(p));
+}
+__device__ __forceinline__ void l2_unmark(const uint8_t* p) {
+  if (!(threadIdx.x & 7)) asm volatile("applypriority.global.L2::evict_normal [%0], 128;" ::"l"(p) : "memory");
+}
+
+// exact wide: k_gemv_fp8_r16 for G groups of 16, the same bits
 // LIVE: only the call's first rows count, as many as *live - live0 says when the kernel in front has ended: the groups behind them are left out (their outputs stay
 // what they were).
 template <bool TILED, int G, int MT, bool LIVE = false>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                          int M, Segs segs, int K, int wn, int wk, const int* live, int live0) {
-  constexpr int RB = kMaxRows, KUL = MT == 1 ? kU : 2;  // MT tiles of 8 weight rows per warp (the same bits for any MT)
+  constexpr int GP = !TILED || MT > 1 ? G : LIVE && G > 2 ? 2 : G > 4 ? 3 : G;  // groups a pass
+  constexpr int RB = kMaxRows, KUL = MT == 1 && GP == G ? kU : 2;  // MT tiles of 8 weight rows a warp
   extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -273,44 +278,53 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   const uint8_t* xa = xq + (size_t)g * K + off;                 // group 0's row g; row g + 8 at + 8 K, group q at + 16 q K
   const uint8_t* xsm = xs + (size_t)(odd ? g + 8 : g) * KB;     // the scale row this lane gives the MMA
   uint32_t lm = 0, lm2 = 0;                                     // bit q: group q's row g / g + 8 is live
+  auto rows_are = [&](int n) {
 #pragma unroll
-  for (int q = 0; q < G; ++q) {
-    const int mq = M - RB * q;
-    lm |= (uint32_t)(g < mq) << q, lm2 |= (uint32_t)(g + 8 < mq) << q;
-  }
+    for (int q = 0; q < G; ++q) {
+      const int mq = n - RB * q;
+      lm |= (uint32_t)(g < mq) << q, lm2 |= (uint32_t)(g + 8 < mq) << q;
+    }
+  };
+  if (!LIVE) rows_are(M);
   [[maybe_unused]] int Gn = G;  // LIVE: the groups with rows that count
-  float c[G][MT][4];
+  float c[GP][MT][4];
 #pragma unroll
-  for (int q = 0; q < G; ++q)
+  for (int q = 0; q < GP; ++q)
 #pragma unroll
     for (int i = 0; i < MT; ++i) c[q][i][0] = c[q][i][1] = c[q][i][2] = c[q][i][3] = 0.f;
 
   uint4 ba[KUL][MT], bb[KUL][MT];
-  auto load_w = [&](uint4 (&b)[KUL][MT], int p) {
+  auto load_w = [&](uint4 (&b)[KUL][MT], int p, bool last) {
 #pragma unroll
     for (int u = 0; u < KUL; ++u)
       if (p + u < p1)
 #pragma unroll
-        for (int i = 0; i < MT; ++i) b[u][i] = ldg_stream128(wrow[i] + (p + u) * (TILED ? 512 : 64));
+        for (int i = 0; i < MT; ++i) {
+          const uint8_t* w = wrow[i] + (p + u) * (TILED ? 512 : 64);
+          if (GP < G && !last) l2_mark(w);
+          b[u][i] = ldg_stream128(w);
+          if (GP < G && last) l2_unmark(w);
+        }
   };
-  auto comp = [&](const uint4 (&b)[KUL][MT], int p) {
+  auto comp = [&](const uint4 (&b)[KUL][MT], int p, int qb) {
 #pragma unroll
     for (int u = 0; u < KUL; ++u) {
       if (p + u >= p1) break;
       const int kb = 2 * (p + u);
-      uint2 a0[G], a1[G], d0[G], d1[G];
-      uint32_t f0[G], f1[G];
+      uint2 a0[GP], a1[GP], d0[GP], d1[GP];
+      uint32_t f0[GP], f1[GP];
 #pragma unroll
-      for (int q = 0; q < G; ++q) {
-        if (LIVE && q >= Gn) break;
-        const bool v1 = lm >> q & 1u, v2 = lm2 >> q & 1u, sv = odd ? v2 : v1;
-        const uint8_t* ar = xa + (size_t)q * RB * K + kb * 32;
+      for (int q = 0; q < GP; ++q) {
+        const int qg = qb + q;  // the group
+        if (qg >= G || (LIVE && qg >= Gn)) break;
+        const bool v1 = lm >> qg & 1u, v2 = lm2 >> qg & 1u, sv = odd ? v2 : v1;
+        const uint8_t* ar = xa + (size_t)qg * RB * K + kb * 32;
         a0[q] = a1[q] = d0[q] = d1[q] = make_uint2(0, 0);
         if (v1) a0[q] = __ldg(reinterpret_cast<const uint2*>(ar)), a1[q] = __ldg(reinterpret_cast<const uint2*>(ar + 32));
         if (v2)
           d0[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K)),
           d1[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K + 32));
-        const uint8_t* sr = xsm + (size_t)q * RB * KB + kb;
+        const uint8_t* sr = xsm + (size_t)qg * RB * KB + kb;
         f0[q] = sv ? __ldg(sr) : 127u, f1[q] = sv ? __ldg(sr + 1) : 127u;
       }
 #pragma unroll
@@ -321,50 +335,65 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
         const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
         const uint32_t b00 = lo ? w.x : r0, b01 = lo ? w.y : r1, b10 = lo ? r0 : w.z, b11 = lo ? r1 : w.w;
 #pragma unroll
-        for (int q = 0; q < G; ++q) {
-          if (LIVE && q >= Gn) break;
+        for (int q = 0; q < GP; ++q) {
+          if (qb + q >= G || (LIVE && qb + q >= Gn)) break;
           mma_e4m3_e4m3(c[q][i], a0[q].x, d0[q].x, a0[q].y, d0[q].y, b00, b01, f0[q], sfb0);
           mma_e4m3_e4m3(c[q][i], a1[q].x, d1[q].x, a1[q].y, d1[q].y, b10, b11, f1[q], sfb1);
         }
       }
     }
   };
-  load_w(ba, p0);
+  load_w(ba, p0, GP == G);
   pdl_launch_dependents();
   pdl_wait();
   if constexpr (LIVE) {
-    Gn = (min(M, max(0, __ldcg(live) - live0)) + RB - 1) / RB;
+    const int n = min(M, max(0, __ldcg(live) - live0));
+    rows_are(n);
+    Gn = (n + RB - 1) / RB;
+    if (GP < G && Gn <= GP)
+      for (int p = p0; p < min(p0 + KUL, p1); ++p) l2_unmark(wrow[0] + (size_t)p * 512);
     if (!Gn) return;
   }
-  for (int p = p0; p < p1; p += 2 * KUL) {
-    if (p + KUL < p1) load_w(bb, p + KUL);
-    comp(ba, p);
-    if (p + KUL >= p1) break;
-    if (p + 2 * KUL < p1) load_w(ba, p + 2 * KUL);
-    comp(bb, p + KUL);
-  }
-  __nv_bfloat16* __restrict__ y = segs.s[si].y;
 #pragma unroll
-  for (int q = 0; q < G; ++q) {  // each group through the 16-row kernel's reduction
-    if (LIVE && q >= Gn) break;
-    const int mq = min(RB, M - RB * q);
+  for (int qb = 0; qb < G; qb += GP) {
+    const bool last = qb + GP >= (LIVE && GP < G ? Gn : G);
+    for (int p = p0; p < p1; p += 2 * KUL) {
+      if (p + KUL < p1) load_w(bb, p + KUL, last);
+      comp(ba, p, qb);
+      if (p + KUL >= p1) break;
+      if (p + 2 * KUL < p1) load_w(ba, p + 2 * KUL, last);
+      comp(bb, p + KUL, qb);
+    }
+    if (!last) load_w(ba, p0, qb + 2 * GP >= (LIVE && GP < G ? Gn : G));
+    __nv_bfloat16* __restrict__ y = segs.s[si].y;
 #pragma unroll
-    for (int i = 0; i < MT; ++i) {
-      const int r = wi_n * 8 * MT + 8 * i + 2 * t;
-      red[(wi_k * RB + g) * rows_cta + r] = c[q][i][0];
-      red[(wi_k * RB + g) * rows_cta + r + 1] = c[q][i][1];
-      red[(wi_k * RB + g + 8) * rows_cta + r] = c[q][i][2];
-      red[(wi_k * RB + g + 8) * rows_cta + r + 1] = c[q][i][3];
+    for (int q = 0; q < GP; ++q) {  // each group through the 16-row kernel's reduction
+      const int qg = qb + q;
+      if (qg >= G || (LIVE && qg >= Gn)) break;
+      const int mq = min(RB, M - RB * qg);
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        const int r = wi_n * 8 * MT + 8 * i + 2 * t;
+        red[(wi_k * RB + g) * rows_cta + r] = c[q][i][0];
+        red[(wi_k * RB + g) * rows_cta + r + 1] = c[q][i][1];
+        red[(wi_k * RB + g + 8) * rows_cta + r] = c[q][i][2];
+        red[(wi_k * RB + g + 8) * rows_cta + r + 1] = c[q][i][3];
+      }
+      __syncthreads();
+      for (int idx = threadIdx.x; idx < mq * rows_cta; idx += blockDim.x) {
+        const int m = idx / rows_cta, rr = idx - m * rows_cta;
+        if (n_cta + rr >= N) continue;
+        float v = 0.f;
+        for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + rr];
+        y[(size_t)(RB * qg + m) * N + n_cta + rr] = __float2bfloat16_rn(v);
+      }
+      __syncthreads();
     }
-    __syncthreads();
-    for (int idx = threadIdx.x; idx < mq * rows_cta; idx += blockDim.x) {
-      const int m = idx / rows_cta, rr = idx - m * rows_cta;
-      if (n_cta + rr >= N) continue;
-      float v = 0.f;
-      for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + rr];
-      y[(size_t)(RB * q + m) * N + n_cta + rr] = __float2bfloat16_rn(v);
-    }
-    __syncthreads();
+    if (last) break;
+#pragma unroll
+    for (int q = 0; q < GP; ++q)
+#pragma unroll
+      for (int i = 0; i < MT; ++i) c[q][i][0] = c[q][i][1] = c[q][i][2] = c[q][i][3] = 0.f;
   }
 }
 
@@ -446,9 +475,35 @@ __global__ void __launch_bounds__(256) k_atile_fp8w(const uint8_t* __restrict__ 
 }
 #endif
 
+// A tile's outputs; store: group qg's rows g and g + 8
+struct RowsOut {
+  __nv_bfloat16* y;
+  int N, n;
+  __device__ __forceinline__ void store(int M, int qg, int g, int t, const float (&v)[4]) const {
+    __nv_bfloat16* __restrict__ yr = y;
+    const int m0 = 16 * qg + g, m1 = m0 + 8;
+    if (m0 < M) {
+      yr[(size_t)m0 * N + n + 2 * t] = __float2bfloat16_rn(v[0]);
+      yr[(size_t)m0 * N + n + 2 * t + 1] = __float2bfloat16_rn(v[1]);
+    }
+    if (m1 < M) {
+      yr[(size_t)m1 * N + n + 2 * t] = __float2bfloat16_rn(v[2]);
+      yr[(size_t)m1 * N + n + 2 * t + 1] = __float2bfloat16_rn(v[3]);
+    }
+  }
+};
+// from the tile index behind the loop, hidden from the
+// optimiser: no register holds it in the loop
+__device__ __forceinline__ RowsOut rows_out(const Segs& segs, int tile) {
+  asm volatile("" : "+r"(tile));
+  int sj = 0;
+  while (sj + 1 < segs.n && 8 * tile >= segs.row0[sj + 1]) ++sj;
+  return {segs.s[sj].y, segs.s[sj].N, 8 * tile - segs.row0[sj]};
+}
+
 // One warp walks every K slice of its 8 weight rows in order. A slice's sum starts at +0 (c) and the MMAs of its steps
 // accumulate into it in step order; at the slice's end v += c (fp32) and c = +0, so v is the fixed-order sum over the slices
-// that k_gemv_fp8_rg takes in its epilogue (`v = 0.f; for j: v += red[j]`), without the warps, the shared memory or the barriers.
+// that k_gemv_fp8_rg takes in its epilogue (v += red[j]).
 // The weight and the tile loads are the same bytes, the MMAs the same operands in the same order: each output is
 // k_gemv_fp8_rg's bit for bit. W warps a block lie along the weight rows and read the same tile bytes at the same time.
 // CTL (tests only): 1 moves every interior slice end one step later, 2 sums the slices in reverse: both must change bits.
@@ -456,26 +511,24 @@ __global__ void __launch_bounds__(256) k_atile_fp8w(const uint8_t* __restrict__ 
 // passes, each the form of G 4); every pass reads the same weight bytes and runs the same MMAs for its rows, so a row's sums are
 // the same whatever the pass it falls in. A group past G (the last pass's, when G is not a multiple of PQ) loads nothing and runs no
 // MMA.
-#if DSK_WIDE_ROWS > 96
-template <bool TILED, int G, int CTL = 0, int PQ = 3>
-#else
-template <bool TILED, int G, int CTL = 0>
-#endif
-__global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restrict__ at, const uint8_t* __restrict__ sc, int M,
-                                                         Segs segs, int K, int wk) {
+// SP: a warp a slice (k_gemv_fp8_rp)
+template <bool TILED, int G, int CTL, int PQ, bool SP>
+__device__ __forceinline__ void gemv_fp8_rs_body(const uint8_t* __restrict__ at, const uint8_t* __restrict__ sc, int M, const Segs& segs,
+                                                 int K, int wk) {
 #if DSK_WIDE_ROWS > 96
   static_assert(PQ == 3 || PQ == 4, "k_gemv_fp8_rs: passes of 3 or 4 groups");
-  constexpr int GQ = G > 6 ? PQ : G > 4 ? 3 : G;  // groups a pass walks (G 5 and 6: 3; G 7 and 8: PQ)
+  constexpr int GQ = SP && G == 4 ? 2 : G > 6 ? PQ : G > 4 ? 3 : G;  // groups a pass walks (G 5 and 6: 3; G 7 and 8: PQ)
 #else
-  constexpr int GQ = G > 4 ? 3 : G;   // groups a pass walks: all (one pass over K), or 3 (G 5 and 6: two passes, the second on the weights
-                                      // the first read, from L2; G 5's second pass has a dead group, whose rows are past M)
+  constexpr int GQ = SP && G == 4 ? 2 : G > 4 ? 3 : G;   // groups a pass walks (G 5: the second has a dead one)
 #endif
+  constexpr bool kMarks = TILED && G > GQ;
   constexpr int GA = GQ == 4 ? 2 : GQ;  // groups whose operands for the next step are loaded a step ahead; the others (G 4: groups 2 and 3, whose
                                       // second buffer would not fit the 128 registers) are loaded as the step begins
-  constexpr int U = GQ >= 4 ? 1 : GQ <= 2 ? 4 : 2;  // weight steps in flight per lane (a ring of U x 16 bytes); the tile and the scales are one step ahead
+  constexpr int U = GQ >= 4 ? 1 : GQ <= 2 && G == GQ ? 4 : 2;  // weight steps in flight a lane
   constexpr int UL = U < 2 ? 2 : U;                 // steps a loop turn: a multiple of U (the ring's slot) and of 2 (the tile's two buffers)
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const int tile = blockIdx.x * (blockDim.x >> 5) + warp;
+  const int wn = SP ? (blockDim.x >> 5) / wk : 1;  // SP: the block's tiles
+  const int tile = SP ? blockIdx.x * wn + warp % wn : blockIdx.x * (blockDim.x >> 5) + warp;
   const bool live = tile < segs.row0[segs.n] / 8;
   const int KB = K / 32, P = K / 64;
   const int pend = live ? P : 0;
@@ -497,13 +550,24 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
     uint2 s;
     uint2 s2;  // G 5 to 8: the scale words of groups 4..7
   };
+  extern __shared__ float4 rsum[];  // SP: [G][threads]
+  auto slice = [&](int j) { return live ? P * j / wk + (CTL == 1 && j > 0 && j < wk) : 0; };  // slice j's first step
+  const int p0 = SP ? slice(warp / wn) : 0, p1 = SP ? slice(warp / wn + 1) : pend;
 #pragma unroll
   for (int qb = 0; qb < G; qb += GQ) {
+    const bool last = qb + GQ >= G;
+    auto load_w = [&](int step) {
+      const uint8_t* w = wrow + (size_t)step * kStepB;
+      if (kMarks && !last) l2_mark(w);
+      const uint4 r = ldg_stream128(w);
+      if (kMarks && last) l2_unmark(w);
+      return r;
+    };
     uint4 wb[U];
 #pragma unroll
     for (int s = 0; s < U; ++s) {
       wb[s] = make_uint4(0, 0, 0, 0);
-      if (s < pend) wb[s] = ldg_stream128(wrow + s * kStepB);
+      if (p0 + s < p1) wb[s] = load_w(p0 + s);
     }
     if (qb == 0) {
       pdl_launch_dependents();
@@ -537,25 +601,25 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
         for (int h = 0; h < 2; ++h) b.a[q][h] = __ldca(reinterpret_cast<const uint4*>(ap + q * 1024 + h * 512));
       }
     };
-    if (0 < pend) load_head(ab[0], 0);
+    if (p0 < p1) load_head(ab[0], p0);
 
     float c[GQ][4], v[GQ][4];
 #pragma unroll
     for (int q = 0; q < GQ; ++q)
 #pragma unroll
       for (int k = 0; k < 4; ++k) c[q][k] = v[q][k] = 0.f;
-    [[maybe_unused]] float part[CTL == 2 ? 16 : 1][CTL == 2 ? GQ * 4 : 1];  // CTL 2: every slice's sum, summed in reverse at the end
+    [[maybe_unused]] float part[CTL == 2 && !SP ? 16 : 1][CTL == 2 && !SP ? GQ * 4 : 1];  // CTL 2: every slice's sum, summed in reverse at the end
     // Slice j ends after step floor(P (j + 1) / wk) - 1. acc = P (j + 1): that step is the first with (step + 2) wk > acc (every
     // slice has a step: wk <= P), so one register and one multiply a step stand for the end, its remainder and the division.
     int acc = P;
     [[maybe_unused]] int j = 0;
 
-    for (int p = 0; p < pend; p += UL) {
+    for (int p = p0; p < p1; p += UL) {
 #pragma unroll
       for (int s = 0; s < UL; ++s) {
         const int step = p + s;
-        if (step >= pend) break;
-        if (step + 1 < pend) load_head(ab[(s + 1) & 1], step + 1);
+        if (step >= p1) break;
+        if (step + 1 < p1) load_head(ab[(s + 1) & 1], step + 1);
         if (GA < GQ) load_tail(ab[s & 1], step);
         const Act& b = ab[s & 1];
         const uint4 w = wb[s % U];
@@ -575,8 +639,8 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
           mma_e4m3_e4m3(c[q], b.a[q][0].x, b.a[q][0].y, b.a[q][0].z, b.a[q][0].w, b00, b01, f0, sfb0);
           mma_e4m3_e4m3(c[q], b.a[q][1].x, b.a[q][1].y, b.a[q][1].z, b.a[q][1].w, b10, b11, f1, sfb1);
         }
-        if (step + U < pend) wb[s % U] = ldg_stream128(wrow + (size_t)(step + U) * kStepB);
-        const bool fire = CTL == 1 ? (j == wk - 1 ? step + 1 == P : (step + 1) * wk > acc) : (step + 2) * wk > acc;
+        if (step + U < p1) wb[s % U] = load_w(step + U);
+        const bool fire = SP ? false : CTL == 1 ? (j == wk - 1 ? step + 1 == P : (step + 1) * wk > acc) : (step + 2) * wk > acc;
         if (fire) {  // the end of slice j: v += c, c = +0
           if constexpr (CTL == 2) {
 #pragma unroll
@@ -598,7 +662,12 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
         }
       }
     }
-    if constexpr (CTL == 2) {
+    if constexpr (SP) {
+#pragma unroll
+      for (int q = 0; q < GQ; ++q)
+        if (qb + q < G) rsum[(qb + q) * blockDim.x + threadIdx.x] = make_float4(c[q][0], c[q][1], c[q][2], c[q][3]);
+      continue;
+    } else if constexpr (CTL == 2) {
       for (int jj = wk - 1; jj >= 0; --jj)
 #pragma unroll
         for (int q = 0; q < GQ; ++q)
@@ -606,26 +675,149 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
           for (int k = 0; k < 4; ++k) v[q][k] += part[jj][q * 4 + k];
     }
     if (live) {
-      // the output's place is found again from the tile index (hidden from the optimiser, so that the segment, its row count and
-      // its output pointer do not stay in registers through the loop)
-      int tile2 = tile;
-      asm volatile("" : "+r"(tile2));
-      int sj = 0;
-      while (sj + 1 < segs.n && 8 * tile2 >= segs.row0[sj + 1]) ++sj;
-      __nv_bfloat16* __restrict__ y = segs.s[sj].y;
-      const int N = segs.s[sj].N;
-      const int n = 8 * tile2 - segs.row0[sj];
+      const RowsOut o = rows_out(segs, tile);
+#pragma unroll
+      for (int q = 0; q < GQ; ++q) o.store(M, qb + q, g, t, v[q]);
+    }
+  }
+  if constexpr (SP) {  // the slices in order
+    __syncthreads();
+    for (int q = warp / wn; live && q < G; q += wk) {
+      float v[4] = {0.f, 0.f, 0.f, 0.f};
+      for (int jj = 0; jj < wk; ++jj) {
+        const float4 r = rsum[q * blockDim.x + ((CTL == 2 ? wk - 1 - jj : jj) * wn + warp % wn) * 32 + lane];
+        v[0] += r.x, v[1] += r.y, v[2] += r.z, v[3] += r.w;
+      }
+      rows_out(segs, tile).store(M, q, g, t, v);
+    }
+  }
+}
+
+#if DSK_WIDE_ROWS > 96
+template <bool TILED, int G, int CTL = 0, int PQ = 3>
+#else
+template <bool TILED, int G, int CTL = 0>
+#endif
+__global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restrict__ at, const uint8_t* __restrict__ sc, int M,
+                                                         Segs segs, int K, int wk) {
+#if DSK_WIDE_ROWS > 96
+  gemv_fp8_rs_body<TILED, G, CTL, PQ, false>(at, sc, M, segs, K, wk);
+#else
+  gemv_fp8_rs_body<TILED, G, CTL, 3, false>(at, sc, M, segs, K, wk);
+#endif
+}
+template <int G, int CTL = 0>
+__global__ void __launch_bounds__(512, 1) k_gemv_fp8_rp(const uint8_t* __restrict__ at, const uint8_t* __restrict__ sc, int M,
+                                                         Segs segs, int K, int wk) {
+  gemv_fp8_rs_body<true, G, CTL, 3, true>(at, sc, M, segs, K, wk);
+}
+
+// slice by slice, the activations in shared memory
+constexpr int kShWarps = 17;
+template <int G>
+struct ShDims {
+  static constexpr int GQ = G > 4 ? 3 : 4, HS = G > 4 ? 4 : 3, E = GQ * 64 + (G > 4 ? 16 : 8);  // groups a pass, steps a chunk, 16-byte entries a step
+  static constexpr size_t bytes(int w) { return (size_t)(2 * HS * E + G * 32 * w) * 16; }
+};
+template <int G, int CTL = 0>
+__global__ void __launch_bounds__(32 * kShWarps, 1) k_gemv_fp8_rm(const uint8_t* __restrict__ at, const uint8_t* __restrict__ sc, int M,
+                                                         Segs segs, int K, int wk) {
+  constexpr int GQ = ShDims<G>::GQ, HS = ShDims<G>::HS, E = ShDims<G>::E, U = G > 4 ? 2 : 3;  // U: weight steps in flight
+  extern __shared__ uint4 acts[];  // [2][HS][E], the sums [G][threads]
+  float4* const rsum = reinterpret_cast<float4*>(acts + 2 * HS * E);
+  const int T = blockDim.x, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, P = K / 64;
+  const int tile = blockIdx.x * (T >> 5) + (threadIdx.x >> 5);
+  const bool live = tile < segs.row0[segs.n] / 8, lo = t < 2;
+  int si = 0;
+  while (si + 1 < segs.n && 8 * tile >= segs.row0[si + 1]) ++si;
+  const int nl = live ? 8 * tile - segs.row0[si] : 0;
+  const uint8_t* wrow = segs.s[si].W + (size_t)(nl / 8) * 8 * K + g * 64 + 16 * t;
+  const uint8_t* srow = segs.s[si].S + (size_t)(nl / 32) * (K / 32);
+  auto slice = [&](int j) { return P * j / wk + (CTL == 1 && j > 0 && j < wk); };
+  struct Steps {
+    int p0, p1;
+  };
+  auto steps = [&](int i) {  // the i-th slice's
+    const int j = CTL == 2 ? wk - 1 - i : i;
+    return Steps{slice(j), slice(j + 1)};
+  };
+  auto fetch = [&](int buf, int h, int e, int q0) {  // the chunk of steps h.. of groups q0..
+    for (int x = threadIdx.x; x < min(HS, e - h) * E; x += T) {
+      const int s = x / E, r = x % E;
+      if (r >= GQ * 64) cp_async16(acts + buf * HS * E + x, sc + (size_t)(h + s) * 128 + (r & 7) * 16 + (r - GQ * 64 >= 8 ? (size_t)K * 2 : 0));
+      else if (q0 + r / 64 < G) cp_async16(acts + buf * HS * E + x, at + ((size_t)(h + s) * G + q0) * 1024 + r * 16);
+    }
+    cp_async_commit();
+  };
+  pdl_launch_dependents();
+  pdl_wait();
+  int buf = 0;
+  Steps sl = steps(0);
+  fetch(0, sl.p0, sl.p1, 0);
+  for (int i = 0; i < wk; ++i) {
+    const int p0 = sl.p0, p1 = sl.p1;
+    sl = steps(min(i + 1, wk - 1));
+#pragma unroll
+    for (int qb = 0; qb < G; qb += GQ) {
+      const bool last = qb + GQ >= G;
+      auto load_w = [&](int step) {
+        const uint8_t* w = wrow + (size_t)step * 512;
+        if (G > GQ && !last) l2_mark(w);
+        const uint4 r = ldg_stream128(w);
+        if (G > GQ && last) l2_unmark(w);
+        return r;
+      };
+      uint4 wb[U];
+#pragma unroll
+      for (int s = 0; s < U; ++s) {
+        wb[s] = make_uint4(0, 0, 0, 0);
+        if (live && p0 + s < p1) wb[s] = load_w(p0 + s);
+      }
+      float c[GQ][4];
+#pragma unroll
+      for (int q = 0; q < GQ; ++q)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) c[q][k] = 0.f;
+      for (int h = p0; h < p1; h += HS) {
+        cp_async_wait<0>();
+        __syncthreads();
+        if (h + HS < p1) fetch(buf ^ 1, h + HS, p1, qb);
+        else if (!last) fetch(buf ^ 1, p0, p1, qb + GQ);
+        else if (i + 1 < wk) fetch(buf ^ 1, sl.p0, sl.p1, 0);
+#pragma unroll
+        for (int s = 0; s < HS; ++s) {
+          const int step = h + s, slot = s % U;
+          if (!live || step >= p1) break;
+          const uint4* a = acts + (buf * HS + s) * E;
+          const uint4 w = wb[slot];
+          if (step + U < p1) wb[slot] = load_w(step + U);
+          const uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
+          const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+          const uint32_t b00 = lo ? w.x : r0, b01 = lo ? w.y : r1, b10 = lo ? r0 : w.z, b11 = lo ? r1 : w.w;
+          const uint32_t wsc = __ldg(reinterpret_cast<const uint16_t*>(srow + 2 * step));
+          const uint32_t sfb0 = wsc & 0xFFu, sfb1 = wsc >> 8;
+          const uint32_t* sw = reinterpret_cast<const uint32_t*>(a + GQ * 64) + ((lane & 1) ? g + 8 : g) * 2;
+#pragma unroll
+          for (int q = 0; q < GQ; ++q) {
+            const int qg = qb + q;
+            if (qg >= G) continue;
+            const uint32_t word = sw[(qg >> 1 & 1) + (qg >> 2) * 32];
+            const uint32_t f0 = __byte_perm(word, 0, 0x4440 | ((qg & 1) * 2)), f1 = __byte_perm(word, 0, 0x4440 | ((qg & 1) * 2 + 1));
+            const uint4 a0 = a[q * 64 + lane], a1 = a[q * 64 + 32 + lane];
+            mma_e4m3_e4m3(c[q], a0.x, a0.y, a0.z, a0.w, b00, b01, f0, sfb0);
+            mma_e4m3_e4m3(c[q], a1.x, a1.y, a1.z, a1.w, b10, b11, f1, sfb1);
+          }
+        }
+        buf ^= 1;
+      }
 #pragma unroll
       for (int q = 0; q < GQ; ++q) {
-        const int m0 = 16 * (qb + q) + g, m1 = m0 + 8;
-        if (m0 < M) {
-          y[(size_t)m0 * N + n + 2 * t] = __float2bfloat16_rn(v[q][0]);
-          y[(size_t)m0 * N + n + 2 * t + 1] = __float2bfloat16_rn(v[q][1]);
-        }
-        if (m1 < M) {
-          y[(size_t)m1 * N + n + 2 * t] = __float2bfloat16_rn(v[q][2]);
-          y[(size_t)m1 * N + n + 2 * t + 1] = __float2bfloat16_rn(v[q][3]);
-        }
+        if (qb + q >= G) continue;
+        float4& r = rsum[(qb + q) * T + threadIdx.x];
+        const float4 b = i ? r : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float v[4] = {b.x + c[q][0], b.y + c[q][1], b.z + c[q][2], b.w + c[q][3]};
+        if (i + 1 < wk) r = make_float4(v[0], v[1], v[2], v[3]);
+        else if (live) rows_out(segs, tile).store(M, qb + q, g, t, v);
       }
     }
   }
@@ -635,6 +827,64 @@ template <bool TILED, int G, int CTL>
 void launch_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs, int K, GemvCfg cfg, int w, cudaStream_t st) {
   const int ntile = segs.row0[segs.n] / 8;
   launch_pdl(k_gemv_fp8_rs<TILED, G, CTL>, dim3((ntile + w - 1) / w), dim3(32 * w), 0, st, cfg.pdl, at, sc, M, segs, K, cfg.wk);
+}
+template <int G, int CTL = 0>
+void launch_fp8_rm(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st, int ctl) {
+  if constexpr (CTL < 2)
+    if (ctl != CTL) return launch_fp8_rm<G, CTL + 1>(at, sc, M, segs, K, cfg, st, ctl);
+  if (ctl != CTL || (ctl == 1 && 2 * cfg.wk > K / 64)) die("gemv_fp8_rs: control %d", ctl);
+  static const bool once = [] {
+    CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_rm<G, CTL>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ShDims<G>::bytes(kShWarps)));
+    return true;
+  }();
+  (void)once;
+  const int ntile = segs.row0[segs.n] / 8, w = cfg.rs;
+  launch_pdl(k_gemv_fp8_rm<G, CTL>, dim3((ntile + w - 1) / w), dim3(32 * w), ShDims<G>::bytes(w), st, cfg.pdl, at, sc, M, segs, K, cfg.wk);
+}
+static void dispatch_rm(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st, int ctl) {
+  switch ((M + kMaxRows - 1) / kMaxRows) {
+    case 4: launch_fp8_rm<4>(at, sc, M, segs, K, cfg, st, ctl); break;
+#if DSK_WIDE_ROWS > 64
+    case 5: launch_fp8_rm<5>(at, sc, M, segs, K, cfg, st, ctl); break;
+    case 6: launch_fp8_rm<6>(at, sc, M, segs, K, cfg, st, ctl); break;
+#endif
+#if DSK_WIDE_ROWS > 96
+    case 7: launch_fp8_rm<7>(at, sc, M, segs, K, cfg, st, ctl); break;
+    case 8: launch_fp8_rm<8>(at, sc, M, segs, K, cfg, st, ctl); break;
+#endif
+    default: die("gemv_fp8_rs: M=%d with the activations in shared memory", M);
+  }
+}
+// 16 warps a block
+template <int G, int CTL = 0>
+void launch_fp8_rp(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st, int ctl) {
+  if constexpr (CTL < 2)
+    if (ctl != CTL) return launch_fp8_rp<G, CTL + 1>(at, sc, M, segs, K, cfg, st, ctl);
+  if (ctl != CTL) die("gemv_fp8_rs: control %d", ctl);
+  constexpr size_t smem = (size_t)G * 512 * sizeof(float4);
+  static const bool once = [] {
+    CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_rp<G, CTL>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    return true;
+  }();
+  (void)once;
+  const int ntile = segs.row0[segs.n] / 8, wn = 16 / cfg.wk;
+  launch_pdl(k_gemv_fp8_rp<G, CTL>, dim3((ntile + wn - 1) / wn), dim3(512), smem, st, cfg.pdl, at, sc, M, segs, K, cfg.wk);
+}
+static void dispatch_rp(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st, int ctl) {
+  switch ((M + kMaxRows - 1) / kMaxRows) {
+    case 2: launch_fp8_rp<2>(at, sc, M, segs, K, cfg, st, ctl); break;
+    case 3: launch_fp8_rp<3>(at, sc, M, segs, K, cfg, st, ctl); break;
+    case 4: launch_fp8_rp<4>(at, sc, M, segs, K, cfg, st, ctl); break;
+#if DSK_WIDE_ROWS > 64
+    case 5: launch_fp8_rp<5>(at, sc, M, segs, K, cfg, st, ctl); break;
+    case 6: launch_fp8_rp<6>(at, sc, M, segs, K, cfg, st, ctl); break;
+#endif
+#if DSK_WIDE_ROWS > 96
+    case 7: launch_fp8_rp<7>(at, sc, M, segs, K, cfg, st, ctl); break;
+    case 8: launch_fp8_rp<8>(at, sc, M, segs, K, cfg, st, ctl); break;
+#endif
+    default: die("gemv_fp8_rs: M=%d with a warp a slice", M);
+  }
 }
 #if DSK_WIDE_ROWS > 96
 template <bool TILED, int G, int CTL, int PQ>
@@ -1044,10 +1294,12 @@ void atile_fp8(const uint8_t* xq, const uint8_t* xs, int M, int K, uint8_t* at, 
 // Whether the slice-serial kernel takes this call: its warps (cfg.rs of a block) own tiles of 8 weight rows, the tile scratch
 // holds K, and every slice has a step (wk <= K / 64).
 static bool rs_usable(const Segs& segs, int K, const GemvCfg& cfg) {
-  if (cfg.rs != 4 && cfg.rs != 8 && cfg.rs != 16) return false;
+  if (cfg.rm ? !cfg.tiled : cfg.rp ? !cfg.tiled || cfg.wk < 1 || 16 % cfg.wk : cfg.rs != 4 && cfg.rs != 8 && cfg.rs != 16) return false;
   if (K > kTileMaxK || cfg.wk < 1 || cfg.wk > K / 64) return false;
   for (int i = 0; i < segs.n; ++i)
-    if (segs.s[i].N % 8 || reinterpret_cast<uintptr_t>(segs.s[i].S) % 2) return false;  // the scale bytes are read in pairs
+    if (segs.s[i].N % 8 || reinterpret_cast<uintptr_t>(segs.s[i].S) % 2 ||  // the scale bytes are read in pairs
+        (cfg.tiled && reinterpret_cast<uintptr_t>(segs.s[i].W) % 128))        // l2_unmark
+      return false;
   return true;
 }
 
@@ -1058,7 +1310,12 @@ void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* seg,
   segs.n = nseg;
   segs.row0[0] = 0;
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
-  if (!rs_usable(segs, K, cfg)) die("gemv_fp8_rs: unsupported call K=%d wk=%d rs=%d", K, cfg.wk, cfg.rs);
+  if (!rs_usable(segs, K, cfg)) die("gemv_fp8_rs: unsupported call K=%d wk=%d rs=%d rp=%d rm=%d", K, cfg.wk, cfg.rs, (int)cfg.rp, (int)cfg.rm);
+  if (cfg.rm) {
+    cfg.rs = std::min(kShWarps, (segs.row0[segs.n] / 8 + sm_count() - 1) / sm_count());  // a block an SM
+    return dispatch_rm(at, sc, M, segs, K, cfg, st, ctl);
+  }
+  if (cfg.rp) return dispatch_rp(at, sc, M, segs, K, cfg, st, ctl);
   const int G = (M + kMaxRows - 1) / kMaxRows, w = cfg.rs;
 #if DSK_WIDE_ROWS > 96
   if (G > 6) {
@@ -1122,15 +1379,20 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
   segs.n = nseg;
   segs.row0[0] = 0;
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
-  if (cfg.rs && rs_usable(segs, K, cfg)) {  // DSGB10_WIDE_EXACT_RS: the tile, then the slice-serial kernel (the same bits)
+  if ((cfg.rs || (cfg.rp && M > kMaxRows) || (cfg.rm && M > 3 * kMaxRows)) && rs_usable(segs, K, cfg)) {  // the tile, then the slice-serial kernel
     uint8_t *at, *sc;
     fp8_tile_scratch(&at, &sc);
     atile_fp8(xq, xs, M, K, at, sc, cfg.pdl, st);
     return gemv_fp8_rs(at, sc, M, seg, nseg, K, cfg, st, 0);
   }
   if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st);
+#if DSK_WIDE_ROWS > 64
+  if (cfg.tiled && M > 64)  // l2_unmark
+    for (int i = 0; i < nseg; ++i)
+      if (reinterpret_cast<uintptr_t>(seg[i].W) % 128) die("gemv_fp8_rows: segment %d's weights are not 128-byte aligned", i);
+#endif
 #if DSK_WIDE_ROWS > 96
-  if (M > kMidWideRows) {  // 7 and 8 groups without the slice-serial kernel: rows 0..95, then the rest, each a call of the 96-row forms
+  if (M > kMidWideRows && !cfg.tiled) {  // untiled: rows 0..95, then the rest
     Fp8Seg hi[kMaxSegs];
     for (int i = 0; i < nseg; ++i) hi[i] = seg[i], hi[i].y = seg[i].y + (size_t)kMidWideRows * seg[i].N;
     GemvCfg c = cfg;
@@ -1162,12 +1424,17 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
     case 24: case 25: launch_fp8_rg<false, 6, 1>(xq, xs, M, segs, K, cfg, st); break;
     case 26: case 27: launch_fp8_rg<true, 6, 1>(xq, xs, M, segs, K, cfg, st); break;
 #endif
+#if DSK_WIDE_ROWS > 96
+    case 30: case 31: case 34: case 35: launch_fp8_rg<true, 8, 1>(xq, xs, M, segs, K, cfg, st); break;  // 7 and 8 groups
+#endif
   }
 }
 
 void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, const int* live, cudaStream_t st) {
   if (M < 1 || K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16 || !cfg.tiled || !live)
     die("gemv_fp8_rows_live: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
+  for (int i = 0; i < nseg; ++i)
+    if (reinterpret_cast<uintptr_t>(seg[i].W) % 128) die("gemv_fp8_rows_live: segment %d's weights are not 128-byte aligned", i);
   for (int r0 = 0; r0 < M; r0 += kMidWideRows) {
     const int m = std::min(kMidWideRows, M - r0);
     Segs segs{};

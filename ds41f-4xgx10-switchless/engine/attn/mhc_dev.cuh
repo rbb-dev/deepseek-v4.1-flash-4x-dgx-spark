@@ -46,12 +46,52 @@ __device__ __forceinline__ float hc_sinkhorn_warp(float mv, int lane, float sc, 
   return lane < 4 ? __fadd_rn(sg, kHcEps) : lane < 8 ? __fmul_rn(2.0f, sg) : c;
 }
 
+template <bool kKeep>
+struct StreamIo {
+  uint64_t pol = 0;
+  __device__ __forceinline__ StreamIo() {
+    if constexpr (kKeep) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+  }
+  __device__ __forceinline__ uint16_t ld(const uint16_t* a) const {
+    if constexpr (!kKeep) return *a;
+    uint16_t r;
+    asm volatile("ld.global.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(r) : "l"(a), "l"(pol));
+    return r;
+  }
+  __device__ __forceinline__ uint2 ld(const uint2* a) const {
+    if constexpr (!kKeep) return *a;
+    uint2 r;
+    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;" : "=r"(r.x), "=r"(r.y) : "l"(a), "l"(pol));
+    return r;
+  }
+  __device__ __forceinline__ uint4 ld(const uint4* a) const {
+    if constexpr (!kKeep) return *a;
+    uint4 r;
+    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(a), "l"(pol));
+    return r;
+  }
+  __device__ __forceinline__ void st(uint16_t* a, uint16_t v) const {
+    if constexpr (kKeep) asm volatile("st.global.L2::cache_hint.u16 [%0], %1, %2;" ::"l"(a), "h"(v), "l"(pol) : "memory");
+    else *a = v;
+  }
+  __device__ __forceinline__ void st(uint2* a, uint2 v) const {
+    if constexpr (kKeep) asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1, %2}, %3;" ::"l"(a), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
+    else *a = v;
+  }
+  __device__ __forceinline__ void st(uint4* a, uint4 v) const {
+    if constexpr (kKeep)
+      asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;" ::"l"(a), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
+    else *a = v;
+  }
+};
+
 constexpr int kHcChunk = 512;  // stream columns per CTA of the partial projection
 constexpr int kHcRows = 8;     // rows per CTA
 
 // hc_project_kernel's work for one CTA (blockIdx.x: the chunk, blockIdx.y: the row group), 256 threads: hc_partial's chunks of
 // the stream x over columns [k0, k1), not summed (attn.h hc_project). xs: the CTA's shared memory. Shared with the FFN's posting
 // kernel (model/fused.cu k_hc_project_post), so both write the same bits.
+template <bool kKeep = false>
 __device__ __forceinline__ void hc_project_block(float (*xs)[kHcChunk], const uint16_t* x, int rows, const float* fn, int ld,
                                                  int koff, int k0, float* chunks) {
   int chunk = blockIdx.x, r0 = blockIdx.y * kHcRows, nr = min(kHcRows, rows - r0);
@@ -61,10 +101,11 @@ __device__ __forceinline__ void hc_project_block(float (*xs)[kHcChunk], const ui
   for (int oo = 0; oo < 3; ++oo)
 #pragma unroll
     for (int j = 0; j < 16; ++j) w[oo][j] = fn[(size_t)(warp * 3 + oo) * ld + c0 - koff + lane + 32 * j];
+  const StreamIo<kKeep> io;
   pdl_wait();
   for (int i = threadIdx.x; i < nr * kHcChunk / 8; i += blockDim.x) {  // 8 columns per load
     int rr = i / (kHcChunk / 8), c = i % (kHcChunk / 8) * 8;
-    uint4 u = *reinterpret_cast<const uint4*>(x + (size_t)(r0 + rr) * kHcDim + c0 + c);
+    uint4 u = io.ld(reinterpret_cast<const uint4*>(x + (size_t)(r0 + rr) * kHcDim + c0 + c));
     const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
     for (int k = 0; k < 4; ++k) {

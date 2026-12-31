@@ -15,7 +15,12 @@
 //           stand-in collectives, the golden run's positions; logits, Markov bias, biased logits, drafts and
 //           confidences, every bit.
 //
-//   lite_tests [--rank0 FILE] [--golden DIR] [--steps N] [--module 0]
+//   chain:  every entry in one block against a block an entry:
+//           the same picks and rows, logits within the bound;
+//           conf_step against one thread's order, every bit
+//
+//   lite_tests [--rank0 FILE] [--golden DIR] [--steps N]
+//              [--module 0] [--only chain]
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -32,6 +37,7 @@
 
 #include "common/check.h"
 #include "dspark/dspark.h"
+#include "dspark/noise.h"
 #include "weights/loader.h"
 
 using namespace dspark;
@@ -592,21 +598,220 @@ void test_module(const std::string& rank0, const std::string& golden, int steps)
 
 }  // namespace
 
+// ---- a pass's Markov chain and confidence network ----
+template <class F>
+double median_us(cudaStream_t st, F f) {
+  cudaEvent_t a, b;
+  CUDA_CHECK(cudaEventCreate(&a));
+  CUDA_CHECK(cudaEventCreate(&b));
+  std::vector<float> t;
+  for (int i = 0; i < 25; ++i) {
+    float ms = 0;
+    CUDA_CHECK(cudaEventRecord(a, st));
+    f();
+    CUDA_CHECK(cudaEventRecord(b, st));
+    CUDA_CHECK(cudaEventSynchronize(b));
+    CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+    t.push_back(ms);
+  }
+  std::sort(t.begin(), t.end());
+  return 1e3 * t[t.size() / 2];
+}
+template <class T>
+T* put(const std::vector<T>& h) {
+  T* const p = dev<T>(h.size());
+  CUDA_CHECK(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return p;
+}
+
+void test_markov(cudaStream_t st, std::mt19937& rng) {
+  constexpr size_t V = kVocabRank, W = 256;
+  std::normal_distribution<float> gs(0.f, 1.f);
+  std::vector<uint8_t> h8(V * W), sc(V / 32 * 8 + 8);
+  std::vector<uint16_t> h16(V * W);
+  for (auto& x : h8) x = (uint8_t)(rng() & 0xFF), x = (x & 0x7F) == 0x7F ? x & 0xFE : x;
+  for (auto& x : sc) x = (uint8_t)(116 + rng() % 5);
+  for (auto& x : h16) x = bf16_of(0.3f * gs(rng));
+  const uint8_t *const d8 = put(h8), *const dsc = put(sc), *const d16 = reinterpret_cast<const uint8_t*>(put(h16));
+  for (const int n : {1, 2, 3, 4, 8, 9, 16, 17, 32})
+    for (const int form : {0, 1, 2}) {  // FP8 greedy, FP8 coupled, bf16 coupled
+      const int nd = n <= 8 ? kDraft : kDraftModel, R = n * nd;
+      std::vector<uint16_t> hr((size_t)n * W);
+      std::vector<float> hl((size_t)R * V);
+      std::vector<int> he(kMaxEnts), hs(kMaxEnts);
+      std::vector<NoiseSamp> hz(kMaxEnts);
+      for (auto& x : hr) x = bf16_of(0.4f * gs(rng));
+      for (auto& x : hl) x = 3.f * gs(rng);
+      for (int i = 0; i < kMaxEnts; ++i) he[i] = kMaxEnts - 1 - i, hs[i] = 900 + 41 * i, hz[i] = {77u + 5u * i, i % 3 ? 1.f : 0.6f, 1.f, form && i % 4 ? kNoiseGumbel : 0, 0, 0.f};
+      uint16_t* const rows = put(hr);
+      float* const lg = put(hl);
+      int *const ent = put(he), *const start = put(hs);
+      NoiseSamp* const nz = put(hz);
+      float* const dl[2] = {dev<float>(R * V), dev<float>(R * V)};
+      uint16_t* const emb[2] = {dev<uint16_t>(R * W), dev<uint16_t>(R * W)};
+      Cand *const cta = dev<Cand>((size_t)kMaxEnts * (V / 64)), *const cand[2] = {dev<Cand>(kDraft * kCandStride), dev<Cand>(kDraft * kCandStride)};
+      unsigned* const cnt = dev<unsigned>(kMaxEnts);
+      CUDA_CHECK(cudaMemset(cnt, 0, kMaxEnts * 4));
+      const auto step = [&](int j, bool all) {
+        MarkovStep m{j, n, nd, kVocabRank, 7, rows, form < 2 ? d8 : nullptr, dsc, d16, lg, dl[all], emb[all], cta, cand[all], cnt, ent, form ? nz : nullptr, start, {}};
+        for (float& v : m.td.inv) v = 1.f / 0.8f;
+        if (n == 1 && all) m.ent = nullptr, m.samp = form ? nz + he[0] : nullptr, m.start = start + he[0], m.stride = 1;  // draft()'s call
+        markov_step(m, all, st);
+      };
+      struct Diff {
+        size_t bits = 0, picks = 0, rows = 0, counters = 0;
+        double most = 0;
+      };
+      const auto diff = [&] {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        Diff d;
+        const auto a = host(dl[0], R * V), b = host(dl[1], R * V);
+        for (size_t i = 0; i < a.size(); ++i) d.bits += std::memcmp(&a[i], &b[i], 4) != 0, d.most = std::max(d.most, std::fabs((double)a[i] - b[i]));
+        const auto x = host(emb[0], R * W), y = host(emb[1], R * W);
+        for (size_t i = 0; i < x.size(); ++i) d.rows += x[i] != y[i];
+        const auto p = host(cand[0], kDraft * kCandStride), q = host(cand[1], kDraft * kCandStride);
+        for (int j = 0; j < nd; ++j)
+          for (int k = 0; k < n; ++k) d.picks += p[j * kCandStride + k].id != q[j * (n == 1 ? 1 : kCandStride) + k].id;
+        for (const unsigned c : host(cnt, kMaxEnts)) d.counters += c != 0;
+        return d;
+      };
+      for (int j = 0; j < nd; ++j) step(j, false), step(j, true);
+      const Diff d = diff();
+      static const char* const kForm[] = {"FP8 greedy", "FP8 coupled", "bf16 coupled"};
+      const bool ok = !d.picks && !d.rows && !d.counters && d.most < 1e-4;
+      failures += !ok;
+      std::printf("%s chain, %d entries of %d rows, %s: %zu picks, %zu rows, %zu counters differ; %.1f %% of the logits in their last bits, at most %.1e; a step %.1f us, a block "
+                  "an entry %.1f\n", ok ? "ok  " : "FAIL", n, nd, kForm[form], d.picks, d.rows, d.counters, 100.0 * d.bits / (R * V), d.most,
+                  median_us(st, [&] { step(1, true); }), median_us(st, [&] { step(1, false); }));
+      if (n == 4) {  // one value of one row
+        const uint16_t was = hr[3 * W + 200];
+        hr[3 * W + 200] = bf16_of(2.f);
+        CUDA_CHECK(cudaMemcpy(rows, hr.data(), hr.size() * 2, cudaMemcpyHostToDevice));
+        for (int j = 0; j < nd; ++j) step(j, true);
+        const Diff c = diff();
+        const bool seen = c.most > 1e-2 && c.rows == (size_t)nd;
+        failures += !seen;
+        std::printf("%s CONTROL one value of a row changed: %zu rows' values, logits by up to %.2f\n", seen ? "ok  " : "FAIL", c.rows, c.most);
+        hr[3 * W + 200] = was;
+      }
+      for (void* p : {(void*)rows, (void*)lg, (void*)ent, (void*)start, (void*)nz, (void*)dl[0], (void*)dl[1], (void*)emb[0], (void*)emb[1], (void*)cta, (void*)cand[0], (void*)cand[1], (void*)cnt})
+        CUDA_CHECK(cudaFree(p));
+    }
+}
+
+// One thread's order of the same operations: the reference
+__global__ void k_conf_one(ConfStep s) {
+  if (threadIdx.x) return;
+  const int q = blockIdx.x, e = s.ent[q], nd = s.nd, have = nd < kCfD ? nd : kCfD;
+  const float *const cin = s.conf + 16 * e, *const w = s.w;
+  float *const out = s.out + 16 * e, *const rawout = s.raw + 16 * e;
+  const bool cpl = s.samp && nz_on(s.samp[e].temperature, s.samp[e].top_k);
+  const auto rec = [&](int r, int j) { return s.rec + ((size_t)r * s.rows + q * nd + j) * 4; };
+  float x[kCfIn], raw[kCfIn], c[kDraft], o[kCfD];
+  for (int j = kCfD; j < nd; ++j) c[j] = cin[j];
+  for (int j = have; j < kCfD; ++j) c[j] = 0.f, raw[j] = w[j], raw[kCfD + j] = w[kCfD + j], raw[2 * kCfD + j] = w[2 * kCfD + j];
+  for (int j = 0; j < have; ++j) {
+    float M = -INFINITY, S2 = -INFINITY, z = 0.f;
+    for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r, j)[0]);
+    bool skipped = false;
+    for (int r = 0; r < kRanks; ++r) {
+      const float a = rec(r, j)[0];
+      if (a == M && !skipped) skipped = true;
+      else S2 = fmaxf(S2, a);
+      S2 = fmaxf(S2, rec(r, j)[1]);
+      z = __fmaf_rn(rec(r, j)[2], expf(a - M), z);
+    }
+    c[j] = cin[j], raw[j] = c[j], raw[kCfD + j] = M - S2, raw[2 * kCfD + j] = -logf(z);
+  }
+  const float *sd = w + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid, *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
+  for (int i = 0; i < kCfIn; ++i) rawout[i] = raw[i], x[i] = __fdiv_rn(__fsub_rn(raw[i], w[i]), sd[i]);
+  for (int j = 0; j < kCfD; ++j) o[j] = b2[j];
+  for (int k = 0; k < kCfHid; ++k) {
+    float h = b1[k];
+    for (int i = 0; i < kCfIn; ++i) h = __fmaf_rn(w1[k * kCfIn + i], x[i], h);
+    h = fmaxf(h, 0.f);
+    for (int j = 0; j < kCfD; ++j) o[j] = __fmaf_rn(w2[j * kCfHid + k], h, o[j]);
+  }
+  float p = 1.f;
+  for (int j = 0; j < kDraft; ++j) {
+    if (j >= kCfD && j >= nd) {
+      out[8 + j] = 0.f;
+      continue;
+    }
+    float lg = j < kCfD ? __fmaf_rn(a[j], c[j], o[j]) : __fmaf_rn(s.tail_a, c[j], s.tail_b);
+    if (cpl) lg = __fmaf_rn(s.ca, lg, s.cb);
+    p = j < have || j >= kCfD ? p * (1.f / (1.f + expf(-lg))) : 0.f;
+    out[j] = lg, out[8 + j] = p;
+  }
+}
+
+void test_conf(cudaStream_t st, std::mt19937& rng) {
+  std::normal_distribution<float> gs(0.f, 1.f);
+  for (const int n : {1, 4, 8, 32})
+    for (const int nd : {kDraftShort, kDraftModel, kDraft}) {
+      const int R = n * nd;
+      std::vector<float> hr((size_t)kRanks * R * 4), hw(kCfWords), hc(16 * kMaxEnts);
+      for (size_t i = 0; i < hr.size(); i += 4) hr[i] = 20 + gs(rng), hr[i + 1] = hr[i] - (i % 3 ? std::fabs(gs(rng)) : 0.f), hr[i + 2] = 1 + std::fabs(gs(rng)), hr[i + 3] = 0;
+      for (auto& x : hw) x = 0.3f * gs(rng);
+      for (int i = 0; i < kCfIn; ++i) hw[kCfIn + i] = 1 + std::fabs(hw[kCfIn + i]);
+      for (auto& x : hc) x = 1 + 2 * gs(rng);
+      std::vector<int> he(kMaxEnts);
+      std::vector<NoiseSamp> hz(kMaxEnts);
+      for (int i = 0; i < kMaxEnts; ++i) he[i] = kMaxEnts - 1 - i, hz[i] = {1u, 1.f, 1.f, i % 2 ? kNoiseGumbel : 0, 0, 0.f};
+      ConfStep c{n, nd, R, put(hr), put(hw), put(hc), nullptr, nullptr, put(he), put(hz), 0.9f, 0.1f, 1.1f, -0.2f};
+      std::vector<float> got[2][2];
+      double us[2];
+      for (const int one : {0, 1}) {
+        c.out = dev<float>(16 * kMaxEnts), c.raw = dev<float>(16 * kMaxEnts);
+        CUDA_CHECK(cudaMemset(c.out, 0, 16 * kMaxEnts * 4));
+        CUDA_CHECK(cudaMemset(c.raw, 0, 16 * kMaxEnts * 4));
+        const auto run = [&] {
+          if (one) k_conf_one<<<n, 32, 0, st>>>(c);
+          else conf_step(c, st);
+          CUDA_CHECK(cudaGetLastError());
+        };
+        us[one] = median_us(st, run);
+        got[one][0] = host(c.out, 16 * kMaxEnts), got[one][1] = host(c.raw, 16 * kMaxEnts);
+        CUDA_CHECK(cudaFree(c.out));
+        CUDA_CHECK(cudaFree(c.raw));
+      }
+      size_t bad = 0, there = 0;
+      for (int k = 0; k < 2; ++k)
+        for (size_t i = 0; i < got[0][k].size(); ++i) bad += std::memcmp(&got[0][k][i], &got[1][k][i], 4) != 0, there += got[0][k][i] != 0.f;
+      const bool ok = !bad && there > (size_t)n * kCfIn;
+      failures += !ok;
+      std::printf("%s confidence, %d entries of %d rows: %zu values differ of %zu; %.1f us, one thread %.1f\n", ok ? "ok  " : "FAIL", n, nd, bad, there, us[0], us[1]);
+      for (const void* p : {(const void*)c.rec, (const void*)c.w, (const void*)c.conf, (const void*)c.ent, (const void*)c.samp}) CUDA_CHECK(cudaFree(const_cast<void*>(p)));
+    }
+}
+
+void test_chain() {
+  cudaStream_t st;
+  CUDA_CHECK(cudaStreamCreate(&st));
+  std::mt19937 rng(11);
+  test_markov(st, rng), test_conf(st, rng);
+  CUDA_CHECK(cudaStreamDestroy(st));
+}
+
 int main(int argc, char** argv) {
   std::string rank0 = "/data/dsgb10/weights/rank0.dsw", golden = "/data/dsgb10/golden/prose";
   int steps = 16;
-  bool module = true;
+  bool module = true, only = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--rank0") rank0 = v;
     else if (k == "--golden") golden = v;
     else if (k == "--steps") steps = std::stoi(v);
     else if (k == "--module") module = v == "1";
+    else if (k == "--only" && v == "chain") only = true;
     else die("unknown argument %s", k.c_str());
   }
-  test_gemv();
-  test_mxf4();
-  if (module) test_module(rank0, golden, steps);
+  test_chain();
+  if (!only) {
+    test_gemv();
+    test_mxf4();
+    if (module) test_module(rank0, golden, steps);
+  }
   std::printf(failures ? "lite_tests: %d FAILED\n" : "lite_tests: all passed\n", failures);
   return failures ? 1 : 0;
 }

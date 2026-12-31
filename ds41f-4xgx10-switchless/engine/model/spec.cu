@@ -1037,13 +1037,13 @@ class RingComm final : public dspark::Comm {
     CUDA_CHECK(cudaEventCreateWithFlags(&pf_fork_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&pf_join_, cudaEventDisableTiming));
   }
-  void prefetch(int site, const void* const* p, const size_t* n, int count, cudaStream_t s, float us) override {
+  void prefetch(int site, const void* const* p, const size_t* n, int count, cudaStream_t s, float us, dsk::L2pfWhen when) override {
     if (!pf_s_ || !dsk::hide2_on(dsk::kHide2Draft, 0)) return;
     dsk::L2pfPlan plan;
     if (!dsk::l2pf_draft_plan(p, n, count, site, &plan, us)) return;
     CUDA_CHECK(cudaEventRecord(pf_fork_, s));
     CUDA_CHECK(cudaStreamWaitEvent(pf_s_, pf_fork_, 0));
-    dsk::l2pf_draft(p, n, count, site, pf_s_, us);
+    dsk::l2pf_draft(p, n, count, site, pf_s_, us, when);
     pf_used_ = true;
   }
   void prefetch_join(cudaStream_t s) override {
@@ -1343,6 +1343,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sync();
   cudaFree(hc_tmp);
   sp.draft = std::make_unique<dspark::Draft>(dw, rank, sp.comm.get(), rope_plain_tab, nunits);
+  sp.draft->one_chain(opt.bgraph_check);
   sp.draft->use_slot(cur_unit);
   if (opt.tree_probe) sp.draft->enable_probe();
   // stack4: DSGB10_CF_MLP=FILE (dspark::kCfWords fp32 words; the same file on every rank, or the start dies) turns the
@@ -1642,7 +1643,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   cp.conditional.size = kBodies + cert_bodies + nx + npat;
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
-  mh_on = true;
+  mh_on = true, accept_near = xl;
   for (int i = 0; i < kBodies + cert_bodies + nx + npat; ++i) {  // stack4: bodies kBodies.. are the certified ones of R = i - kBodies + 1; then the exact ones
     const bool pat = i >= pbase, xb = !pat && i >= kBodies + cert_bodies;
     const int R = pat ? pattern::size_rows(i - pbase) : xb ? xrows[i - kBodies - cert_bodies] : i % kBodies + 1;
@@ -1653,10 +1654,11 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     g_xbody = false;
     if (xl)  // each body ends with its own sampler launch: the plain ones' grid of kLowRows blocks, the exact ones' of their budget (32 or 64 rows: kStdWideRows)
       ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, xb || pat ? ops::row_budget(R) : ops::kLowRows);
+    tail_join();
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     cert_cap = false;
   }
-  mh_on = false;
+  mh_on = accept_near = false;
   size_t nodes = 0;
   for (int i = 0; i < kBodies + cert_bodies + nx + npat; ++i) {
     size_t k = 0;
@@ -1711,6 +1713,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     sp.nodes = nodes;
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &wn, nullptr, 1, mode));
   }
+  next_weights();
   static const int dynL = getenv("DSGB10_DRAFT_DYN") ? atoi(getenv("DSGB10_DRAFT_DYN")) : 0;
   if (dynL > 0 && dspark::draft_rows() > dspark::kDraftModel) {  // a switch over two draft passes (the model's rows / the long block)
     cudaGraphConditionalHandle hd;
@@ -1746,10 +1749,12 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     k_probe_out<<<1, 128, 0, st>>>(in_d, sp.draft->probe_out(), out_h);
   }
   const copy::Args cargs{sp.copy ? sp.copy->dev() : nullptr, nullptr};
+  next_fetch();
   if (npat) k_spec_pattern<<<1, kPatThreads, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), 0, sp.draft->survival(), 0, cargs, nullptr, sp.numbers, sp.guess);
   k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(), cargs,
                                 sp.trust_one ? sp.trust : nullptr, npat ? sp.guess : nullptr, sp.learned);
   CUDA_CHECK(cudaGetLastError());
+  tail_join();
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
@@ -1821,7 +1826,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   cp.conditional.size = bodies;
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
-  mh_on = true;
+  mh_on = accept_near = true;
   for (int b = 0; b < bodies; ++b) {  // body b: b + 1 rows, or a wide bucket's rows (pad rows past the step's)
     const int R = b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows);
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
@@ -1831,9 +1836,10 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
     // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64; 17 to 64: the 64-row
     // instance, whatever the build; 80 and 96: the 96-row one; 112 and 128: the 128-row one)
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::row_budget(R));
+    tail_join();
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
-  mh_on = false;
+  mh_on = accept_near = false;
   size_t nodes = 0;
   for (int b = 0; b < bodies; ++b) {
     size_t k = 0;

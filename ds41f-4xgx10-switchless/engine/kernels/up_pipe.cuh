@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
 #pragma unroll 1
           for (int i = lane; i < 2 * kPipeGrps * 32; i += 32) {
             const int k = i >> 5, line = (k % 4) * 32 + lane, grp = (k >> 2) % kPipeGrps;  // 2 x 12 groups x 32 lines of 128 bytes a run
-            const uint8_t* const p = (i >= kPipeGrps * 32 ? a.w.w3 : a.w.w1) + (size_t)e * kW13P + ((size_t)(j.y + grp) * kP1P + w * kPipeRunSteps) * 512;
+            const uint8_t* const p = (i >= kPipeGrps * 32 ? a.w.w3 : a.w.w1) + (size_t)e * a.w.step13 + ((size_t)(j.y + grp) * kP1P + w * kPipeRunSteps) * 512;
             if (line < 32) prefetch_l2_keep(p + line * 128);
           }
         const uint32_t q = runs % kPipeRunRing;
@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
 #pragma unroll 6
       for (int i = 0; i < 2 * kPipeGrps; ++i)
         cp_async16<true>(smem_addr(S.w) + i * 512 + lane * 16,
-                         (i >= kPipeGrps ? a.w.w3 : a.w.w1) + (size_t)j.x * kW13P + ((size_t)(j.y + i % kPipeGrps) * kP1P + ks) * 512 + 16 * lane, true, pol_w);
+                         (i >= kPipeGrps ? a.w.w3 : a.w.w1) + (size_t)j.x * a.w.step13 + ((size_t)(j.y + i % kPipeGrps) * kP1P + ks) * 512 + 16 * lane, true, pol_w);
 #pragma unroll 4
       for (int i = 0; i < kPipeRows * 4 / 32; ++i) {
         const int u = lane + 32 * i, r = u >> 2, c = u & 3;

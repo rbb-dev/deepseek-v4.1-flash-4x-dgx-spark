@@ -37,7 +37,8 @@ namespace {
 constexpr int kDimP = 5120, kInterP = 576;
 constexpr int kKB1P = kDimP / 32, kKB2P = kInterP / 32;  // 160, 18 scale blocks per row
 constexpr int kP1P = kDimP / 64, kP2P = kInterP / 64;    // 80, 9 steps of 64
-constexpr size_t kW13P = (size_t)kInterP * kDimP / 2, kS13P = (size_t)kInterP * kKB1P;
+constexpr size_t kS13P = (size_t)kInterP * kKB1P;  // w1 and w3 stand MoeWeights::step13 apart
+static_assert(kExpertBytes13 == (size_t)kInterP * kDimP / 2, "an expert's w1 (dsk.h)");
 constexpr size_t kW2P = (size_t)kDimP * kInterP / 2, kS2P = (size_t)kDimP * kKB2P;
 constexpr int kTileRows = 64;  // rows (token, expert pairs) per grouped-GEMM tile
 // the experts' scale code (scale_code): 16-row tiles a matrix, words of a tile's code block
@@ -158,6 +159,12 @@ __device__ __forceinline__ uint32_t ld_relaxed(const uint32_t* p) {
   uint32_t v;
   asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
+}
+// An entry of k_moe_bucket's list. Before the wait: only where
+// each kernel since the bucket passes on
+__device__ __forceinline__ int4 ld_tile(const int4* p) {
+  const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+  return make_int4(ld_relaxed(q), ld_relaxed(q + 1), ld_relaxed(q + 2), ld_relaxed(q + 3));
 }
 __device__ __forceinline__ void st_relaxed(uint32_t* p, uint32_t v) {
   asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
@@ -369,20 +376,24 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   };
   const uint32_t s_base = smem_addr(smem), sc_base = s_base + STAGES * STG;
   auto ring_at = [&](int kt) { return ((kt >> 1) & 1) * BM * 4; };  // the pair of stage kt: written after the barrier that follows its last read
-  auto load_stage = [&](int kt, int buf) {
-    const uint32_t s0 = s_base + buf * STG;
-    if constexpr (SF) {  // stages are loaded in order: the pointers step on
+  // stages are loaded in order: with SF the pointers step on
+  auto load_x = [&](int kt, int buf) {
 #pragma unroll
-      for (int j = 0; j < ACH; ++j) cp_async16(s0 + adst[j], asrc[j], aok[j]), asrc[j] += 64, hold(asrc[j]);
-#pragma unroll
-      for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j], true), bsrc[j] += 512, hold(bsrc[j]);
-      if ((kt & 1) == 0) cp_async4(sc_base + ring_at(kt) + tid * 4, sp, sn), sp += 4, hold(sp);
-    } else {
-#pragma unroll
-      for (int j = 0; j < ACH; ++j) cp_async16(s0 + adst[j], asrc[j] + kt * 64, aok[j]);
-#pragma unroll
-      for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j] + (size_t)kt * 512, true);
+    for (int j = 0; j < ACH; ++j) {
+      cp_async16(s_base + buf * STG + adst[j], asrc[j] + (SF ? 0 : kt * 64), aok[j]);
+      if constexpr (SF) asrc[j] += 64, hold(asrc[j]);
     }
+  };
+  auto load_w = [&](int kt, int buf) {
+#pragma unroll
+    for (int j = 0; j < BCH; ++j) {
+      cp_async16(s_base + buf * STG + bdst[j], bsrc[j] + (SF ? 0 : (size_t)kt * 512), true);
+      if constexpr (SF) bsrc[j] += 512, hold(bsrc[j]);
+    }
+  };
+  auto load_xs = [&](int kt) {
+    if constexpr (SF)
+      if ((kt & 1) == 0) cp_async4(sc_base + ring_at(kt) + tid * 4, sp, sn), sp += 4, hold(sp);
   };
 
   float acc[MI][NI][4];
@@ -391,11 +402,15 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
 #pragma unroll
     for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
 
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s)
+    if (s < KT) load_w(s, s);
+  cp_async_commit();
   pdl_launch_dependents();
   pdl_wait();
 #pragma unroll
   for (int s = 0; s < STAGES - 1; ++s) {
-    if (s < KT) load_stage(s, s);
+    if (s < KT) load_x(s, s), load_xs(s);
     cp_async_commit();
   }
   auto next_words = [&] {
@@ -436,7 +451,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
     }
     {
       const int nk = kt + STAGES - 1;
-      if (nk < KT) load_stage(nk, nk % STAGES);
+      if (nk < KT) load_x(nk, nk % STAGES), load_w(nk, nk % STAGES), load_xs(nk);
       cp_async_commit();
     }
     const uint32_t sa0 = s_base + (kt % STAGES) * STG, sb0 = sa0 + SA;
@@ -562,13 +577,16 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sum4(Sum4Args a) {
   for (int j = 0; j < NB; ++j) bp[j] = a.S + (size_t)((n0 + wn * WN + 32 * j) >> 5) * KB, hold(bp[j]);
   const uint32_t s_base = smem_addr(smem), sc_base = s_base + STAGES * STG;
   auto ring_at = [&](int kt) { return ((kt >> 1) & 1) * BM * 4; };
-  auto load_stage = [&](int kt, int buf) {  // in order: the pointers step on, over the gap at a part's end
-    const uint32_t s0 = s_base + buf * STG;
-    const bool end = (kt + 1) % KP == 0;
+  // in order: the pointers step on, over the gap at a part's end
+  auto load_x = [&](int kt, int buf) {
 #pragma unroll
-    for (int j = 0; j < ACH; ++j) cp_async16(s0 + adst[j], asrc[j], aok[j]), asrc[j] += 64 + (end ? a.jx : 0), hold(asrc[j]);
+    for (int j = 0; j < ACH; ++j) cp_async16(s_base + buf * STG + adst[j], asrc[j], aok[j]), asrc[j] += 64 + ((kt + 1) % KP ? 0 : a.jx), hold(asrc[j]);
+  };
+  auto load_w = [&](int kt, int buf) {
 #pragma unroll
-    for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j], true), bsrc[j] += 512 + (end ? a.jW : 0), hold(bsrc[j]);
+    for (int j = 0; j < BCH; ++j) cp_async16(s_base + buf * STG + bdst[j], bsrc[j], true), bsrc[j] += 512 + ((kt + 1) % KP ? 0 : a.jW), hold(bsrc[j]);
+  };
+  auto load_xs = [&](int kt) {
     if ((kt & 1) == 0) cp_async4(sc_base + ring_at(kt) + tid * 4, sp, sn), sp += 4 + ((kt + 2) % KP == 0 ? a.jxs : 0), hold(sp);
   };
   auto next_words = [&](int kt) {  // B's scale words of stages kt, kt + 1
@@ -583,11 +601,14 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sum4(Sum4Args a) {
       for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
   };
   clear();
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) load_w(s, s);
+  cp_async_commit();
   pdl_launch_dependents();
   pdl_wait();
 #pragma unroll
   for (int s = 0; s < STAGES - 1; ++s) {
-    load_stage(s, s);
+    load_x(s, s), load_xs(s);
     cp_async_commit();
   }
   next_words(0);
@@ -614,7 +635,7 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sum4(Sum4Args a) {
     }
     {
       const int nk = kt + STAGES - 1;
-      if (nk < KT) load_stage(nk, nk % STAGES);
+      if (nk < KT) load_x(nk, nk % STAGES), load_w(nk, nk % STAGES), load_xs(nk);
       cp_async_commit();
     }
     const uint32_t sa0 = s_base + (kt % STAGES) * STG, sb0 = sa0 + SA;
@@ -772,10 +793,13 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
   for (int ni = 0; ni < NI; ++ni) sb_n[ni] = WIDEN ? __ldg(reinterpret_cast<const uint16_t*>(sfb_p[ni])) : 0;
   const uint32_t s_base = smem_addr(smem);
   const size_t bstep = WIDEN ? 512 : a.ldw ? 128 : 1024;  // B bytes per stage along a row's source
-  auto load_stage = [&](int kt, int buf) {
+  auto load_x = [&](int kt, int buf) {
     const uint32_t s0 = s_base + buf * STG;
 #pragma unroll
     for (int j = 0; j < ACH; ++j) cp_async16(s0 + adst[j], asrc[j] + kt * 128, aok[j]);
+  };
+  auto load_w = [&](int kt, int buf) {
+    const uint32_t s0 = s_base + buf * STG;
 #pragma unroll
     for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j] + (size_t)kt * bstep, true);
   };
@@ -786,11 +810,14 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
 #pragma unroll
     for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
 
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) load_w(s, s);
+  cp_async_commit();
   pdl_launch_dependents();
   pdl_wait();
 #pragma unroll
   for (int s = 0; s < STAGES - 1; ++s) {
-    if (s < KT) load_stage(s, s);
+    if (s < KT) load_x(s, s);
     cp_async_commit();
   }
   for (int kt = 0; kt < KT; ++kt) {
@@ -798,7 +825,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
     __syncthreads();
     {
       const int nk = kt + STAGES - 1;
-      if (nk < KT) load_stage(nk, nk % STAGES);
+      if (nk < KT) load_x(nk, nk % STAGES), load_w(nk, nk % STAGES);
       cp_async_commit();
     }
     uint32_t sb[2][NI];
@@ -931,6 +958,7 @@ template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN, bool TURN = fa
 void launch_gemm16(const G16Args& a, cudaStream_t st) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
   if (BN < 32 && a.q) die("launch_gemm16: act_quant needs 32 columns a tile (BN=%d)", BN);
+  if (a.K < 64 * (STAGES - 1)) die("launch_gemm16: K=%d", a.K);
   const size_t smem =
       std::max<size_t>((size_t)STAGES * (BM * 128 + BN * (WIDEN ? 64 : 128)), (size_t)BM * (BN + 8) * 2);
   static bool attr = false;
@@ -990,7 +1018,9 @@ struct MoePArgs {
   int gcb;  // k_moe_down_g: column blocks per CTA
   int upf;  // k_moe_up_p: weights prefetched into L2 this many chunks past the registers' (0: none)
   void* room = nullptr;  // k_moe_up_pipe: pipe_room_bytes
+  int early = 0;  // kEarlyUp, kEarlyDown: loads before the wait
 };
+enum { kEarlyUp = 1, kEarlyDown = 2 };
 
 constexpr int kColBlocks = kDimP / 128, kGroupRows = 64;
 
@@ -1080,8 +1110,7 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
 __global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restrict__ wts, int n,
                               const int* __restrict__ off, int* __restrict__ cursor, int* __restrict__ perm_tok,
                               float* __restrict__ perm_w, int* __restrict__ pos_of) {
-  pdl_launch_dependents();
-  pdl_wait();
+  pdl_pass_on();  // the tiles
   const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
   if (i >= n) return;
   // one atomic per group of lanes with the same expert; a pick's place inside its bucket does not
@@ -1100,8 +1129,7 @@ __global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restri
 // Each row's six bucket positions in ascending expert id (the order the combine sums them in).
 __global__ void k_moe_sortpos(const int* __restrict__ idx, const int* __restrict__ pos_of, int M,
                               int* __restrict__ pos_srt, uint8_t* __restrict__ slot) {
-  pdl_launch_dependents();
-  pdl_wait();
+  pdl_pass_on();  // the tiles
   const int m = blockIdx.x * blockDim.x + threadIdx.x;
   if (m >= M) return;
   int ex[kTopK], pos[kTopK];
@@ -1175,13 +1203,13 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
                    a.xs + (size_t)stok[tid] * kKB1P + c * (KC / 32), tid < rows, pol_x);
     cp_async_commit();
   };
-  const uint8_t* w1p = a.w.w1 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
-  const uint8_t* w3p = a.w.w3 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
+  const uint8_t* w1p = a.w.w1 + (size_t)e * a.w.step13 + ((size_t)nq * kP1P * 32 + lane) * 16;
+  const uint8_t* w3p = a.w.w3 + (size_t)e * a.w.step13 + ((size_t)nq * kP1P * 32 + lane) * 16;
   const uint8_t* s1p = a.w.s1 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
   const uint8_t* s3p = a.w.s3 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
   // the L2 prefetch of a chunk: lanes 0-15 the 16 lines of this warp's w1 rows, 16-31 of w3's, lanes 0
   // and 1 the line of s1's and s3's
-  const uint8_t* wpf = (lane < 16 ? a.w.w1 : a.w.w3) + (size_t)e * kW13P + (size_t)nq * kP1P * 512 + (lane & 15) * 128;
+  const uint8_t* wpf = (lane < 16 ? a.w.w1 : a.w.w3) + (size_t)e * a.w.step13 + (size_t)nq * kP1P * 512 + (lane & 15) * 128;
   const uint8_t* spf = (lane & 1 ? a.w.s3 : a.w.s1) + (size_t)e * kS13P + (size_t)nq * kP1P * 32;
   uint4 wa[KU][2], wb[KU][2];
   uint32_t sa[KU][2], sb[KU][2];
@@ -1362,13 +1390,29 @@ __global__ void __launch_bounds__(32 * (C + 1), UpWs<C, KU, S>::kMinBlocks) k_mo
   float* srw = reinterpret_cast<float*>(stok + kTileRows);
   uint32_t* sfl = reinterpret_cast<uint32_t*>(srw + kTileRows);  // CS: [warp][3 mat + j], steps 32j .. 32j + 31
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  pdl_launch_dependents();
-  pdl_wait();
-  const int4 te = a.tiles[blockIdx.y];  // (read beside the count: entries past it are stale, never used)
-  if ((int)blockIdx.y >= *a.ntiles) return;
+  const bool early = a.early & kEarlyUp;
+  if (!early) pdl_wait();
+  const int4 te = ld_tile(a.tiles + blockIdx.y);  // entries past the count are stale, never used
+  if (blockIdx.y >= ld_relaxed(reinterpret_cast<const uint32_t*>(a.ntiles))) return;
   const int e = te.x, base = te.y, rows = te.z, q = blockIdx.x;
   const int mt = (rows + 15) / 16;  // m16 tiles with rows
   const uint64_t pol_w = l2_policy((a.l2 & 1) && te.w <= kTileRows), pol_x = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint32_t s0 = smem_addr(smem), full0 = smem_addr(bars), empty0 = full0 + 8 * S;
+  const uint32_t w0 = max(s0 + lane * 16, 1u) + L::kA + L::kSA;  // max: keeps the sum in one register (sass_ur_check)
+  auto copy_w = [&](int c) {  // the producer: chunk c's weights
+    const uint32_t sW = w0 + c % S * L::kStage;
+#pragma unroll
+    for (int j = 0; j < C * 2 * KU; ++j) {  // j = (w * 2 + mat) * KU + u
+      const int w = j / (2 * KU), mat = j / KU % 2, u = j % KU;
+      const uint8_t* src = (mat ? a.w.w3 : a.w.w1) + (size_t)e * a.w.step13 + ((size_t)(q * C + w) * kP1P + c * KU + u) * 512;
+      cp_async16<H>(sW + j * 512, src + lane * 16, true, pol_w);
+    }
+  };
+  if (warp == C)
+#pragma unroll
+    for (int c = 0; c < S; ++c) copy_w(c);
+  if (warp == C) pdl_wait();  // its copies are under way
+  else pdl_pass_on();         // the tiles, to the down kernel
   if (tid < kTileRows) {
     stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
     srw[tid] = tid < rows ? a.perm_w[base + tid] : 0.f;
@@ -1378,7 +1422,6 @@ __global__ void __launch_bounds__(32 * (C + 1), UpWs<C, KU, S>::kMinBlocks) k_mo
       const int w = i / 6, k = i % 6;
       sfl[w * 8 + k] = __ldg((k < 3 ? a.w.c1.code : a.w.c3.code) + ((uint32_t)e * kT13P + q * C + w) * kB13P + kP1P + k % 3);
     }
-  const uint32_t s0 = smem_addr(smem), full0 = smem_addr(bars), empty0 = full0 + 8 * S;
   if (tid == 0)
     for (int s = 0; s < S; ++s) mbar_init(full0 + 8 * s, 32), mbar_init(empty0 + 8 * s, C);
   __syncthreads();
@@ -1391,7 +1434,7 @@ __global__ void __launch_bounds__(32 * (C + 1), UpWs<C, KU, S>::kMinBlocks) k_mo
     for (int c = 0; c < NCH; ++c) {
       const int s = c % S;
       if (c >= S) mbar_wait(empty0 + 8 * s, (uint32_t)(c / S - 1) & 1u);
-      const uint32_t sA = s0 + s * L::kStage, sSA = sA + L::kA, sW = sSA + L::kSA, sWS = sW + L::kW;
+      const uint32_t sA = s0 + s * L::kStage, sSA = sA + L::kA, sWS = sSA + L::kSA + L::kW;
 #pragma unroll
       for (int j = 0; j < kTileRows * (KC / 16) / 32; ++j) {
         const int i = lane + 32 * j, r = i / (KC / 16), c16 = i % (KC / 16);
@@ -1401,12 +1444,7 @@ __global__ void __launch_bounds__(32 * (C + 1), UpWs<C, KU, S>::kMinBlocks) k_mo
 #pragma unroll
       for (int r = lane; r < kTileRows; r += 32)
         cp_async_n<H, KC / 32>(sSA + r * (KC / 32), a.xs + (size_t)stok[r] * kKB1P + c * (KC / 32), r < rows, pol_x);
-#pragma unroll
-      for (int j = 0; j < C * 2 * KU; ++j) {  // j = (w * 2 + mat) * KU + u
-        const int w = j / (2 * KU), mat = j / KU % 2, u = j % KU;
-        const uint8_t* src = (mat ? a.w.w3 : a.w.w1) + (size_t)e * kW13P + ((size_t)(q * C + w) * kP1P + c * KU + u) * 512;
-        cp_async16<H>(sW + j * 512 + lane * 16, src + lane * 16, true, pol_w);
-      }
+      if (c >= S) copy_w(c);
       for (int i = lane; i < C * 2 * KU * 2; i += 32) {  // the scale words' 16-byte halves
         const int j = i >> 1, half = i & 1, w = j / (2 * KU), mat = j / KU % 2, u = j % KU, nq = q * C + w, p = c * KU + u;
         const uint8_t* raw = (mat ? a.w.s3 : a.w.s1) + (size_t)e * kS13P + ((size_t)nq * kP1P + p) * 32 + 16 * half;
@@ -1593,12 +1631,12 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
   __shared__ __align__(16) uint8_t sA[kTileRows * LDA];  // also the bf16 output staging
   __shared__ uint8_t sS[kTileRows * kKB2P];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  pdl_launch_dependents();
-  pdl_wait();
+  const bool early = a.early & kEarlyDown;
+  if (!early) pdl_wait();
   const int tile = FUSED ? blockIdx.x : blockIdx.y;
   const int ng = a.cb0 + (FUSED ? blockIdx.y : blockIdx.x);  // output columns ng*128 .. +127
-  const int4 te = a.tiles[tile];
-  if (tile >= *a.ntiles) return;
+  const int4 te = ld_tile(a.tiles + tile);
+  if (tile >= (int)ld_relaxed(reinterpret_cast<const uint32_t*>(a.ntiles))) return;
   const int e = te.x, base = te.y, rows = te.z;
   const int mt = (rows + 15) / 16;  // m16 tiles with rows
   const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= kTileRows), pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
@@ -1612,17 +1650,6 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
       cp[i] = a.w.c2.code + ((size_t)e * kT2P + nq0 + i) * kB2P;
       fl[i] = __ldg(cp[i] + kP2P);
     }
-  const uint32_t sA0 = smem_addr(sA);
-  for (int i = tid; i < kTileRows * (LDA / 16); i += 128) {
-    const int r = i / (LDA / 16), c16 = i % (LDA / 16);
-    cp_async16<H>(sA0 + r * LDA + 32 * ((c16 >> 1) ^ ((r >> 1) & 1)) + 16 * (c16 & 1),
-               a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_h);
-  }
-  cp_async_commit();
-  for (int i = tid; i < kTileRows * kKB2P; i += 128) {
-    const int r = i / kKB2P;
-    sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + i % kKB2P] : 127;
-  }
   const uint8_t* wp[2];
   const uint8_t* sp[2];
 #pragma unroll
@@ -1644,6 +1671,21 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
           s[u][i] = ldg32<H>(sp[i] + (size_t)(p0 + u) * 32, pol_w);
       }
   };
+  load_w(wa, sa, 0);
+  load_w(wb, sb, KU);
+  if (early) pdl_wait();
+  pdl_launch_dependents();
+  const uint32_t sA0 = smem_addr(sA);
+  for (int i = tid; i < kTileRows * (LDA / 16); i += 128) {
+    const int r = i / (LDA / 16), c16 = i % (LDA / 16);
+    cp_async16<H>(sA0 + r * LDA + 32 * ((c16 >> 1) ^ ((r >> 1) & 1)) + 16 * (c16 & 1),
+               a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_h);
+  }
+  cp_async_commit();
+  for (int i = tid; i < kTileRows * kKB2P; i += 128) {
+    const int r = i / kKB2P;
+    sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + i % kKB2P] : 127;
+  }
   float acc[4][4][4];  // [m16 tile][group 0 lo, hi, group 1 lo, hi][c]
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi)
@@ -1692,8 +1734,6 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
         }
       }
   };
-  load_w(wa, sa, 0);
-  load_w(wb, sb, KU);
   cp_async_wait<0>();
   __syncthreads();
   compute(wa, sa, 0);
@@ -3030,6 +3070,8 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   // DSGB10_PF_DOWN_CS=1)
   const bool cs13 = w.c1.code && w.c3.code, cs2 = w.c2.code != nullptr;
   const int upk = g_tune.upk >= 0 ? g_tune.upk : M >= kUpPipeRows ? kUpPipe : kUpKernel;
+  if ((cfg.phases & 5) == 5 && upk > 0 && upk < kUpPipe) a.early = kEarlyUp;  // only the scatter and the positions since the bucket
+  if ((cfg.phases & 12) == 12 && upk > 0 && upk < kUpPipe) a.early |= kEarlyDown;
   if ((cfg.phases & 4) && upk > 0) {
     launch_up_ws(a, upk, maxt, h, cs13, st);
   } else if (cfg.phases & 4) {

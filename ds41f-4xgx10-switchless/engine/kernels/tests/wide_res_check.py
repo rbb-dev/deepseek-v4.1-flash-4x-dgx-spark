@@ -2,7 +2,7 @@
 """The wide gates' pass line 2 (96 and 128 rows): registers, stack and local memory of every kernel instantiation.
 usage: wide_res_check.py LIB_OR_OBJECT...   (e.g. build96/kernels/libdsk_kernels.a)
        wide_res_check.py --selftest         (the rule on made-up lines: exit 0 when every case comes out as it must)
-Runs `cuobjdump -res-usage`, prints one line per kernel of the row-group families (k_gemv_fp8_rg, k_gemv_fp8_rs, k_atile_fp8,
+Runs `cuobjdump -res-usage`, prints one line per kernel of the row-group families (k_gemv_fp8_rg, k_gemv_fp8_rs, k_gemv_fp8_rp, k_gemv_fp8_rm, k_atile_fp8,
 k_gemv16_rg, k_gemv16_rgx, k_gemv16_prenorm, k_moe_up_rg, k_moe_down_rg, k_moe_down_ra, and the served 9..16-row down kernel
 k_moe_down_t16) and exits 1 when one has more than 255 registers, local memory, or a stack frame. k_moe_down_t16 has a stack frame by
 design (the served k_moe_down_r16's, 176 bytes, measured): for it the rule is at most
@@ -10,7 +10,7 @@ T16_STACK bytes (a grown frame fails), and its fit is test_kernels nmoe's F2-FIT
 k_moe_down_r16). Every other kernel still fails on any stack frame."""
 import re, subprocess, sys
 
-FAM = re.compile(r"k_gemv_fp8_rg|k_gemv_fp8_rs|k_atile_fp8|k_gemv16_rg|k_gemv16_rgx|k_gemv16_prenorm|k_moe_up_rg|k_moe_down_rg|k_moe_down_ra|k_moe_down_t16")
+FAM = re.compile(r"k_gemv_fp8_rg|k_gemv_fp8_rs|k_gemv_fp8_rp|k_gemv_fp8_rm|k_atile_fp8|k_gemv16_rg|k_gemv16_rgx|k_gemv16_prenorm|k_moe_up_rg|k_moe_down_rg|k_moe_down_ra|k_moe_down_t16")
 T16 = re.compile(r"k_moe_down_t16")
 T16_STACK = 176  # bytes: k_moe_down_t16's designed frame (= k_moe_down_r16<8, 4, true>'s)
 

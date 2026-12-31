@@ -25,7 +25,7 @@ constexpr size_t kQb = (size_t)kQ * kQLora, kQbS = (size_t)(kQ / 32) * (kQLora /
 constexpr size_t kOa = (size_t)kOPart * kWoaK, kOaS = (size_t)(kOPart / 32) * (kWoaK / 32);
 constexpr size_t kOb = (size_t)kDim * kOPart, kObS = (size_t)(kDim / 32) * (kOPart / 32);  // wo_b: whole already, by heads too
 constexpr size_t kSink = (size_t)kHeads * sizeof(float);
-static_assert(kQb % 64 == 0 && kQbS % 64 == 0 && kOa % 64 == 0 && kOaS % 64 == 0 && kSink % 16 == 0,
+static_assert(kQb % 128 == 0 && kQbS % 64 == 0 && kOa % 64 == 0 && kOaS % 64 == 0 && kSink % 16 == 0,
               "a slot of a gathered weight keeps every rank's slice aligned");
 // The whole buffers of the encoder's layers on one rank, and what they add beside the rank's own quarter of wq_b and wo_a (which decode
 // reads in its slot, so that it is held once).

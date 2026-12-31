@@ -102,12 +102,14 @@ __device__ __forceinline__ void kv_write_warp(const uint16_t* src_row, const flo
 __global__ void kv_write_kernel(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, Rope table,
                                 Window win, uint16_t* kv_out, int rows, const int* nrows) {
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
-  if (row >= rows || (nrows && row >= *nrows)) return;
-  float nw[16];
+  if (row < rows && !(nrows && row >= *nrows)) {
+    float nw[16];
 #pragma unroll
-  for (int j = 0; j < 16; ++j) nw[j] = bf2f(norm_w[lane * 16 + j]);
-  kv_write_warp(kv_pre + (size_t)row * kHead, nw, pos[row], rope_off(table, row), table, win_at(win, row),
-                kv_out ? kv_out + (size_t)row * kHead : nullptr, lane);
+    for (int j = 0; j < 16; ++j) nw[j] = bf2f(norm_w[lane * 16 + j]);
+    kv_write_warp(kv_pre + (size_t)row * kHead, nw, pos[row], rope_off(table, row), table, win_at(win, row),
+                  kv_out ? kv_out + (size_t)row * kHead : nullptr, lane);
+  }
+  pdl_done();
 }
 
 // DSpark's window writes: set blockIdx.x, warp r: row r < *count at position pos[r] (pos null: *pos0 + r;

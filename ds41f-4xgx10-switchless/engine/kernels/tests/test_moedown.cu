@@ -1,5 +1,6 @@
 // k_moe_down_ra's NCH 1 (one bulk copy a unit, the code words a unit ahead, the union's first unit asked for between its two parts) and
-// its pass forms (k_moe_up_rg's form 3 operands), also on the three copies (NCH 3 + D2, DSGB10_DOWN_NCH=4, served), against NCH 3 (the
+// its pass forms (k_moe_up_rg's form 3), also on NCH 3 (NCH 3
+// + D2, DSGB10_DOWN_NCH=4, served), against NCH 3 (the
 // kernel with DSGB10_DOWN_NCH unset) and k_moe_down_rg:
 //   bits   every form's whole y (M x 5120 words) against k_moe_down_rg's and NCH 3's, on the served route and on spread unions, at 9 / 16 / 17 /
 //          32 / 48 / 64 rows; the controls that must differ (the code words of the unit in place of its next one, a copy 16 bytes short,
@@ -216,7 +217,8 @@ static double ev_us(cudaEvent_t a, cudaEvent_t b) {
 
 // The forms. nch 3: the kernel with DSGB10_DOWN_NCH unset. nch 1 with fx: 0 step 1 (one copy, code words ahead, the union in two parts), 1 step 2 (and the pass
 // forms); the controls: 2 / 3 the code words of the unit in place of its next one (on 0 / 1), 4 / 5 a copy 16 bytes short (on 0 / 1), 9 the
-// activation scale selectors swapped (on 1). nch 4 (set_moe_down_nch): the three copies with the pass forms (fx 1), and its control (fx 9).
+// activation scale selectors swapped (on 1). nch 4: NCH 3
+// with the pass forms (fx 1), and its control (fx 9).
 // The first kNTimed forms are the timed ones.
 struct Form {
   const char* name;

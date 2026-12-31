@@ -343,6 +343,7 @@ struct Var {
   bool gate_split = false;  // the router gate on this rank's 96 rows, then an all-gather of the logits
   bool mixes = true;        // the side stream's mixes (hc_project, mix_ranks, the mix collective)
   bool standins = true;
+  bool qnorm = false;                     // wq_a + wkv behind an RMSNorm of its own, up to 16 rows
   bool moe_dyn = false;  // moe_up's task queue (MoeCfg::dyn)
   int moe_up = -1, moe_down = -1;  // MoE variants (MoeCfg::up/down, from 9 rows up16/down16); -1: the defaults
   bool head_sep = false;  // the head as rmsnorm + gemv_bf16 instead of the normed GEMV
@@ -365,6 +366,7 @@ struct Var {
   float pf_gbps = 230;
   std::string pf_t, pf_w;
   bool pf_empty = false, pf_tb = false;  // pf_tb: k_l2pf_tb's token bucket instead of k_l2pf's waves
+  bool keep = false;                      // the stream's lines stay in the L2 (attn.h hc_pre)
   bool pf_x = false, pf_x_stop = true;    // the engine's plan (dsk::l2pf_window), stopped by the arrivals or not
   // per call site: wq_a + wkv, wq_b (+ the indexer's), wo_b, Engram's wkv (FP8, tiled as model.cu has
   // them), wo_a, router gate, head
@@ -377,7 +379,8 @@ struct Var {
 // stages per warp), c<N> (their grids), mdyn (moe_up's task queue: tasks past the first wave to whichever CTA is free),
 // mu<N>, md<N> (the MoE's up and down variants: MoeCfg::up/down, from 9 rows up16/down16), hw2 (the head with
 // two warps along N, 32 rows a CTA: half the CTAs, each normalising x), hsep (the head as rmsnorm + gemv_bf16:
-// x normalised once), h1 (the head on one row), raw (with --scales: the experts' raw scales), hraw (with
+// x normalised once), qnorm (the same for wq_a + wkv), h1 (one
+// head row), raw (--scales: the experts' raw scales), hraw (
 // --head: the raw head), pfq, pfg, pfo, pfa (a paced L2 prefetch on a side stream: at the FFN's all-reduce the
 // next layer's wq_a + wkv and wq_b, at the attention's all-reduce the router gate, at the attention wo_a, at the
 // all-gather what pfq's budget left of wq_b; pf: pfq + pfg), pfr<G> (its pace, GB/s; 230), pfw<N> (chunks of 8
@@ -401,6 +404,7 @@ Var make_var(const std::string& n) {
     p = q + 1;
     if (f == "base") continue;
     if (f == "split") v.gate_split = true;
+    else if (f == "qnorm") v.qnorm = true;
     else if (f == "nomix") v.mixes = false;
     else if (f == "bare") v.mixes = false, v.standins = false;
     else if (f == "pers") v.cqa.ring = v.cqb.ring = v.cob.ring = v.ceng.ring = 0;
@@ -427,6 +431,7 @@ Var make_var(const std::string& n) {
     else if (f == "pfe") v.pf_empty = true;
     else if (f == "pfk") v.pf_tb = true;
     else if (f == "pfx") v.pf_x = true;
+    else if (f == "keep") v.keep = true;
     else if (f == "pfxn") v.pf_x = true, v.pf_x_stop = false;
     else if (f.rfind("pfT", 0) == 0 && f.size() > 3 && f.find_first_not_of("qboxg", 3) == std::string::npos)
       v.pf_t = f.substr(3);
@@ -819,7 +824,7 @@ void run(const Opts& o) {
     auto project = [&](int i) {
       if (!v.mixes) return;
       fork(sa);
-      attn::hc_project(U(x), R, hc_fn[i], 0, kD, chunks, false, sa);
+      attn::hc_project(U(x), R, hc_fn[i], 0, kD, chunks, false, sa, 0, v.keep);
     };
     k_step_in<<<R, 32, 0, st>>>();
     for (int L = 0; L < kL; ++L) {
@@ -832,7 +837,12 @@ void run(const Opts& o) {
       // ---- attention
       project(2 * L);
       const dsk::Fp8Seg seg[2] = {{d.wqa, d.sqa, qa, kQaPart}, {d.wkv, d.skv, kvx, kKvPart}};
-      normed_fp8(yraw, d.n_attn, seg, 2, kD, v.cqa, y, nullptr, yq, ys);
+      if (v.qnorm && R <= kG) {
+        dsk::rmsnorm(yraw, d.n_attn, R, kD, 1e-20f, y, yq, ys, st, 32 * v.cqa.wn * v.cqa.wk);
+        dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kD, v.cqa, st);
+      } else {
+        normed_fp8(yraw, d.n_attn, seg, 2, kD, v.cqa, y, nullptr, yq, ys);
+      }
       if (kv_src(L)) {
         const attn::CompressorWeights cw{L < 20 ? 2 : 1, U(d.cwkv), U(d.cwg), nullptr, nullptr, nullptr};
         for (int r0 = 0; r0 < R; r0 += attn::kMaxDecodeRows)  // attn's rows per call

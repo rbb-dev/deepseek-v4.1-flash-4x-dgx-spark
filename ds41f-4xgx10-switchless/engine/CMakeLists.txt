@@ -51,8 +51,19 @@ target_compile_definitions(store_trace_check_test PRIVATE ENGINE_SRC_DIR=\"${CMA
 # (needs cuobjdump) and fails when one reads early.
 add_executable(sass_pdl_check_test tools/sass_pdl_check_test.cpp)
 target_compile_definitions(sass_pdl_check_test PRIVATE ENGINE_SRC_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\")
-add_custom_target(sass_pdl_check COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_pdl_check.py $<TARGET_FILE:dsk_kernels>
-                  DEPENDS dsk_kernels COMMENT "sass_pdl_check: PDL kernels read their predecessor's output only after the wait")
+add_custom_target(sass_pdl_check COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_pdl_check.py --ldgsts $<TARGET_FILE:dsk_kernels>
+                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_pdl_check.py $<TARGET_FILE:dsattn>
+                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_pdl_check.py $<TARGET_FILE:dsmodel>
+                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_pdl_check.py $<TARGET_FILE:dspark>
+                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_pdl_check.py $<TARGET_FILE:dsgb10_comm>
+                  DEPENDS dsk_kernels dsattn dsmodel dspark dsgb10_comm COMMENT "sass_pdl_check: PDL kernels read their predecessor's output only after the wait")
+# tools/sass_early_check.py: loads before the wait, fences
+# tools/sass_ur_check.py: no unset register is read
+# (both need cuobjdump)
+add_custom_target(sass_early_check COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_early_check.py $<TARGET_FILE:dsk_kernels> $<TARGET_FILE:dsattn> $<TARGET_FILE:dsmodel> $<TARGET_FILE:dspark> $<TARGET_FILE:dsgb10_comm>
+                  DEPENDS dsk_kernels dsattn dsmodel dspark dsgb10_comm COMMENT "sass_early_check: early loads and start signs")
+add_custom_target(sass_ur_check COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_ur_check.py $<TARGET_FILE:dsk_kernels> $<TARGET_FILE:dsattn> $<TARGET_FILE:dsmodel> $<TARGET_FILE:dspark> $<TARGET_FILE:dsgb10_comm>
+                  DEPENDS dsk_kernels dsattn dsmodel dspark dsgb10_comm COMMENT "sass_ur_check: no unwritten uniform register")
 # Copy drafting replayed offline on recorded token streams (tools/copy_replay.cpp): the engine's own host matcher and gate
 # functions (model/copy.h) on conversations' ids; host only, no GPU. With no arguments it runs its self-test.
 add_executable(copy_replay tools/copy_replay.cpp)

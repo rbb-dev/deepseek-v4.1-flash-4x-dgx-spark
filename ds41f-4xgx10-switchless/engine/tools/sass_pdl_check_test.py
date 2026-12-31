@@ -4,7 +4,9 @@ moved the first step's scale load above the wait: must fail), the same kernel re
 loads are its routes and weights (must pass), a bf16 GEMV that prefetches its weights before the wait (must pass), and two
 hand-made down kernels: one reading the up kernel's output (Params.hq, 0x438) before its wait (must fail), one reading the router's
 idx (0x390) there as the down kernels do by design (must pass). Three hand-made ones of the kernels that take the experts over one by one, whose order is the
-fences behind the counts and not the wait: right (must pass), read before the count (must fail), no fence at all (must fail)."""
+fences behind the counts and not the wait: right (must pass), read before the count (must fail), no fence at all (must fail).
+One early read past 4,096 instructions (must fail). The row attention: q right behind each of its waits (must pass), on a path without one (must fail).
+sass_ur_check.py: hinted copies whose descriptor ptxas left unset (must fail), the same with it (must pass)."""
 import os
 import subprocess
 import sys
@@ -13,10 +15,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CHECK = os.path.join(HERE, "sass_pdl_check.py")
 DATA = os.path.join(HERE, "testdata", "sass_pdl")
 CASES = [("rs_ldg.sass", 1), ("rs_ldca.sass", 0), ("down_ra.sass", 0), ("gemv16_rg.sass", 0), ("down_hq_early.sass", 1),
-         ("down_idx_early.sass", 0), ("handed_ok.sass", 0), ("handed_early.sass", 1), ("handed_nofence.sass", 1)]
+         ("down_idx_early.sass", 0), ("handed_ok.sass", 0), ("handed_early.sass", 1), ("handed_nofence.sass", 1), ("five_digits.sass", 1),
+         ("attn_row_ok.sass", 0), ("attn_row_early.sass", 1)]
+UNSET = [("no_descriptor.sass", 1), ("descriptor.sass", 0)]  # sass_ur_check.py
 bad = 0
-for name, want in CASES:
-    r = subprocess.run([sys.executable, CHECK, os.path.join(DATA, name)], capture_output=True, text=True)
+for check, name, want in [(CHECK, *c) for c in CASES] + [(os.path.join(HERE, "sass_ur_check.py"), *c) for c in UNSET]:
+    r = subprocess.run([sys.executable, check, os.path.join(DATA, name)], capture_output=True, text=True)
     good = r.returncode == want
     bad += not good
     print("%s %-22s exit %d (want %d): %s" % ("ok  " if good else "FAIL", name, r.returncode, want,

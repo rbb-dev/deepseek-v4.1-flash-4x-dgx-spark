@@ -1,0 +1,8 @@
+Function : _ZN4attn_15attn_row_kernelILi2EEEvNS0_8AttnArgsE   (hand-made: q read on the path that has not waited: must fail)
+        /*0000*/                   LDC.64 R4, c[0x0][0x380] ;
+        /*0010*/              @!P0 BRA 0x30 ;
+        /*0020*/                   ACQBULK ;
+        /*0030*/              @P0  BRA 0x50 ;
+        /*0040*/                   LDG.E.128 R8, desc[UR4][R4.64] ;
+        /*0050*/                   ACQBULK ;
+        /*0060*/                   EXIT ;

@@ -246,16 +246,13 @@ int wide_mt() {
   static const int v = std::max(1, exact::wide_mt(getenv("DSGB10_WIDE_EXACT_MT")));
   return v;
 }
-// DSGB10_WIDE_EXACT_RS (0, 1, 2): the exact wide FP8 sites (wq_a + wkv, wq_b, wo_b, the Engram's GEMV) write the activations once in
-// the MMA's operand order and run the slice-serial row-group kernel (the same bits; kernels/gemv_fp8.cu): 1 at every row count, 2 each
-// site by the step's rows (exact::rs_runs), 0 / unset: the row-group kernel. The block's warps: 4 for wq_a + wkv (56 tiles), 16 for the
-// others. Each rank's own kernel choice: a step's collectives are the same in every mode, so the ranks need not agree on it.
+// DSGB10_WIDE_EXACT_RS (0, 1, 2): exact::fp8_form's kernels,
+// the same bits and collectives; the ranks need not agree
 int wide_rs_mode() {
   static const int v = [] {
     const int x = std::max(0, exact::wide_rs(getenv("DSGB10_WIDE_EXACT_RS")));
     if (x == 2)
-      std::fprintf(stderr, "exact shared steps: the slice-serial kernel by site and rows (DSGB10_WIDE_EXACT_RS=2: wq_a + wkv up to 80 rows "
-                   "and wq_b with the indexer up to 32 on the row-group kernel)\n");
+      std::fprintf(stderr, "exact shared steps: the projections' kernels by site and rows (DSGB10_WIDE_EXACT_RS=2)\n");
     else if (x == 1)
       std::fprintf(stderr, "exact shared steps: the slice-serial kernel at every row count (DSGB10_WIDE_EXACT_RS=1)\n");
     else
@@ -591,17 +588,16 @@ void Model::Impl::inject(Sink* sink, int L, const char* name, int pos0, int R, v
 
 // The slices of wq_a, wkv, wo_b (and their scales) and Engram's wkv concatenate rank by rank (the L1 tiles of 8 rows
 // and the scale rows of 32 are whole per rank), so slot r of a gathered buffer holds rank r's tensor byte for byte.
-// Slot offsets are multiples of 64 bytes (the scales' 1,600, 640, 10,240 and 38,400 B slots are the smallest steps);
-// the GEMVs need 4 (scales) and 16 (weights) of them (gemv_fp8.cu: seg.S, seg.W).
+// Slots: weights in 128 bytes, scales in 64 (gemv_fp8.cu)
 namespace {
 constexpr size_t kSlotQa = (size_t)kQaPart * kDim, kSlotQaS = (size_t)kQaPart / 32 * (kDim / 32);
 constexpr size_t kSlotKv = (size_t)kKvPart * kDim, kSlotKvS = (size_t)kKvPart / 32 * (kDim / 32);
 constexpr size_t kSlotOb = (size_t)kDim * kOPart, kSlotObS = (size_t)(kDim / 32) * (kOPart / 32);
 constexpr size_t kSlotGate = (size_t)kGatePart * kDim * 2;
 constexpr size_t kSlotEw = (size_t)kEngramN * kEngramK, kSlotEwS = (size_t)kEngramN / 32 * (kEngramK / 32);
-static_assert(kSlotQa % 64 == 0 && kSlotQaS % 64 == 0 && kSlotKv % 64 == 0 && kSlotKvS % 64 == 0 &&
-                  kSlotOb % 64 == 0 && kSlotObS % 64 == 0 && kSlotGate % 64 == 0 && kSlotEw % 64 == 0 && kSlotEwS % 64 == 0,
-              "a slot of a gathered weight must keep every rank's slice 64-byte aligned");
+static_assert(kSlotQa % 128 == 0 && kSlotQaS % 64 == 0 && kSlotKv % 128 == 0 && kSlotKvS % 64 == 0 &&
+                  kSlotOb % 128 == 0 && kSlotObS % 64 == 0 && kSlotGate % 128 == 0 && kSlotEw % 128 == 0 && kSlotEwS % 64 == 0,
+              "a slot of a gathered tensor must keep every rank's slice aligned: weights 128 bytes, scales 64");
 }  // namespace
 
 void Model::Impl::reserve_gathered(bool engram) {
@@ -648,7 +644,8 @@ void* Model::Impl::gathered_dest(const std::string& name, uint64_t bytes) {
   for (const Row& r : rows) {
     if (what != r.name || !(g.*r.buf) || bytes != r.slot) continue;
     uint8_t* at = g.*r.buf + (size_t)rank * r.slot;
-    if (reinterpret_cast<uintptr_t>(at) % 64) die("gathered weights: %s would sit at %p, not 64-byte aligned", name.c_str(), (void*)at);
+    const int al = what.find(".weight") != std::string::npos ? 128 : 64;
+    if (reinterpret_cast<uintptr_t>(at) % al) die("gathered weights: %s would sit at %p, not %d-byte aligned", name.c_str(), (void*)at, al);
     ++alias_n, alias_bytes += r.slot;
     return at;
   }
@@ -659,8 +656,8 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   ch = ring.dev();
   host_ring = &ring;
   store_notes();
-  auto need = [&](const std::string& n, dsw::DType t, std::initializer_list<int64_t> shape) -> uint8_t* {
-    const dsw::DeviceTensor& d = wf[n];
+  auto need = [&](const std::string& n, dsw::DType t, std::initializer_list<int64_t> shape, bool side = false) -> uint8_t* {
+    const dsw::DeviceTensor& d = side ? wf.paired(n) : wf[n];  // side: may lie beside its partner
     if (d.dtype != t || d.ndim != (int)shape.size())
       die("weights: %s has dtype %s ndim %d", n.c_str(), dsw::dtype_name(d.dtype), d.ndim);
     int i = 0;
@@ -682,7 +679,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     scratch = dalloc<uint8_t>(bytes);
     scratch_bytes = bytes;
   };
-  auto layout = [&](const std::string& n) { return wf[n].layout; };
+  auto layout = [&](const std::string& n) { return wf.paired(n).layout; };
   auto tile8 = [&](const std::string& n, uint8_t* p, int N, int Kb, Layout want) {
     const Layout l = layout(n);
     if (l == want) return;
@@ -767,9 +764,9 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     {
       dsk::MoeWeights& m = w.moe;
       const std::string e = p + "ffn.experts.";
-      uint8_t* w1 = need(e + "w1.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2});
+      uint8_t* w1 = need(e + "w1.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2}, true);
       uint8_t* s1 = need(e + "w1.scale", DType::F8_E8M0, {kExperts, kInterPart, kDim / 32});
-      uint8_t* w3 = need(e + "w3.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2});
+      uint8_t* w3 = need(e + "w3.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2}, true);
       uint8_t* s3 = need(e + "w3.scale", DType::F8_E8M0, {kExperts, kInterPart, kDim / 32});
       uint8_t* w2 = need(e + "w2.weight", DType::E2M1X2, {kExperts, kDim, kInterPart / 2});
       uint8_t* s2 = need(e + "w2.scale", DType::F8_E8M0, {kExperts, kDim, kInterPart / 32});
@@ -777,6 +774,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       tile4(e + "w3", w3, s3, kExperts * kInterPart, kDim);
       tile4(e + "w2", w2, s2, kExperts * kDim, kInterPart);
       m.w1 = w1, m.s1 = s1, m.w3 = w3, m.s3 = s3, m.w2 = w2, m.s2 = s2;
+      m.step13 = dsw::side_step(wf.paired(e + "w1.weight"), wf.paired(e + "w3.weight"), dsk::kExpertBytes13);
       // the scales' 1-bit codes (dsk::scale_code), which the decode and prefill MoE kernels read; the codes'
       // raw groups read the scales themselves, which stay
       const size_t n13 = dsk::scale_code_words(kExperts, kInterPart, kDim / 32);
@@ -1052,7 +1050,7 @@ void Model::Impl::engram_apply(int L, int R) {
   if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
     dsk::GemvCfg ce = c8k;
-    ce.rs = exact::rs_runs(wide_rs_mode(), exact::kRsEngram, R) ? 16 : 0;
+    exact::use_form(ce, exact::fp8_form(wide_rs_mode(), exact::kRsEngram, R));
     dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, ce, st);
   } else if (eg) {  // exact: the decode GEMV in groups
     for (int r0 = 0; r0 < R; r0 += eg)
@@ -1083,6 +1081,7 @@ void Model::Impl::indexer(int L, int R, int ctx) {
   const attn::IndexKeys ik0 = step_keys(kv_slot(kv_source(L)));
   for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
     const int m = std::min(kDecodeRows, R - r0);
+    if (r0) CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));  // each search behind that kernel, not the first alone
     attn::IndexKeys ik = ik0;
     if (ik.slot) ik.slot += r0;
     const attn::IndexSel top{kIdxTopk, topk[slot] + (size_t)r0 * kIdxTopk, topkey[slot] + (size_t)r0 * kIdxTopk, kIdxTopk};
@@ -1130,8 +1129,8 @@ void Model::Impl::indexer(int L, int R, int ctx) {
 // only when an up block exits, docs/engine.md), at 17+ rows by ops::mix_allreduce.
 void Model::Impl::project(const bf16* stream, int L, int h, int R) {
   fork(sa);
-  attn::hc_project(U(stream), R, lw[L].hc_fn[h], kDim * rank, kDim * (rank + 1), hc_chunks, false, sa,
-                  lw[L].hc_ld);
+  attn::hc_project(U(stream), R, lw[L].hc_fn[h], kDim * rank, kDim * (rank + 1), hc_chunks, true, sa,
+                  lw[L].hc_ld, exact::stream_keep(R));
 }
 
 // On entry yraw holds hc_pre(x, pre_mix) before attn_norm (the previous FFN's allreduce_hc made it).
@@ -1160,7 +1159,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if ((wx & 65) == 65) {  // exact wide: the 16-row GEMV's sums, one read of the weights
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
     dsk::GemvCfg ca = c8k;
-    ca.rs = exact::rs_runs(wide_rs_mode(), exact::kRsWqaWkv, R) ? 4 : 0;
+    exact::use_form(ca, exact::fp8_form(wide_rs_mode(), exact::kRsWqaWkv, R));
     dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, ca, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
@@ -1171,8 +1170,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(yq, ys, R, seg, 2, kDim, st);
-  } else if (R > dsk::kLowRows && unfused16()) {  // night: 9..16 rows: norm once, then the plain r16 GEMV (same bits)
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+  } else if ((R == 1 || R > dsk::kLowRows) && unfused16()) {  // the norm in a launch of its own (same bits)
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));
     dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);  // c8k: the fused call's split-K, same bits
   } else {
     dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, y);
@@ -1202,7 +1201,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const bool keys_first = ncomp && idx_src(L);
   auto window = [&] { attn::kv_write(U(kvx), U(w.kv_norm), pos_d, tab, win, nullptr, R, sb, real); };
   fork(sb);
-  if (!keys_first) window();
+  if (!keys_first) {
+    window();
+    CUDA_CHECK(cudaEventRecord(ev_keys, sb));
+  }
   if (ncomp) {
     const int k = kv_slot(L);
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
@@ -1226,7 +1228,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if ((wx & 65) == 65) {  // exact wide
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::GemvCfg cq = c8k;
-    cq.rs = exact::rs_runs(wide_rs_mode(), idx_src(L) ? exact::kRsWqbIx : exact::kRsWqb, R) ? 16 : 0;
+    exact::use_form(cq, exact::fp8_form(wide_rs_mode(), idx_src(L) ? exact::kRsWqbIx : exact::kRsWqb, R));
     dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
@@ -1246,7 +1248,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       cq.rs = 8;
       dsk::gemv_fp8z(oq, os, R, z, idx_src(L) ? 2 : 1, kQLora, cq, st);
     } else {
-      cq.rs = rs_few() >= 2 ? 8 : 0;
+      cq.rs = rs_few() < 2 ? 0 : idx_src(L) ? 16 : 8;
       dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
     }
   } else {
@@ -1255,12 +1257,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                        dsk::hide2_on(dsk::kHide2Wqb, R) ? cqb2 : c8k, st);
   }
   if (!dsk::l2pf_early(R)) l2pf(3, L, R);
-  if (keys_first) CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));
-  else join(sb);
+  CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));  // behind sb's first kernel (pdl_done)
   if (idx_src(L)) {
     after(st, sx);  // the head weights
     indexer(L, R, ctx);
-    if (keys_first) join(sb);
+    join(sb);  // and the attention: behind sb's last
     if (dumps) dump(sink, L, "index_topk", pos0, R, topk[idx_slot(L)], kIdxTopk * 4);
     if (dumps && L == 20) dump(sink, L, "pool", pos0, R, pool, kPoolBlocks * 4);
   }
@@ -1269,7 +1270,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int* tk = L < 2 ? nullptr : topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
   attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), 2 + kmax / 64,
-                    attn::AttnScratch{po, pml, kMaxSplits}, st, true);
+                    attn::AttnScratch{po, pml, kMaxSplits}, st, true,
+                    (picks_old(L) ? attn::kOldPicks : 0) | (R <= dsk::kLowRows ? attn::kOldWindow : 0));
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
   if ((wx & 66) == 66) {  // exact wide: wo_a and wo_b with the 16-row kernels' sums, one read of the weights
@@ -1277,7 +1279,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::GemvCfg cb = c8;
     cb.mt = wide_mt();
-    cb.rs = exact::rs_runs(wide_rs_mode(), exact::kRsWob, R) ? 16 : 0;
+    exact::use_form(cb, exact::fp8_form(wide_rs_mode(), exact::kRsWob, R));
     dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);
   } else if ((wx | lx) & 2) {  // exact: wo_a and wo_b as the 16-row (wide) or 8-row (9..16 rows) step runs them, in groups
     const size_t ostride = (size_t)(kOPart / kOGroupRows) * kWoaK;
@@ -1310,10 +1312,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   ablit::rows_bf16(U(part), R, kDim, ab, L, in_d, st, oq, os);  // this rank's partial: the all-reduce sums projected parts
   l2pf(4, L, R);
   join(sa);
+  const bool keep = exact::stream_keep(R);
   if (two_rounds(ch, false, R)) {  // two rounds (same bits)
-    ops::allreduce_hc_rs(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
+    ops::allreduce_hc_rs(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st, keep);
   } else if (R > kDecodeRows && wide_ar()) {  // bulk all-reduce + the separate kernels (same bits)
-    ops::allreduce_hc_bulk(ch, part, false, wide_ar_mode(), R, x, a_post, a_comb, a_pre, mid, yraw, sub, nullptr, st);
+    ops::allreduce_hc_bulk(ch, part, false, wide_ar_mode(), R, x, a_post, a_comb, a_pre, mid, yraw, sub, nullptr, st, keep);
   } else {
     ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
   }
@@ -1333,8 +1336,16 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
 // Options::l2pf (kernels/l2pf.cu): while the window's collective (1, 2, 4) or the attention (3) leaves DRAM idle, a
 // paced prefetch into L2 of the weights layer L's step reads next, on sc. It writes nothing the model reads.
 void Model::Impl::l2pf(int win, int L, int R) {
-  if (!sc || L >= opt.n_layers) return;
+  if (!sc || L > opt.n_layers || (L == opt.n_layers && win != 1)) return;
   if (const L2pfSkip& k = l2pf_skip(); R >= k.lo && R <= k.hi && ((k.wins >> win) & 1)) return;  // DSGB10_L2PF_SKIP (no fork: see sc_live)
+  if (L == opt.n_layers) {
+    dsk::L2pfTarget h[dsk::kL2pfTargets] = {};
+    h[dsk::kL2pfGate] = {{!cert_cap ? head : cert.four.rows ? cert.four.coarse : cert.h8}, {(size_t)8 << 20}};
+    fork(sc);
+    sc_live = true;
+    dsk::l2pf_window(h, L, win, R, ch.ready, ch.seq, l2s, sc);
+    return;
+  }
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
@@ -1353,6 +1364,46 @@ void Model::Impl::l2pf(int win, int L, int R) {
   sc_live = true;
   const bool coll = win != 3;  // the attention's window has no collective to stop it
   dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc);
+}
+
+// Behind the last layer: what is read next
+void Model::Impl::tail_fetch(const void* const* p, const size_t* n, int count, int site, float us, dsk::L2pfWhen when) {
+  if (!sc || !dsk::hide2_on(dsk::kHide2Draft, 0)) return;
+  if (dsk::L2pfPlan plan; !dsk::l2pf_draft_plan(p, n, count, site, &plan, us)) return;
+  fork(sc);
+  sc_live = dsk::l2pf_draft(p, n, count, site, sc, us, when);
+}
+void Model::Impl::tail_join() {
+  if (sc && sc_live) join(sc);
+  sc_live = false;
+}
+void Model::Impl::accept_fetch(float us, dsk::L2pfWhen when) {
+  if (!accept_near) return;
+  const void* p[2];
+  size_t n[2];
+  spec->draft->accept_weights(p, n);
+  tail_fetch(p, n, 2, 5, us, when);
+}
+// The first layer's: the first behind the word chain, the rest
+// beside the choice of the next rows
+constexpr size_t kNextFirst = (size_t)4 << 20;
+void Model::Impl::next_weights() {
+  const LayerW& w = lw[opt.first_layer];
+  dspark::Draft::Next first[2] = {};
+  for (auto& x : sp_next) x = {};
+  const auto put = [&](int k, const uint8_t* qb, size_t nqb, dsk::L2pfWhen when) {
+    const size_t a = std::min(nqb, kNextFirst);
+    first[k] = {{w.wqa, w.sqa, w.wkv, w.skv, qb}, {(size_t)kQaPart * kDim, (size_t)kQaPart / 32 * (kDim / 32), (size_t)kKvPart * kDim, (size_t)kKvPart / 32 * (kDim / 32), a}, when};
+    sp_next[k] = {{qb + a, w.sqb, w.woa}, {nqb - a, (size_t)kQ / 32 * (kQLora / 32), (size_t)kOPart * kWoaK}, when};
+  };
+  const size_t plain = (size_t)kQ * kQLora;
+  if (packed(w, 1)) put(0, w.z_wqb.data, w.zn_wqb, {&in_d->rows, 1, dsk::kLowRows}), put(1, w.wqb, plain, {&in_d->rows, dsk::kLowRows + 1, kMaxRows});
+  else put(0, w.wqb, plain, {});
+  spec->draft->set_next(first);
+}
+void Model::Impl::next_fetch() {
+  for (const auto& x : sp_next)
+    if (x.p[0]) tail_fetch(x.p, x.n, 3, 6, 35, x.when);
 }
 
 // ---- FFN ----------------------------------------------------------------------------------------
@@ -1493,10 +1544,11 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   l2pf(1, L + 1, R);
   join(sa);  // the mixes (posted: hc_project_post and mix_finish; nothing between takes a ring number)
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
+  const bool keep = exact::stream_keep(R);
   if (two_rounds(ch, true, R)) {  // two rounds (same bits)
-    ops::allreduce_hc_rs(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
+    ops::allreduce_hc_rs(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st, keep);
   } else if (R > kDecodeRows && wide_ar()) {  // bulk all-reduce + the separate kernels (same bits)
-    ops::allreduce_hc_bulk(ch, ymoe, true, wide_ar_mode(), R, mid, f_post, f_comb, next_pm, x, yraw, sub, ymoe, st);
+    ops::allreduce_hc_bulk(ch, ymoe, true, wide_ar_mode(), R, mid, f_post, f_comb, next_pm, x, yraw, sub, ymoe, st, keep);
   } else {
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st,
                       R == 1 && dsk::amoe_on());
@@ -1898,6 +1950,8 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 #endif
 }  // namespace
 
+constexpr float kAcceptUs = 75, kSampleUs = 25;  // the head's stages behind the scan; the sampler alone
+constexpr int kAcceptRows = 24;                  // a step's, at most, for the first
 void Model::Impl::cert_head(int R) {
   if (R > (cert.four.rows ? kCert4Rows : kCertRows)) die("model: a certified body of %d rows", R);
   // the exact head's own normed rows, bit for bit (its thread count): the bound is about one x
@@ -1905,9 +1959,11 @@ void Model::Impl::cert_head(int R) {
   else dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
   if (const Cert4& f = cert.four; f.rows) {
     cert4_scan(f, hfin, R, kVocabPart * rank, in_d, cert.samp, st);
+    if (R <= kAcceptRows) accept_fetch(kAcceptUs, {f.state, 1, 1});
     comm::argmax_rows(ch, f.best, f.gbest, cert4_best_rows(R), st);  // COLLECTIVE: each row's threshold over the ranks
     cert4_rest(f, hfin, R, kVocabPart * rank, in_d, logits, st);
     dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, f.mask, st, R > kDecodeRows ? hfin : nullptr);
+    accept_fetch(kSampleUs, R <= kAcceptRows ? dsk::L2pfWhen{f.state, 0, 0} : dsk::L2pfWhen{});  // 0: not served
 #ifdef DSGB10_DEV
     if (cert.check) {
       dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, R, head, true, kVocabPart, kDim, cert.logits2, chead, st, nullptr);
@@ -2066,6 +2122,10 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   // DSGB10_L2PF_MAXR: "join(sc) on a stream with no captured work" at the start), and DSGB10_L2PF_SKIP can skip every window of a step
   if (sc && sc_live) join(sc);
   sc_live = false;
+  if (exact::stream_keep(R)) {  // beside the head
+    fork(sa);
+    attn::stream_release(U(x), U(mid), R, sa);
+  }
   // final norm (fused into the vocab-split head; yraw is the final collapse) and the sampling
   if (dumps) {
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
@@ -2095,6 +2155,8 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     if (head_coded) dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
     else dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
   }
+  if (exact::stream_keep(R)) join(sa);
+  if (!cert_cap) accept_fetch(kSampleUs);
   if (flags & kFlagLogits) {
     comm::allgather(ch, logits, lgath, (size_t)R * kVocabPart * 4, st);
     if (lead) {

@@ -1,5 +1,7 @@
 // The sparse attention with a row in one CTA (sparse_attn.cu attn_row_kernel) against a CTA a block and the combine kernel: every output bit, on random state, for
 // 1 to 128 rows of one or many sessions, short and long contexts, full, short and empty picks. No reference data.
+// Then with q and the step's own rows late (kOldPicks,
+// kOldWindow).
 //   attn_row_test          the bits, with a control (one key's code changed in the one form only must show)
 //   attn_row_test ncu N    four calls of N rows for a profiler
 //   attn_row_test time     microseconds a layer of both forms, by rows: PDL chains of 40 layers, codes as a model's (no zero exponents)
@@ -105,13 +107,84 @@ struct Step {
   }
 };
 
-void run(const State& st, const Step& x, int pool, int kmax, uint16_t* out, cudaStream_t s) {
+void run(const State& st, const Step& x, int pool, int kmax, uint16_t* out, cudaStream_t s, int old = 0) {
   attn::Window w{st.wkv.p + (size_t)pool * st.sessions * attn::kRing * kHead, st.wsc.p + (size_t)pool * st.sessions * attn::kRing * 16};
   w.slot = x.slot.p, w.kv_stride = (size_t)attn::kRing * kHead, w.sc_stride = (size_t)attn::kRing * 16;
   attn::Compressed c{st.ckv.p + (size_t)pool * st.sessions * st.cap * (kHead / 2), st.csc.p + (size_t)pool * st.sessions * st.cap * 32, (int)st.cap};
   c.slot = x.slot.p, c.list = st.list.p, c.list_stride = 1;
   attn::sparse_attn(st.q.p, x.pos.p, {}, x.rows, attn::Rope(st.table.p), w, c, x.topk.p, kmax, st.sink.p, out, 2 + kmax / 64,
-                    attn::AttnScratch{st.po.p, st.pml.p, kSplits}, s, true);
+                    attn::AttnScratch{st.po.p, st.pml.p, kSplits}, s, true, old);
+}
+
+// What a step writes just before its attention
+struct Fresh {
+  uint4 *q, *kv, *sc, *topk;
+};
+constexpr int kQ16 = kMaxRows * kHeads * kHead / 8;
+// `to` from `from`, ns late; the next kernel starts at once
+__global__ void k_late(Fresh to, Fresh from, const int* pos, const int* slot, int rows, unsigned long long ns) {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  unsigned long long t0, t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+  do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  while (t - t0 < ns);
+  const int tid = threadIdx.x;
+  for (int i = tid; i < kQ16; i += 1024) to.q[i] = from.q[i];
+  for (int i = tid; i < rows * kTopk / 4 && from.topk; i += 1024) to.topk[i] = from.topk[i];
+  for (int i = tid; i < rows * 33; i += 1024) {
+    const int r = i / 33, c = i % 33, at = slot[r] * attn::kRing + (pos[r] & (attn::kRing - 1));
+    if (c < 32) to.kv[at * 32 + c] = from.kv[at * 32 + c];
+    else to.sc[at] = from.sc[at];
+  }
+}
+
+int late() {
+  int fails = 0, n = 0, seen = 0;
+  const State st(32, 3000, true);
+  const size_t rowb = (size_t)kHeads * kHead, ring = (size_t)st.sessions * attn::kRing;
+  Dev<uint16_t> a(kMaxRows * rowb), b(kMaxRows * rowb);
+  Dev<uint4> q(kQ16), bad(kQ16), kv(ring * 32), sc(ring), none((size_t)kMaxRows * kTopk / 4);
+  CUDA_CHECK(cudaMemcpy(q.p, st.q.p, (size_t)kQ16 * 16, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemset(bad.p, 0x3f, (size_t)kQ16 * 16)); CUDA_CHECK(cudaMemset(none.p, 0xff, none.n * 16));
+  CUDA_CHECK(cudaMemcpy(kv.p, st.wkv.p, ring * kHead, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(sc.p, st.wsc.p, ring * 16, cudaMemcpyDeviceToDevice));
+  auto at = [](auto* p) { return reinterpret_cast<uint4*>(p); };
+  const size_t pool1 = ring * kHead;  // pool 0 is the step's, pool 1's rows are the wrong ones
+  for (int kmax : {0, kTopk})
+    for (int last : {1, 63, 64, 126, 127, 128, 190, 2900})
+      for (int rows : {1, 2, 5, 8, 9, 13, 16, 24, 33})
+        for (int picks : {-1, kTopk})
+          for (int form : {0, 1}) {
+            if (kmax != kTopk && picks == kTopk) continue;
+            const Step x(st, rows, std::min(rows, rows > 8 ? 1 + rows / 6 : 1 + rows / 3), last, picks);
+            Dev<uint4> topk((size_t)rows * kTopk / 4);
+            CUDA_CHECK(cudaMemcpy(topk.p, x.topk.p, topk.n * 16, cudaMemcpyDeviceToDevice));
+            const Fresh to{at(st.q.p), at(st.wkv.p), at(st.wsc.p), at(x.topk.p)}, right{q.p, kv.p, sc.p, topk.p};
+            attn::set_row_attn_min(form);
+            for (const bool control : {false, true}) {
+              if (control && (!kmax || last != 2900 || picks != kTopk)) continue;
+              CUDA_CHECK(cudaMemset(a.p, 0xee, a.n * 2)); CUDA_CHECK(cudaMemset(b.p, 0xee, b.n * 2));
+              k_late<<<1, 1024>>>(to, right, x.pos.p, x.slot.p, rows, 0);
+              run(st, x, 0, kmax, a.p, 0);
+              const Fresh wrong{bad.p, at(st.wkv.p + pool1), at(st.wsc.p + ring * 16), control ? none.p : nullptr};
+              k_late<<<1, 1024>>>(to, wrong, x.pos.p, x.slot.p, rows, 0);
+              CUDA_CHECK(cudaDeviceSynchronize());
+              k_late<<<1, 1024>>>(to, right, x.pos.p, x.slot.p, rows, 100000);
+              run(st, x, 0, kmax, b.p, 0, (kmax ? attn::kOldPicks : 0) | attn::kOldWindow);
+              CUDA_CHECK(cudaDeviceSynchronize());
+              const auto ha = a.host(), hb = b.host();
+              size_t d = 0;
+              for (size_t i = 0; i < ha.size(); ++i) d += ha[i] != hb[i];
+              ++n;
+              if (control) ++seen, fails += d == 0;
+              else fails += d != 0;
+              if (control ? !d : d != 0)
+                std::printf("FAIL late%s, kmax %d last %d rows %d picks %d form %d: %zu outputs differ\n", control ? " control: the picks came late and it did not show" : "", kmax, last, rows,
+                            picks, form, d);
+            }
+          }
+  std::printf("attn_row_test late: %d cases (%d controls that must differ), %d failed\n", n, seen, fails);
+  return fails ? 1 : 0;
 }
 
 int bits() {
@@ -226,5 +299,6 @@ int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   if (argc > 1 && !std::strcmp(argv[1], "time")) return times(), 0;
   if (argc > 2 && !std::strcmp(argv[1], "ncu")) return profile(atoi(argv[2])), 0;
-  return bits();
+  const int f = bits();
+  return late() | f;
 }

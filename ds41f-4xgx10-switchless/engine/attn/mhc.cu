@@ -124,9 +124,11 @@ __global__ void hc_finish_kernel(const float* partial, int rows, const float* sc
 
 // y = bf16(((p0 x0 + p1 x1) + p2 x2) + p3 x3), products rounded as torch's materialised product;
 // optionally RMSNorm(5120) of y after. One CTA (256 threads, 20 columns each) per row.
+template <bool kKeep>
 __global__ void __launch_bounds__(256) hc_pre_kernel(const uint16_t* x, const float* pre, const uint16_t* norm_w,
                                                      uint16_t* y, uint16_t* y_raw) {
   __shared__ float red[8];
+  const StreamIo<kKeep> io;
   pdl_trigger();
   pdl_wait();
   int r = blockIdx.x;
@@ -137,9 +139,9 @@ __global__ void __launch_bounds__(256) hc_pre_kernel(const uint16_t* x, const fl
 #pragma unroll
   for (int i = 0; i < kDim / 256; ++i) {
     int d = threadIdx.x + 256 * i;
-    float a = __fadd_rn(__fmul_rn(p0, bf2f(xr[d])), __fmul_rn(p1, bf2f(xr[kDim + d])));
-    a = __fadd_rn(a, __fmul_rn(p2, bf2f(xr[2 * kDim + d])));
-    a = __fadd_rn(a, __fmul_rn(p3, bf2f(xr[3 * kDim + d])));
+    float a = __fadd_rn(__fmul_rn(p0, bf2f(io.ld(xr + d))), __fmul_rn(p1, bf2f(io.ld(xr + kDim + d))));
+    a = __fadd_rn(a, __fmul_rn(p2, bf2f(io.ld(xr + 2 * kDim + d))));
+    a = __fadd_rn(a, __fmul_rn(p3, bf2f(io.ld(xr + 3 * kDim + d))));
     v[i] = bfround(a);
     ss = __fadd_rn(ss, __fmul_rn(v[i], v[i]));
   }
@@ -167,33 +169,46 @@ __global__ void __launch_bounds__(256) hc_pre_kernel(const uint16_t* x, const fl
 }
 
 // y[j] = bf16(post[j] sub + (((c0j r0 + c1j r1) + c2j r2) + c3j r3)), cij = comb[i][j]
+template <bool kKeep>
 __global__ void __launch_bounds__(256) hc_post_kernel(const uint16_t* sub, const uint16_t* res, const float* post,
                                                       const float* comb, uint16_t* y) {
+  const StreamIo<kKeep> io;
   pdl_trigger();
   pdl_wait();
   int r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
   const uint16_t* rr = res + (size_t)r * kHcDim;
   float s = bf2f(sub[(size_t)r * kDim + d]);
-  float x0 = bf2f(rr[d]), x1 = bf2f(rr[kDim + d]), x2 = bf2f(rr[2 * kDim + d]), x3 = bf2f(rr[3 * kDim + d]);
+  float x0 = bf2f(io.ld(rr + d)), x1 = bf2f(io.ld(rr + kDim + d)), x2 = bf2f(io.ld(rr + 2 * kDim + d)), x3 = bf2f(io.ld(rr + 3 * kDim + d));
   const float* cb = comb + r * 16;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     float a = __fadd_rn(__fmul_rn(cb[j], x0), __fmul_rn(cb[4 + j], x1));
     a = __fadd_rn(a, __fmul_rn(cb[8 + j], x2));
     a = __fadd_rn(a, __fmul_rn(cb[12 + j], x3));
-    y[(size_t)r * kHcDim + j * kDim + d] = f2bf(__fadd_rn(__fmul_rn(post[r * 4 + j], s), a));
+    io.st(y + (size_t)r * kHcDim + j * kDim + d, f2bf(__fadd_rn(__fmul_rn(post[r * 4 + j], s), a)));
   }
 }
 
 // ---- the fused decode path: two kernels per sublayer -------------------------------------------
 
+// Both buffers' kept lines back to the normal priority
+__global__ void __launch_bounds__(256) stream_release_kernel(const uint8_t* a, const uint8_t* b, size_t lines) {
+  pdl_trigger();
+  pdl_wait();
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < lines; i += (size_t)gridDim.x * blockDim.x) {
+    asm volatile("applypriority.global.L2::evict_normal [%0], 128;" ::"l"(a + i * 128) : "memory");
+    asm volatile("applypriority.global.L2::evict_normal [%0], 128;" ::"l"(b + i * 128) : "memory");
+  }
+}
+
 // hc_partial_kernel's chunks of the stream x over columns [k0, k1) (multiples of 512), without the sum:
 // grid ((k1 - k0) / 512, row groups of 8); fn is loaded before the PDL wait.
+template <bool kKeep>
 __global__ void __launch_bounds__(256) hc_project_kernel(const uint16_t* x, int rows, const float* fn, int ld,
                                                          int koff, int k0, float* chunks) {
   __shared__ __align__(16) float xs[kHcRows][kHcChunk];
   pdl_trigger();
-  hc_project_block(xs, x, rows, fn, ld, koff, k0, chunks);  // mhc_dev.cuh: fn is loaded before the PDL wait
+  hc_project_block<kKeep>(xs, x, rows, fn, ld, koff, k0, chunks);  // mhc_dev.cuh: fn is loaded before the PDL wait
 }
 
 // One CTA per row: the partials summed in hc_sum_chunks_kernel's order, hc_finish_kernel's Sinkhorn on 16
@@ -310,20 +325,26 @@ void hc_finish(const float* partial, int rows, const float* scale, const float* 
 }
 
 void hc_pre(const uint16_t* x, const float* pre, int rows, const uint16_t* norm_w, uint16_t* y, uint16_t* y_raw,
-            cudaStream_t s, bool pdl) {
-  launch(hc_pre_kernel, dim3(rows), dim3(256), 0, s, pdl, x, pre, norm_w, y, y_raw);
+            cudaStream_t s, bool pdl, bool keep) {
+  launch(keep ? hc_pre_kernel<true> : hc_pre_kernel<false>, dim3(rows), dim3(256), 0, s, pdl, x, pre, norm_w, y, y_raw);
 }
 
 void hc_post(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, int rows, uint16_t* y,
-             cudaStream_t s, bool pdl) {
-  launch(hc_post_kernel, dim3(kDim / 256, rows), dim3(256), 0, s, pdl, sub, res, post, comb, y);
+             cudaStream_t s, bool pdl, bool keep) {
+  launch(keep ? hc_post_kernel<true> : hc_post_kernel<false>, dim3(kDim / 256, rows), dim3(256), 0, s, pdl, sub, res, post, comb, y);
+}
+
+void stream_release(const uint16_t* a, const uint16_t* b, int rows, cudaStream_t s) {
+  const size_t lines = (size_t)rows * kHcDim * 2 / 128;
+  launch(stream_release_kernel, dim3((unsigned)std::min<size_t>(16, (lines + 255) / 256)), dim3(256), 0, s, false, reinterpret_cast<const uint8_t*>(a),
+         reinterpret_cast<const uint8_t*>(b), lines);
 }
 
 void hc_project(const uint16_t* x, int rows, const float* fn, int k0, int k1, float* chunks, bool pdl,
-                cudaStream_t s, int fn_ld) {
+                cudaStream_t s, int fn_ld, bool keep) {
   if (k0 % kHcChunk || k1 % kHcChunk || k0 < 0 || k1 > kHcDim || k0 >= k1 || (fn_ld && fn_ld < k1 - k0))
     die("hc_project: [%d, %d), fn_ld %d", k0, k1, fn_ld);
-  launch(hc_project_kernel, dim3((k1 - k0) / kHcChunk, (rows + kHcRows - 1) / kHcRows), dim3(256), 0, s, pdl, x,
+  launch(keep ? hc_project_kernel<true> : hc_project_kernel<false>, dim3((k1 - k0) / kHcChunk, (rows + kHcRows - 1) / kHcRows), dim3(256), 0, s, pdl, x,
          rows, fn, fn_ld ? fn_ld : kHcDim, fn_ld ? k0 : 0, k0, chunks);
 }
 

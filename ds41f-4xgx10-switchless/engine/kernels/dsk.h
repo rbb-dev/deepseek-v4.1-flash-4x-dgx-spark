@@ -56,6 +56,10 @@ struct GemvCfg {
   // this many warps a block (DSGB10_WIDE_EXACT_RS, DSGB10_RS_FEW): the same bits, no split-K reduction. Not usable (wk > K / 64, K > 8192,
   // N % 8): the row-group kernel.
   int rs = 0;
+  // k_gemv_fp8_rp above 16 rows (tiled, wk a divisor of 16)
+  bool rp = false;
+  // k_gemv_fp8_rm above 48 rows (tiled)
+  bool rm = false;
 };
 
 // EXPERIMENT: DSK_CARVEOUT=<percent> gives every launch a shared-memory carveout preference (off by
@@ -246,13 +250,8 @@ void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, fl
 void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
               __nv_bfloat16* y, GemvCfg cfg, bool cuda_cores, cudaStream_t st, uint8_t* q = nullptr,
               uint8_t* qs = nullptr);
-// exact wide steps (docs/copy.md): the row-group kernels of an exact wide step. M <= kWideRows rows (64, 96 or 128 by the build); the weights are read once
-// for every group of 16 rows and each row's outputs are those of a call of at most 16 rows (so of an 8-row call), bit
-// for bit. M <= 16: that call (gemv_fp8_rows with cfg.rs: the slice-serial kernel, the same bits). gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
-// mt 1); gemv_woa_rows = gemv_woa (mt 1). In a 128 build a call of 97 to 128 rows: gemv_fp8_rows' slice-serial path (cfg.rs) takes
-// 7 and 8 groups in one launch, its passes over the weight tile of 3 groups (DSK_RS_PASS=3, the default) or 4 (DSK_RS_PASS=4); the
-// other row-group calls (gemv_fp8_rows without cfg.rs, gemv_bf16_rows, gemv_woa_rows, gemv_bf16_norm_rows) run rows 0..95 and then
-// rows 96.. as two calls of the 96-row build's forms: each row's arithmetic is its group's either way, the weights are read twice.
+// exact wide steps (docs/copy.md): up to kWideRows rows, each
+// as in a call of at most 16 rows, bit for bit
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
 // gemv_fp8_rows for a call whose rows that count are known only when it runs: the first *live (device memory, written by the kernel in front) of at most M (any number: a launch
@@ -261,7 +260,8 @@ void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Se
 // The activation tile of the slice-serial kernel (gemv_fp8.cu): xq [M][K] and xs [M][K / 32] in the MMA's operand order for
 // G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes for groups 0..3 and, in the 96- and 128-row
 // builds, another (K / 64) 128 bytes for groups 4..7 right behind them (atile_scale_bytes). Dead rows: zeros and the scale 127.
-// gemv_fp8_rs: the row-group kernel's outputs (M 17..kWideRows) from the tile, bit for bit; cfg.rs = warps a block, cfg.wk the slices.
+// gemv_fp8_rs: rows 17..kWideRows from the tile, the same bits
+// cfg.rs (or cfg.rp): warps a block; cfg.wk: the slices
 // ctl (tests only, tiled weights, wk <= 16): 1 moves each interior slice end one step, 2 sums the slices in reverse.
 inline size_t atile_bytes(int K, int G) { return (size_t)(K / 64) * G * 1024; }
 inline size_t atile_scale_bytes(int K) { return (size_t)(K / 64) * 128 * (kWideRows > 64 ? 2 : 1); }
@@ -362,15 +362,19 @@ size_t scale_code_words(int E, int N, int KB);
 double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* base, cudaStream_t st);
 
 // Weights of one layer on this rank. Routed experts are stacked by expert id ([E][rows][...], so
-// expert e is at e times the per-expert size), each matrix tiled by tile_fp4: w1, w3 [576][5120]
+// expert e at e times its size, w1 and w3 at e * step13), each
+// tiled by tile_fp4: w1, w3 [576][5120]
 // and w2 [5120][576]. The shared expert is FP8, tiled by tile_fp8, with its [N/32][K/32] scales.
 // c1, c3, c2: the 1-bit codes of s1, s3, s2 when made; the decode and prefill MoE kernels then read them
 // instead, for the same scale bytes (up takes c1 and c3 only together; k_moe_down_g, a prefill tuning, reads
 // the raw scales).
+constexpr size_t kExpertBytes13 = (size_t)576 * 5120 / 2;  // one routed expert's w1, or its w3
 struct MoeWeights {
   const uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   ScaleCode c1{}, c3{}, c2{};
+  // bytes from one expert's w1 to the next's (w3 alike)
+  size_t step13 = kExpertBytes13;
 };
 
 // The shared expert's weights again as MXFP4, in the routed experts' tile layout (quant_fp8_to_mxf4_l3: w1 and w3 [576][5120],
@@ -469,9 +473,10 @@ void moe_rows_routed(const float* logits, const float* bias, int E, float route_
 int moe_down_async();
 void set_moe_down_async(int v);
 // DSGB10_DOWN_NCH=3|1|4 (unset: 3, today's code and launch; anything else dies; read once, at the first call): k_moe_down_ra's form for the code
-// scales: 3 a unit's weights in three bulk copies and its code words in a fourth, 1 one bulk copy a unit, the code words by a plain load a
+// scales: 3 a unit's weights in one bulk copy and its code words in a second, 1 one bulk copy a unit, the code words by a plain load a
 // unit ahead, the union built in two parts with the first unit asked for between them, and the pass's operands in k_moe_up_rg's form 3
-// (moe.cu, DownRaSmem): the same bits; 4 today's three copies with that pass form alone (same bits). A test control; the raw-scale kernel
+// (moe.cu, DownRaSmem); 4 as 3 with that pass form alone.
+// The same bits. A test control; the raw-scale kernel
 // and the controls of set_moe_down_async keep NCH 3.
 int moe_down_nch();
 void set_moe_down_nch(int v);  // tests: 1, 3 or 4
@@ -676,8 +681,12 @@ bool l2pf_early(int R);  // window 3 starts with wq_b in place of the attention
 // start, 1 under the attention all-reduce and the FFN's mHC front, 2 under the MoE all-reduce and the next mHC front,
 // 3 the same at the last block) the pass names the ranges it reads next, in reading order; one warp on s prefetches
 // them at the pace for the site's time (us; 0: a one-session pass's). False: nothing launched.
-constexpr int kL2pfDraftSites = 5;  // 4, a shared pass's: under the attention
+constexpr int kL2pfDraftSites = 7;  // 4: under the attention; 5: behind the head; 6: next step's
 bool l2pf_draft_plan(const void* const* p, const size_t* n, int count, int site, L2pfPlan* plan, float us = 0);
-bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s, float us = 0);
+struct L2pfWhen {  // a fetch runs while lo <= *v <= hi; null: always
+  const int* v = nullptr;
+  int lo = 0, hi = 0;
+};
+bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s, float us = 0, L2pfWhen when = {});
 
 }  // namespace dsk

@@ -1044,6 +1044,8 @@ int main(int argc, char** argv) {
     }
     return true;
   };
+  // an expert's w1 and w3 side by side, the drafter's too
+  lo.beside = [](const dsw::DeviceTensor& t, std::string* partner, uint64_t* piece) { return dsw::experts_beside(t, partner, piece, dsk::kExpertBytes13); };
   const dsw::LoadStats ls = wf.load(lo);
   std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)\n", a.rank, ls.bytes / 1073741824.0, ls.seconds, ls.gbps);
   spare.keep(sieve::kFirst);

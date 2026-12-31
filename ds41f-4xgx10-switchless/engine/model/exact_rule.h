@@ -8,8 +8,9 @@
 //                                       64 runs the selected families through the row-group kernels (one read of the weights);
 //                                       95 = all of them. Bit 32 is not a family.
 //   DSGB10_WIDE_EXACT_MT    1 | 2       wo_b's row-group kernel's tiles of 8 weight rows per warp (the same bits)
-//   DSGB10_WIDE_EXACT_RS    0 | 1 | 2   the exact wide FP8 sites run the activation tile and the slice-serial kernel (the same bits):
-//                                       1 every site at every row count, 2 each site by the step's rows (rs_runs), 0 none
+//   DSGB10_WIDE_EXACT_RS    0 | 1 | 2   the exact wide FP8
+//           kernels (fp8_form; the same bits): 0 row groups,
+//           1 slices in turn, 2 by the step's rows
 //   DSGB10_WIDE_EXACT_GQ    0 | 2 | 4 (+16)   moe_rows' groups of 16 row slots a pass; + 16: the raw scales are read
 //   DSGB10_WIDE_EXACT_SH    0 | 1       with the row-group MoE (bits 8 and 64): the shared expert's tasks on the side stream, beside the gate and the
 //                                       router (1), or inside the routed up kernel (0); unset follows DSGB10_WIDE_SH
@@ -74,26 +75,32 @@ inline int wide_rs(const char* e) {
   int v;
   return parse_uint(e, &v) && v <= 2 ? v : -1;
 }
-// The exact wide FP8 sites, for rs_runs
+// The exact wide FP8 sites, for fp8_form
 enum RsSite : int { kRsWqaWkv = 0, kRsWqb = 1, kRsWqbIx = 2, kRsWob = 3, kRsEngram = 4 };
-// Whether a site runs the slice-serial kernel in a step of `rows` rows (mode: DSGB10_WIDE_EXACT_RS). Both forms give the same
-// bits; mode 2 takes the faster by the kernel test's TIME lines on the 96-row build (ms a layer, row-group / slice-serial):
-// wq_a + wkv 0.013 / 0.023 at 17 rows, 0.016 / 0.024 at 32, 0.023 / 0.028 at 48, 0.033 / 0.037 at 64, 0.045 / 0.049 at 80,
-// 0.050 / 0.049 at 96; wq_b with the indexer's head 0.065 / 0.068 at 17, 0.066 / 0.069 at 32, 0.074 / 0.069 at 48; wq_b alone and
-// wo_b equal at 17 rows and the slice-serial kernel faster from 32 (wo_b 0.095 / 0.052 at 64). The Engram's GEMV keeps it.
-// Past 96 rows every site takes the slice-serial kernel, as mode 1.
-inline bool rs_runs(int mode, int site, int rows) {
+// Their forms (kernels/dsk.h GemvCfg)
+enum Fp8Form : int { kRowGroup, kPairs, kSerial4, kSerial8, kSerial16, kSplit, kShared };
+// mode: DSGB10_WIDE_EXACT_RS
+inline Fp8Form fp8_form(int mode, int site, int rows) {
+  if (mode == 0) return kRowGroup;
+  const Fp8Form one = site == kRsWqaWkv ? kSerial4 : kSerial16;
 #ifdef PICO_OLD_RULES
-  (void)site, (void)rows;
-  return mode != 0;  // the older rule: one form for every site and row count
+  (void)rows;
+  return one;
 #else
-  if (mode != 2) return mode == 1;
+  if (mode == 1) return one;
   switch (site) {
-    case kRsWqaWkv: return rows > 80;
-    case kRsWqbIx: return rows > 32;
-    default: return true;
+    case kRsWqaWkv: return rows < 32 ? kPairs : kSplit;
+    case kRsEngram: return rows <= 32 ? kRowGroup : rows <= 48 ? kSplit : kShared;
+    default: return kSerial4;
   }
 #endif
+}
+template <class Cfg>
+void use_form(Cfg& c, Fp8Form f) {
+  if (f == kPairs) c.wn = 2;
+  c.rs = f == kSerial4 ? 4 : f == kSerial8 ? 8 : f == kSerial16 ? 16 : 0;
+  c.rp = f == kSplit;
+  c.rm = f == kShared;
 }
 inline int wide_gq(const char* e) {
   if (!e || !*e) return 0;
@@ -268,6 +275,7 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
   if (wide_exact_sh(sh, false) < 0) return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_SH=%s: 0 or 1", sh), 1;
   return 0;
 }
+inline bool stream_keep(int R) { return R > 16; }
 // DSGB10_ROUNDS2=F,A,B: steps of at least F rows add up the experts' partial sums in two rounds, steps of A to B rows the attention's (ops.h allreduce_hc_rs; 0:
 // never). Measured back to back on four Sparks (coll_tests rounds), us: fp32 at 8 rows 35.8 in one round, 31.2 in two; 16: 60.1, 42.5; 40: 83.3 with the bulk
 // kernels, 73.1; bf16 at 12: 30.8, 31.7; 16: 37.0, 35.4; 24: 51.9, 48.8 (bulk 56.0); 40: bulk 67.5, 71.2

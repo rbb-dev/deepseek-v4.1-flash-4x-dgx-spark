@@ -30,6 +30,10 @@ target_link_libraries(dsw_rank_test PRIVATE dsw_loader)
 add_executable(dsw_dest_test tests/dest_test.cpp)
 target_link_libraries(dsw_dest_test PRIVATE dsw_loader)
 
+# the experts' w1 and w3 side by side (needs one GPU)
+add_executable(dsw_side_test tests/side_test.cpp)
+target_link_libraries(dsw_side_test PRIVATE dsw_loader dspark)
+
 # what the loader holds on the host while it loads and after: staging sized to the reads, all freed (needs one GPU: tests/stage_test.cpp)
 add_executable(dsw_stage_test tests/stage_test.cpp)
 target_link_libraries(dsw_stage_test PRIVATE dsw_loader)

@@ -881,8 +881,66 @@ void test_chain(int rows, int ratio, int ctx) {
 
 }  // namespace
 
-int main() {
+// The kernels that keep the stream in the L2: the same bits
+void test_stream_keep(int rows) {
+  begin("stream kept rows=" + std::to_string(rows));
+  Dev<uint16_t> sub((size_t)rows * kDim), x((size_t)rows * kHcDim), nw(kDim);
+  Dev<float> post(rows * 4), comb(rows * 16), pre(rows * 4), fn((size_t)attn::kMix * kHcDim);
+  fill::bf16(sub, 1.f), fill::bf16(x, 1.f), fill::bf16(nw, 1.f);
+  fill::f32_range(post, 0.f, 2.f), fill::f32_range(comb, 0.f, 1.f), fill::f32_range(pre, 0.f, 1.f), fill::f32(fn, 0.01f);
+  sync();
+  const int nch = attn::hc_chunks(0, kDim);
+  Dev<uint16_t> y[2] = {Dev<uint16_t>((size_t)rows * kHcDim), Dev<uint16_t>((size_t)rows * kHcDim)};
+  Dev<uint16_t> yn[2] = {Dev<uint16_t>((size_t)rows * kDim), Dev<uint16_t>((size_t)rows * kDim)};
+  Dev<uint16_t> yr[2] = {Dev<uint16_t>((size_t)rows * kDim), Dev<uint16_t>((size_t)rows * kDim)};
+  Dev<float> ch[2] = {Dev<float>((size_t)nch * rows * 25), Dev<float>((size_t)nch * rows * 25)};
+  for (int k = 0; k < 2; ++k) {
+    attn::hc_post(sub.p, x.p, post.p, comb.p, rows, y[k].p, g_s, false, k == 1);
+    attn::hc_pre(y[k].p, pre.p, rows, nw.p, yn[k].p, yr[k].p, g_s, false, k == 1);
+    attn::hc_project(y[k].p, rows, fn.p, kDim, 2 * kDim, ch[k].p, false, g_s, 0, k == 1);
+  }
+  same("hc_post", y[0], y[1]);
+  same("hc_pre", yn[0], yn[1]);
+  same("hc_pre raw", yr[0], yr[1]);
+  same("hc_project", ch[0], ch[1]);
+  end();
+}
+
+__global__ void k_stream_past(const uint4* w, size_t n, uint32_t* out) {
+  uint32_t v = 0;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) v ^= w[i].x ^ w[i].w;
+  if (v == 0x9e3779b9u) *out = v;
+}
+
+// For keep_fills.sh: what stays in the L2 of a kept stream
+// behind mb of other data
+// mode: kept, released, let-go (one pass without keep), never
+void keep_fills(int rows, const std::string& mode, int mb) {
+  Dev<uint16_t> sub((size_t)rows * kDim), x((size_t)rows * kHcDim), mid((size_t)rows * kHcDim), y((size_t)rows * kDim);
+  Dev<float> post(rows * 4), comb(rows * 16), pre(rows * 4);
+  const size_t n = (size_t)mb << 16;
+  Dev<uint4> other(n);
+  Dev<uint32_t> out(1);
+  fill::bf16(sub, 1.f), fill::bf16(x, 1.f), fill::f32_range(post, 0.f, 1.f), fill::f32_range(comb, 0.f, 0.2f), fill::f32_range(pre, 0.f, 1.f);
+  auto past = [&] { k_stream_past<<<192, 256, 0, g_s>>>(other.p, n, out.p); };
+  for (int i = 0; i < 6; ++i) {
+    const bool keep = mode == "kept" || mode == "released" || (mode == "let-go" && i < 4);
+    attn::hc_post(sub.p, i & 1 ? mid.p : x.p, post.p, comb.p, rows, i & 1 ? x.p : mid.p, g_s, false, keep);
+    attn::hc_pre(i & 1 ? x.p : mid.p, pre.p, rows, nullptr, y.p, nullptr, g_s, false, keep);
+    if (i < 5) past();
+  }
+  if (mode == "released") attn::stream_release(x.p, mid.p, rows, g_s);
+  past();
+  attn::hc_pre(x.p, pre.p, rows, nullptr, y.p, nullptr, g_s);
+  attn::hc_pre(mid.p, pre.p, rows, nullptr, y.p, nullptr, g_s);
+  sync();
+  std::printf("%d rows, %s: the two buffers hold %zu KB\n", rows, mode.c_str(), 2 * (size_t)rows * kHcDim * 2 / 1000);
+}
+
+int main(int argc, char** argv) {
   CUDA_CHECK(cudaStreamCreate(&g_s));
+  if (argc == 5 && !std::strcmp(argv[1], "keep-fills")) return keep_fills(std::atoi(argv[2]), argv[3], std::atoi(argv[4])), 0;
+  for (int rows : {17, 24, 33, 64, 128}) test_stream_keep(rows);
   for (int rows : {1, 6, 8, 9, 12, 16}) {
     const bool one_session = rows <= attn::kDecodeGroup;  // decode_prep: at most 8 rows a session
     test_mhc(rows);

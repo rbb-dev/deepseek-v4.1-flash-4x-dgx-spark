@@ -29,12 +29,22 @@ PRODUCED = {'0x380', '0x388'}  # parameters that hold the predecessor's output, 
 # read the up kernel's hq / hs. The down kernels' early reads of idx / wts are not counted: the router finished before the up
 # kernel let the down grid start (kernels/moe.cu build_union_w), and they read them with coherent loads.
 FAMILIES = {
+    r'k_moe_up_ws': {'0x380', '0x388', '0x460', '0x468'},  # prefill.cu's MoePArgs: hq 0x478, hs 0x480; tiles and ntiles are ready (ld_tile)
+    r'k_moe_down_pI': {'0x460', '0x468', '0x470', '0x478', '0x480', '0x490'},
     r'k_moe_up': {'0x380', '0x388', '0x390', '0x398'},
     r'k_moe_down': {'0x438', '0x440'},
+    r'k_gemm(16|_fp8)': {'0x380', '0x388'},
     r'k_gemm': {'0x380', '0x3d0'},
     r'k_attn': {'0x380', '0x390', '0x3a0'},
     r'k_rmsnorm': {'0x380'},
+    r'hc_post_kernel': {'0x380', '0x390', '0x398'},  # res 0x388: an earlier sublayer's
+    r'router3_kernel': {'0x380'},  # 0x388: the gate's bias
+    r'k_cert4_scan': {'0x3f0'},  # Cert4 a, then x
+    r'k_engram_combine': {'0x388'},  # x 0x380: the stream before the layer
+    r'\d(attn_row|attn)_kernel': {'0x380'},  # AttnArgs: q 0x380, pos 0x388 is the step's input
 }
+EITHER = r'k_moe_(up_ws|down_p)I|11attn_kernelE'  # they wait at one of several places; the last one counts
+BEHIND = r'15attn_row_kernelI'  # its loads of q are part of the wait
 ALLOW = {}  # name regex -> why its early reads of those parameters are safe (none today)
 # The experts' second kernels that take the experts over from the first one while it runs (moe.cu hand_wait: templates with HAND, FX 512): what orders their
 # reads of hq / hs is not the PDL wait, which only ends their look at a count that does not come, but the fence behind each count seen (__threadfence: a MEMBAR and
@@ -60,7 +70,7 @@ for line in text.splitlines():
     if m:
         cur = m.group(1)
         kernels[cur] = []
-    elif cur and re.search(r'/\*[0-9a-f]{4}\*/', line):
+    elif cur and re.search(r'/\*[0-9a-f]{4,}\*/', line):  # five digits past 0xfff0
         kernels[cur].append(line.split(';')[0].split('*/', 1)[-1].strip())
 
 REG = re.compile(r'\b(U?R\d+)\b')
@@ -104,9 +114,10 @@ def params_of(ins, idx):
 
 checked = bad = handed = 0
 for name, ins in kernels.items():
-    w = next((i for i, x in enumerate(ins) if 'ACQBULK' in x), None)
-    if w is None:
+    waits = [i for i, x in enumerate(ins) if 'ACQBULK' in x]
+    if not waits:
         continue
+    w = waits[-1 if re.search(EITHER, name) else 0]
     checked += 1
     fences = next((n for p, n in HANDED.items() if re.search(p, name)), 0)
     if fences:
@@ -115,9 +126,13 @@ for name, ins in kernels.items():
         handed += 1
     produced = next((s for p, s in FAMILIES.items() if re.search(p, name)), PRODUCED)
     hits = []
-    for i in range(w):
+    behind = len(waits) > 1 and re.search(BEHIND, name)
+    waited = False
+    for i in range(len(ins) if behind else w):
+        if behind and re.search(r'ACQBULK|\bBRA|\bBRX|\bJMP|\bCALL|\bRET', ins[i]):
+            waited = 'ACQBULK' in ins[i]
         is_load = re.search(r'\bLDG\.', ins[i]) or (a.ldgsts and re.search(r'\bLDGSTS\.', ins[i]))
-        if is_load and '.NA.' not in ins[i]:
+        if is_load and '.NA.' not in ins[i] and not (behind and waited):
             p = params_of(ins, i) & produced
             if p:
                 hits.append('%s <- %s' % (ins[i].split()[1] if ins[i].startswith('@') else ins[i].split()[0], ','.join(sorted(p))))

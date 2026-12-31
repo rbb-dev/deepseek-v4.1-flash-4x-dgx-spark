@@ -1,8 +1,12 @@
 // The L2 prefetch's plan (kernels/l2pf.cu l2pf_plan, l2pf_draft_plan) on known inputs: each window's queue, where it
 // starts and its budget, the draft pass's sites (DSK_HIDE2 part 8), and DSK_HIDE2's setting (hide2_parse). Host only: no
-// kernel is launched, no GPU is touched; the pointers are never read.
+// kernel is launched, no GPU is touched. --gpu: also
+// l2pf_draft's launches under a condition.
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "kernels/dsk.h"
 
@@ -29,9 +33,38 @@ dsk::L2pfTarget target(int k, size_t n0, size_t n1, size_t n2 = 0, size_t n3 = 0
   return t;
 }
 
+// A fetch under a condition: it runs with the value in range
+void conditions() {
+  const size_t bytes = (size_t)256 << 20;
+  uint8_t* buf = nullptr;
+  int* v = nullptr;
+  if (cudaMalloc(&buf, bytes) || cudaMalloc(&v, 4)) return check(false, "gpu: memory");
+  const void* const p[1] = {buf};
+  const auto run = [&](dsk::L2pfWhen when) {
+    double best = 1e9;
+    for (int i = 0; i < 8; ++i) {
+      const auto t = std::chrono::steady_clock::now();
+      check(dsk::l2pf_draft(p, &bytes, 1, 6, 0, 1000, when), "gpu: a launch");
+      if (cudaDeviceSynchronize()) check(false, "gpu: a run");
+      best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count());
+    }
+    return (long)best;
+  };
+  const long all = run({});
+  check(all >= 900, "gpu: a fetch without a condition takes its time", all);
+  const struct { int value, lo, hi; bool runs; } cases[] = {{1, 1, 1, true}, {0, 1, 1, false}, {0, 0, 0, true}, {1, 0, 0, false}, {1, 1, 8, true}, {8, 1, 8, true}, {9, 1, 8, false}, {9, 9, 128, true}, {8, 9, 128, false}, {128, 9, 128, true}};
+  for (const auto& c : cases) {
+    if (cudaMemcpy(v, &c.value, 4, cudaMemcpyHostToDevice)) check(false, "gpu: a copy");
+    const long us = run({v, c.lo, c.hi});
+    check(c.runs ? us >= 900 : us < 600, c.runs ? "gpu: a fetch runs with its value in range" : "gpu: a fetch ends at once outside", c.value, us);
+  }
+  printf("gpu: %ld us a whole fetch\n", all);
+  cudaFree(buf), cudaFree(v);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   using namespace dsk;
   // the sizes of one layer: wq_b 10.49 MB (+ scales), wo_a, wo_b, the router gate 3.93 MB (480 chunks)
   const L2pfTarget t[kL2pfTargets] = {target(0, 2293760, 2240),
@@ -94,6 +127,14 @@ int main() {
       check(l2pf_plan(k, 2, R, &w2) && w2.first == keys, "window 2 leaves them out", R, w2.first);
     }
   }
+  // behind the last layer: the head's first bytes alone
+  for (int R : {1, 3, 8, 16, 24, 64}) {
+    L2pfTarget h[kL2pfTargets] = {};
+    h[kL2pfGate] = target(6, 8 << 20, 0);
+    L2pfPlan q{};
+    const bool ok = l2pf_plan(h, 1, R, &q);
+    check(ok && q.count == 1 && q.first == 0 && q.end[0] == chunks(8 << 20) && q.budget == plan(1, R).budget, "the head's first bytes under the last exchange", R, q.budget);
+  }
   // a step's windows share one queue, or a window's start would mean another chunk to the next
   for (int R : {1, 2, 5, 8, 9, 16, 17, 24, 33, 64})
     for (int w = 2; w <= 4; ++w) {
@@ -130,6 +171,7 @@ int main() {
     for (const char* bad : {"1", "4", "15", "3", "12", "-1", "16", "", "x", "10x", " 10", "2.0"})
       check(hide2_parse(bad) == -1, bad, hide2_parse(bad));
   }
+  if (argc > 1 && !strcmp(argv[1], "--gpu")) conditions();
   printf("l2pf_plan_test: %d ok, %d FAIL\n", g_ok, g_fail);
   return g_fail ? 1 : 0;
 }

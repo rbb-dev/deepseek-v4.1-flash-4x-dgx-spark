@@ -12,6 +12,7 @@
 #include "common/check.h"
 #include "common/embed_shard.h"
 #include "dspark/draft_rule.h"
+#include "kernels/common.cuh"
 #include "weights/loader.h"
 
 namespace dspark {
@@ -400,6 +401,127 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const uint16_t* mrow
   }
 }
 
+// Two e4m3 codes in x's low half times 2^(sc - 127) as bf16,
+// exact (sc <= 134)
+__device__ __forceinline__ uint32_t e4m3x2_bf16(uint32_t x, uint32_t sc) {
+  const uint32_t p = __byte_perm(x, 0, 0x4140), v = ((p << 8) & 0x80008000u) | ((p << 4) & 0x07F007F0u), up = (sc + 120) << 7, two = up | up << 16;
+  const __nv_bfloat162 r = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&v), *reinterpret_cast<const __nv_bfloat162*>(&two));
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// markov_kernel for n entries at once, the bias on tensor
+// cores: it may differ in its last bits
+// A block reads its 64 rows' weights once. kNG: sixteens of n
+template <bool F8, int kNG>
+__global__ void __launch_bounds__(256) markov_all_kernel(int j, const uint16_t* mrows, const uint8_t* mhead, const uint8_t* mscale, const float* logits,
+                                                         float* dl, uint16_t* emb, Cand* cta, Cand* cand, unsigned* counter, int vbase, const int* ent,
+                                                         const NoiseSamp* nz, const int* start, CoupleTd ctd, int nd, int n, int cs) {
+  constexpr int NQ = 16 * kNG, kE16 = kMarkov * 2 / 16;
+  __shared__ __align__(16) uint16_t e[NQ][kMarkov];
+  __shared__ Cand red[NQ][8];
+  __shared__ float cpl[NQ];  // the coupled drafts' factor, 0: not coupled
+  __shared__ uint64_t seed[NQ];
+  __shared__ int at[NQ];
+  __shared__ bool last;
+  pdl_trigger();
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31, c = lane >> 2, k = lane & 3, g = blockIdx.x * 8 + warp;
+  // columns 32 kc + 8 k + 2 i and the next of row c, i < 4
+  uint32_t w[32];
+  if constexpr (F8) {
+    const uint2 ws = __ldg(reinterpret_cast<const uint2*>(mscale + (size_t)(g / 4) * 8));
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 2048 + p * 512 + lane * 16));
+      const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int kc = 2 * p + (i >> 2);
+        w[8 * p + i] = e4m3x2_bf16(i & 1 ? u[i >> 1] >> 16 : u[i >> 1], ((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))) & 0xFF);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int kc = 0; kc < 8; ++kc) {
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 4096 + kc * 512 + lane * 16));
+      w[4 * kc] = v.x, w[4 * kc + 1] = v.y, w[4 * kc + 2] = v.z, w[4 * kc + 3] = v.w;
+    }
+  }
+  pdl_wait();
+  for (int i = t; i < NQ * kE16; i += 256) {
+    const int q = i / kE16;
+    const uint4 v = q < n ? reinterpret_cast<const uint4*>(mrows)[i] : make_uint4(0u, 0u, 0u, 0u);
+    reinterpret_cast<uint4*>(e)[i] = v;
+    if (blockIdx.x == 0 && q < n) reinterpret_cast<uint4*>(emb + (size_t)(q * nd + j) * kMarkov)[i % kE16] = v;
+  }
+  if (t < n) {
+    const int en = ent ? ent[t] : t;
+    cpl[t] = 0.f;
+    if (nz)
+      if (const NoiseSamp sp = nz[en]; nz_on(sp.temperature, sp.top_k)) cpl[t] = ctd.inv[j] / sp.temperature, seed[t] = sp.seed, at[t] = start[en] + 1 + j;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int s = 0; s < kNG; ++s) {
+    float d[4] = {};
+#pragma unroll
+    for (int kc = 0; kc < 8; ++kc) {
+      const uint4 lo = *reinterpret_cast<const uint4*>(&e[16 * s + c][32 * kc + 8 * k]), hi = *reinterpret_cast<const uint4*>(&e[16 * s + c + 8][32 * kc + 8 * k]);
+      dsk::mma_bf16(d, lo.x, hi.x, lo.y, hi.y, w[4 * kc], w[4 * kc + 1]);
+      dsk::mma_bf16(d, lo.z, hi.z, lo.w, hi.w, w[4 * kc + 2], w[4 * kc + 3]);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int q = 16 * s + 8 * h + c;
+      Cand b{-INFINITY, 1 << 30};
+      if (q < n) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int row = g * 8 + 2 * k + i;
+          const size_t to = (size_t)(q * nd + j) * kVocabRank + row;
+          float v = __fadd_rn(logits[to], d[2 * h + i]);
+          dl[to] = v;
+          if (cpl[q] != 0.f) v = v * cpl[q] + nz_gumbel(seed[q], at[q], vbase + row);
+          if (better(v, vbase + row, b.v, b.id)) b = {v, vbase + row};
+        }
+      }
+#pragma unroll
+      for (int o = 1; o < 4; o <<= 1) {
+        const Cand x{__shfl_xor_sync(0xffffffffu, b.v, o), __shfl_xor_sync(0xffffffffu, b.id, o)};
+        if (better(x.v, x.id, b.v, b.id)) b = x;
+      }
+      if (k == 0) red[q][warp] = b;
+    }
+  }
+  __syncthreads();
+  if (t < n) {
+    Cand b = red[t][0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i)
+      if (better(red[t][i].v, red[t][i].id, b.v, b.id)) b = red[t][i];
+    cta[t * kMarkovCtas + blockIdx.x] = b;
+  }
+  __threadfence();
+  __syncthreads();
+  if (t == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  if (t == 0) *counter = 0;
+  for (int q = warp; q < n; q += 8) {  // a warp an entry
+    Cand b{-INFINITY, 1 << 30};
+    for (int i = lane; i < (int)gridDim.x; i += 32) {
+      const Cand x{__ldcg(&cta[q * kMarkovCtas + i].v), __ldcg(&cta[q * kMarkovCtas + i].id)};
+      if (better(x.v, x.id, b.v, b.id)) b = x;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const Cand x{__shfl_xor_sync(0xffffffffu, b.v, o), __shfl_xor_sync(0xffffffffu, b.id, o)};
+      if (better(x.v, x.id, b.v, b.id)) b = x;
+    }
+    if (lane == 0) cand[j * cs + q] = b;
+  }
+}
+
 // The confidence head: conf[j] = [x_j, e_j] . w in fp32 (x_j the head's input before its norm, e_j the Markov
 // embedding of ids[j]); survival[j] = prod_{k <= j} sigmoid(conf[k]) at conf + 8; ids[1..5] = the drafts. A warp
 // per row. BATCH (draft_batch): a block per entry, block q over rows kDraft q .. of hx and emb, column q of the
@@ -604,81 +726,90 @@ __global__ void __launch_bounds__(1024) cf_scan_kernel(const float* dl, int vbas
   if (threadIdx.x == 0) rec[4 * j] = m, rec[4 * j + 1] = m2, rec[4 * j + 2] = s, rec[4 * j + 3] = 0.f;
 }
 // Every rank's records (gathered in rank order) and the shipped confidence logits -> the MLP's logits in out[0..4] and
-// their survival in out[8..12]. One thread, a fixed order of fp32 operations: the same bits on every rank. rec(r, j): rank
+// their survival in out[8..12]. Every rank: the same bits
+// (fp32 sums in a fixed order; kCfThreads). rec(r, j): rank
 // r's record of depth j (4 floats); cin: the shipped logits [nd]; raw: this draft's 15 inputs are written to rawout. The MLP
 // covers the first kCfD depths; a deeper draft (nd > kCfD, the one-session block of DSGB10_DRAFT_MAX) keeps the shipped
 // head's logit, scaled A tail_a + B (DSGB10_CF_TAIL).
+constexpr int kCfThreads = 64;
+static_assert(kCfThreads >= kCfHid && kCfThreads >= kCfIn && kCfThreads >= kDraft, "a thread a hidden value, an input, a depth");
 template <class Rec>
 __device__ void cf_mlp_core(Rec rec, const float* cin, const float* w, float* out_conf, int dbg, float* rawout, bool cpl,
                             float ca, float cb, int nd, float tail_a, float tail_b) {
+  __shared__ float raw[kCfIn], x[kCfIn], h[kCfHid], lgs[kDraft];
   // fewer rows than the MLP's depths (a short batch pass): the missing ones enter as the mean of their inputs and end the survival
-  const int have = nd < kCfD ? nd : kCfD;
-  float x[kCfIn], raw[kCfIn], c[kDraft];
-  for (int j = kCfD; j < nd; ++j) c[j] = cin[j];
-  for (int j = have; j < kCfD; ++j) c[j] = 0.f, raw[j] = w[j], raw[kCfD + j] = w[kCfD + j], raw[2 * kCfD + j] = w[2 * kCfD + j];
-  for (int j = 0; j < have; ++j) {
+  const int have = nd < kCfD ? nd : kCfD, t = threadIdx.x;
+  const float *mu = w, *sd = mu + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid,
+              *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
+  const float c = t < nd && (t < have || t >= kCfD) ? cin[t] : 0.f;
+  if (t < have) {
     float M = -INFINITY;
-    for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r, j)[0]);
+    for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r, t)[0]);
     float S2 = -INFINITY, s = 0.f;
     bool skipped = false;
     for (int r = 0; r < kRanks; ++r) {
-      const float a = rec(r, j)[0];
-      if (a == M && !skipped) skipped = true;
-      else S2 = fmaxf(S2, a);
-      S2 = fmaxf(S2, rec(r, j)[1]);
-      s = __fmaf_rn(rec(r, j)[2], expf(a - M), s);
+      const float v = rec(r, t)[0];
+      if (v == M && !skipped) skipped = true;
+      else S2 = fmaxf(S2, v);
+      S2 = fmaxf(S2, rec(r, t)[1]);
+      s = __fmaf_rn(rec(r, t)[2], expf(v - M), s);
     }
-    c[j] = cin[j];
-    raw[j] = c[j], raw[kCfD + j] = M - S2, raw[2 * kCfD + j] = -logf(s);
+    raw[t] = c, raw[kCfD + t] = M - S2, raw[2 * kCfD + t] = -logf(s);
+  } else if (t < kCfD) {
+    raw[t] = w[t], raw[kCfD + t] = w[kCfD + t], raw[2 * kCfD + t] = w[2 * kCfD + t];
   }
-  for (int i = 0; i < kCfIn; ++i) rawout[i] = raw[i];
-  const float *mu = w, *sd = mu + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid,
-              *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
-  for (int i = 0; i < kCfIn; ++i) x[i] = __fdiv_rn(__fsub_rn(raw[i], mu[i]), sd[i]);
-  float out[kCfD];
-  for (int j = 0; j < kCfD; ++j) out[j] = b2[j];
-  for (int k = 0; k < kCfHid; ++k) {
-    float h = b1[k];
-    for (int i = 0; i < kCfIn; ++i) h = __fmaf_rn(w1[k * kCfIn + i], x[i], h);
-    h = fmaxf(h, 0.f);
-    for (int j = 0; j < kCfD; ++j) out[j] = __fmaf_rn(w2[j * kCfHid + k], h, out[j]);
+  __syncthreads();
+  if (t < kCfIn) rawout[t] = raw[t], x[t] = __fdiv_rn(__fsub_rn(raw[t], mu[t]), sd[t]);
+  __syncthreads();
+  if (t < kCfHid) {
+    float v = b1[t];
+    for (int i = 0; i < kCfIn; ++i) v = __fmaf_rn(w1[t * kCfIn + i], x[i], v);
+    h[t] = fmaxf(v, 0.f);
   }
-  float p = 1.f;
-  for (int j = 0; j < kCfD; ++j) {
-    float lg = __fmaf_rn(a[j], c[j], out[j]);
+  __syncthreads();
+  if (t < kCfD || t < nd) {
+    float lg;
+    if (t < kCfD) {
+      float out = b2[t];
+      for (int k = 0; k < kCfHid; ++k) out = __fmaf_rn(w2[t * kCfHid + k], h[k], out);
+      lg = __fmaf_rn(a[t], c, out);
+    } else {  // the drafts past the MLP's depths
+      lg = __fmaf_rn(tail_a, c, tail_b);
+    }
     if (cpl) lg = __fmaf_rn(ca, lg, cb);  // DSGB10_GCOUPLE_CF: the MLP was fitted on argmax drafts
-    p = j < have ? p * (1.f / (1.f + expf(-lg))) : 0.f;
-    if (dbg == 0) out_conf[j] = lg, out_conf[8 + j] = p;
-    else out_conf[8 + j] = raw[dbg * kCfD + j];
+    lgs[t] = lg;
   }
-  for (int j = kCfD; j < nd; ++j) {  // the drafts past the MLP's depths
-    float lg = __fmaf_rn(tail_a, c[j], tail_b);
-    if (cpl) lg = __fmaf_rn(ca, lg, cb);
-    p *= 1.f / (1.f + expf(-lg));
-    if (dbg == 0) out_conf[j] = lg, out_conf[8 + j] = p;
-    else out_conf[8 + j] = 0.f;
+  __syncthreads();
+  if (t) return;
+  float p = 1.f;
+  for (int j = 0; j < kDraft; ++j) {
+    if (j < kCfD || j < nd) {
+      const float lg = lgs[j];
+      p = j < have || j >= kCfD ? p * (1.f / (1.f + expf(-lg))) : 0.f;
+      if (dbg == 0) out_conf[j] = lg;
+    } else {
+      p = 0.f;
+    }
+    out_conf[8 + j] = dbg == 0 || j >= nd ? p : j < kCfD ? raw[dbg * kCfD + j] : 0.f;
   }
-  for (int j = nd; j < kDraft; ++j) out_conf[8 + j] = 0.f;
 }
 // nz (null: off), en0: the entry whose sampling decides whether the gate logit takes A lg + B (ca, cb)
-__global__ void cf_mlp_kernel(const float* grec, const float* w, float* conf, int dbg, float* rawout, const NoiseSamp* nz, int en0,
+__global__ void __launch_bounds__(kCfThreads) cf_mlp_kernel(const float* grec, const float* w, float* conf, int dbg, float* rawout, const NoiseSamp* nz, int en0,
                               float ca, float cb, float tail_a, float tail_b) {
   pdl_trigger();
   pdl_wait();
-  if (threadIdx.x) return;
   const int nd = g_nd1;  // the gathered records are [rank][nd]
   auto rec = [&](int r, int j) { return grec + (r * nd + j) * 4; };
   const bool cpl = nz && nz_on(nz[en0].temperature, nz[en0].top_k);
   cf_mlp_core(rec, conf, w, conf, dbg, rawout, cpl, ca, cb, nd, tail_a, tail_b);
 }
-// BATCH: a thread of block q for the pass's entry q (entry ent[q], rows nd q ..): its records from every rank (a
+// BATCH: block q, entry ent[q]: every rank's records (a
 // rank's block of the gather holds the pass's rows, nrows of them), its shipped logits in conf (entry stride 16) -> its
 // MLP logits and survival in out and its inputs in raw (the shipped results stay in conf).
-__global__ void cf_mlp_batch_kernel(const float* grec, int nrows, const float* w, const float* conf, float* out, float* raw,
+__global__ void __launch_bounds__(kCfThreads) cf_mlp_batch_kernel(const float* grec, int nrows, const float* w, const float* conf, float* out, float* raw,
                                     const int* ent, const NoiseSamp* nz, float ca, float cb, int nd, float tail_a, float tail_b) {
   pdl_trigger();
   pdl_wait();
-  if (threadIdx.x) return;
   const int q = blockIdx.x, k = ent[q];
   auto rec = [&](int r, int j) { return grec + ((size_t)r * nrows + q * nd + j) * 4; };
   const bool cpl = nz && nz_on(nz[k].temperature, nz[k].top_k);
@@ -743,16 +874,19 @@ class StandinComm final : public Comm {
 
 struct Finder {
   std::initializer_list<const dsw::WeightFile*> files;
-  const void* get(const std::string& name, uint64_t bytes) const {
+  // side: the caller takes its stride (dsw::side_step)
+  const dsw::DeviceTensor& tensor(const std::string& name, uint64_t bytes, bool side) const {
     for (const dsw::WeightFile* f : files) {
-      const dsw::DeviceTensor* t = f->find(name);
+      const dsw::DeviceTensor* t = f->find_paired(name);
       if (!t || !t->data) continue;
+      if (t->pitch && !side) die("dspark: %s lies side by side with its partner: its reader must take the stride", name.c_str());
       if (t->bytes != bytes) die("dspark: %s has %llu bytes, expected %llu", name.c_str(), (unsigned long long)t->bytes,
                                  (unsigned long long)bytes);
-      return t->data;
+      return *t;
     }
     die("dspark: no loaded tensor %s", name.c_str());
   }
+  const void* get(const std::string& name, uint64_t bytes) const { return tensor(name, bytes, false).data; }
   const uint8_t* u8(const std::string& n, uint64_t b) const { return static_cast<const uint8_t*>(get(n, b)); }
   const uint16_t* u16(const std::string& n, uint64_t elems) const {
     return static_cast<const uint16_t*>(get(n, elems * 2));
@@ -760,14 +894,29 @@ struct Finder {
   const float* f32(const std::string& n, uint64_t elems) const { return static_cast<const float*>(get(n, elems * 4)); }
 };
 
+// the experts of block i and their w1 / w3 stride
+dsk::MoeWeights experts(const Finder& f, int i) {
+  const std::string p = "mtp." + std::to_string(i) + ".", e = p + "ffn.experts.", sh = p + "ffn.shared_experts.";
+  const uint64_t up = 128ull * 576 * 2560, up_s = 128ull * 576 * 160, dn = 128ull * 5120 * 288, dn_s = 128ull * 5120 * 18;
+  const dsw::DeviceTensor &w1 = f.tensor(e + "w1.weight", up, true), &w3 = f.tensor(e + "w3.weight", up, true);
+  dsk::MoeWeights m = {static_cast<const uint8_t*>(w1.data), f.u8(e + "w1.scale", up_s), static_cast<const uint8_t*>(w3.data),
+                       f.u8(e + "w3.scale", up_s),          f.u8(e + "w2.weight", dn),   f.u8(e + "w2.scale", dn_s),
+                       f.u8(sh + "w1.weight", 576ull * kDim), f.u8(sh + "w1.scale", 18 * 160), f.u8(sh + "w3.weight", 576ull * kDim),
+                       f.u8(sh + "w3.scale", 18 * 160),     f.u8(sh + "w2.weight", 576ull * kDim), f.u8(sh + "w2.scale", 160 * 18)};
+  m.step13 = dsw::side_step(w1, w3, dsk::kExpertBytes13);
+  return m;
+}
+
 }  // namespace
+
+dsk::MoeWeights experts_from(std::initializer_list<const dsw::WeightFile*> files, int block) { return experts(Finder{files}, block); }
 
 Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
   const Finder f{files};
   Weights w{};
   for (int i = 0; i < kBlocks; ++i) {
     const std::string p = "mtp." + std::to_string(i) + ".";
-    const std::string a = p + "attn.", e = p + "ffn.experts.", sh = p + "ffn.shared_experts.";
+    const std::string a = p + "attn.";
     BlockW& b = w.b[i];
     b.wq_a = f.u8(a + "wq_a.weight", 320ull * kDim), b.wq_a_s = f.u8(a + "wq_a.scale", 10 * 160);
     b.wkv = f.u8(a + "wkv.weight", 128ull * kDim), b.wkv_s = f.u8(a + "wkv.scale", 4 * 160);
@@ -782,12 +931,7 @@ Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
     b.ffn_fn = f.f32(p + "hc_ffn_fn", 24 * kDim), b.ffn_base = f.f32(p + "hc_ffn_base", 24);
     b.ffn_scale = f.f32(p + "hc_ffn_scale", 3);
     b.gate = f.u8(p + "ffn.gate.weight", 32ull * kDim * 2), b.gate_bias = f.f32(p + "ffn.gate.bias", kExperts);
-    const uint64_t up = 128ull * 576 * 2560, up_s = 128ull * 576 * 160, dn = 128ull * 5120 * 288,
-                   dn_s = 128ull * 5120 * 18;
-    b.moe = {f.u8(e + "w1.weight", up),           f.u8(e + "w1.scale", up_s),         f.u8(e + "w3.weight", up),
-             f.u8(e + "w3.scale", up_s),          f.u8(e + "w2.weight", dn),          f.u8(e + "w2.scale", dn_s),
-             f.u8(sh + "w1.weight", 576ull * kDim), f.u8(sh + "w1.scale", 18 * 160), f.u8(sh + "w3.weight", 576ull * kDim),
-             f.u8(sh + "w3.scale", 18 * 160),     f.u8(sh + "w2.weight", 576ull * kDim), f.u8(sh + "w2.scale", 160 * 18)};
+    b.moe = experts(f, i);
   }
   w.main_proj = f.u8("mtp.0.main_proj.weight", 1280ull * kMainK);
   w.main_proj_s = f.u8("mtp.0.main_proj.scale", 40 * 480);
@@ -956,6 +1100,26 @@ long head_fp4(const uint8_t* head8, const uint8_t* head8_s, uint8_t* q, uint8_t*
     die("dspark::head_fp4: %u groups without an MXFP4 scale for their simulated values, %u under a scale above 2",
         h[0], h[2]);
   return h[1];
+}
+
+void markov_step(const MarkovStep& m, bool all, cudaStream_t s) {
+  if (m.n < 1 || m.n > kWideEnts) die("dspark: a Markov step of %d entries", m.n);
+  const uint8_t* const head = m.head8 ? m.head8 : m.head;
+  if (!all) {
+    launch(m.head8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(m.vrows / 64, m.n), dim3(256), 0, s, true, m.j, m.rows, head, m.scale8, m.logits, m.dl,
+           (float*)nullptr, m.emb, m.cta, m.cand, m.counter, m.vbase, m.ent, 0, m.samp, m.start, m.td, m.nd);
+    return;
+  }
+  const auto go = [&](auto kernel) {
+    launch(kernel, dim3(m.vrows / 64), dim3(256), 0, s, true, m.j, m.rows, head, m.scale8, m.logits, m.dl, m.emb, m.cta, m.cand, m.counter, m.vbase, m.ent, m.samp,
+           m.start, m.td, m.nd, m.n, m.stride);
+  };
+  if (m.n <= 16) go(m.head8 ? markov_all_kernel<true, 1> : markov_all_kernel<false, 1>);
+  else go(m.head8 ? markov_all_kernel<true, 2> : markov_all_kernel<false, 2>);
+}
+
+void conf_step(const ConfStep& c, cudaStream_t s) {
+  launch(cf_mlp_batch_kernel, dim3(c.n), dim3(kCfThreads), 0, s, true, c.rec, c.rows, c.w, c.conf, c.out, c.raw, c.ent, c.samp, c.ca, c.cb, c.nd, c.tail_a, c.tail_b);
 }
 
 void markov_fp8(const uint8_t* markov_head, uint8_t* q, uint8_t* s, cudaStream_t st) {
@@ -1420,14 +1584,19 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int ent, in
     const uint16_t* mrows = (const uint16_t*)b.esum + 2 * kDim;
     if (inject.ids) mrows = markov_exchange(j, inject.ids, b.gcand, 1, 1, b.mpart, b.msum, s);
     else if (j > 0) mrows = carry ? b.msum : markov_exchange(j, nullptr, b.gcand, 1, 1, b.mpart, b.msum, s);
-    launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(vrows_ / 64), dim3(256), 0, s,
-           true, j, mrows, w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.dl,
-           taps.bias, b.emb, b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, ent, cpl_, (const int*)b.start, cpl_td_, 0);
+    if (!one_chain_ || taps.bias)
+      launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(vrows_ / 64), dim3(256), 0, s,
+             true, j, mrows, w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.dl,
+             taps.bias, b.emb, b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, ent, cpl_, (const int*)b.start, cpl_td_, 0);
+    if (one_chain_)
+      markov_step({j, 1, nd, vrows_, kVocabRank * rank_, mrows, w_.markov8, w_.markov8_s, w_.markov_head, b.logits, b.dl, b.emb, b.cta, b.cand, b.counter, nullptr,
+                   cpl_ ? cpl_ + ent : nullptr, b.start, cpl_td_, 1}, true, s);
     if (carry && j + 1 < nd)  // the winner's Markov row travels with it: it is step j + 1's
       comm_->argmax_rows_row(b.cand + j, b.gcand + j, 1, w_.markov_embed, kVocabRank * rank_, b.msum, s);  // COLLECTIVE
     else
       comm_->argmax(b.cand + j, b.gcand + j, s);  // COLLECTIVE: argmax over the ranks' candidates
   }
+  pf_next(s);
   tap(taps.markov_embed, b.emb, nd * kMarkov * 2, s);
   launch(conf_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const uint16_t*)b.hx, (const uint16_t*)b.emb,
          w_.conf, (const Cand*)b.gcand, ids_, conf_, (const int*)nullptr);
@@ -1435,7 +1604,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int ent, in
     launch(cf_scan_kernel, dim3(nd), dim3(1024), 0, s, true, (const float*)b.dl, kVocabRank * rank_, cf_rec_);
     const GatherSeg g{cf_rec_, (size_t)nd * 16, cf_grec_, (size_t)nd * 16, (size_t)nd * 16, 1};
     comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the ranks' (max, second, sum exp) per depth
-    launch(cf_mlp_kernel, dim3(1), dim3(32), 0, s, true, (const float*)cf_grec_, (const float*)cf_w_, conf_, cf_dbg_, cf_raw_,
+    launch(cf_mlp_kernel, dim3(1), dim3(kCfThreads), 0, s, true, (const float*)cf_grec_, (const float*)cf_w_, conf_, cf_dbg_, cf_raw_,
            cpl_cf_on_ ? cpl_ : nullptr, ent, cpl_cf_[0], cpl_cf_[1], cf_tail_[0], cf_tail_[1]);
   }
   comm_->prefetch_join(s);
@@ -1591,6 +1760,13 @@ void Draft::pf_experts(const BlockW& w, bool fn, cudaStream_t s) {
   if (pf_us()[2] > 0) comm_->prefetch(1, q, n, 5, s, pf_us()[2]);
 }
 
+constexpr float kNextUs = 30;
+constexpr int kNextRows = 128;  // a pass's, at most, for it
+void Draft::pf_next(cudaStream_t s) const {
+  for (const Next& x : next_)
+    if (x.p[0]) comm_->prefetch(6, x.p, x.n, kNext, s, kNextUs, x.when);
+}
+
 void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   Buf& b = *b_;
   if (!b.batch_arena) die("dspark::Draft: draft_batch() before enable_batch()");
@@ -1663,7 +1839,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }
   draft_batch_head(p, R, s);
-  if (ahead) comm_->prefetch_join(s);
+  comm_->prefetch_join(s);
 }
 
 // The head of a pass (either kind): hc_pre with the last pre-mix, norm, the vocab slice; each entry's Markov chain;
@@ -1706,23 +1882,22 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   for (int j = 0; j < ndb; ++j) {
     const uint16_t* mrows = (const uint16_t*)b.besum + (size_t)(p.n + 1) * kDim;  // step 0's came with the prep exchange
     if (j > 0) mrows = carry ? b.bmsum : markov_exchange(j, nullptr, b.bgcand, kCandStride, p.n, b.bmpart, b.bmsum, s);
-    launch(w_.markov8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(vrows_ / 64, p.n), dim3(256), 0,
-           s, true, j, mrows, w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.blogits, b.bdl,
-           (float*)nullptr, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, 0, cpl_, (const int*)b.bstart, cpl_td_, ndb);
+    markov_step({j, p.n, ndb, vrows_, kVocabRank * rank_, mrows, w_.markov8, w_.markov8_s, w_.markov_head, b.blogits, b.bdl, b.bemb, b.bcta, b.bcand, b.bcounter, p.ent, cpl_,
+                 b.bstart, cpl_td_}, p.n > 1 || one_chain_, s);
     if (carry && j + 1 < ndb)  // the winners' Markov rows travel with them: step j + 1's
       comm_->argmax_rows_row(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, ncand, w_.markov_embed,
                              kVocabRank * rank_, b.bmsum, s);  // COLLECTIVE
     else
       comm_->argmax_rows(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, ncand, s);  // COLLECTIVE
   }
+  if (R <= kNextRows) pf_next(s);
   launch(conf_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const uint16_t*)b.bhx, (const uint16_t*)b.bemb,
          w_.conf, (const Cand*)b.bgcand, b.bids, b.bconf, p.ent);
   if (cf_batch_) {  // the one-session confidence MLP over each entry's rows: the records of the rows' biased logits
     launch(cf_scan_kernel, dim3(R), dim3(1024), 0, s, true, (const float*)b.bdl, kVocabRank * rank_, b.bcfrec);
     const GatherSeg g{b.bcfrec, (size_t)R * 16, b.bcfgrec, (size_t)R * 16, (size_t)R * 16, 1};
     comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the ranks' (max, second, sum exp) per row
-    launch(cf_mlp_batch_kernel, dim3(p.n), dim3(32), 0, s, true, (const float*)b.bcfgrec, R, (const float*)cf_w_,
-           (const float*)b.bconf, b.bcfo, b.bcfr, p.ent, cpl_cf_on_ ? cpl_ : nullptr, cpl_cf_[0], cpl_cf_[1], ndb, cf_tail_[0], cf_tail_[1]);
+    conf_step({p.n, ndb, R, b.bcfgrec, cf_w_, b.bconf, b.bcfo, b.bcfr, p.ent, cpl_cf_on_ ? cpl_ : nullptr, cpl_cf_[0], cpl_cf_[1], cf_tail_[0], cf_tail_[1]}, s);
   }
 }
 

@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/die.h"
 #include "weights/dsw.h"
 
 namespace dsw {
@@ -23,6 +24,9 @@ struct DeviceTensor {
   uint64_t offset = 0;       // in the arena, once loaded
   uint32_t crc32c = 0;
   void* data = nullptr;  // device pointer, nullptr until loaded (or not selected)
+  // beside a partner: each `piece` bytes stand `pitch` bytes
+  // after the piece before (0: the tensor is whole)
+  uint64_t piece = 0, pitch = 0;
 };
 
 struct LoadOptions {
@@ -36,6 +40,10 @@ struct LoadOptions {
   // read straight there, takes no space in the arena, and its `data` is that address), or nullptr for the arena
   std::function<void*(const DeviceTensor&)> dest;
   bool verify_dest = false;      // afterwards check the CRC of the tensors that went to a `dest` (not the arena's)
+  // two tensors of one size and layout, a piece of each in turn:
+  // true for the first of a pair, with the partner's name and
+  // the piece (a multiple of kAlign)
+  std::function<bool(const DeviceTensor&, std::string* partner, uint64_t* piece)> beside;
   // afterwards tell the kernel the file's pages are not wanted (O_DIRECT reads leave none; this drops any that another
   // reader or writer of the file left in the page cache)
   bool drop_page_cache = false;
@@ -62,8 +70,12 @@ class WeightFile {
 
   LoadStats load(const LoadOptions& opt = {});  // allocates the arena and streams the data in
 
-  const DeviceTensor& operator[](const std::string& name) const;  // dies if missing or not loaded
-  const DeviceTensor* find(const std::string& name) const;        // nullptr if missing
+  // A paired tensor comes only from paired() and find_paired(),
+  // whose callers take its stride; operator[] and find() die
+  const DeviceTensor& operator[](const std::string& name) const;   // dies if missing, not loaded or side by side
+  const DeviceTensor* find(const std::string& name) const;         // nullptr if missing; dies on one side by side
+  const DeviceTensor& paired(const std::string& name) const;       // as operator[], one side by side too
+  const DeviceTensor* find_paired(const std::string& name) const;  // as find(), one side by side too
   const std::vector<DeviceTensor>& tensors() const { return tensors_; }
   const Header& header() const { return header_; }
   void* arena() const { return arena_; }
@@ -78,5 +90,25 @@ class WeightFile {
   void* arena_ = nullptr;
   uint64_t arena_bytes_ = 0;
 };
+
+// The bytes from one piece to the next: `piece` where both are
+// whole, their pitch where paired; dies on anything else
+inline uint64_t side_step(const DeviceTensor& a, const DeviceTensor& b, uint64_t piece) {
+  if (!a.pitch && !b.pitch) return piece;
+  if (a.piece != piece || b.piece != piece || a.pitch != 2 * piece || b.pitch != a.pitch ||
+      static_cast<const uint8_t*>(b.data) != static_cast<const uint8_t*>(a.data) + piece)
+    die("weights: %s is not side by side with %s in pieces of %llu bytes", b.name.c_str(), a.name.c_str(), (unsigned long long)piece);
+  return a.pitch;
+}
+
+// LoadOptions::beside for the experts: w1 and w3 (`piece`
+// bytes each), the tiled ones only
+inline bool experts_beside(const DeviceTensor& t, std::string* partner, uint64_t* piece, uint64_t bytes) {
+  const size_t at = t.name.find(".ffn.experts.w1.weight");
+  if (at == std::string::npos || t.layout != Layout::L3) return false;
+  *partner = t.name.substr(0, at) + ".ffn.experts.w3.weight";
+  *piece = bytes;
+  return true;
+}
 
 }  // namespace dsw
