@@ -518,6 +518,7 @@ struct Model::Impl {
   // --pscan: the four ranks' candidate lists as the all-gather leaves them, [rank][row][kIdxTopk] and [rank][row][kPoolBlocks]
   // (positions or pool entries, and keys); made only with --pscan ext or all
   int *cand_pos = nullptr, *pcand_pos = nullptr;
+  uint32_t* scan_whole = nullptr;  // attn::ScanChoice's word
   uint16_t *cand_key = nullptr, *pcand_key = nullptr;
   uint16_t *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;
@@ -734,11 +735,10 @@ struct Model::Impl {
   void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0);
   void indexer(int L, int R, int ctx);
   // Whether this step's dense index scans are split over the ranks (Options::pscan): a function of the option, the step's window
-  // level (Ext: above level 0) and its row count only, so the four ranks make the same collectives in the same order, captured or
-  // eager. A step of more than kDecodeRows rows (wide64) scans in groups.
-  bool pscan_split(int R) const {
-    return (opt.pscan == PScan::All || (opt.pscan == PScan::Ext && sf > 16)) && R <= kDecodeRows;
-  }
+  // level (Ext: above level 0) only: the ranks make the same
+  // collectives in the same order, captured or eager. Above
+  // kDecodeRows rows it scans in groups and gathers once
+  bool pscan_split() const { return opt.pscan == PScan::All || (opt.pscan == PScan::Ext && sf > 16); }
   void ffn(int L, int R, bool dumps, Sink* sink, int pos0);
   void l2pf(int w, int L, int R);  // window w's prefetch for layer L, on sc; n_layers: the head
   void tail_fetch(const void* const* p, const size_t* n, int count, int site, float us, dsk::L2pfWhen when = {});  // on sc, joined by tail_join()

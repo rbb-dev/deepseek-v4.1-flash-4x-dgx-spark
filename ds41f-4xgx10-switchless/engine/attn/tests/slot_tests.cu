@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "attn/attn.h"
+#include "attn/scan_rule.h"
 #include "fill.cuh"
 #include "testutil.h"
 
@@ -523,6 +524,111 @@ struct IdxIn {  // a step's indexer inputs: queries, head weights, each row's po
   const float* w(int f) const { return wp.p + (size_t)f * attn::kIdxHeads; }
 };
 
+// Words that take their values late
+struct Late {
+  uint32_t* to;
+  const uint32_t* from;
+  size_t n;
+};
+__global__ void k_late(const Late* l, int n, unsigned long long ns) {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  unsigned long long t0, t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+  do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  while (t - t0 < ns);
+  for (int i = 0; i < n; ++i)
+    for (size_t w = threadIdx.x; w < l[i].n; w += blockDim.x) l[i].to[w] = l[i].from[w];
+}
+
+// Index scans whose queries, weights and newest keys come late
+// Control: all keys late must show
+void test_late(const Step& st, int ratio) {
+  if (g_no_table) return;
+  begin("index scans behind a late kernel, ratio=" + std::to_string(ratio) + " " + st.name());
+  const bool pool = ratio == 1;
+  const int R = st.rows, max_scan = kMaxCtx / ratio, part_scan = ((max_scan + kParts - 1) / kParts + 63) / 64 * 64;
+  auto stride = [](int n) { return (n + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign; };
+  const int ks = stride(max_scan), ksp = stride(part_scan);
+  CompSlots cs(ratio);
+  IdxIn in(st, ratio);
+  Dev<uint32_t> scratch(attn::index_dense_scratch() / 4);
+  int longest = 0;
+  for (const auto& s : st.ss) longest = std::max(longest, (s.last + 1) / ratio);
+
+  std::vector<Dev<uint32_t>> kept;
+  // keys late: 0 none, 1 a session's last 128 positions', 2 all
+  auto behind = [&](int keys, auto run) {
+    kept.clear();
+    std::vector<Late> l;
+    CUDA_CHECK(cudaStreamSynchronize(g_s));
+    auto spoil = [&](void* p, size_t bytes) {
+      kept.emplace_back(bytes / 4);
+      CUDA_CHECK(cudaMemcpy(kept.back().p, p, bytes, cudaMemcpyDeviceToDevice));
+      CUDA_CHECK(cudaMemset(p, 0x33, bytes));
+      l.push_back({static_cast<uint32_t*>(p), kept.back().p, bytes / 4});
+    };
+    spoil(in.iq.p, in.iq.n * 2), spoil(in.wp.p, in.wp.n * 4);
+    for (const auto& s : st.ss) {
+      const int n = (s.last + 1) / ratio, from = keys == 2 ? 0 : std::max(0, (s.last + 1 - 128) / ratio);
+      if (!keys || n <= from) continue;
+      spoil(cs.k.at(s.slot) + (size_t)from * 64, (size_t)(n - from) * 64), spoil(cs.ksc.at(s.slot) + (size_t)from * 4, (size_t)(n - from) * 4);
+    }
+    const Dev<Late> dl(l.data(), l.size());
+    k_late<<<1, 1024, 0, g_s>>>(dl.p, (int)l.size(), 200000);
+    run();
+    CUDA_CHECK(cudaStreamSynchronize(g_s));
+  };
+  struct Out {
+    IdxOut o, w;  // w: the whole scan's, where a part may choose it
+    Dev<uint32_t> chose;
+    Out(int rows, int ks) : o(rows, ks), w(rows, 64), chose(1) {}
+  };
+  auto equal = [&](const std::string& t, const Out& a, const Out& b, bool bk) {
+    same(t + " keys", a.o.keys.p, b.o.keys.p, a.o.keys.n);
+    if (bk) same(t + " block maxima", a.o.bkeys.p, b.o.bkeys.p, a.o.bkeys.n);
+    for (const auto& [x, y, n] : {std::tuple(&a.o, &b.o, t), std::tuple(&a.w, &b.w, t + ", the whole scan's")}) {
+      same(n + " top", x->top.p, y->top.p, x->top.n), same(n + " top keys", x->tkey.p, y->tkey.p, x->tkey.n);
+      if (pool) same(n + " pool", x->pool.p, y->pool.p, x->pool.n), same(n + " pool keys", x->pkey.p, y->pkey.p, x->pkey.n);
+    }
+    same(t + " choice", a.chose.p, b.chose.p, 1);
+  };
+  auto scan = [&](const Out& o, int part, bool choice) {
+    attn::ScanChoice c;
+    c.whole = o.chose.p, c.top = o.w.tsel(), c.pool = pool ? o.w.psel() : attn::IndexSel{};
+    attn::index_dense(in.q(0), in.w(0), st.pos.p, rope_table(), R, ratio, cs.ik(st), part < 0 || choice ? max_scan : part_scan, o.o.keys.p, o.o.kstride, o.o.bkeys.p,
+                      o.o.kstride / 8, o.o.tsel(), pool ? o.o.psel() : attn::IndexSel{}, scratch.p, true, g_s, -1, std::max(part, 0), part < 0 ? 1 : kParts,
+                      choice ? &c : nullptr);
+  };
+  for (int part = -1; part < kParts; ++part)
+    for (const bool choice : {false, true}) {
+      if (part < 0 && choice) continue;
+      Out want(R, part < 0 || choice ? ks : ksp), got(R, want.o.kstride);
+      scan(want, part, choice);
+      behind(1, [&] { scan(got, part, choice); });
+      equal(part < 0 ? "whole" : "part " + std::to_string(part) + (choice ? " with the choice" : ""), got, want, true);
+    }
+  if (pool) {
+    Out want(R, kPool * 8), got(R, kPool * 8);
+    auto lists = [&](const Out& o) {
+      attn::index_dense_blocks(in.q(0), in.w(0), st.pos.p, rope_table(), R, 1, cs.ik(st), in.blocks.p, kPool, o.o.keys.p, kPool * 8, o.o.tsel(), scratch.p, true, g_s);
+    };
+    lists(want);
+    behind(0, [&] { lists(got); });
+    equal("block lists", got, want, false);
+  }
+  if (longest >= 40000) {
+    Out want(R, ks), got(R, ks);
+    scan(want, -1, false);
+    behind(2, [&] { scan(got, -1, false); });
+    std::vector<uint16_t> a(want.o.keys.n), b(a.size());
+    CUDA_CHECK(cudaMemcpy(a.data(), want.o.keys.p, a.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b.data(), got.o.keys.p, b.size() * 2, cudaMemcpyDeviceToHost));
+    ++g_checks;
+    if (a == b) ++g_fail, std::printf("  FAIL control: every key late and the scan's keys are right\n");
+  }
+  end();
+}
+
 // index_dense (pool: layer 20's) and index_dense_blocks; cand: the selections' candidate room
 void test_dense(const Step& st, int ratio, bool pool, int cand) {
   begin("index_dense ratio=" + std::to_string(ratio) + (pool ? " +pool" : "") + " cand=" + std::to_string(cand) + " " +
@@ -670,12 +776,134 @@ void test_parts(const Step& st, int ratio, bool pool) {
   end();
 }
 
+__global__ void k_past(const uint4* w, size_t n, uint32_t* out) {
+  uint32_t v = 0;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) v ^= w[i].x ^ w[i].w;
+  if (v == 0x9e3779b9u) *out = v;
+}
+
+// us of a step's scans: whole against a part and the merge
+// (without the exchange)
+void time_choice() {
+  Dev<uint4> other((size_t)96 << 16);
+  Dev<uint32_t> out(1), scratch(attn::index_dense_scratch() / 4);
+  std::printf("rows  conversations x tokens   ratio      whole      parts + merge\n");
+  for (int R : {24, 32, 64, 128})
+    for (int S : {1, 4})
+      for (int ctx : {8192, 16384, 32768, 65536}) {
+        std::vector<Sess> ss;
+        for (int i = 0; i < S; ++i) ss.push_back({R / S, ctx - 1 - 7 * i, i});
+        const Step st(ss);
+        for (int ratio : {2, 1}) {
+          const int max_scan = ctx / ratio, G = attn::kMaxDecodeRows;
+          const int ks = (max_scan + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
+          CompSlots cs(ratio);
+          IdxIn in(st, ratio);
+          IdxOut b(G, ks);
+          const size_t t = (size_t)R * kTopk, p = (size_t)R * kPool;
+          Dev<int> ct(kParts * t), cp(kParts * p), mt(t), mp(p);
+          Dev<uint16_t> ctk(kParts * t), cpk(kParts * p), mtk(t), mpk(p);
+          float us[2];
+          for (int parts : {1, kParts}) {
+            std::vector<float> v;
+            for (int k = 0; k < 9; ++k) {
+              k_past<<<192, 256, 0, g_s>>>(other.p, other.n, out.p);
+              cudaEvent_t a, z;
+              CUDA_CHECK(cudaEventCreate(&a));
+              CUDA_CHECK(cudaEventCreate(&z));
+              CUDA_CHECK(cudaEventRecord(a, g_s));
+              for (int r0 = 0; r0 < R; r0 += G) {
+                attn::IndexKeys ik = cs.ik(st);
+                ik.slot += r0;
+                attn::IndexSel best{};
+                if (ratio == 1) best = attn::IndexSel{kPool, cp.p + (size_t)r0 * kPool, cpk.p + (size_t)r0 * kPool, kPool};
+                attn::index_dense(in.q(r0), in.w(r0), st.pos.p + r0, rope_table(), std::min(G, R - r0), ratio, ik, max_scan, b.keys.p, ks, b.bkeys.p, ks / 8,
+                                  attn::IndexSel{kTopk, ct.p + (size_t)r0 * kTopk, ctk.p + (size_t)r0 * kTopk, kTopk}, best, scratch.p, true, g_s, -1, 0, parts);
+              }
+              if (parts > 1) {
+                attn::IndexSel best{};
+                if (ratio == 1) best = attn::IndexSel{kPool, mp.p, mpk.p, kPool};
+                attn::index_merge2(R, ct.p, ctk.p, kParts * kTopk, attn::IndexSel{kTopk, mt.p, mtk.p, kTopk}, ratio == 1 ? cp.p : nullptr, ratio == 1 ? cpk.p : nullptr,
+                                   kParts * kPool, best, true, g_s, kParts);
+              }
+              CUDA_CHECK(cudaEventRecord(z, g_s));
+              CUDA_CHECK(cudaEventSynchronize(z));
+              float ms;
+              CUDA_CHECK(cudaEventElapsedTime(&ms, a, z));
+              v.push_back(ms * 1000), cudaEventDestroy(a), cudaEventDestroy(z);
+            }
+            std::sort(v.begin(), v.end()), us[parts > 1] = v[v.size() / 2];
+          }
+          std::printf("%4d  %2d x %6d            %d   %8.1f   %8.1f\n", R, S, ctx, ratio, us[0], us[1]);
+        }
+      }
+}
+
+// The scan that chooses, as each rank in turn, against whole
+void test_choice(const Step& st, int ratio, bool pool) {
+  if (g_no_table) return;
+  int64_t keys = 0, row_keys = 0;
+  for (int r = 0; r < st.rows; ++r) {
+    row_keys += (st.hpos[r] + 1) / ratio;
+    if (r + 1 == st.rows || (r + 1) % attn::kMaxDecodeRows == 0 || st.hslot[r + 1] != st.hslot[r]) keys += (st.hpos[r] + 1) / ratio;
+  }
+  const bool split = attn::scanrule::split(ratio, keys, row_keys, st.rows);
+  begin("index_dense choice: " + std::string(split ? "split" : "whole") + " ratio=" + std::to_string(ratio) + (pool ? " +pool " : " ") + st.name());
+  const int R = st.rows, max_scan = kMaxCtx / ratio, G = attn::kMaxDecodeRows;
+  const int ks = (max_scan + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
+  CompSlots cs(ratio);
+  IdxIn in(st, ratio);
+  Dev<uint32_t> scratch(attn::index_dense_scratch() / 4), chose(1);
+  IdxOut keysbuf(std::min(R, G), ks);
+  auto scan = [&](int* tp, uint16_t* tk, int* pp, uint16_t* pk, int part, const attn::ScanChoice* c) {
+    for (int r0 = 0; r0 < R; r0 += G) {
+      attn::IndexKeys ik = cs.ik(st);
+      ik.slot += r0;
+      const size_t t = (size_t)r0 * kTopk, p = (size_t)r0 * kPool;
+      attn::ScanChoice g;
+      if (c) {
+        g.whole = c->whole, g.rows = R, g.pos = st.pos.p, g.slot = st.slot.p;
+        g.top = attn::IndexSel{kTopk, c->top.pos + t, c->top.key + t, kTopk};
+        if (pool) g.pool = attn::IndexSel{kPool, c->pool.pos + p, c->pool.key + p, kPool};
+      }
+      const attn::IndexSel top{kTopk, tp + t, tk + t, kTopk};
+      attn::IndexSel best{};
+      if (pool) best = attn::IndexSel{kPool, pp + p, pk + p, kPool};
+      attn::index_dense(in.q(r0), in.w(r0), st.pos.p + r0, rope_table(), std::min(G, R - r0), ratio, ik, max_scan, keysbuf.keys.p, ks, keysbuf.bkeys.p, ks / 8,
+                        top, best, scratch.p, true, g_s, -1, part, c ? kParts : 1, c ? &g : nullptr);
+    }
+  };
+  const size_t t = (size_t)R * kTopk, p = (size_t)R * kPool;
+  Dev<int> wt(t), wp(p), ct(kParts * t), cp(kParts * p);
+  Dev<uint16_t> wtk(t), wpk(p), ctk(kParts * t), cpk(kParts * p);
+  scan(wt.p, wtk.p, wp.p, wpk.p, 0, nullptr);
+  for (int merge = 0; merge < 2; ++merge)
+    for (int q = 0; q < kParts; ++q) {
+      Dev<int> mt(t), mp(p);
+      Dev<uint16_t> mtk(t), mpk(p);
+      attn::ScanChoice c;
+      c.whole = chose.p, c.top = attn::IndexSel{kTopk, mt.p, mtk.p, kTopk};
+      if (pool) c.pool = attn::IndexSel{kPool, mp.p, mpk.p, kPool};
+      scan(ct.p + q * t, ctk.p + q * t, cp.p + q * p, cpk.p + q * p, q, &c);
+      if (!merge) continue;
+      attn::index_merge2(R, ct.p, ctk.p, kParts * kTopk, c.top, pool ? cp.p : nullptr, pool ? cpk.p : nullptr, kParts * kPool, c.pool, true, g_s, kParts, chose.p);
+      const uint32_t want = !split;
+      Dev<uint32_t> w(&want, 1);
+      const std::string n = "rank " + std::to_string(q);
+      same(n + " chose", chose.p, w.p, 1);
+      same(n + " top", mt.p, wt.p, t), same(n + " top keys", mtk.p, wtk.p, t);
+      if (pool) same(n + " pool", mp.p, wp.p, p), same(n + " pool keys", mpk.p, wpk.p, p);
+    }
+  end();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool long_run = argc > 1 && !std::strcmp(argv[argc - 1], "--long");
   g_no_table = argc > 1 && !std::strcmp(argv[1], "--no-table");
   CUDA_CHECK(cudaStreamCreate(&g_s));  // blocking: fill.cuh fills on the legacy stream
+  if (argc > 1 && !std::strcmp(argv[1], "--time")) return time_choice(), 0;
   if (long_run) {
     kSlots = 5, kMaxCtx = 1048576 + 4096;
     const Step l1({{1, 1048575, 2}});
@@ -686,6 +914,8 @@ int main(int argc, char** argv) {
     for (const Step* st : {&l1, &l2, &l4, &l6, &l16}) {
       test_parts(*st, 1, true);
       test_parts(*st, 2, false);
+      test_choice(*st, 1, true);
+      test_choice(*st, 2, false);
     }
     std::printf("long run: %s: %d checks, %d differ\n", g_fail ? "FAILED" : "PASSED", g_checks, g_fail);
     return g_fail ? 1 : 0;
@@ -714,6 +944,7 @@ int main(int argc, char** argv) {
     test_attn(*st);
     test_dense(*st, 2, false, -1);
     test_dense(*st, 1, true, -1);
+    test_late(*st, 2), test_late(*st, 1);
     test_fused(*st, 2, 1, false);
     test_fused(*st, 1, 3, false);
     test_fused(*st, 1, 0, true);
@@ -724,7 +955,12 @@ int main(int argc, char** argv) {
   // wide steps: every row in one call, sessions across what were groups of 16 rows, one with more rows than the carry has places
   const Step wide40({{8, 70001, 1}, {5, 6002, 3}, {8, 25001, 2}, {8, 519, 0}, {8, 9002, 4}, {3, 40011, 5}});
   const Step copy64({{64, 30030, 2}}), copy33({{2, 6002, 3}, {33, 30030, 2}, {8, 520, 0}});
+  const Step long4({{4, 70001, 3}, {4, 69990, 0}, {4, 70000, 4}, {4, 69001, 1}}), long24({{8, 70001, 1}, {1, 69990, 0}, {9, 70000, 4}, {6, 69001, 3}});
   for (const Step* st : {&wide40, &copy64, &copy33}) test_writes(*st);
+  for (const Step* st : {&b2, &b3, &two, &mixed, &two8, &nine, &wide40, &copy64, &copy33, &long4, &long24}) {
+    test_choice(*st, 2, false);
+    test_choice(*st, 1, true);
+  }
   const Step sixteen({{1, 40011, 3}, {1, 517, 0}, {1, 9002, 4}, {1, 37, 1}, {1, 70001, 5}, {1, 255, 6}, {1, 256, 7}, {1, 1025, 8},
                       {1, 33000, 9}, {1, 4, 10}, {1, 60000, 11}, {1, 2049, 12}, {1, 12345, 13}, {1, 700, 14}, {1, 25001, 15},
                       {1, 64, 2}});

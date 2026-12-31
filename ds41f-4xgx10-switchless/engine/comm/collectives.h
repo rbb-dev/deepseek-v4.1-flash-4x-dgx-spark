@@ -76,6 +76,8 @@ bool allgather_placed(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStr
 // ThinCarve: Thin, and the kernel asks for the largest shared-memory split.
 enum class AgShape { Wide, Thin, ThinCarve };
 void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks = 16, uint32_t chunk_bytes = 0, AgShape shape = AgShape::Wide);
+// allgather_multi unless *skip is 1 on every rank alike
+void allgather_multi_unless(const DevChannel& ch, const AgSeg* segs, int nseg, const uint32_t* skip, cudaStream_t st);
 // comm::grid_blocks (grid_blocks.h): the blocks of a grid-barrier collective on a given number of SMs
 // The same collective (the same posts, the same bytes) for gathers that run beside other streams' kernels on the same SMs: its
 // blocks ask for the largest shared-memory split (an SM runs blocks of one split at a time, and a waiting block under a small

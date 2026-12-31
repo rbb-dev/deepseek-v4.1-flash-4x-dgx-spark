@@ -519,10 +519,11 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   pool = dalloc<int>((size_t)R * kPoolBlocks);
   poolkey = dalloc<uint16_t>((size_t)R * kPoolBlocks);
   if (opt.pscan != PScan::Off) {  // the candidates of the four ranks' parts (one set serves the four layers: they run in turn)
-    cand_pos = dalloc<int>((size_t)kRanks * kDecodeRows * kIdxTopk);
-    cand_key = dalloc<uint16_t>((size_t)kRanks * kDecodeRows * kIdxTopk);
-    pcand_pos = dalloc<int>((size_t)kRanks * kDecodeRows * kPoolBlocks);
-    pcand_key = dalloc<uint16_t>((size_t)kRanks * kDecodeRows * kPoolBlocks);
+    cand_pos = dalloc<int>((size_t)kRanks * R * kIdxTopk);
+    cand_key = dalloc<uint16_t>((size_t)kRanks * R * kIdxTopk);
+    pcand_pos = dalloc<int>((size_t)kRanks * R * kPoolBlocks);
+    pcand_key = dalloc<uint16_t>((size_t)kRanks * R * kPoolBlocks);
+    scan_whole = dalloc<uint32_t>(1);
   }
   moe_ws = dalloc<uint8_t>(dsk::moe_workspace_bytes());
   moe_pws = dalloc<uint8_t>(std::max(dsk::moe_prefill_workspace_bytes(kMaxRows, kExperts), dsk::moe_rows_workspace_bytes()));  // wide64: moe_prefill's (exact wide: moe_rows')
@@ -1095,27 +1096,31 @@ void Model::Impl::indexer(int L, int R, int ctx) {
     const attn::IndexSel ps = L == 20 ? attn::IndexSel{kPoolBlocks, pool + (size_t)r0 * kPoolBlocks,
                                                        poolkey + (size_t)r0 * kPoolBlocks, kPoolBlocks}
                                       : attn::IndexSel{};
-    if (pscan_split(R)) {  // one group: R <= kDecodeRows
-      const size_t t = (size_t)R * kIdxTopk, p = (size_t)R * kPoolBlocks;
-      const attn::IndexSel ctop{kIdxTopk, cand_pos + rank * t, cand_key + rank * t, kIdxTopk};
-      const attn::IndexSel cpool = L == 20 ? attn::IndexSel{kPoolBlocks, pcand_pos + rank * p, pcand_key + rank * p, kPoolBlocks}
-                                           : attn::IndexSel{};
-      attn::index_dense(iq, wp, pos_d, yarn_step(0), R, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
-                        scan().stride / 8, ctop, cpool, dense_scratch, true, st, -1, rank, kRanks);
-      // each rank's own quarter is in place: segment bytes a rank are R rows of 512 positions (4 B) and keys (2 B) and, on layer 20,
-      // of 2,048 pool blocks (4 B) and keys (2 B): all multiples of 16
-      comm::AgSeg seg[4] = {{cand_pos + rank * t, cand_pos, t * sizeof(int)},
-                            {cand_key + rank * t, cand_key, t * sizeof(uint16_t)},
-                            {pcand_pos + rank * p, pcand_pos, p * sizeof(int)},
-                            {pcand_key + rank * p, pcand_key, p * sizeof(uint16_t)}};
-      comm::allgather_multi(ch, seg, L == 20 ? 4 : 2, st);
-      attn::index_merge2(R, cand_pos, cand_key, kRanks * kIdxTopk, top, L == 20 ? pcand_pos : nullptr,
-                         L == 20 ? pcand_key : nullptr, kRanks * kPoolBlocks, ps, true, st, kRanks);
+    if (pscan_split()) {  // this group's candidates; gather and merge behind the last
+      const size_t t = (size_t)rank * R * kIdxTopk + (size_t)r0 * kIdxTopk, p = ((size_t)rank * R + r0) * kPoolBlocks;
+      const attn::ScanChoice choice{scan_whole, top, ps, R, pos_d, ik0.slot};  // short scans: whole on every rank, no gather, no merge
+      const attn::IndexSel ctop{kIdxTopk, cand_pos + t, cand_key + t, kIdxTopk};
+      const attn::IndexSel cpool = L == 20 ? attn::IndexSel{kPoolBlocks, pcand_pos + p, pcand_key + p, kPoolBlocks} : attn::IndexSel{};
+      attn::index_dense(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
+                        scan().stride / 8, ctop, cpool, dense_scratch, true, st, -1, rank, kRanks, &choice);
       continue;
     }
     attn::index_dense(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
                       scan().stride / 8, top, ps, dense_scratch, true, st);
   }
+  if (reindex(L) || !pscan_split()) return;
+  // each rank's quarter is in place: R rows of 512 positions and
+  // keys and, on layer 20, of 2,048 pool blocks and keys, all
+  // multiples of 16 bytes
+  const size_t t = (size_t)R * kIdxTopk, p = (size_t)R * kPoolBlocks;
+  comm::AgSeg seg[4] = {{cand_pos + rank * t, cand_pos, t * sizeof(int)},
+                        {cand_key + rank * t, cand_key, t * sizeof(uint16_t)},
+                        {pcand_pos + rank * p, pcand_pos, p * sizeof(int)},
+                        {pcand_key + rank * p, pcand_key, p * sizeof(uint16_t)}};
+  comm::allgather_multi_unless(ch, seg, L == 20 ? 4 : 2, scan_whole, st);
+  attn::index_merge2(R, cand_pos, cand_key, kRanks * kIdxTopk, attn::IndexSel{kIdxTopk, topk[slot], topkey[slot], kIdxTopk},
+                     L == 20 ? pcand_pos : nullptr, L == 20 ? pcand_key : nullptr, kRanks * kPoolBlocks,
+                     L == 20 ? attn::IndexSel{kPoolBlocks, pool, poolkey, kPoolBlocks} : attn::IndexSel{}, true, st, kRanks, scan_whole);
 }
 
 // A sublayer's mixes, sinkhorn(hc_fn . stream), are needed only by its own hc_post (post, comb) and

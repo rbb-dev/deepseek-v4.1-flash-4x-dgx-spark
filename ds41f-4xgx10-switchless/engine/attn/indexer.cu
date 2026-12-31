@@ -4,6 +4,7 @@
 #include "attn/attn.h"
 #include "attn/attn_common.cuh"
 #include "attn/launch.h"
+#include "attn/scan_rule.h"
 #include "common/check.h"
 
 namespace attn {
@@ -146,8 +147,15 @@ struct TileKeys {
   uint4 k0, k1;
   uint32_t sa;
 };
+// kNew: behind a wait in mid-kernel, never .nc (gemv_fp8.cu)
+template <bool kNew = false>
 __device__ __forceinline__ TileKeys load_tile(const ScoreArgs& a, const uint32_t* lrow, const int* blist, int i0, int n,
                                               int lo, int lane) {
+  auto key = [&](size_t e) {
+    const uint4* p = reinterpret_cast<const uint4*>(a.k + e * 64) + (lane & 3);
+    return kNew ? __ldca(p) : __ldg(p);
+  };
+  auto scale = [&](size_t e) { return kNew ? __ldca(a.ksc + e) : __ldg(a.ksc + e); };
   int g = lane >> 2, t = lane & 3;
   TileKeys k;
   if (blist) {
@@ -163,13 +171,13 @@ __device__ __forceinline__ TileKeys load_tile(const ScoreArgs& a, const uint32_t
   uint32_t s0 = 0x7f7f7f7fu, s1 = 0x7f7f7f7fu;
   if (k.p0 >= 0) {  // entry p0 of the session, as a pool entry
     const size_t e = pool_ent(lrow, (uint32_t)k.p0);
-    k.k0 = __ldg(reinterpret_cast<const uint4*>(a.k + e * 64) + t);
-    s0 = __ldg(a.ksc + e);
+    k.k0 = key(e);
+    s0 = scale(e);
   }
   if (k.p1 >= 0) {
     const size_t e = pool_ent(lrow, (uint32_t)k.p1);
-    k.k1 = __ldg(reinterpret_cast<const uint4*>(a.k + e * 64) + t);
-    s1 = __ldg(a.ksc + e);
+    k.k1 = key(e);
+    s1 = scale(e);
   }
   k.sa = (t & 1) ? s1 : s0;
   return k;
@@ -737,6 +745,12 @@ struct IndexDenseArgs {
   SelectArgs top, pool;  // pool.out_pos null: no pool
   uint32_t* scratch;     // kDenseHist words, then [kRows][2048] histograms of the keys, then of the maxima
   int cap;               // candidates select_bins may gather (kDenseCand; tests use fewer)
+  // ScanChoice
+  uint32_t* whole;
+  int *w_top, *w_pool;
+  uint16_t *w_topkey, *w_poolkey;
+  int all_rows;
+  const int *all_pos, *all_slot;
 };
 
 // A CTA's histogram word (bins 2j and 2j + 1, hist_add) into a global histogram at g = &hist[2j].
@@ -762,15 +776,15 @@ __device__ __forceinline__ void select_dense(const SelectArgs& a, int r, uint32_
   select_bins<true, kWide>(a, r, lo, n, top, next, cap, ckey, cidx, bmax, blist);
 }
 
+constexpr int kNewKeys = 160;  // a step's own keys are in a session's last 128
 // kSlots: a slot table (ScoreArgs::slot); without one, the code of one session. kRows: kDenseRows, or
 // kMaxDecodeRows (groups of at most kDenseRows rows, each at the start of the shared memory)
-template <bool kSlots, int kRows, bool kWide>
+template <bool kSlots, int kRows, bool kWide, bool kChoice = false>
 __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs a) {
   extern __shared__ __align__(16) uint8_t dsm[];
   __shared__ int slen[kRows], sslot[kRows];  // each row's own scan length, and its slot
   __shared__ int ticket, cta_lo, cta_stride;  // the CTA's part's first key and its chunk stride, held in shared memory while the queries are prepared
   pdl_trigger();
-  pdl_wait();
   const ScoreArgs& s = a.sc;
   const int R = s.rows, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const bool pool = a.pool.out_pos != nullptr;
@@ -786,11 +800,25 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
       r = R - 1;
     return r;
   };
+  int nparts = s.nparts;
+  if constexpr (kChoice) {
+    __shared__ unsigned long long keys, row_keys;  // a session's keys, by the group's last row
+    if (tid == 0) keys = row_keys = 0;
+    __syncthreads();
+    if (tid < a.all_rows) {
+      const unsigned long long n = (a.all_pos[tid] + 1) / s.ratio;
+      atomicAdd(&row_keys, n);
+      if (tid + 1 == a.all_rows || (tid + 1) % kMaxDecodeRows == 0 || (kSlots && a.all_slot[tid + 1] != a.all_slot[tid])) atomicAdd(&keys, n);
+    }
+    __syncthreads();
+    if (!scanrule::split(s.ratio, (int64_t)keys, (int64_t)row_keys, a.all_rows)) nparts = 1;
+    __syncthreads();
+  }
   // a session of n keys: the part of its scan this launch scans, as index_fused's part scans it (dense_range): keys [lo, hi); one
   // part (the whole scan): [0, n). The keys and block maxima are written from 0, the selections' positions from lo
   auto part_of = [&](int n) {
-    if (s.nparts <= 1) return Range{0, n};
-    const int chunk = ((n + s.nparts - 1) / s.nparts + 63) & ~63;
+    if (nparts <= 1) return Range{0, n};
+    const int chunk = ((n + nparts - 1) / nparts + 63) & ~63;
     const int lo = min(n, s.part * chunk);
     return Range{lo, min(n, lo + chunk)};
   };
@@ -842,14 +870,22 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
   const int r0 = s0 + bl % groups * per, r1 = min(s1, r0 + per);
   const int q0 = kRows > kDenseRows ? r0 : 0;  // row r's queries and histograms at r - q0
   int c = Gs && bl < groups * stride ? bl / groups : nchunks;
-  if (c < nchunks && r0 < r1) {
+  const bool mine = c < nchunks && r0 < r1;
+  const int* rb = mine && s.blocks ? s.blocks + (size_t)r0 * s.nblocks : nullptr;  // a block list: the group's one row
+  const uint32_t* lrow = kSlots && mine ? s.list + (size_t)sslot[r0] * s.list_stride : s.list;  // the group's session's keys
+  TileKeys cur{};
+  const bool old = mine && (s.blocks || lo + (c + 1) * kDensePos <= slen[r0] - kNewKeys);  // the first tile's keys are
+  if (old) cur = load_tile(s, lrow, rb, c * kDensePos + warp * 16, n, lo, lane);
+  if (mine)
     for (int i = (r0 - q0) * 1024 + tid; i < (r1 - q0) * 1024; i += kSelThreads) {
       hk[i] = 0;
       hb[i] = 0;
     }
-    const int* rb = s.blocks ? s.blocks + (size_t)r0 * s.nblocks : nullptr;  // a block list: the group's one row
-    const uint32_t* lrow = kSlots ? s.list + (size_t)sslot[r0] * s.list_stride : s.list;  // the group's session's keys
-    TileKeys cur = load_tile(s, lrow, rb, c * kDensePos + warp * 16, n, lo, lane);
+  pdl_wait();  // the queries, the weights, a scan before this one
+  if constexpr (kChoice)
+    if (blockIdx.x == 0 && tid == 0) *a.whole = nparts == 1;
+  if (mine) {
+    if (!old) cur = load_tile<true>(s, lrow, rb, c * kDensePos + warp * 16, n, lo, lane);
     if (tid == 0) cta_lo = lo, cta_stride = stride;  // not kept in registers through the queries' preparation (they spilled there)
     QIn qi = q_load(a.iq_pre + ((size_t)r0 * kIdxHeads + warp) * kIdxDim, s.pos[r0], rope_off(a.table, r0), a.table, lane);
     float wq = a.wproj[r0 * kIdxHeads + warp];
@@ -913,14 +949,17 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
   uint16_t* ckey = reinterpret_cast<uint16_t*>(dsm);
   uint32_t* cidx = reinterpret_cast<uint32_t*>(dsm + kDenseCand * 2);
   uint16_t* blist = reinterpret_cast<uint16_t*>(dsm + kDenseCand * 6);
+  SelectArgs top = a.top, best = a.pool;
+  if constexpr (kChoice)
+    if (nparts == 1) top.out_pos = a.w_top, top.out_key = a.w_topkey, best.out_pos = a.w_pool, best.out_key = a.w_poolkey;
   for (int r = first; r < R; r += S) {
     const Range pr = part_of(slen[last_of(r)]);  // the session's part
     const int nr = s.blocks ? s.nblocks * 8 : pr.hi - pr.lo;
-    select_dense<kWide>(a.top, r, gk + r * 2048, pr.lo, nr, a.cap, ckey, cidx,
+    select_dense<kWide>(kChoice ? top : a.top, r, gk + r * 2048, pr.lo, nr, a.cap, ckey, cidx,
                  nr > kDenseBmax ? s.bkeys + (size_t)r * s.bkeys_stride : nullptr, blist);
     if (pool) {
       __syncthreads();
-      select_dense<kWide>(a.pool, r, gb + r * 2048, pr.lo, (nr + 7) / 8, a.cap, ckey, cidx, nullptr, nullptr);
+      select_dense<kWide>(kChoice ? best : a.pool, r, gb + r * 2048, pr.lo, (nr + 7) / 8, a.cap, ckey, cidx, nullptr, nullptr);
     }
     __syncthreads();
   }
@@ -939,6 +978,14 @@ __global__ void __launch_bounds__(kSelThreads) merge_kernel(SelectArgs a0, Selec
     select_row<false, kRM>(a0, blockIdx.x);
   else
     select_row<false, kRM>(a1, blockIdx.x);
+}
+
+// the same behind a scan that chose (ScanChoice)
+__global__ void __launch_bounds__(kSelThreads) merge_choice_kernel(SelectArgs a0, SelectArgs a1, const uint32_t* skip) {
+  pdl_trigger();
+  pdl_wait();
+  if (*skip) return;
+  select_row<false, true>(blockIdx.y == 0 ? a0 : a1, blockIdx.x);
 }
 
 }  // namespace
@@ -1064,14 +1111,15 @@ size_t index_dense_scratch() { return (kDenseHist + 2 * (size_t)kMaxDecodeRows *
 namespace {
 using DenseKernel = void (*)(IndexDenseArgs);
 // wide: a scan past 1,048,576 keys (block list past 17 bits, histograms flushed).
-template <bool kWide>
+template <bool kWide, bool kChoice>
 DenseKernel dense_kernel_w(bool slots, int rows) {  // kDenseRows rows or fewer: the smaller instance
   if (rows > kDenseRows)
-    return slots ? index_dense_kernel<true, kMaxDecodeRows, kWide> : index_dense_kernel<false, kMaxDecodeRows, kWide>;
-  return slots ? index_dense_kernel<true, kDenseRows, kWide> : index_dense_kernel<false, kDenseRows, kWide>;
+    return slots ? index_dense_kernel<true, kMaxDecodeRows, kWide, kChoice> : index_dense_kernel<false, kMaxDecodeRows, kWide, kChoice>;
+  return slots ? index_dense_kernel<true, kDenseRows, kWide, kChoice> : index_dense_kernel<false, kDenseRows, kWide, kChoice>;
 }
-DenseKernel dense_kernel(bool slots, int rows, bool wide) {
-  return wide ? dense_kernel_w<true>(slots, rows) : dense_kernel_w<false>(slots, rows);
+DenseKernel dense_kernel(bool slots, int rows, bool wide, bool choice) {
+  if (choice) return wide ? dense_kernel_w<true, true>(slots, rows) : dense_kernel_w<false, true>(slots, rows);
+  return wide ? dense_kernel_w<true, false>(slots, rows) : dense_kernel_w<false, false>(slots, rows);
 }
 int dense_sms() {  // the SM count; also the kernels' shared memory limit, once (outside any graph capture)
   static int sms = 0;
@@ -1082,11 +1130,12 @@ int dense_sms() {  // the SM count; also the kernels' shared memory limit, once 
     int smem_max = 0;  // the kernels' shared memory comes from the device's opt-in limit, not an assumed one
     CUDA_CHECK(cudaDeviceGetAttribute(&smem_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
     if ((size_t)smem_max < kDenseSmem) die("index_dense: %zu bytes of shared memory needed, the device allows %d", kDenseSmem, smem_max);
-    for (bool wide : {false, true})
-      for (bool slots : {false, true})
-        for (int rows : {kDenseRows, kMaxDecodeRows})
-          CUDA_CHECK(cudaFuncSetAttribute(dense_kernel(slots, rows, wide), cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          (int)kDenseSmem));
+    for (bool choice : {false, true})
+      for (bool wide : {false, true})
+        for (bool slots : {false, true})
+          for (int rows : {kDenseRows, kMaxDecodeRows})
+            CUDA_CHECK(cudaFuncSetAttribute(dense_kernel(slots, rows, wide, choice), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            (int)kDenseSmem));
   }
   return sms;
 }
@@ -1096,7 +1145,10 @@ int dense_sms() {  // the SM count; also the kernels' shared memory limit, once 
 void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows, int ratio,
                  IndexKeys ik, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride,
                  IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand, int part,
-                 int nparts) {
+                 int nparts, const ScanChoice* choice) {
+  if (choice && (nparts < 2 || !choice->whole || choice->top.stride != top.stride || choice->top.kmax != top.kmax || !choice->pool.pos != !pool.pos ||
+                 choice->pool.stride != pool.stride || choice->pool.kmax != pool.kmax))
+    die("index_dense: a choice of scan needs parts and selections like the launch's own");
   if (nparts > 1 && (part < 0 || part >= nparts)) die("index_dense: part %d of %d", part, nparts);
   int padded = (max_scan + kScorePos - 1) / kScorePos * kScorePos;
   if (rows < 1 || rows > kMaxDecodeRows || keys_stride < padded || !bkeys || bkeys_stride < padded / 8 ||
@@ -1118,7 +1170,12 @@ void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, Rop
     a.pool = topk_args(bkeys, bkeys_stride, pos, rows, ratio, whole, true, pool.kmax, pool.pos, pool.key, pool.stride);
   a.scratch = scratch;
   a.cap = cand < 0 ? kDenseCand : std::min(cand, kDenseCand);
-  launch(dense_kernel(ik.slot, rows, bkeys_stride > 131072), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
+  if (choice) {
+    a.all_rows = choice->rows ? choice->rows : rows, a.all_pos = choice->rows ? choice->pos : pos, a.all_slot = choice->rows ? choice->slot : ik.slot;
+    if (a.all_rows > kSelThreads || !a.all_pos || !a.all_slot != !ik.slot) die("index_dense: a choice over %d rows", a.all_rows);
+    a.whole = choice->whole, a.w_top = choice->top.pos, a.w_topkey = choice->top.key, a.w_pool = choice->pool.pos, a.w_poolkey = choice->pool.key;
+  }
+  launch(dense_kernel(ik.slot, rows, bkeys_stride > 131072, choice != nullptr), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
 }
 
 void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows,
@@ -1142,11 +1199,12 @@ void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* p
   a.top.list = ik.list, a.top.list_stride = ik.list_stride;
   a.scratch = scratch;
   a.cap = cand < 0 ? kDenseCand : std::min(cand, kDenseCand);
-  launch(dense_kernel(ik.slot, rows, false), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
+  launch(dense_kernel(ik.slot, rows, false, false), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
 }
 
 void index_merge2(int rows, const int* cand_pos, const uint16_t* cand_key, int n, IndexSel top, const int* pcand_pos,
-                  const uint16_t* pcand_key, int pn, IndexSel pool, bool pdl, cudaStream_t s, int rank_major_parts) {
+                  const uint16_t* pcand_key, int pn, IndexSel pool, bool pdl, cudaStream_t s, int rank_major_parts, const uint32_t* skip) {
+  if (skip && !rank_major_parts) die("index_merge2: a merge that may be skipped takes the all-gather's layout");
   SelectArgs a0 = merge_args(cand_pos, cand_key, n, top.kmax, top.pos, top.key, top.stride), a1 = a0;
   if (pool.pos) a1 = merge_args(pcand_pos, pcand_key, pn, pool.kmax, pool.pos, pool.key, pool.stride);
   if (rank_major_parts) {  // the candidates as the all-gather leaves them: [parts][rows][n / parts]
@@ -1158,7 +1216,8 @@ void index_merge2(int rows, const int* cand_pos, const uint16_t* cand_key, int n
       m->keys_stride = m->n / rank_major_parts;  // a row's part: its candidates in part order are rows apart by rows * that
       m->cand_stride = m->keys_stride;
     }
-    launch(merge_kernel<true>, dim3(rows, pool.pos ? 2 : 1), dim3(kSelThreads), 0, s, pdl, a0, a1);
+    if (skip) launch(merge_choice_kernel, dim3(rows, pool.pos ? 2 : 1), dim3(kSelThreads), 0, s, pdl, a0, a1, skip);
+    else launch(merge_kernel<true>, dim3(rows, pool.pos ? 2 : 1), dim3(kSelThreads), 0, s, pdl, a0, a1);
     return;
   }
   launch(merge_kernel<false>, dim3(rows, pool.pos ? 2 : 1), dim3(kSelThreads), 0, s, pdl, a0, a1);

@@ -36,6 +36,7 @@
 #include <string>
 #include <tuple>
 
+#include "attn/scan_rule.h"
 #include "kernels/moe_rsv_rule.h"
 #include "kernels/moe_v2_rule.h"
 #include "model/exact_rule.h"
@@ -304,6 +305,11 @@ int main() {
   // H11 DSGB10_ROUNDS2
   {
     Rounds2 v;
+    using attn::scanrule::split;
+    check(!split(2, 65536, 65536, 1) && split(2, 262144, 262144, 1) && split(2, 65536, 65536 * 8, 1), "H13 one long conversation is split, sooner with more rows");
+    check(!split(1, 131072, 131072, 1) && split(1, 262144, 262144, 1) && split(1, 131072, 131072 * 8, 1), "H13 the same where the pool is searched");
+    check(!split(2, 8 * 8192, 16 * 8192, 1) && split(2, 8 * 32768, 8 * 32768, 1) && !split(1, 8 * 16384, 8 * 16384, 1) && split(1, 8 * 32768, 8 * 32768, 1), "H13 several conversations count together");
+    check(!split(1, 8 * 16384, 128 * 16384, 128) && split(1, 8 * 131072, 128 * 131072, 128), "H13 a large step is judged by the group");
     check(!stream_keep(1) && !stream_keep(16) && stream_keep(17) && stream_keep(128), "H12 the stream is kept from 17 rows on");
     check(rounds2(nullptr, &v) && v.ffn == 8 && v.attn == 16 && v.attn_to == 32, "H11 unset: the defaults");
     check(rounds2("", &v) && v.ffn == 8, "H11 empty: the defaults");

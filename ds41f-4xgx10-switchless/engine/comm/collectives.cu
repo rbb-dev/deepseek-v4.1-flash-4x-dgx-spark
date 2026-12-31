@@ -474,6 +474,12 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
   allgather_multi_body<false>(ch, a, chunk, 0);
 }
 
+// posts nothing where *skip is 1 (the same on every rank)
+__global__ void __launch_bounds__(kThreads) allgather_multi_unless_kernel(DevChannel ch, AgArgs a, uint32_t chunk, const uint32_t* skip) {
+  if (*skip) return;
+  allgather_multi_body<false>(ch, a, chunk, 0);
+}
+
 __global__ void __launch_bounds__(kAgThinThreads, 5) allgather_multi_thin_kernel(DevChannel ch, AgArgs a, uint32_t chunk) {
   allgather_multi_body<false, kAgThinUnroll>(ch, a, chunk, 0);
 }
@@ -765,6 +771,11 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
   CUDA_CHECK(cudaGetLastError());
 }
 
+void allgather_multi_unless(const DevChannel& ch, const AgSeg* segs, int nseg, const uint32_t* skip, cudaStream_t st) {
+  allgather_multi_unless_kernel<<<launch_blocks(16, st), kThreads, 0, st>>>(ch, ag_args(segs, nseg), ag_chunk_bytes(piece_cap(ch), 0), skip);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 // An all-gather of arrays that live in the ring's room: one block posts and waits, the bytes go from place to place (ring.h kOpPlaced).
 struct PlacedArgs {
   PlacedSeg s[kMaxPlaced];
@@ -900,6 +911,7 @@ int load_kernels(double* ms) {
       (const void*)allreduce_bulk_f32_bf16_kernel,    (const void*)allgather_kernel,
       (const void*)allgather_bulk_kernel,             (const void*)reduce_scatter_bulk_kernel<true>,
       (const void*)reduce_scatter_bulk_kernel<false>, (const void*)allgather_multi_kernel,
+      (const void*)allgather_multi_unless_kernel,
       (const void*)allgather_multi_quiet_kernel,      (const void*)allgather_multi_thin_kernel, (const void*)alltoall_rows_kernel,
       (const void*)allgather_placed_kernel,           (const void*)argmax_kernel,
       (const void*)argmax_row_kernel,

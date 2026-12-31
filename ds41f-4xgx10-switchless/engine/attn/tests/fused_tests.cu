@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "attn/attn.h"
+#include "attn/scan_rule.h"
 #include "fill.cuh"
 #include "kernels/dsk.h"
 #include "testutil.h"
@@ -937,10 +938,63 @@ void keep_fills(int rows, const std::string& mode, int mb) {
   std::printf("%d rows, %s: the two buffers hold %zu KB\n", rows, mode.c_str(), 2 * (size_t)rows * kHcDim * 2 / 1000);
 }
 
+// The scan that chooses, as each rank: the whole scan's picks
+void test_choice(int rows, int ratio, int ctx, bool pool) {
+  begin("index_dense choice rows=" + std::to_string(rows) + " ratio=" + std::to_string(ratio) + " ctx=" + std::to_string(ctx));
+  IdxCase c(rows, ratio, ctx, -1, false);
+  sync();
+  constexpr int P = 4;
+  const size_t t = (size_t)rows * kTopk, p = (size_t)rows * kPool;
+  Dev<uint32_t> scratch(attn::index_dense_scratch() / 4), chose(1);
+  auto at = [](const attn::IndexSel& x, int r0) { return x.pos ? attn::IndexSel{x.kmax, x.pos + (size_t)r0 * x.stride, x.key + (size_t)r0 * x.stride, x.stride} : x; };
+  auto scan = [&](IdxBufs& b, const attn::IndexSel& top, const attn::IndexSel& ps, int part, int nparts, const attn::ScanChoice* choice) {
+    for (int r0 = 0; r0 < rows; r0 += attn::kMaxDecodeRows) {  // as a large step's groups
+      attn::ScanChoice g;
+      if (choice) g = {choice->whole, at(choice->top, r0), at(choice->pool, r0), rows, c.pos.p, nullptr};
+      attn::index_dense(c.iq.p + (size_t)r0 * attn::kIdxHeads * attn::kIdxDim, c.wp.p + (size_t)r0 * attn::kIdxHeads, c.pos.p + r0, c.tab.p,
+                        std::min(attn::kMaxDecodeRows, rows - r0), ratio, c.ik(), c.max_scan, b.keys.p, b.kstride, b.bkeys.p, b.kstride / 8, at(top, r0), at(ps, r0),
+                        scratch.p, true, g_s, -1, part, nparts, choice ? &g : nullptr);
+    }
+  };
+  IdxBufs whole(rows, c.kstride(), kTopk, kPool);
+  scan(whole, attn::IndexSel{kTopk, whole.top.p, whole.tkey.p, kTopk}, pool ? attn::IndexSel{kPool, whole.pool.p, whole.pkey.p, kPool} : attn::IndexSel{}, 0, 1, nullptr);
+  Dev<int> cp(P * t), pp(P * p);
+  Dev<uint16_t> ck(P * t), pk(P * p);
+  uint32_t said[P];
+  for (int merge = 0; merge < 2; ++merge)  // every rank's part, then the merge
+    for (int q = 0; q < P; ++q) {
+      IdxBufs b(rows, c.kstride(), kTopk, kPool);
+      const attn::IndexSel top{kTopk, b.top.p, b.tkey.p, kTopk}, ps = pool ? attn::IndexSel{kPool, b.pool.p, b.pkey.p, kPool} : attn::IndexSel{};
+      const attn::ScanChoice choice{chose.p, top, ps};
+      scan(b, attn::IndexSel{kTopk, cp.p + q * t, ck.p + q * t, kTopk}, pool ? attn::IndexSel{kPool, pp.p + q * p, pk.p + q * p, kPool} : attn::IndexSel{}, q, P, &choice);
+      if (merge)
+        attn::index_merge2(rows, cp.p, ck.p, P * kTopk, top, pool ? pp.p : nullptr, pool ? pk.p : nullptr, P * kPool, ps, true, g_s, P, chose.p);
+      sync();
+      said[q] = chose.host()[0];
+      if (!merge) continue;
+      same("top", whole.top, b.top);
+      same("top keys", whole.tkey, b.tkey);
+      if (pool) same("pool", whole.pool, b.pool), same("pool keys", whole.pkey, b.pkey);
+    }
+  const auto pos = c.pos.host();
+  int64_t keys = 0, row_keys = 0;
+  for (int r = 0; r < rows; ++r) {
+    row_keys += (pos[r] + 1) / ratio;
+    if (r + 1 == rows || (r + 1) % attn::kMaxDecodeRows == 0) keys += (pos[r] + 1) / ratio;
+  }
+  ++g_checks;
+  if (said[0] != said[1] || said[0] != said[2] || said[0] != said[3] || said[0] != !attn::scanrule::split(ratio, keys, row_keys, rows))
+    ++g_fail, std::printf("  the ranks chose %u %u %u %u\n", said[0], said[1], said[2], said[3]);
+  same("scratch left zero", scratch, Dev<uint32_t>(scratch.n));
+  end();
+}
+
 int main(int argc, char** argv) {
   CUDA_CHECK(cudaStreamCreate(&g_s));
   if (argc == 5 && !std::strcmp(argv[1], "keep-fills")) return keep_fills(std::atoi(argv[2]), argv[3], std::atoi(argv[4])), 0;
   for (int rows : {17, 24, 33, 64, 128}) test_stream_keep(rows);
+  for (int rows : {17, 24, 40, 128})
+    for (int ctx : {900, 8000, 40000, 300000}) test_choice(rows, 1, ctx, true), test_choice(rows, 2, ctx, false);
   for (int rows : {1, 6, 8, 9, 12, 16}) {
     const bool one_session = rows <= attn::kDecodeGroup;  // decode_prep: at most 8 rows a session
     test_mhc(rows);
@@ -972,6 +1026,7 @@ int main(int argc, char** argv) {
     test_dense_blocks(rows, 70000, 0);
     test_dense_blocks(rows, 140000, 1500);
     test_merge(rows);
+    for (int ctx : {900, 40000, 120000, 300000}) test_choice(rows, 1, ctx, true), test_choice(rows, 2, ctx, false);
     for (int splits : {10, 4}) test_attn(rows, 512, splits);
     test_attn(rows, 0, 2);
     if (one_session) {

@@ -19,6 +19,7 @@ RULES = [  # kernel, what it has to do
     (r'k_gemv_fp8z_parI', LOAD),
     (r'attn_kernelE', LOAD),
     (r'attn_row_kernelI', LOAD),
+    (r'index_dense_kernelI', LOAD),
     (r'k_moe_upI', FENCE + AFTER),
     (r'k_moe_up_v2I', FENCE + AFTER),
     (r'k_moe_up_r16I', FENCE + AFTER),

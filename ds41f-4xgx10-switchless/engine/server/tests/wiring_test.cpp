@@ -466,6 +466,12 @@ int main() {
     check(has(m, "cq.rs = rs_few() < 2 ? 0 : idx_src(L) ? 16 : 8;\n      dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);"), "W28 model.cu: wq_b up to 16 rows");
     check(has(m, "} else if ((R == 1 || R > dsk::kLowRows) && unfused16()) {") && has(m, "y, yq, ys, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));\n    dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);"), "W28 model.cu: wq_a + wkv at one row and at 9 to 16, the norm's order the fused kernel's");
   }
+  {  // W21: the index scan's choice reaches all that follows it
+    const std::string m = read("model/model.cu");
+    check(has(m, "attn::ScanChoice choice{scan_whole, top, ps, R, pos_d, ik0.slot};") && has(m, "rank, kRanks, &choice);"), "W21 model.cu: the scan chooses over the step's rows");
+    check(has(m, "comm::allgather_multi_unless(ch, seg, L == 20 ? 4 : 2, scan_whole, st);"), "W21 model.cu: the gather");
+    check(has(m, "true, st, kRanks, scan_whole);"), "W21 model.cu: the merge");
+  }
   {  // W17: the start's sieve counts the memory the GPU can have at once
     const std::string m = read("server/main.cpp");
     check(has(m, "sieve::blocks(std::min({dev_free, meminfo(\"MemFree\"), mem_available()}), weights)"), "W17 main.cpp: free pages, not the page cache");

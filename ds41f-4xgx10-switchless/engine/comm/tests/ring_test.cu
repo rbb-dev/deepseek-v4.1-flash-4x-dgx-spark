@@ -286,7 +286,7 @@ int test_correct(Ring& ring, cudaStream_t st) {
     }
   // multi-segment all-gathers, separate and in place: out_g[k][j] = pattern(k, g, j); allgather_multi, then
   // allgather_multi_quiet (its relaxed, sleeping waits) at 0 and 500 ns
-  for (int quiet : {-1, 0, 500})
+  for (int quiet : {-2, -1, 0, 500})
   for (int inplace = 0; inplace < 2; inplace++)
     for (int shape = 0; shape < 3; shape++) {
       const size_t sz[3][3] = {{16, 48, 1024}, {cap / 3 & ~15ull, 160, cap + 4096}, {5 * cap + 16, 3 * cap / 4 & ~15ull, 48}};
@@ -315,7 +315,22 @@ int test_correct(Ring& ring, cudaStream_t st) {
       } else {
         CUDA_CHECK(cudaMemcpyAsync(mi, hin.data(), tot_in, cudaMemcpyHostToDevice, st));
       }
-      if (quiet < 0) comm::allgather_multi(ch, segs, 3, st);
+      if (quiet == -2) {  // skipped, then not
+        uint32_t* skip;
+        CUDA_CHECK(cudaMalloc(&skip, 4));
+        const uint32_t one = 1;
+        CUDA_CHECK(cudaMemcpy(skip, &one, 4, cudaMemcpyHostToDevice));
+        unsigned long long s0 = 0, s1 = 0;
+        CUDA_CHECK(cudaMemcpy(&s0, ch.seq, 8, cudaMemcpyDefault));
+        comm::allgather_multi_unless(ch, segs, 3, skip, st);
+        sync_or_die(ring, st, 30, "allgather_multi_unless, skipped");
+        CUDA_CHECK(cudaMemcpy(&s1, ch.seq, 8, cudaMemcpyDefault));
+        if (s0 != s1) failures++, std::printf("rank %d FAIL allgather_multi_unless: a skipped one took %llu numbers\n", r, s1 - s0);
+        CUDA_CHECK(cudaMemsetAsync(skip, 0, 4, st));
+        comm::allgather_multi_unless(ch, segs, 3, skip, st);
+        sync_or_die(ring, st, 30, "allgather_multi_unless");
+        cudaFree(skip);
+      } else if (quiet < 0) comm::allgather_multi(ch, segs, 3, st);
       else comm::allgather_multi_quiet(ch, segs, 3, st, 16, (uint32_t)quiet);
       CUDA_CHECK(cudaMemcpyAsync(hout.data(), mo, tot_out, cudaMemcpyDeviceToHost, st));
       sync_or_die(ring, st, 30, "allgather_multi");
@@ -331,7 +346,7 @@ int test_correct(Ring& ring, cudaStream_t st) {
       const bool same = same_on_all_ranks(ring, fnv(hout.data(), tot_out));
       if (bad || !same) {
         failures++;
-        std::printf("rank %d FAIL allgather_multi%s %zu+%zu+%zu B%s: %zu wrong words, identical: %s\n", r, quiet < 0 ? "" : " (quiet)",
+        std::printf("rank %d FAIL allgather_multi%s %zu+%zu+%zu B%s: %zu wrong words, identical: %s\n", r, quiet == -2 ? " unless" : quiet < 0 ? "" : " (quiet)",
                     sz[shape][0], sz[shape][1], sz[shape][2], inplace ? " in place" : "", bad, same ? "yes" : "NO");
       } else if (r == 0) {
         std::printf("  ok allgather multi %zu+%zu+%zu B%s%s\n", sz[shape][0], sz[shape][1], sz[shape][2],

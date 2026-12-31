@@ -395,11 +395,24 @@ void index_fused(const uint16_t* iq_pre, const float* wproj, const int* pos, Rop
 // nparts} scans (the quarter of the session's own keys, in 64-key units: a short session's later parts hold none, and
 // the selections write their padding): the keys and block maxima are written from 0 and the selections hold the whole
 // scan's positions, for index_merge2 over the parts. With a slot table, each session is split by its own length.
+// pdl: queries, head weights and each session's last 128 keys
+// may still be written; all else is read before the wait
+// choice (nparts > 1): split only where scanrule::split says
+// so; else every rank scans whole, writes top and pool as the
+// merge would and leaves 1 in *whole (0: split)
+// rows, pos, slot: the gather's rows when a launch scans a
+// group of them (rows 0: the launch's own)
+struct ScanChoice {
+  uint32_t* whole = nullptr;
+  IndexSel top, pool;  // strides as the launch's own
+  int rows = 0;
+  const int *pos = nullptr, *slot = nullptr;
+};
 size_t index_dense_scratch();
 void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows, int ratio,
                  IndexKeys ik, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride,
                  IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1, int part = 0,
-                 int nparts = 1);
+                 int nparts = 1, const ScanChoice* choice = nullptr);
 // index_fused of a block-list scan (layer 20's pool: each row's nblocks blocks of 8, nblocks * 8 <= 32768)
 // on index_dense's grid, the same outputs bit for bit: a row's blocks are its own, so a row group is one row.
 void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows,
@@ -411,6 +424,6 @@ void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* p
 // width is a multiple of 16. Only merge_kernel's second instance reads that layout: no other selection changes by it.
 void index_merge2(int rows, const int* cand_pos, const uint16_t* cand_key, int n, IndexSel top, const int* pcand_pos,
                   const uint16_t* pcand_key, int pn, IndexSel pool, bool pdl, cudaStream_t s,
-                  int rank_major_parts = 0);
+                  int rank_major_parts = 0, const uint32_t* skip = nullptr);  // skip: nothing is done where it holds 1
 
 }  // namespace attn
