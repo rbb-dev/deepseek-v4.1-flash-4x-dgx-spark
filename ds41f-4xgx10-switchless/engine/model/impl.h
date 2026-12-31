@@ -640,6 +640,8 @@ struct Model::Impl {
   dsk::GemvCfg cqb2{2, 1, 8};  // wq_b (+ the indexer's) on two MMA tiles a warp (DSK_HIDE2 bit 2)
 
   ablit::Pack ab;        // the runtime abliteration (Options::ablit)
+  bool pf_apart = false;  // Model::prefill_apart
+  int pf_from = 0;        // Model::prefill_from
   float pf_ablit = 0.f;  // the prefill chunk in progress: its session's strength (0: none)
 
   std::unique_ptr<detail::Prefill> pf;

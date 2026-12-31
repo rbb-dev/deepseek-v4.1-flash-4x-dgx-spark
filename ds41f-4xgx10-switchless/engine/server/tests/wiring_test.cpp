@@ -438,6 +438,23 @@ int main() {
     check(has(serve, "if (weaving_) il::observe_woven(slice_cost_, part.rows, woven_);") && has(serve, "weaving_ = true, woven_ = {weave_rate_, weave_to_ - weave_from_, weave_step_ms_, weave_shut_};"), "W15 serve.cpp: a layer's cost from the runs' silences");
     check(has(serve, "if (weaving_) woven_.step(1e3 * (tn - t_hook));\n      t_hook = tn;") && has(serve, "if (weaving_) woven_.step(L);\n      ran.step(L,"), "W15 serve.cpp: every step of one reply's run and of a shared one tells its silence");
     check(has(serve, "if (weaving_ && woven_.k <= e.vsteps) woven_.step(1e3 * (f.t_tok - t_hook));") && has(serve, "weave_shut_ = weave_to_ == part.end() && part.end() < part.all;"), "W15 serve.cpp: the last step of a run counts");
+  {  // W32: two passes' second halves in one read
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp"), two = read("model/prefill_two.cu"), cu = read("kernels/prefill.cu"), band = read("kernels/down_band.cuh");
+    check(has(serve, "(model::Model::prefill_apart_asked() ? kPfApart : 0) |") && has(cmd, "if (!(c.flags & kPfResume)) m.prefill_apart((c.flags & kPfApart) != 0),") &&
+              has(two, "A.pair = !pf_apart && dsk::moe_band_pair(ch, A.rq, B.rq);") && two.find("prefill_pair()") == two.rfind("prefill_pair()"),
+          "W32: rank 0's command says whether, for every rank");
+    check(has(serve, "(uint32_t)(model::Model::pair_rows() / 64) * kPfFrom;") && has(cmd, "m.prefill_from((int)(c.flags / kPfFrom & 127) * 64);") && has(two, "A = first_half(M, pf_from, cap), B = M - A;") &&
+              two.find("pair_rows()") == two.rfind("pair_rows()") && has(serve, "o_.prefill_rows, model::Model::pair_rows(), slices_on()"),
+          "W32: and from how many rows on a piece goes as two");
+    const std::string rule = region(two, "int Model::Impl::halves_first(int M, bool ced) {", "return A;");
+    check(rule.find("!pair_at(M, pf_from)") < rule.find("halves_ready()") && has(rule, "halves_ready()"), "W32 prefill_two.cu: a piece of fewer rows never builds the halves' arrays");
+    check(has(read("model/halves.h"), "kHalfRows = 1024, kPairLeast = 2 * kHalfRows + 64;") && has(cu, "from && (from < 2112 || from > 8128 || from % 64)"), "W32: never from fewer rows than can be cut");
+    check(has(cu, "QA + QB <= kBandGroup && (size_t)4 * (QA + QB) * kBandCols * 4 <= ch.cap;"), "W32 prefill.cu: only what one group and the ring's buffer hold");
+    check(has(two, "p.joint.ws, st, A.pair);") && has(cu, "if (pair) launch_pdl(k_moe_band_whole,") && has(cu, "c = pair ? 1 : which * 2 + half;"), "W32: the list of whole experts is made and used");
+    check(has(two, "if (A.pair)\n    dsk::moe_band_down(ch, p.band, dsk::kBandPair,") && has(two, "A.pair ? dsk::kBandLast + h->which : h->which,") && has(cu, "band = last ? kBands - 1 : 0; band < (pair ? kBands - 1 : kBands);"),
+          "W32: every band once, the last one a pass at a time");
+    check(has(band, "if ((int)row >= QA) to = out2 +") && has(two, "dsk::prefill_comb_blocks(), B.rs->mid);"), "W32: each pass gets its own rows back");
+  }
   }
   {  // W19: a large step's stream stays in the L2
     const std::string m = read("model/model.cu");

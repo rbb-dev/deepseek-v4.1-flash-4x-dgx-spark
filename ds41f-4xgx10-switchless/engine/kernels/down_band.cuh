@@ -39,7 +39,7 @@ size_t band_room_bytes(int M, int E) { return sizeof(BandHead) + kBandClasses * 
 int band_tiles_max(int M, int E) { return E + (int)((size_t)M * kTopK / kBandRows) + 1; }
 // A chunk of more than 8,192 rows goes through its bands in two groups, the first and the second half of every rank's rows: 8,192 rows x 512 columns of running
 // totals are what the L2 holds.
-__host__ __device__ inline int band_groups(int Q) { return Q > 2048 ? 2 : 1; }
+__host__ __device__ inline int band_groups(int Q) { return Q > kBandGroup ? 2 : 1; }
 struct BandShape {
   int MA, QA, QB;  // chunk 0's rows; rows a rank owns of chunk 0, of chunk 1
   __device__ int cls(int row) const {
@@ -74,6 +74,20 @@ __global__ void __launch_bounds__(1024) k_moe_band_count(const int* idx, int P, 
     __syncthreads();
   }
 }
+// Tiles over every pick of an expert, as class 1's
+__global__ void __launch_bounds__(1024) k_moe_band_whole(int P, int E, const int* off, BandHead* h, int4* tiles) {
+  __shared__ int nt[1024];
+  const int e = threadIdx.x;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int at = e < E ? off[e] : 0, n = e < E ? (e + 1 < E ? off[e + 1] : P) - at : 0;
+  nt[e] = (n + kBandRows - 1) / kBandRows;
+  __syncthreads();
+  int first = 0;
+  for (int j = 0; j < e; ++j) first += nt[j];
+  for (int j = 0; j < nt[e]; ++j) tiles[first + j] = make_int4(e, at + j * kBandRows, min(kBandRows, n - j * kBandRows), j + 1 < nt[e]);
+  if (e == 1023) h->ntiles[1] = first + nt[e];
+}
 // k_moe_scatter with an expert's bucket in the order of the classes.
 __global__ void k_moe_band_scatter(const int* idx, const float* wts, int n, BandShape sh, BandHead* h, int* perm_tok, float* perm_w, int* pos_of) {
   pdl_launch_dependents();
@@ -101,16 +115,18 @@ struct BandArgs {
   int nth, band, row0, Q, half;        // the band's place behind mark; its columns; the chunk's first row, rows a rank, which half
   int m;                               // the chunk's rows
   const uint8_t *shq, *shs;            // the shared expert's first-half outputs
+  int MA, QA;                          // PAIR: chunk 0's rows, and a rank's of them
 };
 // The shared expert's second half runs in the same launch, its tiles behind the experts' (ds41-fast has them in front: there it is the first addend), and its rows
-// add last, as a seventh pick.
-template <bool CS>
+// add last, as a seventh pick. PAIR: both chunks' rows
+template <bool CS, bool PAIR = false>
 __global__ void __launch_bounds__(kBandThreads, 1) k_moe_down_band(const __grid_constant__ MoePArgs a, const __grid_constant__ BandArgs q) {
   extern __shared__ __align__(16) uint8_t raw_smem[];
   BandSmem& sm = *reinterpret_cast<BandSmem*>(raw_smem);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = (warp >> 3) * 64, nw = warp & 7, hq = q.Q / band_groups(q.Q);
-  const int per = (hq + kBandRows - 1) / kBandRows, routed = *q.ntiles * (kBandCols / kBandTile), pieces = routed + 4 * per * (kBandCols / kBandTile);
+  const BandPair pair{q.MA, q.m - q.MA, q.QA, q.Q - q.QA};
+  const int per = PAIR ? pair.tiles(kBandRows) : (hq + kBandRows - 1) / kBandRows, routed = *q.ntiles * (kBandCols / kBandTile), pieces = routed + 4 * per * (kBandCols / kBandTile);
   float* const send = reinterpret_cast<float*>(q.sb[(*q.mark + q.nth) % comm::kSlots]);
   const uint64_t drop = l2_policy(1), keep = l2_policy(2), plain = l2_policy(0);
 #pragma unroll 1
@@ -127,10 +143,18 @@ __global__ void __launch_bounds__(kBandThreads, 1) k_moe_down_band(const __grid_
       for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
     int rows;
     if (id >= routed) {
-      const int j = (id - routed) >> 1, k = j / per, i0 = j % per * kBandRows, first = k * q.Q + q.half * hq + i0;
-      rows = min(min(kBandRows, hq - i0), q.m - first);
+      const int j = (id - routed) >> 1;
+      int first, at0;
+      if constexpr (PAIR) {
+        const BandPair::Tile tl = pair.tile(j, kBandRows);
+        first = tl.row, at0 = tl.at, rows = tl.n;
+      } else {
+        const int k = j / per, i0 = j % per * kBandRows;
+        first = k * q.Q + q.half * hq + i0, at0 = k * hq + i0;
+        rows = min(min(kBandRows, hq - i0), q.m - first);
+      }
       if (rows <= 0) continue;
-      if (tid < kBandRows) sm.at[tid] = k * hq + i0 + tid, sm.slot[tid] = kTopK;
+      if (tid < kBandRows) sm.at[tid] = at0 + tid, sm.slot[tid] = kTopK;
       const uint8_t* const x = q.shq + (size_t)(q.row0 + first) * kInterP;
       const uint8_t* const xsc = q.shs + (size_t)(q.row0 + first) * kKB2P;
       const uint8_t* const w0 = a.w.sh_w2 + (size_t)(nq0 * 2) * (kInterP / 64) * 512;
@@ -210,8 +234,12 @@ __global__ void __launch_bounds__(kBandThreads, 1) k_moe_down_band(const __grid_
     issue(s0, 0);
     issue(s1, 1);
     if (tid < kBandRows) {
-      const int tok = tid < rows ? a.perm_tok[base + tid] : 0, r = tok - q.row0, k = r / q.Q;
-      sm.at[tid] = k * hq + (r - k * q.Q) - q.half * hq;
+      if constexpr (PAIR) {
+        sm.at[tid] = pair.at(tid < rows ? a.perm_tok[base + tid] : 0);
+      } else {
+        const int tok = tid < rows ? a.perm_tok[base + tid] : 0, r = tok - q.row0, k = r / q.Q;
+        sm.at[tid] = k * hq + (r - k * q.Q) - q.half * hq;
+      }
       sm.slot[tid] = tid < rows ? q.slot[base + tid] : 0;
 #pragma unroll
       for (int j = 0; j < 5; ++j) {
@@ -365,8 +393,10 @@ __global__ void k_band_bell(comm::DevChannel ch, const unsigned long long* mark,
 __global__ void k_band_arrive(comm::DevChannel ch) { comm::poll_arrived(ch, comm::next_seq(ch)); }
 
 // A band, whole in the send buffer, to the other ranks and theirs added to it: a reduce-scatter whose copy the experts have done already. k_band_bell has sent
-// it and k_band_arrive has seen the others'.
-__global__ void __launch_bounds__(256) k_band_rs(comm::DevChannel ch, int hq, int cols, __nv_bfloat16* out, size_t ld_out) {
+// it and k_band_arrive has seen the others'. PAIR: rows from
+// QA on go to out2.
+template <bool PAIR = false>
+__global__ void __launch_bounds__(256) k_band_rs(comm::DevChannel ch, int hq, int cols, __nv_bfloat16* out, size_t ld_out, __nv_bfloat16* out2, int QA) {
   const uint64_t s = comm::next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t qbytes = (size_t)hq * cols * 4, qoff = ch.rank * qbytes;
@@ -387,7 +417,10 @@ __global__ void __launch_bounds__(256) k_band_rs(comm::DevChannel ch, int hq, in
       for (int k = 1; k < comm::kRanks; ++k)
         x[0] += __uint_as_float(v[u][k].x), x[1] += __uint_as_float(v[u][k].y), x[2] += __uint_as_float(v[u][k].z), x[3] += __uint_as_float(v[u][k].w);
       const uint32_t el = j * 4, row = el / cols, col = el % cols;
-      *reinterpret_cast<uint2*>(out + (size_t)row * ld_out + col) = make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]));
+      __nv_bfloat16* to = out + (size_t)row * ld_out;
+      if constexpr (PAIR)
+        if ((int)row >= QA) to = out2 + (size_t)((int)row - QA) * ld_out;
+      *reinterpret_cast<uint2*>(to + col) = make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]));
     }
   }
   comm::finish_grid(ch, s);

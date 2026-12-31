@@ -82,6 +82,15 @@ MUTS = [
     ("the last step of a run of one tells nothing", 'server/serve.cpp', '      if (weaving_ && woven_.k <= e.vsteps) woven_.step(', '      if (false) woven_.step('),
     ("a run does not know that a part of the pass ends in it", 'server/serve.cpp', 'm_.spec_batch_rows()) : 1, weave_shut_);', 'm_.spec_batch_rows()) : 1);'),
     ("a run's step time is asked for when its replies have left the turns: 0 ms", 'server/serve.cpp', 'weave_to_ - weave_from_, weave_step_ms_, weave_shut_};', 'weave_to_ - weave_from_, step_ms(), weave_shut_};'),
+    # W32: two passes' second halves in one read
+    ("each rank reads the file for itself", 'model/prefill_two.cu', 'A.pair = !pf_apart && ', 'A.pair = dsk::prefill_pair() && '),
+    ("a resumed pass changes its form", 'server/cmd.cpp', 'if (!(c.flags & kPfResume)) m.prefill_apart(', 'm.prefill_apart('),
+    ("each rank reads the rows for itself", 'model/prefill_two.cu', 'first_half(M, pf_from, cap)', 'first_half(M, pair_rows(), cap)'),
+    ("a short piece builds the halves' arrays", 'model/prefill_two.cu', ' || !pair_at(M, pf_from)', ''),
+    ("the command does not carry them", 'server/cmd.cpp', ', m.prefill_from((int)(c.flags / kPfFrom & 127) * 64);', ';'),
+    ("more rows than a group holds in one band", 'kernels/prefill.cu', 'QA + QB <= kBandGroup && (size_t)4', 'QA + QB <= 2 * kBandGroup && (size_t)4'),
+    ("the last band runs twice", 'kernels/prefill.cu', 'band < (pair ? kBands - 1 : kBands);', 'band < kBands;'),
+    ("both passes' rows go to the first", 'model/prefill_two.cu', 'dsk::prefill_comb_blocks(), B.rs->mid);', 'dsk::prefill_comb_blocks(), A.rs->mid);'),
     # W17: the start's sieve
     ("the sieve counts the page cache as free", 'server/main.cpp', 'std::min({dev_free, meminfo("MemFree"), mem_available()})', 'mem_available()'),
     ("the sieve is never given back", 'server/main.cpp', '    spare.keep(0);\n', ''),

@@ -19,6 +19,7 @@
 #include "comm/ring_dev.cuh"
 #include "common/alloc_seal.h"
 #include "common/check.h"
+#include "kernels/band_pair.h"
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
@@ -2788,6 +2789,8 @@ void prefill_tuning(const PrefillTuning& t) { g_tune = t; }
 int prefill_rs_blocks() { return g_tune.rs; }
 int prefill_comb_blocks() { return g_tune.comb; }
 bool prefill_two() { return g_tune.two != 0; }
+bool prefill_pair() { return g_tune.pair != 0; }
+int prefill_from() { return g_tune.from; }
 
 namespace {
 std::string g_pf_file, g_pf_text = "\x01";
@@ -2798,7 +2801,7 @@ void pf_apply(const std::string& text) {
   if (text == g_pf_text) return;
   g_pf_text = text;
   const PrefillTuning def;
-  int hc = 0, gate = 0, sh = 0, down = 0, sf = 0, rs = def.rs, comb = def.comb, hcr = 32, two = def.two;
+  int hc = 0, gate = 0, sh = 0, down = 0, sf = 0, rs = def.rs, comb = def.comb, hcr = 0, hcp = -1, two = def.two, pair = def.pair, from = def.from;
   size_t i = 0;
   while (i < text.size()) {
     size_t j = text.find(',', i);
@@ -2819,19 +2822,24 @@ void pf_apply(const std::string& text) {
     else if (name == "rs") rs = v;
     else if (name == "comb") comb = v;
     else if (name == "hcr") hcr = v;
+    else if (name == "hcp") hcp = v;
     else if (name == "two") two = v != 0;
-    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, sf, rs, comb, hcr, two)", tok.c_str());
+    else if (name == "pair") pair = v != 0;
+    else if (name == "from") from = v;
+    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, sf, rs, comb, hcr, hcp, two, from, pair)", tok.c_str());
   }
   if (sf > 2) die("DSGB10_PF_TUNE: sf=%d (0, 1 or 2)", sf);
   if (hc > 512) die("DSGB10_PF_TUNE: hc=%d (at most 512 rows a rank)", hc);
   // every block of an exchange's kernel waits for the others, so all of them must run at once: at most one per SM
   if (rs < 1 || rs > 48 || comb < 1 || comb > 48) die("DSGB10_PF_TUNE: rs=%d comb=%d (1 to 48 blocks)", rs, comb);
-  if (hcr != 4 && hcr != 8 && hcr != 16 && hcr != 32) die("DSGB10_PF_TUNE: hcr=%d (4, 8, 16 or 32 rows)", hcr);
-  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.sf = sf, g_tune.rs = rs, g_tune.comb = comb;
+  if (hcr && hcr != 4 && hcr != 8 && hcr != 16 && hcr != 32) die("DSGB10_PF_TUNE: hcr=%d (4, 8, 16 or 32 rows)", hcr);
+  if (from && (from < 2112 || from > 8128 || from % 64)) die("DSGB10_PF_TUNE: from=%d (2112 to 8128 rows, a multiple of 64)", from);
+  if (hcp < -1 || hcp > 16) die("DSGB10_PF_TUNE: hcp=%d (0 to 16 blocks)", hcp);
+  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.sf = sf, g_tune.rs = rs, g_tune.comb = comb, g_tune.pair = pair, g_tune.from = from;
   if (!g_two_fixed) g_tune.two = two;
   hc_boundary_split(hc, 0);
-  hc_boundary_tuning(hcr);
-  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d sf %d rs %d comb %d hcr %d two %d\n", g_pf_rank, hc, gate, sh, down, sf, rs, comb, hcr, (int)g_tune.two);
+  hc_boundary_tuning(hcr, hcp);
+  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d sf %d rs %d comb %d hcr %d hcp %d two %d from %d pair %d\n", g_pf_rank, hc, gate, sh, down, sf, rs, comb, hcr, hcp, (int)g_tune.two, from, pair);
 }
 }  // namespace
 
@@ -2929,8 +2937,12 @@ bool moe_band_fits(const comm::DevChannel& ch, int QA, int QB) {
   const int Q = std::max(QA, QB);
   return QA % 8 == 0 && QB % 8 == 0 && (size_t)4 * (Q / band_groups(Q)) * kBandCols * 4 <= ch.cap;
 }
+bool moe_band_pair(const comm::DevChannel& ch, int QA, int QB) {
+  return QA > 0 && QB > 0 && QA % 8 == 0 && QB % 8 == 0 && QA + QB <= kBandGroup && (size_t)4 * (QA + QB) * kBandCols * 4 <= ch.cap;
+}
 
-void moe_band_up(const uint8_t* xq, const uint8_t* xs, int MA, int MB, int QA, int QB, const int* idx, const float* wts, int E, const MoeWeights& w, void* ws, cudaStream_t st) {
+void moe_band_up(const uint8_t* xq, const uint8_t* xs, int MA, int MB, int QA, int QB, const int* idx, const float* wts, int E, const MoeWeights& w, void* ws, cudaStream_t st,
+                 bool pair) {
   const int M = MA + MB, P = M * kTopK, maxt = E + P / kTileRows + 1;
   if (MA < 1 || MB < 0 || E < kTopK || E > 1024 || 4 * QA < MA || 4 * QB < MB) die("moe_band_up: %d + %d rows, E=%d", MA, MB, E);
   const MoePWs b = carve(ws, M, E, true);
@@ -2938,6 +2950,7 @@ void moe_band_up(const uint8_t* xq, const uint8_t* xs, int MA, int MB, int QA, i
   int4* const tiles = reinterpret_cast<int4*>(b.band + 1);
   launch_pdl(k_moe_bucket, dim3(1), dim3(1024), 0, st, true, idx, P, E, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.done, 0, tile_order(M));
   launch_pdl(k_moe_band_count, dim3(1), dim3(1024), 0, st, true, idx, P, E, (const int*)b.off, sh, b.band, tiles, band_tiles_max(M, E));
+  if (pair) launch_pdl(k_moe_band_whole, dim3(1), dim3(1024), 0, st, true, P, E, (const int*)b.off, b.band, tiles + band_tiles_max(M, E));
   launch_pdl(k_moe_band_scatter, dim3((P + 255) / 256), dim3(256), 0, st, true, idx, wts, P, sh, b.band, b.perm_tok, b.perm_w, b.pos_of);
   launch_pdl(k_moe_sortpos, dim3((M + 255) / 256), dim3(256), 0, st, true, idx, (const int*)b.pos_of, M, b.pos_srt, b.slot);
   const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
@@ -2963,18 +2976,22 @@ void BandRun::begin(const comm::DevChannel& ch, void* ws, int M, int E, cudaStre
 }
 
 void moe_band_down(const comm::DevChannel& ch, BandRun& run, int which, int MA, int MB, int QA, int QB, int E, const MoeWeights& w, void* ws, __nv_bfloat16* out, size_t ld_out,
-                   cudaStream_t st, cudaStream_t cs, int blocks) {
-  const int M = MA + MB, Q = which ? QB : QA, groups = band_groups(Q), hq = Q / groups, l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
+                   cudaStream_t st, cudaStream_t cs, int blocks, __nv_bfloat16* out2) {
+  const bool pair = which == kBandPair, last = which == kBandLast || which == kBandLast + 1;
+  if (last) which -= kBandLast;
+  if (pair && (!out2 || !moe_band_pair(ch, QA, QB))) die("moe_band_down: %d + %d rows a rank in one band", QA, QB);
+  const int M = MA + MB, Q = pair ? QA + QB : which ? QB : QA, groups = band_groups(Q), hq = Q / groups, l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
   const MoePWs b = carve(ws, M, E, true);
   const bool code = w.c2.code != nullptr && pf_down_cs();
   using K = void (*)(const MoePArgs, const BandArgs);
-  static const K ks[2] = {k_moe_down_band<false>, k_moe_down_band<true>};
+  static const K ks[4] = {k_moe_down_band<false>, k_moe_down_band<true>, k_moe_down_band<false, true>, k_moe_down_band<true, true>};
   static const bool once = [] {
     for (K k : ks) {
       set_smem(k, sizeof(BandSmem));
       CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     }
-    CUDA_CHECK(cudaFuncSetAttribute(k_band_rs, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CUDA_CHECK(cudaFuncSetAttribute(k_band_rs<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CUDA_CHECK(cudaFuncSetAttribute(k_band_rs<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     CUDA_CHECK(cudaFuncSetAttribute(k_band_arrive, cudaFuncAttributePreferredSharedMemoryCarveout, 100));  // it waits: its SM must not lose the shared memory the bands need
     CUDA_CHECK(cudaFuncSetAttribute(k_band_bell, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     // the running totals' lines belong to them alone, as ds41-fast's StreamL2PolicyGuard keeps them; from 17 MiB on the weights' own reuse goes
@@ -2995,15 +3012,15 @@ void moe_band_down(const comm::DevChannel& ch, BandRun& run, int which, int MA, 
   CUDA_CHECK(cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &win));
   blocks = comm::launch_blocks(blocks, cs);
   for (int half = 0; half < groups; ++half)
-    for (int band = 0; band < kBands; ++band, ++run.nth) {
-      const int n = run.nth, c = which * 2 + half;
+    for (int band = last ? kBands - 1 : 0; band < (pair ? kBands - 1 : kBands); ++band, ++run.nth) {
+      const int n = run.nth, c = pair ? 1 : which * 2 + half;
       BandArgs q{reinterpret_cast<const int4*>(b.band + 1) + (size_t)c * band_tiles_max(M, E), &b.band->ntiles[c], &b.band->ctr[c * kBands + band], b.slot, run.turn, room,
-                 &b.band->mark[0], {}, n, band, which ? MA : 0, Q, half, which ? MB : MA, b.shq, b.shs};
+                 &b.band->mark[0], {}, n, band, which && !pair ? MA : 0, Q, half, pair ? M : which ? MB : MA, b.shq, b.shs, MA, QA};
       for (int i = 0; i < comm::kSlots; ++i) q.sb[i] = ch.src[i][ch.rank];
       if (n == 0) CUDA_CHECK(cudaStreamWaitEvent(st, run.cs_ev[0], 0));
       // its buffer set is free: n - 2 has arrived, so n - 3 is through everywhere, and here its sums are done
       if (n >= 2) CUDA_CHECK(cudaStreamWaitEvent(st, run.cs_ev[(n - 2) % 4], 0));
-      ks[code]<<<n == 0 ? 48 : 46, kBandThreads, sizeof(BandSmem), st>>>(a, q);  // two SMs for the receiving side
+      ks[2 * pair + code]<<<n == 0 ? 48 : 46, kBandThreads, sizeof(BandSmem), st>>>(a, q);  // two SMs for the receiving side
       CUDA_CHECK(cudaGetLastError());
       // the transfer goes out from here, and the band after next starts once it has arrived, not once it is added up
       if (n >= 1) CUDA_CHECK(cudaStreamWaitEvent(st, run.cs_ev[(n - 1) % 4], 0));
@@ -3014,7 +3031,8 @@ void moe_band_down(const comm::DevChannel& ch, BandRun& run, int which, int MA, 
       k_band_arrive<<<1, 32, 0, cs>>>(ch);
       CUDA_CHECK(cudaGetLastError());
       CUDA_CHECK(cudaEventRecord(run.cs_ev[n % 4], cs));
-      k_band_rs<<<blocks, 256, 0, cs>>>(ch, hq, kBandCols, out + (size_t)half * hq * ld_out + band * kBandCols, ld_out);
+      if (pair) k_band_rs<true><<<blocks, 256, 0, cs>>>(ch, hq, kBandCols, out + band * kBandCols, ld_out, out2 + band * kBandCols, QA);
+      else k_band_rs<false><<<blocks, 256, 0, cs>>>(ch, hq, kBandCols, out + (size_t)half * hq * ld_out + band * kBandCols, ld_out, nullptr, 0);
       CUDA_CHECK(cudaGetLastError());
     }
   win.accessPolicyWindow.num_bytes = 0;

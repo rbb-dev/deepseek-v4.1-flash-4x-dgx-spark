@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "model/halves.h"
 #include "model/prefill.h"
 #include "model/row_attn.h"
 #include "model/nvtx.h"
@@ -42,6 +43,7 @@ struct Model::Impl::Half {
   bool early = false;             // both passes' Engram lookups were asked for before this piece began
   int which = 0, jm = 0, jr = 0;  // the first or the second pass, the rows of both, this one's first among them
   int cut = 0;                    // the row the second part begins at; 0: one part
+  bool pair = false;              // both passes' second halves in one read (dsk::moe_band_pair)
   bool local = false;             // each rank compresses its own rows and sends the entries (layers of ratio 2); else the projections travel
   uint8_t* comp = nullptr;        // the entries as they travel
   // Only the window keys another rank reads travel.
@@ -251,13 +253,22 @@ bool Model::Impl::pair_lookups(int a, int M) {
 }
 
 // Measured: 2,600 rows are 3 % slower as two passes, 3,700 3 % faster, 5,200 7 %
-int Model::pair_rows() { return 3584; }
+int Model::pair_rows() {
+  dsk::prefill_tune_poll();
+  return dsk::prefill_from() ? dsk::prefill_from() : kPairFrom;
+}
+void Model::prefill_from(int rows) { d_->pf_from = rows; }
+bool Model::prefill_apart_asked() {
+  dsk::prefill_tune_poll();
+  return !dsk::prefill_pair();
+}
+void Model::prefill_apart(bool apart) { d_->pf_apart = apart; }
 int Model::Impl::halves_first(int M, bool ced) {
-  if (!dsk::prefill_two() || !ced || M < pair_rows() || opt.wave_probe) return 0;  // the probe times a single pass
+  if (!dsk::prefill_two() || !ced || opt.wave_probe || !pair_at(M, pf_from)) return 0;  // the probe times a single pass
   if (!halves_ready()) return 0;
   const Prefill& p = *pf;
-  const int A = (M / 2 + 63) & ~63, B = M - A, cap = p.hv.h[0].cap;
-  if (A > cap || B > cap || B < 1024 || !dsk::moe_band_fits(ch, q_rows(A), q_rows(B))) return 0;
+  const int cap = p.hv.h[0].cap, A = first_half(M, pf_from, cap), B = M - A;
+  if (!A || !dsk::moe_band_fits(ch, q_rows(A), q_rows(B))) return 0;
   for (const int m : {A, B})
     if (!rowattn::by_rows(row_attn, 0, m, q_rows(m), cap)) return 0;
   return A;
@@ -507,15 +518,17 @@ void Model::Impl::both_up(Half& A, Half& B, int L) {
   }
   if (L > 0 || A.early) both_cells(A, B, L + 1);
   p.band.begin(ch, p.joint.ws, A.M + B.M, kExperts, st, p.cs);
-  dsk::moe_band_up(p.joint.yq, p.joint.ys, A.M, B.M, A.rq, B.rq, p.joint.ridx, p.joint.rwts, kExperts, w.moe, p.joint.ws, st);
+  dsk::moe_band_up(p.joint.yq, p.joint.ys, A.M, B.M, A.rq, B.rq, p.joint.ridx, p.joint.rwts, kExperts, w.moe, p.joint.ws, st, A.pair);
 }
 
 // Both passes' second halves band by band, their sums behind them (dsk::moe_band_down)
 void Model::Impl::both_down(Half& A, Half& B, int L) {
   NVTX_RANGE("two bands L%02d a=%d and %d", L, A.a, B.a);
   Prefill& p = *pf;
+  if (A.pair)
+    dsk::moe_band_down(ch, p.band, dsk::kBandPair, A.M, B.M, A.rq, B.rq, kExperts, lw[L].moe, p.joint.ws, A.rs->mid, kDim, st, p.cs, dsk::prefill_comb_blocks(), B.rs->mid);
   for (Half* h : {&A, &B}) {
-    dsk::moe_band_down(ch, p.band, h->which, A.M, B.M, A.rq, B.rq, kExperts, lw[L].moe, p.joint.ws, h->rs->mid, kDim, st, p.cs, dsk::prefill_comb_blocks());
+    dsk::moe_band_down(ch, p.band, A.pair ? dsk::kBandLast + h->which : h->which, A.M, B.M, A.rq, B.rq, kExperts, lw[L].moe, p.joint.ws, h->rs->mid, kDim, st, p.cs, dsk::prefill_comb_blocks());
     CUDA_CHECK(cudaEventRecord(h->sums, p.cs));
   }
 }
@@ -600,6 +613,7 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
   same_set();
   Half &A = h[0], &B = h[1];
   B.cut = B.rq >= kCutRows ? (B.rq / 2 + 127) & ~127 : 0;
+  A.pair = !pf_apart && dsk::moe_band_pair(ch, A.rq, B.rq);
   for (int k = 0; k < 2; ++k) h[k].local = h[k].M == kRanks * h[k].rq && h[k].a % 2 == 0 && h[k].rq >= 16, h[k].comp = h[k].comp_room ? h[k].box + (reinterpret_cast<uint8_t*>(p.joint.kvx[1]) - reinterpret_cast<uint8_t*>(p.joint.kvx[0])) / 4 : p.joint.comp[k];
   if (h[1].keys8) {
     const size_t place = (size_t)(p.joint.kvx[1] - p.joint.kvx[0]) * sizeof(bf16), slot = place / 16 * 3, half_slot = slot / 2;

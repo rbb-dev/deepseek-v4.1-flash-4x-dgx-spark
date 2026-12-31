@@ -574,7 +574,9 @@ struct PrefillTuning {
   int sh_m = 0;    // the shared expert's w1/w3 in 32x64 tiles for calls of up to sh_m rows
   int down_m = 0;  // the down kernel by column groups (dgrp 10) and tile order 1 for chunks of down_m rows or more
   int sf = 0;      // 1: the dense FP8 GEMMs' default tile gets its scales ahead of each stage (the same bits) where that is faster; 2: always
-  int two = 1;     // 1: pieces of 6,144 rows or more run as two passes through the encoder together (model/prefill_two.cu); 0: as one pass, or one after the other
+  int two = 1;     // 1: pieces may run as two passes together (prefill_two.cu)
+  int from = 0;    // from how many rows on it does; 0: model/halves.h's
+  int pair = 1;    // 1: their second halves in one read (moe_band_pair)
   int slab = -1;   // with sf: row tiles a slab (gemm_slab); -1: by size, 0: none
   int rs = 8, comb = 8;  // blocks of the prompt's exchanges beside the kernels, and of the MoE's combine fused into its reduce-scatter (1 to 48)
 };
@@ -582,10 +584,13 @@ void prefill_tuning(const PrefillTuning& t);
 int prefill_rs_blocks();
 int prefill_comb_blocks();
 bool prefill_two();
+bool prefill_pair();
+int prefill_from();
 // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M],sf[=1|2] (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
 // for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096); sf: PrefillTuning's. rs=N, comb=N: PrefillTuning's blocks (8,
-// 8); two=0|1: PrefillTuning's; hcr=R: the whole mHC boundary with R rows per block (4, 8, 16 or 32, the default).
+// 8); two=0|1, from=R, pair=0|1: PrefillTuning's; hcr=R: the whole mHC boundary with R rows per block (4, 8, 16 or 32);
+// hcp=P: its input fetched P blocks of columns ahead (0 to 16). Without them hc_form.h.
 // DSGB10_PF_TUNE=@FILE (tests): the same text read from FILE, re-read by prefill_tune_poll() when the file changes.
 void prefill_tune_env(int rank);
 void prefill_tune_poll();
@@ -619,7 +624,12 @@ void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, 
 // BandRun::begin; moe_band_up; moe_band_down for chunk 0, then 1, with no other collective on the channel between. out: this rank's rows of the chunk. The bits of
 // moe_prefill and moe_combine_rs. More than 16,384 rows: a workspace for bands alone.
 bool moe_band_fits(const comm::DevChannel& ch, int QA, int QB);
-void moe_band_up(const uint8_t* xq, const uint8_t* xs, int MA, int MB, int QA, int QB, const int* idx, const float* wts, int E, const MoeWeights& w, void* ws, cudaStream_t st);
+// Whether both chunks' second halves run in one read: then
+// moe_band_down with kBandPair, kBandLast, kBandLast + 1
+bool moe_band_pair(const comm::DevChannel& ch, int QA, int QB);
+constexpr int kBandPair = 2, kBandLast = 4;
+void moe_band_up(const uint8_t* xq, const uint8_t* xs, int MA, int MB, int QA, int QB, const int* idx, const float* wts, int E, const MoeWeights& w, void* ws, cudaStream_t st,
+                 bool pair = false);
 struct BandRun {
   cudaEvent_t st_ev[4], cs_ev[4];
   uint32_t* turn = nullptr;
@@ -629,7 +639,7 @@ struct BandRun {
   void begin(const comm::DevChannel& ch, void* ws, int M, int E, cudaStream_t st, cudaStream_t cs);
 };
 void moe_band_down(const comm::DevChannel& ch, BandRun& run, int which, int MA, int MB, int QA, int QB, int E, const MoeWeights& w, void* ws, __nv_bfloat16* out, size_t ld_out,
-                   cudaStream_t st, cudaStream_t cs, int blocks);
+                   cudaStream_t st, cudaStream_t cs, int blocks, __nv_bfloat16* out2 = nullptr);
 // The shared expert's output rows [M][5120] (bf16) in the workspace (the combine adds them last; tests read them).
 const __nv_bfloat16* moe_prefill_shared_out(void* ws, int M, int E);
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;

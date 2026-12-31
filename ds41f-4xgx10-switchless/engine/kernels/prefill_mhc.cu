@@ -19,6 +19,7 @@
 #include "attn/attn_common.cuh"
 #include "common/check.h"
 #include "kernels/common.cuh"
+#include "kernels/hc_form.h"
 #include "kernels/pa_common.cuh"
 #include "kernels/prefill_attn.h"
 
@@ -755,9 +756,7 @@ namespace {
 // Rows per CTA by the chunk's rows (<= 128: 4, <= 768: 16, else 32) and the L2 prefetch distance in blocks:
 // off (32 rows, no prefetch): with the MoE picks, the turns gained too little for a default (docs/engine.md);
 // hc_boundary_tuning overrides both.
-constexpr bool kHcRowsByChunk = false;
-constexpr int kHcPrefetch = 0;
-int g_hc_rows = 0, g_hc_pf = -1;  // hc_boundary_tuning: 0 / -1 the defaults
+int g_hc_rows = 0, g_hc_pf = -1;  // hc_boundary_tuning: 0 / -1 by hc_form
 
 template <int R>
 void launch_boundary(const HcBoundary& a, int rows, int pfd, cudaStream_t s) {
@@ -769,7 +768,7 @@ void launch_boundary(const HcBoundary& a, int rows, int pfd, cudaStream_t s) {
     attr = true;
   }
   const dim3 grid((rows + R - 1) / R);
-  if constexpr (R == 32)
+  if constexpr (R == 32 || R == 16)
     if (a.sub0) {
       constexpr size_t smem2 = sizeof(BSmem<R, true>);
       static_assert(smem2 <= 99 * 1024);
@@ -827,7 +826,10 @@ void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s) {
       (a.fn_parts && (!a.scale || !a.base || !a.pre_out || !a.post_out || !a.comb_out)) || (a.xq && !a.norm_w) ||
       (a.sub0 && (!a.sub || !a.post0 || !a.comb0)) || (a.x_dead && !a.xq))
     die("hc_boundary_p: bad arguments (rows %d)", rows);
-  if (a.sub0) return launch_boundary<32>(a, rows, g_hc_pf >= 0 ? g_hc_pf : kHcPrefetch, s);
+  const HcForm form = hc_form(rows, a.sub0 != nullptr, a.y != nullptr);
+  const int pfd = g_hc_pf >= 0 ? g_hc_pf : g_hc_rows ? 0 : form.ahead;
+  if (pfd < 0 || pfd >= kNBlk) die("hc_boundary_p: prefetch distance %d", pfd);
+  if (a.sub0) return (g_hc_rows ? g_hc_rows : form.rows) == 16 ? launch_boundary<16>(a, rows, pfd, s) : launch_boundary<32>(a, rows, pfd, s);
   if (g_split_max > 0 && rows <= g_split_max) {  // the split kernel: rows per CTA by the chunk's rows
     const int r = g_split_rows ? g_split_rows : rows <= 32 ? 4 : rows <= 128 ? 8 : 16;
     if (r == 4) launch_bsplit<4>(a, rows, s);
@@ -835,11 +837,7 @@ void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s) {
     else launch_bsplit<16>(a, rows, s);
     return;
   }
-  // small chunks: CTAs of fewer rows, so that more SMs stream
-  const bool by_chunk = g_hc_rows < 0 || (g_hc_rows == 0 && kHcRowsByChunk);
-  const int r = by_chunk ? (rows <= 128 ? 4 : rows <= 768 ? 16 : 32) : g_hc_rows ? g_hc_rows : 32;
-  const int pfd = g_hc_pf >= 0 ? g_hc_pf : kHcPrefetch;
-  if (pfd < 0 || pfd >= kNBlk) die("hc_boundary_p: prefetch distance %d", pfd);
+  const int r = g_hc_rows < 0 ? (rows <= 128 ? 4 : rows <= 768 ? 16 : 32) : g_hc_rows ? g_hc_rows : form.rows;
   if (r == 4) launch_boundary<4>(a, rows, pfd, s);
   else if (r == 8) launch_boundary<8>(a, rows, pfd, s);
   else if (r == 16) launch_boundary<16>(a, rows, pfd, s);

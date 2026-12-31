@@ -22,6 +22,15 @@ add_executable(split_pace_test tests/split_pace_test.cpp)
 # turns.h: which waiting request leads the next run (host only)
 add_executable(turns_test tests/turns_test.cpp)
 
+# kernels/band_pair.h: two chunks in one band (host only)
+add_executable(band_pair_test ../kernels/tests/band_pair_test.cpp)
+
+# kernels/hc_form.h: the mixing kernel's form (host only)
+add_executable(hc_form_test ../kernels/tests/hc_form_test.cpp)
+
+# model/halves.h: which pieces run as two halves (host only)
+add_executable(halves_test ../model/tests/halves_test.cpp)
+
 # ctl_word.h: rank 0's 64-bit control word, an entry's cancel bit at 32 + k, the low half as it was (host only)
 add_executable(ctl_word_test tests/ctl_word_test.cpp)
 

@@ -4846,7 +4846,8 @@ class Server {
     } else {
       c.op = kCmdPrefill;
       const bool watch = memwatch::chunk_ride_due(mem_watch_on(), now_s(), watch_at_);  // the memory watch rides this chunk
-      c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | (watch ? kPfWatch : 0) | (r.score ? kPfScore : 0);
+      c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | (watch ? kPfWatch : 0) | (r.score ? kPfScore : 0) | (model::Model::prefill_apart_asked() ? kPfApart : 0) |
+                (uint32_t)(model::Model::pair_rows() / 64) * kPfFrom;
       const int rest = n - pos - R;
       c.next = rest > o_.small_rows || (ced && rest > 0) ? std::min(next_rows, rest) : 0;
       for (int i = 0; i < c.n_snaps; ++i)

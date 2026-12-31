@@ -569,6 +569,11 @@ class Model {
   PromptScores scores() const;
   // The rows a set takes at most (0: this rank holds no such set).
   static int pair_rows();  // from how many rows on a piece in the second set runs as two passes together
+  void prefill_from(int rows);  // the next pass's, of rank 0's command; 0: halves.h's
+  // DSGB10_PF_TUNE's pair=0 for rank 0's command, and the
+  // command's word for the next pass: the same on every rank
+  static bool prefill_apart_asked();
+  void prefill_apart(bool apart);
   int prefill_rows_cap(int rows_set) const;
   // The lent set (Options::prefill_rows_max): its size in MiB (0: no such set), the groups it takes, and the pool's read-only answers the
   // policy needs: whether the top `groups` groups of the pool hold no number in use, and the free numbers.

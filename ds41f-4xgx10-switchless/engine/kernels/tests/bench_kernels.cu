@@ -2009,8 +2009,9 @@ static int bench_band() {
         CUDA_CHECK(cudaStreamSynchronize(st));
         CUDA_CHECK(cudaMemcpy(ref.data() + (size_t)r0[k] * kD, yf, (size_t)m[k] * kD * 4, cudaMemcpyDeviceToHost));
       }
-      for (const bool wrong : {false, true}) {
-        if (wrong && (sk || MB != Ms[0])) continue;
+      const bool fits = dsk::moe_band_pair(ch, q[0], q[1]);
+      for (const auto& [wrong, pair] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        if ((pair && !fits) || (wrong && (sk || MB != Ms[0]))) continue;
         const dsk::MoeWeights& w2 = wrong ? mwb : mwc;
         if (!dsk::moe_band_fits(ch, q[0], q[1])) die("band: does not fit the ring");
         size_t worst = 0, all = 0;
@@ -2021,10 +2022,11 @@ static int bench_band() {
           CUDA_CHECK(cudaStreamSynchronize(st));
           CUDA_CHECK(cudaEventRecord(e0, st));
           dsk::moe_shared_rows(xq, xs, 0, M, M, E, w2, ws, st, true);
-          dsk::moe_band_up(xq, xs, MA, MB, q[0], q[1], idx, wts, E, w2, ws, st);
+          dsk::moe_band_up(xq, xs, MA, MB, q[0], q[1], idx, wts, E, w2, ws, st, pair);
           CUDA_CHECK(cudaEventRecord(e1, st));
           run.begin(ch, ws, M, E, st, cs);
-          for (int k = 0; k < 2; ++k) dsk::moe_band_down(ch, run, k, MA, MB, q[0], q[1], E, w2, ws, out + (k ? (size_t)q[0] * kD : 0), kD, st, cs, 8);
+          if (pair) dsk::moe_band_down(ch, run, dsk::kBandPair, MA, MB, q[0], q[1], E, w2, ws, out, kD, st, cs, 8, out + (size_t)q[0] * kD);
+          for (int k = 0; k < 2; ++k) dsk::moe_band_down(ch, run, pair ? dsk::kBandLast + k : k, MA, MB, q[0], q[1], E, w2, ws, out + (k ? (size_t)q[0] * kD : 0), kD, st, cs, 8);
           CUDA_CHECK(cudaEventRecord(e2, cs));
           for (int w8 = 0; cudaStreamQuery(st) != cudaSuccess || cudaStreamQuery(cs) != cudaSuccess; ++w8) {
             if (w8 > 10000) printf("band: %d + %d rows HANGS\n%s\n", MA, MB, ring.describe().c_str()), fflush(stdout), _exit(3);
@@ -2051,8 +2053,8 @@ static int bench_band() {
           worst = std::max(worst, d);
         }
         fails += (worst != 0) != wrong;
-        printf("band: %d + %d rows, %s routes%s: %zu of %zu values differ in the worst of 5 runs; first half with the shared expert %.2f ms, second half to received sums %.2f ms %s\n", MA, MB,
-               sk ? "skewed" : "even", wrong ? ", CONTROL (a wrong scale base)" : "", worst, all, up, ms, (worst != 0) != wrong ? "FAILED" : "ok");
+        printf("band: %d + %d rows, %s, %s routes%s: %zu of %zu values differ in the worst of 5 runs; first half with the shared expert %.2f ms, second half to received sums %.2f ms %s\n", MA, MB,
+               pair ? "in one read" : "each by itself", sk ? "skewed" : "even", wrong ? ", CONTROL (a wrong scale base)" : "", worst, all, up, ms, (worst != 0) != wrong ? "FAILED" : "ok");
       }
     }
   }

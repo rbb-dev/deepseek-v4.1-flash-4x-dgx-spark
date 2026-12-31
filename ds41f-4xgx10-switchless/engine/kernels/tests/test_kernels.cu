@@ -1202,7 +1202,7 @@ static void test_pf_tune_env() {
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) err->append(buf, n);
     fclose(f);
     dsk::prefill_tuning(dsk::PrefillTuning{});
-    dsk::hc_boundary_split(0);
+    dsk::hc_boundary_split(0), dsk::hc_boundary_tuning(0, -1);
     return 0;
   };
   auto expect = [&](const char* text, bool dies, const char* line) {
@@ -1216,10 +1216,13 @@ static void test_pf_tune_env() {
   expect("hc,small,down", false, "prefill tuning hc 344 gate 256 sh 256 down 4096");
   expect("hc=128,gate=64,sh=32,down=2048", false, "prefill tuning hc 128 gate 64 sh 32 down 2048");
   expect("small=100", false, "prefill tuning hc 0 gate 100 sh 100 down 0");
-  expect("hc,small,down,sf", false, "prefill tuning hc 344 gate 256 sh 256 down 4096 sf 1");
+  expect("hc,small,down,sf", false, "prefill tuning hc 344 gate 256 sh 256 down 4096 sf 1 rs 8 comb 8 hcr 0 hcp -1 two");
   expect("sf=2", false, "sf 2");
   expect("sf=3", true, "DSGB10_PF_TUNE: sf=3 (0, 1 or 2)");
-  expect("bogus", true, "DSGB10_PF_TUNE: unknown item 'bogus' (hc, gate, sh, small, down, sf, rs, comb, hcr, two)");
+  expect("bogus", true, "DSGB10_PF_TUNE: unknown item 'bogus' (hc, gate, sh, small, down, sf, rs, comb, hcr, hcp, two, from, pair)");
+  expect("hc,small,down,sf,hcp=2", false, "sf 1 rs 8 comb 8 hcr 0 hcp 2 two 1 from 0 pair 1");
+  expect("from=2112,pair=0", false, "from 2112 pair 0");
+  expect("from=2048", true, "DSGB10_PF_TUNE: from=2048 (2112 to 8128 rows, a multiple of 64)");
   expect("hc=513", true, "DSGB10_PF_TUNE: hc=513 (at most 512 rows a rank)");
 }
 

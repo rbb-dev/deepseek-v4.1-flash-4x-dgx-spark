@@ -97,8 +97,9 @@ struct HcBoundary {
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
-// hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch
-// distance in blocks of 64 columns (0: none; -1: the default). Benches and tests; the same bits.
+// hc_boundary_p's rows a CTA (4, 8, 16, 32; -1: by the chunk;
+// 0: hc_form's) and blocks of 64 columns fetched ahead (0:
+// none; -1: hc_form's, none with rows given). Benches, tests
 void hc_boundary_tuning(int rows_per_cta, int prefetch_blocks = -1);
 // The split boundary for chunks of up to max_rows rows (at most 512; 0: off, the default): each row group's
 // columns in two halves on two CTAs, the stream and hc_fn's parts S blocks ahead, the last CTA of a group

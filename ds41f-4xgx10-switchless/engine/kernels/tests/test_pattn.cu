@@ -1174,9 +1174,9 @@ void test_mhc_synth(int T, const std::string& mhc_dir) {
   check_boundary_vs_attn("mhc synth T=" + std::to_string(T), T, x, sub, pre, post, comb, fn, scale, base, nw);
 }
 
-// hc_boundary_p's rows per CTA (4, 8, 16, 32), L2 prefetch and the split kernel (up to 512 rows) against its
-// default (32 rows, none), bit for
-// bit: every output of four option sets, on chunks of one row to many CTAs (partial CTAs included)
+// hc_boundary_p's rows a CTA, L2 prefetch, hc_form's choice
+// and the split kernel against 32 rows, none, bit for bit:
+// every output of five option sets, partial CTAs included
 void test_mhc_rows() {
   constexpr int kTmax = 2048;
   std::mt19937 rng(91);
@@ -1220,7 +1220,7 @@ void test_mhc_rows() {
     }
     return h;
   };
-  for (int set = 0; set < 4; ++set) {
+  for (int set = 0; set < 5; ++set) {
     dsk::HcBoundary a;
     a.res = res.p, a.pre = pre.p, a.x_out = x.p, a.norm_w = nw.p;
     a.fn_parts = parts.p, a.scale = scale.p, a.base = base.p, a.pre_out = po.p, a.post_out = qo.p, a.comb_out = co.p;
@@ -1234,6 +1234,9 @@ void test_mhc_rows() {
     } else if (set == 2) {  // CED: layer 20's projection of the rows before the replay
       name = "post, no y";
       a.sub = sub.p, a.post = post.p, a.comb = comb.p;
+    } else if (set == 3) {  // the first and the Engram layers of a prompt
+      name = "pre only, act_quant";
+      a.xq = xq.p, a.xs = xs.p, a.proj_out = proj.p;
     } else {  // no projection: the last boundary
       name = "post, no projection";
       a.sub = sub.p, a.post = post.p, a.comb = comb.p, a.y = y.p, a.xq = xq.p, a.xs = xs.p;
@@ -1247,6 +1250,7 @@ void test_mhc_rows() {
           if (R == 32 && pf == 0) continue;
           if (run(a, T, R, pf) != ref) bad += " R" + std::to_string(R) + "/pf" + std::to_string(pf);
         }
+      if (run(a, T, 0, -1) != ref) bad += " hc_form";
       if (T <= 512)  // the split kernel (hc_boundary_split), rows per CTA 4, 8, 16 and by the rows
         for (int R : {4, 8, 16, 0}) {
           dsk::hc_boundary_split(512, R);
@@ -1254,7 +1258,7 @@ void test_mhc_rows() {
           dsk::hc_boundary_split(0);
         }
       if (!bad.empty()) ++g_failures;
-      std::printf("mhc rows per CTA, %-20s T=%4d: R 4..32, prefetch 0/3, split: %s\n", name, T,
+      std::printf("mhc rows per CTA, %-20s T=%4d: R 4..32, prefetch 0/3, hc_form, split: %s\n", name, T,
                   bad.empty() ? "same bits ok" : ("DIFFER" + bad + " FAIL").c_str());
     }
   }

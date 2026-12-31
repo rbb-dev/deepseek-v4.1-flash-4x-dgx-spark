@@ -513,7 +513,9 @@ void bench_mhc_rows(Timer& T, const std::vector<int>& rowsv) {
 
 // A layer's two boundaries: the attention's writing the stream and the experts' reading it, against the attention's without and the experts' with sub0, in place
 // (y = res, the mixes over post0 / comb0): every output bit for bit, and the times.
-int bench_mhc_skip(Timer& T, const std::vector<int>& rowsv) {
+// B, ahead: hc_boundary_tuning's (0, -1: hc_form's)
+int bench_mhc_skip(Timer& T, const std::vector<int>& rowsv, int B, int ahead) {
+  const std::string form = B ? "blocks of " + std::to_string(B) + " rows, " + std::to_string(ahead) + " ahead" : "by hc_form";
   Dev<float> fn(24 * 20480), scale(3), base(24);
   rnd_f32(fn, 0.01f), rnd_f32(scale, 0.5f), rnd_f32(base, 1.0f);
   Dev<uint32_t> parts(dsk::hc_fn_parts_bytes() / 4);
@@ -530,6 +532,7 @@ int bench_mhc_skip(Timer& T, const std::vector<int>& rowsv) {
     dsk::HcBoundary a;  // the attention's
     a.sub = sa.p, a.res = x.p, a.pre = pre.p, a.post = post.p, a.comb = comb.p, a.fn_parts = parts.p, a.scale = scale.p, a.base = base.p, a.norm_w = nw.p, a.y = mid.p;
     a.x_out = h1.p, a.xq = q.p, a.xs = qs.p, a.pre_out = fpre.p, a.post_out = fpost.p, a.comb_out = fcomb.p;
+    dsk::hc_boundary_tuning(0, -1);
     dsk::hc_boundary_p(a, rows, T.s);
     dsk::HcBoundary f = a;  // the experts'
     f.sub = sf.p, f.res = mid.p, f.pre = fpre.p, f.post = fpost.p, f.comb = fcomb.p, f.y = y.p, f.x_out = xo0.p, f.xq = xq0.p, f.xs = xs0.p;
@@ -542,6 +545,7 @@ int bench_mhc_skip(Timer& T, const std::vector<int>& rowsv) {
     a2.y = nullptr, a2.x_out = h2.p;
     f2.res = f2.y = x2.p, f2.y = x2.p, f2.sub0 = sa.p, f2.post0 = qo1.p, f2.comb0 = co1.p, f2.x_out = xo1.p, f2.xq = xq1.p, f2.xs = xs1.p;
     f2.pre_out = po1.p, f2.post_out = qo1.p, f2.comb_out = co1.p;
+    dsk::hc_boundary_tuning(B, ahead);
     dsk::hc_boundary_p(a2, rows, T.s);
     dsk::hc_boundary_p(f2, rows, T.s);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -570,11 +574,14 @@ int bench_mhc_skip(Timer& T, const std::vector<int>& rowsv) {
     }
     const size_t moved = diff(y.p, x.p, R * 40960);  // the test can see a stream that was not updated
     fails += d != 0 || !moved;
+    dsk::hc_boundary_tuning(0, -1);
     const float t1 = T.us([&] { dsk::hc_boundary_p(a, rows, T.s); }), t2 = T.us([&] { dsk::hc_boundary_p(f, rows, T.s); });
     f2.post_out = qo0.p, f2.comb_out = co0.p;
+    dsk::hc_boundary_tuning(B, ahead);
     const float t3 = T.us([&] { dsk::hc_boundary_p(a2, rows, T.s); }), t4 = T.us([&] { dsk::hc_boundary_p(f2, rows, T.s); });
-    std::printf("mhcskip rows %5d: %zu bytes differ (%zu moved)  written %.0f + %.0f us, calculated again %.0f + %.0f us  %s\n", rows, d, moved, t1, t2, t3, t4, d || !moved ? "FAILED" : "ok");
+    std::printf("mhcskip rows %5d, %s: %zu bytes differ (%zu moved)  written %.0f + %.0f us, calculated again %.0f + %.0f us  %s\n", rows, form.c_str(), d, moved, t1, t2, t3, t4, d || !moved ? "FAILED" : "ok");
   }
+  dsk::hc_boundary_tuning(0, -1);
   return fails ? 1 : 0;
 }
 
@@ -784,7 +791,7 @@ int main(int argc, char** argv) {
   double gemm_ms = 15.22;
   bool ref = false, late = false;
   std::string only;
-  std::vector<int> ctxs, kmaxs = {0, 512}, batches = {64, 128, 256};
+  std::vector<int> ctxs, kmaxs = {0, 512}, batches = {64, 128, 256}, sizes;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--rows") rows = std::atoi(argv[++i]);
@@ -800,6 +807,8 @@ int main(int argc, char** argv) {
     else if (a == "--batch") {
       batches.clear();
       for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) batches.push_back(std::atoi(t));
+    } else if (a == "--sizes") {
+      for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) sizes.push_back(std::atoi(t));
     } else if (a == "--kmax") {
       kmaxs.clear();
       for (char* t = std::strtok(argv[++i], ","); t; t = std::strtok(nullptr, ",")) kmaxs.push_back(std::atoi(t));
@@ -826,8 +835,17 @@ int main(int argc, char** argv) {
   if (layer || only == "comp") bench_comp(T, rows, ref);
   if (layer || only == "mhc") bench_mhc(T, {rows / 4, rows}, ref);
   if (only == "comploc") return bench_comp_local({16384, 12928, 1024, 64});
-  if (only == "mhck") return bench_mhc_skip(T, {4096, 4095, 1119, 33});
-  if (only == "mhcr") bench_mhc_rows(T, {32, 50, 128, 500, 2000, 2048, 8192});
+  if (only == "mhck") {  // rows of 8K, 15.5K and 32K prompts, and odd ones
+    int bad = 0;
+    if (!sizes.empty()) {  // --sizes: the forms hc_form chooses from, and its choice
+      for (const auto& [B, ahead] : {std::pair{32, 0}, {32, 2}, {16, 4}, {0, -1}}) bad |= bench_mhc_skip(T, sizes, B, ahead);
+      return bad;
+    }
+    for (const int B : {32, 16})
+      for (const int ahead : {0, 2, 4, 8}) bad |= bench_mhc_skip(T, {1024, 1933, 4096, 4095, 33}, B, ahead);
+    return bad | bench_mhc_skip(T, {1024, 1933, 4096, 4095, 33}, 0, -1);
+  }
+  if (only == "mhcr") bench_mhc_rows(T, sizes.empty() ? std::vector<int>{32, 50, 128, 500, 2000, 2048, 8192} : sizes);
   if (only == "mhcs") bench_mhc_split(T, {8, 16, 32, 56, 88, 128, 184, 344, 512});
   if (layer) {
     bench_misc(T, rows, rows / 4, "misc");
