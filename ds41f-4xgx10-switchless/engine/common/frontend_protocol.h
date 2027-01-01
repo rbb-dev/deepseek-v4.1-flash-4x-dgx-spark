@@ -344,10 +344,12 @@ struct StatsReq {
 };
 
 // Interleaved prefill's settings (the engine's --interleave-* flags), changed while it serves: version, the number of
-// i64 fields that follow, then the fields in this order; a field < 0, or one not sent, keeps its value. The engine checks
-// each against its flag's range and ignores one out of range; the next Stats frame shows what it runs.
+// i64 fields that follow, then the fields in this order; a field < 0, or one not sent, keeps its value, except kConfigStart:
+// the value this engine started with (ssd_gib: the size chosen before is given up for the start's). The engine checks each
+// against its flag's range and ignores one out of range, saying so in its log; the next Stats frame shows what it runs.
 constexpr uint32_t kConfigVersion = 3;
 constexpr uint32_t kConfigFields = 17;
+constexpr int64_t kConfigStart = -2;
 struct Config {
   uint32_t version;  // kConfigVersion
   uint32_t n_fields;
@@ -523,6 +525,9 @@ struct StatsFrame {
   uint64_t tier_cut_pieces_total, tier_cut_bookmarks_total, tier_freed_total, tier_copies_given_total, tier_none_freed_total;
   // the images read back from the SSD cache since the start, instead of encoded (stored image results)
   uint64_t image_results_loaded_total;
+  // the disk tier's size chosen on the dashboard (0: none), the one this engine's start gives (--disk-gib), in GiB, and whether the last size chosen could not be kept
+  // on every Spark (it is not in force then)
+  uint64_t ssd_chosen_gib, ssd_start_gib, ssd_unkept;
 };
 
 static_assert(sizeof(FrameHeader) == 8);

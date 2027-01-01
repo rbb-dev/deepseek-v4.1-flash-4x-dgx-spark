@@ -57,7 +57,7 @@ pub struct ServerConfig {
     pub default_top_p: f32,
     pub loop_guard: Option<LoopGuard>,
     /// Loop Repair (repair.rs): when the guard sees a loop in the reasoning, the reasoning ends there and the model answers in the same
-    /// reply. The default, and the file that keeps a dashboard change across restarts (None: not kept).
+    /// reply. The default, without a choice of the dashboard (kept.rs).
     pub loop_repair: bool,
     pub loop_repair_file: Option<std::path::PathBuf>,
     pub tokenize_threads: usize,
@@ -222,7 +222,7 @@ impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
         let think_end_id = tok.token_id("</think>");
         let dsml_id = tok.token_id(crate::encoding::DSML);
-        let repair = crate::repair::LoopRepair::new(cfg.loop_repair, cfg.loop_repair_file.clone());
+        let repair = crate::repair::LoopRepair::new(cfg.loop_repair, engine.kept().clone());
         let gate = Gate::new(cfg.hold);
         let image_mem = crate::vision::ImageMemory::new();
         let workers = Arc::new(crate::vision::Workers::new(cfg.media_addr.as_deref()));

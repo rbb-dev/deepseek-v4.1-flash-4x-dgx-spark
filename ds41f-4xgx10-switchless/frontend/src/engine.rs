@@ -2,6 +2,7 @@
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
 use crate::dashboard::{ReqLive, ReqMeta, Telemetry};
+use crate::kept::Kept;
 use crate::protocol::{pixels_head, read_frame, Caps, Done, DoneReason, Frame, HelloEngine, Stage, Staged, Submit, Tokens, STAGED_CLOSED, STAGED_GRANTED, STAGED_READ_ENDED, STAGED_REFUSED, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_NEWEST, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT, CAPS_HELD_FOLLOWS, HELLO_DROPPED};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -143,6 +144,8 @@ struct Inner {
     /// when the CAPS of a connection published before it comes: the session table checks the engine's variants there, however the
     /// connection got published.
     published_hook: Mutex<Option<PublishedHook>>,
+    /// The settings chosen on the dashboard: sent at every connection, before any request.
+    kept: Arc<Kept>,
     /// False: every connection says `VERSION` and every request carries its whole prompt (`--no-prefix`).
     allow_prefix: bool,
 }
@@ -217,6 +220,11 @@ impl EngineClient {
 
     /// `start`, with `prefix` false to say the older version at every connection: requests then carry their whole prompt.
     pub fn start_with(path: PathBuf, prefix: bool) -> EngineClient {
+        EngineClient::start_kept(path, prefix, Arc::new(Kept::open(None)))
+    }
+
+    /// `start_with`, the settings chosen on the dashboard in `kept`.
+    pub fn start_kept(path: PathBuf, prefix: bool, kept: Arc<Kept>) -> EngineClient {
         let (info, _) = watch::channel(None);
         let inner = Arc::new(Inner {
             path,
@@ -239,10 +247,16 @@ impl EngineClient {
             dropped_hook: Mutex::new(None),
             kept_hook: Mutex::new(None),
             published_hook: Mutex::new(None),
+            kept,
             allow_prefix: prefix,
         });
         tokio::spawn(run(inner.clone()));
         EngineClient { inner }
+    }
+
+    /// The settings chosen on the dashboard.
+    pub fn kept(&self) -> &Arc<Kept> {
+        &self.inner.kept
     }
 
     /// The engine's HELLO while connected.
@@ -622,12 +636,18 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         if let Some(f) = hook {
             f();
         }
-        {
+        // the chosen settings go ahead of whatever is sent once the connection is open
+        inner.kept.with(|chosen| {
+            let (frame, text) = crate::dashboard::kept_frame(chosen, h.max_context as i64);
+            if let Some(f) = frame {
+                let _ = tx.send(Frame::Config(f).encode());
+            }
+            text.iter().for_each(|t| eprintln!("engine: {t}"));
             let mut c = inner.conn.lock().unwrap();
             c.tx = Some(tx.clone());
             c.version = Some(h.version);
             c.keys = inner.keys.load(Ordering::Relaxed);
-        }
+        });
         inner.info.send_replace(Some(h));
         inner.telemetry.connected(true);
     };

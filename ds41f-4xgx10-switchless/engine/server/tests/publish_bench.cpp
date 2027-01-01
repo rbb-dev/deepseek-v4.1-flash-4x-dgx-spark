@@ -1,5 +1,5 @@
 // What STATS publishing costs a decode step on the host: the
-// clock read and lendpace::publish_due, and publish()'s part
+// clock read and the look for an ask, and publish()'s part
 // with no model behind it: the StatsFrame filled, copied and
 // swapped under a mutex. ns a call and the share of a step.
 #include <chrono>
@@ -17,11 +17,12 @@ static double now_s() {
 
 int main() {
   const int N = 20000000;
-  double last = now_s();
+  lendpace::StatsAsks<int> asks;
+  double last = 0;
   long yes = 0;
   const double t0 = now_s();
   for (int i = 0; i < N; ++i)
-    if (lendpace::publish_due(now_s(), last, false, true)) ++yes, last = now_s();
+    last = now_s(), yes += asks.any() && last > 0;
   const double check_ns = (now_s() - t0) / N * 1e9;
 
   std::mutex mu;
@@ -41,10 +42,10 @@ int main() {
     sink += stats[16];
   }
   const double build_ns = (now_s() - t1) / M * 1e9;
-  std::printf("publish_due path (a decode step, no publish): %.1f ns a call (%ld publishes in %d calls)\n", check_ns, yes, N);
+  std::printf("a decode step nobody asked at: %.1f ns a call (%ld asks in %d calls)\n", check_ns, yes, N);
   std::printf("publish's host part (frame fill, copy, swap): %.0f ns a publish\n", build_ns);
-  std::printf("at a 20 ms step: the check is %.5f %% of a step; a publish every 0.5 s adds %.7f %% of the time\n", check_ns / 20e6 * 100,
-              build_ns / 0.5e9 * 100);
+  std::printf("at a 20 ms step: the check is %.5f %% of a step; a publish every 10 s adds %.7f %% of the time\n", check_ns / 20e6 * 100,
+              build_ns / 10e9 * 100);
   std::printf("PASS publish_bench\n");
   return 0;
 }

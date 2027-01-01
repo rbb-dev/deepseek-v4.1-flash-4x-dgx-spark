@@ -23,6 +23,7 @@ enum HostCall : uint32_t {
   kCallTenant0 = 30,  // tenant.cu: 30 and 31 the two tenant minimums, 32 the lend's vote
   kCallVit = 40, kCallWindowMin = 50, kCallWindowMax = 51, kCallCopyAgree = 60, kCallGSampleAgree = 61, kCallRowAttnAgree = 62, kCallMixSplitAgree = 63,
   kCallWideAgree = 64,
+  kCallDiskSize = 66,  // a disk tier size chosen on the dashboard: every rank recorded it (model/disk_want.h)
   kCallMirror = 65,  // a prompt's tail onto the ranks' copy mirrors: each rank's record of the slot (server/pmirror.h)
 };
 
@@ -46,6 +47,7 @@ inline const char* host_call_name(uint32_t id) {
     case kCallRecoverMasks: return "kept conversations: whole in each file";
     case kCallRecoverResults: return "stored image results: whole in each file";
     case kCallDiskRoom: return "disk tier room";
+    case kCallDiskSize: return "disk tier size chosen";
     case kCallUnspill: return "read-back (unspill)";
     case kCallJoin: return "join";
     case kCallScan: return "disk tier start scan";

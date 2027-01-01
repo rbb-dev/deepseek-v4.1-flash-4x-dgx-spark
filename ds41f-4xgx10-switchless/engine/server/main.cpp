@@ -1307,13 +1307,18 @@ int main(int argc, char** argv) {
       std::random_device rd;  // the file set of a new file: rank 0's number, used in all four files
       const uint64_t drawn = ((uint64_t)rd() << 32 | rd()) | 1;
       const char* results_env = std::getenv("DSGB10_IMAGE_RESULTS");  // rank 0's setting applies to every rank (a DSGB10_ line in rank 0's environment reaches no other rank)
-      const uint64_t cap = (uint64_t)(a.disk_gib * gib), offer = model::startrule::offer(fr, own, cap, margin);
-      const uint64_t mine[10] = {offer, fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct), (uint64_t)!(results_env && results_env[0] == '0'),
-                                model::diskwant::read(disk_base), (uint64_t)(offer < cap), model::startrule::offer(fr, 0, cap, margin)};  // the size a cut for room took this file from; whether the offer is the room
-      uint64_t all[4][10];
+      const uint64_t recorded = model::diskchoice::read(disk_base);
+      const uint64_t mine[11] = {model::startrule::offer(fr, own, UINT64_MAX, margin), fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct), (uint64_t)!(results_env && results_env[0] == '0'),
+                                model::diskwant::read(disk_base), (uint64_t)(a.disk_gib * gib), model::startrule::offer(fr, 0, UINT64_MAX, margin), recorded};
+      uint64_t all[4][11];
       ring.allgather_host(mine, all, sizeof mine, comm::kCallMain0 + 3);
+      model::startrule::Found found[4];
       model::startrule::Check checks[4];
-      for (int r = 0; r < 4; ++r) checks[r] = {all[r][0], all[r][1], all[r][2], all[r][3], all[r][7], all[r][8], all[r][9]};
+      for (int r = 0; r < 4; ++r) found[r] = {all[r][0], all[r][9], all[r][8], all[r][10], all[r][1], all[r][2], all[r][3], all[r][7]};
+      model::startrule::checks_of(found, checks);
+      const uint64_t chosen = model::startrule::chosen_of(found);
+      if (chosen && recorded != chosen && !model::diskchoice::write(disk_base, chosen)) std::printf("rank %d: the disk tier's size could not be recorded beside the cache file\n", a.rank);
+      if (chosen && a.rank == 0) std::printf("session store's disk tier: %.0f GiB chosen on the dashboard, in place of --disk-gib %g\n", chosen / gib, a.disk_gib);
       const model::startrule::Decision decision = model::startrule::decide(checks);
       keep_files = decision.keep;
       const bool reuse = decision.reuse;
@@ -1328,14 +1333,14 @@ int main(int argc, char** argv) {
       if (decision.keep) {
         std::printf("rank %d: kept sessions: the smallest offer is %.2f GiB (ranks 0-3: %.2f %.2f %.2f %.2f GiB), under 1 GiB: no disk tier this start; "
                     "every rank's cache file is fit and is left as it is (%.2f GiB here) for the next start\n",
-                    a.rank, bytes / gib, all[0][0] / gib, all[1][0] / gib, all[2][0] / gib, all[3][0] / gib, kbytes / gib);
+                    a.rank, bytes / gib, checks[0].offer / gib, checks[1].offer / gib, checks[2].offer / gib, checks[3].offer / gib, kbytes / gib);
       } else if (model::startrule::tier_opens(decision)) {  // reused files are opened whatever their size; new ones when the offer makes a tier
         m.state_set_reserve((int)all[0][5]);  // rank 0's setting, so that the four ranks free the same conversations
         m.state_set_results(all[0][6] != 0);  // and recover the same stored image results, or none
         m.state_disk(disk_base, reuse ? kbytes : bytes, 512ull << 20, reuse, all[0][4]);  // each rank opens its own file at its own size
         if (!reuse) model::diskwant::clear(disk_base);  // new files: no size of an older file to grow back to
         else {
-          const uint64_t offers[4] = {all[0][0], all[1][0], all[2][0], all[3][0]};
+          const uint64_t offers[4] = {checks[0].offer, checks[1].offer, checks[2].offer, checks[3].offer};
           StartCutOps ops{m, ring};
           (void)model::startcut::apply(ops, decision, disk_base, a.rank, kbytes, offers);  // the plans, the record, the cut, the votes, the growth
         }
@@ -1343,8 +1348,8 @@ int main(int argc, char** argv) {
       if (all[0][6]) m.results_open();  // the stored image results' file side and writer thread are made now, with the tier, never at a request; none are made when results are off
       std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; offers of ranks 0-3: "
                   "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
-                  m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
-                  all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
+                  m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", chosen ? chosen / gib : a.disk_gib, checks[0].offer / gib,
+                  checks[1].offer / gib, checks[2].offer / gib, checks[3].offer / gib);
       if (a.rank == 0)
         std::printf("kept sessions: %s (every rank's file fit to reuse: %llu %llu %llu %llu; this rank's file's header checked in %.1f ms)\n",
                     reuse && m.state_disk_capacity() ? "the cache files of the last run are reused"
@@ -1372,6 +1377,7 @@ int main(int argc, char** argv) {
       std::filesystem::remove(disk_base + ".index", ec);
       std::filesystem::remove(disk_base + ".index.new", ec);
       model::diskwant::clear(disk_base);
+      if (!(a.disk_gib > 0)) model::diskchoice::clear(disk_base);
     }
     // the chunk pool's size (docs/engine.md, "The chunk pool"): each rank's count from what it would leave free
     // (--pool-free-gib: of device memory and of available host memory, the Engram cache still to grow counted as
@@ -1677,6 +1683,7 @@ int main(int argc, char** argv) {
     if (so.interleave.whole_rows < std::max(a.prefill_rows, a.prefill_rows_max)) so.interleave.whole_rows = std::max(a.prefill_rows, a.prefill_rows_max);
     so.snap_thin = !a.snap_all;
     so.keep_age_s = a.keep_days * 86400;
+    so.ssd_start_gib = (int64_t)a.disk_gib;
     so.frame_stage_bytes = (uint64_t)a.frame_stage_mib << 20;
     so.max_image_rows = (uint64_t)a.max_image_rows;
     so.pull_timeout_s = a.pull_timeout_s;

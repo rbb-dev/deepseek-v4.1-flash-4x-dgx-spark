@@ -22,7 +22,7 @@
 //! `MOCK_ALT_WORDS`: log-probability alternatives are common words (`ALT_WORDS`), not letters.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, VERSION, VERSION_LEASE, VERSION_NEWEST, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
+use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, CONFIG_START, VERSION, VERSION_LEASE, VERSION_NEWEST, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -462,6 +462,7 @@ struct MockIl {
     share: u64,
     burst_max_ms: u64,
     ssd_gib: u64,
+    ssd_chosen: u64,
     keep_days: u64,
     extend: u64,
     engram_mib: u64,
@@ -470,12 +471,26 @@ struct MockIl {
 
 impl Default for MockIl {
     fn default() -> Self {
-        MockIl { on: 1, whole_rows: 32768, push_rows: 131072, gap_ms: 600, share: 10, burst_max_ms: 1000, ssd_gib: 256, keep_days: 30, extend: 1, engram_mib: 2032, lossy: 0 }
+        MockIl { on: 1, whole_rows: 32768, push_rows: 131072, gap_ms: 600, share: 10, burst_max_ms: 1000, ssd_gib: 256, ssd_chosen: 0, keep_days: 3650, extend: 1, engram_mib: 2032, lossy: 0 }
     }
 }
 
 impl MockIl {
     fn apply(&mut self, c: &ConfigFrame, max_ctx: i64) {
+        // a field that asks for the start's value is that value; the size of the disk tier is then no choice any more
+        let (s, mut c) = (MockIl::default(), *c);
+        if c.ssd_gib == CONFIG_START {
+            self.ssd_chosen = 0;
+        } else if (1..=256).contains(&c.ssd_gib) {
+            self.ssd_chosen = c.ssd_gib as u64;
+        }
+        for (f, v) in [(&mut c.on, s.on), (&mut c.whole_rows, s.whole_rows), (&mut c.push_rows, s.push_rows), (&mut c.gap_ms, s.gap_ms), (&mut c.share, s.share),
+                       (&mut c.burst_max_ms, s.burst_max_ms), (&mut c.ssd_gib, s.ssd_gib), (&mut c.keep_days, s.keep_days), (&mut c.extend, s.extend),
+                       (&mut c.engram_mib, s.engram_mib), (&mut c.lossy, s.lossy)] {
+            if *f == CONFIG_START {
+                *f = v as i64;
+            }
+        }
         if c.on == 0 || c.on == 1 {
             self.on = c.on as u64;
         }
@@ -542,6 +557,9 @@ fn stats(cfg: &MockConfig, sessions: &Sessions, il: &MockIl) -> EngineStats {
         tier_copies_given_total: 0,
         tier_none_freed_total: 0,
         image_results_loaded_total: 0,
+        ssd_chosen_gib: il.ssd_chosen,
+        ssd_start_gib: MockIl::default().ssd_gib,
+        ssd_unkept: 0,
         conv_sharing: (n - n / 2) / 4,
         lines: 32,
         disk_cap_bytes: il.ssd_gib << 30,

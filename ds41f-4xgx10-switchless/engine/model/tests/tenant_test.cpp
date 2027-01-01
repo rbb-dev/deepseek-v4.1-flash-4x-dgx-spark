@@ -633,15 +633,17 @@ int main() {
     check(paused == 0, "red: the memory watch due every 10 s of a run that never ends pauses it never (it rides the run)");
   }
   {
-    // STATS after a change, in a run that never ends: fresh within 0.5 s
+    // the first STATS frame after a change shows it
     Fixture f;
-    double now = 0, poll_at = 0, published = 0;
-    bool forced = false, wanted = true;
+    lendpace::StatsAsks<int> asks;
+    double now = 0, poll_at = 0;
+    bool wanted = true;
     uint64_t stats_groups = 0;  // what the last STATS showed
     int landed_at = -1, fresh_at = -1, st = tenant::kIdle;
     for (int step = 1; step <= 5000 && fresh_at < 0; ++step) {
       now += 0.01;
-      if (lendpace::publish_due(now, published, forced, true)) stats_groups = (uint64_t)f.tn.groups_of(1), published = now, forced = false;
+      if (step % 100 == 0) asks.add(step);  // a watched dashboard, once a second
+      if (asks.any()) asks.take(), stats_groups = (uint64_t)f.tn.groups_of(1);
       if (landed_at >= 0 && stats_groups == 4) fresh_at = step;
       lendpace::State ps;
       ps.change_active = f.d.active(), ps.begin_wanted = wanted && !f.d.active(), ps.now = now, ps.poll_at = poll_at;
@@ -654,9 +656,9 @@ int main() {
         poll_at = now + 0.05;
         wanted = false;
       }
-      if (st == tenant::kDone && landed_at < 0) landed_at = step, forced = true;
+      if (st == tenant::kDone && landed_at < 0) landed_at = step;
     }
-    check(landed_at > 0 && fresh_at > 0 && fresh_at - landed_at <= 50, "red: STATS shows a landed change within 0.5 s in a run that never ends");
+    check(landed_at > 0 && fresh_at == (landed_at / 100 + 1) * 100, "red: in a run that never ends the next STATS asked for shows a landed change");
   }
 
   // ---- at most 16 groups a command ----

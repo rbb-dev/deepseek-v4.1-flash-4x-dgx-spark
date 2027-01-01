@@ -40,7 +40,7 @@ fn usage() -> ! {
       --no-loop-guard           do not stop repetition loops
       --loop-repair on|off      when the guard sees a loop in the reasoning, end the reasoning there and let the model answer in
                                 the same reply, and cut looped spans out of earlier turns' reasoning (default on; the dashboard's
-                                LOOP REPAIR switch changes it live and keeps the choice in front-settings.json beside --table-file)
+                                LOOP REPAIR switch changes it live and keeps the choice, as the other settings, beside --table-file)
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
@@ -225,7 +225,6 @@ fn serve(args: &[String]) {
         default_top_p: parse_opt(args, "--top-p", dsfront::served::TOP_P),
         loop_guard: if args.iter().any(|a| a == "--no-loop-guard") { None } else { Some(Default::default()) },
         loop_repair: opt(args, "--loop-repair").map_or(true, |v| v != "off"),
-        loop_repair_file: opt(args, "--table-file").map(|t| std::path::PathBuf::from(t).with_file_name("front-settings.json")),
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", dsfront::served::HOLD_S)),
@@ -261,8 +260,9 @@ fn serve(args: &[String]) {
         eprintln!("dsfront: {e}");
         std::process::exit(2);
     });
+    let kept = std::sync::Arc::new(dsfront::kept::Kept::open(table.as_deref().map(dsfront::kept::Kept::beside)));
     runtime().block_on(async move {
-        let engine = dsfront::engine::EngineClient::start_with(socket.into(), prefix);
+        let engine = dsfront::engine::EngineClient::start_kept(socket.into(), prefix, kept);
         let app = App::new(cfg, tok, engine);
         dsfront::dashboard::spawn(app.clone(), node_stats);
         if let Some(t) = &table {

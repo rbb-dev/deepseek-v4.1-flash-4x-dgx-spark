@@ -137,7 +137,10 @@ add_executable(bounds_test tests/bounds_test.cpp)
 # sysfs directory (host only)
 add_executable(node_stats_test tests/node_stats_test.cpp node_stats.cpp)
 target_include_directories(node_stats_test PRIVATE ${CMAKE_SOURCE_DIR})
-target_link_libraries(node_stats_test PRIVATE ${CMAKE_DL_LIBS} pthread)
+# a stand-in for NVML, in a directory of its own
+add_library(nvml_stub SHARED tests/nvml_stub.cpp)
+set_target_properties(nvml_stub PROPERTIES OUTPUT_NAME nvidia-ml SOVERSION 1 LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/nvml_stub)
+target_link_libraries(node_stats_test PRIVATE nvml_stub ${CMAKE_DL_LIBS} pthread)
 
 # served.h: the flags and DSGB10_* settings a `--mode serve` start takes by default, against the served list (host only)
 add_executable(served_test tests/served_test.cpp)

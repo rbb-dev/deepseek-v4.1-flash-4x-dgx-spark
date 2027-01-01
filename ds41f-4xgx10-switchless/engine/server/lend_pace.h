@@ -16,8 +16,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 #include "model/store_geom.h"
 
@@ -142,19 +146,27 @@ inline bool room_waits(double now, double at) { return at - now > 1.5; }
 // Whether an image tenant may ask for a change now: its next time has come and a failed grow's fence is over.
 inline bool image_may_ask(double now, double next, double fence) { return now >= next && now >= fence; }
 
-constexpr double kPublishEveryS = 0.5;
+// connections waiting for a STATS frame
+template <class C>
+class StatsAsks {
+ public:
+  void add(C c) {
+    std::lock_guard<std::mutex> l(mu_);
+    who_.push_back(std::move(c));
+    any_.store(true, std::memory_order_release);
+  }
+  bool any() const { return any_.load(std::memory_order_acquire); }
+  std::vector<C> take() {
+    std::lock_guard<std::mutex> l(mu_);
+    any_.store(false, std::memory_order_release);
+    return std::exchange(who_, {});
+  }
 
-// Whether STATS is published now: from the top of the loop, from a decode run's steps (`in_run`), and at once (`forced`) when a tenant's
-// change landed or failed. The old rules publish only at the loop's top, rate-limited.
-inline bool publish_due(double now, double last, bool forced, bool in_run) {
-#ifdef PICO_OLD_RULES
-  (void)forced;
-  return !in_run && now - last >= kPublishEveryS;
-#else
-  (void)in_run;
-  return forced || now - last >= kPublishEveryS;
-#endif
-}
+ private:
+  std::mutex mu_;
+  std::vector<C> who_;
+  std::atomic<bool> any_{false};
+};
 
 // Whether the expert re-route the dashboard asked for is
 // applied now, at the top of the main loop, where no command

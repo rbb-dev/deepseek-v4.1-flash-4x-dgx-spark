@@ -3,6 +3,7 @@
 //! takes a lock for a few instructions; rates, series and JSON are made by the 1 Hz task or a handler (the prefill rate and its
 //! series also at each progress report).
 
+use crate::kept::NotKept;
 use crate::protocol::{ConfigFrame, Done, EngineStats};
 use crate::server::App;
 use axum::extract::{ConnectInfo, Path, State};
@@ -1327,21 +1328,48 @@ pub fn status_json(app: &App) -> Value {
            "engram": stats.as_ref().map_or(Value::Null, |s| engram_json(s, t.engram_hit_rate())),
            "memory": stats.as_ref().map_or(Value::Null, memory_json),
            "cache": cache_json(t, unix_ms()),
-           "interleave": settings_json(stats.as_ref()),
+           "interleave": app.engine.kept().with(|k| settings_json(stats.as_ref(), k)),
            "loop_repair": app.repair.json()})
 }
 
-/// Interleaved prefill's settings as the engine runs them (its last STATS), and the long prompts being processed and waiting
-pub fn settings_json(s: Option<&EngineStats>) -> Value {
+/// Interleaved prefill's settings as the engine runs them (its last STATS), and the long prompts being processed and waiting; `own`: what
+/// was chosen on the dashboard (`kept`; the disk tier's size as the engine keeps it), which the engine may not run (out of its range, or not yet)
+pub fn settings_json(s: Option<&EngineStats>, kept: &Map<String, Value>) -> Value {
+    let mut own: Map<String, Value> = kept.iter().filter(|(k, _)| ENGINE_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if let Some(s) = s.filter(|s| s.ssd_chosen_gib > 0) {
+        own.insert("ssd_gib".into(), json!(s.ssd_chosen_gib));
+    }
     match s {
         Some(s) if s.il_share > 0 => json!({"on": s.il_on == 1, "whole_rows": s.il_whole_rows, "push_rows": s.il_push_rows,
                                             "gap_ms": s.il_gap_ms, "share": s.il_share, "burst_max_ms": s.il_burst_max_ms,
                                             "reading": s.il_reading, "queued": s.il_queued,
                                             "ssd_gib": (s.disk_cap_bytes + (1 << 29)) >> 30, "ssd_choices": SSD_SIZES_GIB, "keep_days": s.keep_days,
                                             "extend": s.extend == 1, "engram_mib": engram_mib(s),
-                                            "lossy": s.lossy_want == 1, "lossy_pending": s.lossy_want != s.lossy}),
+                                            "lossy": s.lossy_want == 1, "lossy_pending": s.lossy_want != s.lossy,
+                                            "own": own, "ssd_start_gib": s.ssd_start_gib, "ssd_unkept": s.ssd_unkept == 1}),
         _ => Value::Null,
     }
+}
+
+/// The engine's settings by their names here and in the settings file (`ssd_gib` is not in the file: the engine keeps it).
+const ENGINE_KEYS: [&str; 10] = ["on", "share", "gap_ms", "burst_max_ms", "whole_rows", "push_rows", "keep_days", "extend", "engram_mib", "lossy"];
+
+/// What an engine that connects is sent of the kept choices, and the lines to log: what goes, and each choice that does not (out of the range
+/// of this front-end or of an engine of `max_ctx`).
+pub fn kept_frame(kept: &Map<String, Value>, max_ctx: i64) -> (Option<ConfigFrame>, Vec<String>) {
+    let (mut good, mut text) = (Map::new(), Vec::new());
+    for k in ENGINE_KEYS {
+        let Some(v) = kept.get(k) else { continue };
+        match parse_settings(&json!({k: v}), max_ctx) {
+            Ok(_) => drop(good.insert(k.into(), v.clone())),
+            Err(e) => text.push(format!("a setting chosen on the dashboard is not sent: {e}")),
+        }
+    }
+    if good.is_empty() {
+        return (None, text);
+    }
+    text.push(format!("the settings chosen on the dashboard are sent: {}", Value::Object(good.clone())));
+    (parse_settings(&Value::Object(good), max_ctx).ok(), text)
 }
 
 /// A settings change from the dashboard: a JSON object of the fields to change, each checked against the range the
@@ -1381,7 +1409,7 @@ async fn settings_get(State(app): State<Arc<App>>, headers: HeaderMap) -> Respon
     }
     let t = app.engine.telemetry();
     t.watch();
-    json_response(StatusCode::OK, settings_json(t.stats().as_ref()))
+    json_response(StatusCode::OK, app.engine.kept().with(|k| settings_json(t.stats().as_ref(), k)))
 }
 
 async fn settings_post(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -1396,8 +1424,10 @@ async fn settings_post(State(app): State<Arc<App>>, headers: HeaderMap, body: By
         Ok(v) => v,
         Err(e) => return failure(StatusCode::BAD_REQUEST, &format!("settings: {e}")),
     };
+    // back to the installation's values: every choice goes
+    let back = v == json!({"reset": true});
     // the whole request is checked before any of it is applied: a request refused for one field changes nothing
-    let (repair_set, config, v) = match split_settings(v, max_ctx) {
+    let (repair_set, config, v) = match if back { Ok((None, Some(ConfigFrame::start()), v)) } else { split_settings(v, max_ctx) } {
         Ok(x) => x,
         Err(e) => return failure(StatusCode::BAD_REQUEST, &e),
     };
@@ -1405,22 +1435,41 @@ async fn settings_post(State(app): State<Arc<App>>, headers: HeaderMap, body: By
     if config.is_some() && !app.engine.connected() {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "the engine is not connected: nothing was changed");
     }
-    if let Some(on) = repair_set {
-        if let Err(e) = app.repair.set(on) {
-            return failure(StatusCode::INTERNAL_SERVER_ERROR, &format!("loop_repair: {e}"));
-        }
+    // kept first, then sent: what could not be kept is not in force
+    let mut set = Map::new();
+    let mut gone: Vec<&str> = Vec::new();
+    if back {
+        gone.extend(ENGINE_KEYS);
+        gone.push("loop_repair");
+    } else {
+        set.extend(v.as_object().into_iter().flatten().filter(|(k, _)| ENGINE_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())));
+        set.extend(repair_set.map(|on| ("loop_repair".to_string(), json!(on))));
+    }
+    let a = app.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        a.engine.kept().change(&set, &gone, || {
+            let taken = config.is_none_or(|c| a.engine.configure(c));
+            if taken && (back || repair_set.is_some()) {
+                a.repair.put(repair_set);
+            }
+            taken
+        })
+    });
+    match changed.await.unwrap_or_else(|e| Err(NotKept::File(e.to_string()))) {
+        Ok(()) => {}
+        Err(NotKept::File(e)) => return failure(StatusCode::INTERNAL_SERVER_ERROR, &format!("the choice could not be kept, so nothing was changed: {e}")),
+        Err(NotKept::NotTaken) => return failure(StatusCode::SERVICE_UNAVAILABLE, "the engine's connection closed: nothing was changed"),
+    }
+    if back {
+        eprintln!("dashboard: every setting back to the installation's value");
+    } else if let Some(on) = repair_set {
         eprintln!("dashboard: loop repair {}", if on { "on" } else { "off" });
     }
-    match config {
-        None => json_response(StatusCode::OK, json!({"sent": {"loop_repair": repair_set}})),
-        Some(c) => {
-            if !app.engine.configure(c) {
-                return failure(StatusCode::SERVICE_UNAVAILABLE, "the engine's connection closed: the engine's settings were not sent");
-            }
-            app.engine.request_stats();
-            json_response(StatusCode::OK, json!({"sent": v}))
-        }
+    if config.is_none() {
+        return json_response(StatusCode::OK, json!({"sent": {"loop_repair": repair_set}}));
     }
+    app.engine.request_stats();
+    json_response(StatusCode::OK, json!({"sent": v}))
 }
 
 /// A settings request split into Loop Repair's switch (the front-end's own setting, repair.rs) and the engine's settings, both
@@ -1863,26 +1912,26 @@ mod settings_tests {
 
     #[test]
     fn settings_json_reads_the_stats() {
-        assert_eq!(settings_json(None), Value::Null);
-        assert_eq!(settings_json(Some(&EngineStats::default())), Value::Null, "an engine without interleave");
+        assert_eq!(settings_json(None, &Map::new()), Value::Null);
+        assert_eq!(settings_json(Some(&EngineStats::default()), &Map::new()), Value::Null, "an engine without interleave");
         let s = EngineStats { il_on: 1, il_share: 40, il_gap_ms: 600, il_reading: 1, il_queued: 2, disk_cap_bytes: 128 << 30,
                               keep_days: 30, ..Default::default() };
-        let v = settings_json(Some(&s));
+        let v = settings_json(Some(&s), &Map::new());
         assert_eq!((v["on"].as_bool(), v["share"].as_u64(), v["queued"].as_u64()), (Some(true), Some(40), Some(2)));
         assert_eq!((v["ssd_gib"].as_u64(), v["keep_days"].as_u64()), (Some(128), Some(30)));
         assert_eq!(v["extend"], false, "off in these stats");
-        let v = settings_json(Some(&EngineStats { il_share: 40, extend: 1, ..Default::default() }));
+        let v = settings_json(Some(&EngineStats { il_share: 40, extend: 1, ..Default::default() }), &Map::new());
         assert_eq!(v["extend"], true);
         // the lossy MoE re-route: the checkbox shows what was asked for; pending while the engine has not applied it (a request in flight)
         let c = parse_settings(&json!({"lossy": true}), 1 << 20).unwrap();
         assert_eq!((c.lossy, c.extend), (1, -1), "only the re-route changes");
         assert_eq!(parse_settings(&json!({"lossy": false}), 1 << 20).unwrap().lossy, 0);
         assert!(parse_settings(&json!({"lossy": 1}), 1 << 20).is_err(), "true or false only");
-        let v = settings_json(Some(&EngineStats { il_share: 40, lossy: 0, lossy_want: 1, ..Default::default() }));
+        let v = settings_json(Some(&EngineStats { il_share: 40, lossy: 0, lossy_want: 1, ..Default::default() }), &Map::new());
         assert_eq!((v["lossy"].clone(), v["lossy_pending"].clone()), (json!(true), json!(true)), "asked for, waiting");
-        let v = settings_json(Some(&EngineStats { il_share: 40, lossy: 1, lossy_want: 1, ..Default::default() }));
+        let v = settings_json(Some(&EngineStats { il_share: 40, lossy: 1, lossy_want: 1, ..Default::default() }), &Map::new());
         assert_eq!((v["lossy"].clone(), v["lossy_pending"].clone()), (json!(true), json!(false)), "in force");
-        let v = settings_json(Some(&EngineStats { il_share: 40, ..Default::default() }));
+        let v = settings_json(Some(&EngineStats { il_share: 40, ..Default::default() }), &Map::new());
         assert_eq!((v["lossy"].clone(), v["lossy_pending"].clone()), (json!(false), json!(false)), "off, an engine without the fields");
     }
 }
@@ -2211,7 +2260,7 @@ mod tests {
         // an engine that sends none of it (34 fields): the block is null, so the page hides the tile
         assert_eq!(engram_json(&EngineStats { engram_lookups: 0, ..EngineStats::default() }, None), Value::Null);
         // the setting: the cache's size now, in MiB; and a change is checked and sent
-        let v = settings_json(Some(&EngineStats { il_share: 40, engram_cache_bytes: 4096 << 20, ..Default::default() }));
+        let v = settings_json(Some(&EngineStats { il_share: 40, engram_cache_bytes: 4096 << 20, ..Default::default() }), &Map::new());
         assert_eq!(v["engram_mib"].as_u64(), Some(4096));
         for ok in [0i64, 2032, 4096, 6912] {
             assert_eq!(parse_settings(&json!({"engram_mib": ok}), 1 << 20).unwrap().engram_mib, ok);
@@ -2620,7 +2669,7 @@ mod tests {
     #[test]
     fn engram_size_rounds_to_the_nearest_mib() {
         // the engine's 8,070,857 rows of 264 bytes are 184 bytes short of 2,032 MiB: the list's 2032, not a floored 2031
-        let v = settings_json(Some(&EngineStats { il_share: 40, engram_cache_bytes: 2_130_706_248, ..Default::default() }));
+        let v = settings_json(Some(&EngineStats { il_share: 40, engram_cache_bytes: 2_130_706_248, ..Default::default() }), &Map::new());
         assert_eq!(v["engram_mib"].as_u64(), Some(2032));
         // the top row's ENGRAM CACHE tile reads size_mib: the same 2032 (the tile's own formatting only prints that number)
         let e = engram_json(&EngineStats { engram_cache_bytes: 2_130_706_248, ..Default::default() }, None);
@@ -2819,7 +2868,7 @@ mod tests {
     #[test]
     fn the_ssd_size_list_is_128_to_1024_in_steps_of_128_with_the_engines_value_selected() {
         let s = EngineStats { il_share: 40, disk_cap_bytes: 384 << 30, ..Default::default() };
-        let v = settings_json(Some(&s));
+        let v = settings_json(Some(&s), &Map::new());
         let choices: Vec<u64> = v["ssd_choices"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
         assert_eq!(choices, vec![128, 256, 384, 512, 640, 768, 896, 1024]);
         assert!(choices.contains(&v["ssd_gib"].as_u64().unwrap()), "the engine's current size is one of the options, selected");

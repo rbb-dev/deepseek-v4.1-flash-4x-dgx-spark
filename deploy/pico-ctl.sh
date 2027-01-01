@@ -61,7 +61,8 @@ spill_dir() {
 home_path() { case $1 in "~/"*) echo "$HOME/${1#\~/}" ;; *) echo "$1" ;; esac; }
 
 # shell text for a box: "TAG BYTES" for every cache file in directory $1 (as that box's shell reads it; "-" is an untagged file), "@free BYTES" for the
-# directory's free space, "@want BYTES" for the size the serving tag's ($2) file is to grow back to (recorded beside it by a start that cut it for want of room)
+# directory's free space, "@want BYTES" for the size the serving tag's ($2) file is to grow back to (recorded beside it by a start that cut it for want of room),
+# "@size BYTES" for the size chosen on the dashboard (recorded beside it too; it takes the place of --disk-gib)
 # and "@head FORMAT RESULTS SET" for that file's cache format, model results number and file set, from the first good copy of its header ("@head none": no copy
 # has the header's mark; model/file_header.h: words 0, 4, 5 and 12 of the copies at 0 and at 384 KiB). SET holds the image encoder's number too: the four files must agree on it
 cache_text() {
@@ -72,6 +73,7 @@ for f in rank?.*.spill; do [ -f "\$f" ] || continue; t=\${f#rank?.}; echo "\${t%
 for f in rank?.spill; do [ -f "\$f" ] && echo "- \$(stat -c %s "\$f")"; done
 echo "@free \$(df -P -B1 . 2>/dev/null | awk 'NR == 2 { print \$4 }')"
 for f in rank?.$tag.want; do [ -f "\$f" ] && echo "@want \$(head -c 40 "\$f" | tr -d '\n')"; done
+for f in rank?.$tag.size; do [ -f "\$f" ] && echo "@size \$(head -c 40 "\$f" | tr -d '\n')"; done
 for f in rank?.$tag.spill; do
   [ -f "\$f" ] || continue
   h=
@@ -85,22 +87,25 @@ EOF
 }
 
 # one Spark's lines from its "TAG BYTES" lines on stdin: the line to show, then "@S\tlabel\tfile\toffer\twant\tbyroom\thead" for the summary. The serving start's offer is the
-# free space plus its own file (the engine counts it as free), less 32 GiB but never less than that file, at most --disk-gib ($2, in GiB); $3 is the serving tag; byroom: the offer is the room, not --disk-gib
+# free space plus its own file (the engine counts it as free), less 32 GiB but never less than that file, at most the size chosen on the dashboard, else --disk-gib ($2, in GiB); $3 is the serving tag; byroom: the offer is the room, not --disk-gib
 cache_line() {
   sort | awk -v label="$1" -v cap="$2" -v tag="${3:-service}" '
     function gib(b) { return sprintf("%.2f GiB", b / 1073741824) }
     NF < 2 { next }
     $1 == "@free" { free = $2 + 0; hasfree = 1; next }
     $1 == "@want" { want = ($2 ~ /^[0-9]+$/) ? $2 + 0 : 0; next }
+    $1 == "@size" { chosen = ($2 ~ /^[0-9]+$/) ? $2 + 0 : 0; next }
     $1 == "@head" { head = $2 == "none" ? "none" : $2 " " $3 " " $4; next }
     $1 == tag { sv = $2 + 0; have = 1; next }
     { oth += $2; list = list (list == "" ? "" : ", ") ($1 == "-" ? "(untagged)" : $1) " " gib($2); n++ }
     END {
       room = free + sv - 34359738368; if (room < sv) room = sv
-      offer = cap * 1073741824; byroom = 0; if (room < offer) { offer = room; byroom = 1 }
+      offer = chosen ? chosen : cap * 1073741824; byroom = 0; if (chosen > sv && chosen > want) want = chosen
+      if (room < offer) { offer = room; byroom = 1 }
       printf "pico-ctl: cache files on %s: %s %s (the serving tag)", label, tag, have ? gib(sv) : "none"
       if (n) printf "; other tags %s: %s", gib(oth), list
       else printf "; no other tag\047s files"
+      if (chosen) printf "; size chosen on the dashboard %s", gib(chosen)
       if (hasfree) printf "; free %s, offer %s\n", gib(free), gib(offer)
       else printf "\n"
       printf "@S\t%s\t%d\t%d\t%d\t%d\t%s\n", label, have ? sv : -1, hasfree ? offer : -1, want, byroom, head == "" ? "none" : head
@@ -145,7 +150,7 @@ cache_verdict() {
         g = (wl < mo ? wl : mo)
         for (i = 1; i <= n; i++) if (o[i] == mo && br[i]) room = 1
         if (g <= sm + 1048576 && !room) printf "pico-ctl: the next serving start holds every Spark\047s kept file (%s; the smallest offer, %s on %s): --disk-gib is the size now, so the record of the larger size it grows back to is dropped\n", gib(sm), gib(mo), who
-        else if (g > sm + 1048576) printf "pico-ctl: the next serving start will grow back the tier from %s to %s (the size it had before a cut for want of room, as far as the smallest offer, %s on %s, goes)\n", gib(sm), gib(g), gib(mo), who
+        else if (g > sm + 1048576) printf "pico-ctl: the next serving start will grow back the tier from %s to %s (the size chosen, or the one it had before a cut for want of room, as far as the smallest offer, %s on %s, goes)\n", gib(sm), gib(g), gib(mo), who
         else printf "pico-ctl: the next serving start holds every Spark\047s kept file (%s; the smallest offer, %s on %s)\n", gib(sm), gib(mo), who
       } else {
         printf "pico-ctl: the next serving start holds every Spark\047s kept file (%s; the smallest offer, %s on %s)\n", gib(sm), gib(mo), who
@@ -220,13 +225,13 @@ EOF
 }
 
 # shell text for a box: the cache files of tag $2 in directory $1 removed (its files only: rank<r>.TAG.spill, .index, .index.new, .want (the size to grow
-# back to), the server's index and the ids folder), then "N files, M MiB"
+# back to), .size (the size chosen), the server's index and the ids folder), then "N files, M MiB"
 drop_text() {
   local d=$1 t=$2
   cat <<EOF
 cd $d 2>/dev/null || { echo "no spill directory"; exit 0; }
 n=0; b=0
-for f in rank?.$t.spill rank?.$t.index rank?.$t.index.new rank?.$t.want rank?.$t.want.new server.$t.index server.$t.index.new; do
+for f in rank?.$t.spill rank?.$t.index rank?.$t.index.new rank?.$t.want rank?.$t.want.new rank?.$t.size rank?.$t.size.new server.$t.index server.$t.index.new; do
   [ -f "\$f" ] || continue
   b=\$((b + \$(stat -c %s "\$f"))); n=\$((n + 1)); rm -f -- "\$f"
 done
@@ -240,7 +245,7 @@ tagfiles_text() {
   local d=$1 t=$2
   cat <<EOF
 cd $d 2>/dev/null || exit 0
-ls -1 -d rank?.$t.spill rank?.$t.index rank?.$t.index.new rank?.$t.want rank?.$t.want.new server.$t.index server.$t.index.new ids.$t 2> /dev/null
+ls -1 -d rank?.$t.spill rank?.$t.index rank?.$t.index.new rank?.$t.want rank?.$t.want.new rank?.$t.size rank?.$t.size.new server.$t.index server.$t.index.new ids.$t 2> /dev/null
 exit 0
 EOF
 }

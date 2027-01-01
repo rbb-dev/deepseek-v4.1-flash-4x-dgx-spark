@@ -9,6 +9,7 @@ pub mod lease;
 pub mod fans;
 pub mod gate;
 pub mod guard;
+pub mod kept;
 pub mod linger;
 pub mod listen;
 pub mod memory;

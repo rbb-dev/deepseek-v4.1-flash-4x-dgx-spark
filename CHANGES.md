@@ -105,7 +105,7 @@ The SSD tier and keeping conversations across a planned stop are pico-dgx-ds4's.
 
 **The SSD tier, piece by piece.** Each piece of a conversation is written once, in the background. Evicting a piece that is already on the
 SSD needs no write.
-- Settings: `--disk-gib` (512), `--keep-days` (30). Both can be changed on the dashboard.
+- Settings: `--disk-gib` (512), `--keep-days` (3,650). Both can be changed on the dashboard, and a size chosen there is kept over restarts as every other setting is. When updating an installation whose cache was made larger on the dashboard, put that size into `--disk-gib` first, or the start cuts it.
 - Measured: 117 MiB of a 60K-token conversation read back in 26 ms, bit-equal.
 
 **A quarter on each SSD, and the split cache.** Each Spark writes its own quarter of every piece. An idle conversation's pieces are marked

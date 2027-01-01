@@ -410,7 +410,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--hold-s N` | 900 | While the engine is down, a request waits this long, then is answered 503 with `Retry-After: 60`. |
 | `--admin-socket PATH` | none | Commands from `service.sh`: status, hold, release. |
 | `--no-loop-guard` | | Do not stop repetition loops. |
-| `--loop-repair on\|off` | on | End a looping reasoning and let the model answer. The dashboard's switch changes it live and keeps the choice beside `--table-file`. |
+| `--loop-repair on\|off` | on | End a looping reasoning and let the model answer. The dashboard's switch changes it live and keeps the choice, as every setting chosen there ([dashboard.md](dashboard.md#settings-kept-over-restarts)). |
 | `--no-prefix` | | Every request carries its whole prompt (protocol version 4). |
 | `--tokenize-threads N` | 8 | Tokenizer threads. |
 | `--dump-dir DIR` | none | Write each request, prompt and ids, and the output's ids, for debugging. |

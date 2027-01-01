@@ -24,7 +24,9 @@ and every other one stays whole. The cut goes to the block the tier ends at, so 
 stay, with their heads, and a later start may find the conversation again at an older marker whose blocks all lie below the cut: whole, as written, and shorter than before. Each rank logs `kept sessions: the cache file (A GiB) is
 reused and the tier is cut from C to B GiB, ...: D of K kept conversations had a piece past the cut and are dropped, S stay`. Files of different sizes (a cut that reached only some ranks
 before the engine died) are reused too, every one cut to the shortest. A size recorded beside each file (`rank<r>.<tag>.want`) is the one it had before a cut for want of room: a
-start with room grows the tier back to it, never past the offer (which has `--disk-gib` in it); a size chosen (the dashboard's, `--disk-gib` lowered) removes the record. An
+start with room grows the tier back to it, never past the offer (which has `--disk-gib` in it); a size chosen (the dashboard's, `--disk-gib` lowered) removes the record. A
+size chosen on the dashboard stands in `rank<r>.<tag>.size` and takes the place of `--disk-gib` at every start, until it is given up there
+or a start has `--disk-gib 0`. It is written on all four Sparks before the tier changes; if one cannot, nothing changes. An
 offer under 1 GiB is no tier for that start, and fit files are left as they are for the next. Otherwise (no fit file, files of another file set, `--cache-wipe`) every rank makes a file
 of the smallest offer, which then leaves 32 GiB free. After a cut that leaves the tier nearly full, the reserve (`--ssd-reserve-pct`) frees the oldest survivors at the first write, and the dropped conversations count
 as freed to make room in STATS. Then it makes the chunk pool: each rank offers a

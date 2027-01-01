@@ -1,5 +1,8 @@
 // node_stats.h rail_json: one rail's counters and the PCIe link of its function, from a device directory laid out as
-// /sys/class/infiniband/<device> is (a fake one here). Host only: no engine, no GPU, no card.
+// /sys/class/infiniband/<device> is (a fake one here), and NVML opened only while asked (host only).
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -8,6 +11,10 @@
 #include <string>
 
 #include "server/node_stats.h"
+
+extern "C" int stub_opened();
+extern "C" int stub_closed();
+extern "C" void stub_refuse(int init, int handle);
 
 namespace {
 int fails = 0;
@@ -43,6 +50,32 @@ std::string device(const std::string& root, const char* name, const char* pci, i
   }
   return ib;
 }
+int free_port() {
+  const int s = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET, a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t n = sizeof a;
+  if (bind(s, (sockaddr*)&a, sizeof a) != 0 || getsockname(s, (sockaddr*)&a, &n) != 0) std::exit(2);
+  close(s);
+  return ntohs(a.sin_port);
+}
+int knock(int port) {
+  const int s = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET, a.sin_port = htons((uint16_t)port), a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(s, (sockaddr*)&a, sizeof a) != 0) std::exit(2);
+  return s;
+}
+std::string ask(int port) {
+  const int s = knock(port);
+  std::string out;
+  if (send(s, "GET\n", 4, 0) == 4) {
+    char b[4096];
+    for (ssize_t n; (n = recv(s, b, sizeof b, 0)) > 0;) out.append(b, (size_t)n);
+  }
+  close(s);
+  return out;
+}
 }  // namespace
 
 int main() {
@@ -70,6 +103,36 @@ int main() {
     check(has(j, "\"pci\": null, \"pcie_width\": null, \"pcie_max_width\": null, \"pcie_gts\": null, \"pcie_max_gts\": null"), "no function: the link's fields are null");
     const std::string k = node_stats::rail_json(root + "/ib/none");
     check(has(k, "\"rx_bytes\": null") && has(k, "\"pcie_width\": null"), "no device: every field null");
+  }
+  {  // NVML: nothing before a request, one opening while a page asks, closed after the rest, opened again by the next
+    const int port = free_port();
+    const std::string rails[2] = {"none0", "none1"};
+    node_stats::start(0, "127.0.0.1", port, {}, rails, 400);
+    usleep(100000);
+    check(stub_opened() == 0, "a start opens nothing");
+    for (int i = 0; i < 4; ++i) {
+      const std::string j = ask(port);
+      check(has(j, "\"temp_c\": 61, \"util_pct\": 97, \"clock_mhz\": 2190, \"clock_max_mhz\": 3003, \"power_w\": 48.5"), "request " + std::to_string(i + 1) + ": every value of the GPU");
+      usleep(200000);
+    }
+    check(stub_opened() == 1 && stub_closed() == 0, "requests closer together than the rest: opened once, still open");
+    usleep(700000);
+    check(stub_closed() == 1, "nobody asks: closed after the rest");
+    usleep(600000);
+    check(stub_opened() == 1 && stub_closed() == 1, "and left closed");
+    check(has(ask(port), "\"temp_c\": 61, \"util_pct\": 97"), "the next request has every value again");
+    check(stub_opened() == 2 && stub_closed() == 1, "opened a second time");
+    for (int i = 0; i < 6; ++i) {  // connections that ask nothing, closer together than the rest
+      const int s = knock(port);
+      usleep(100000);
+      close(s);
+    }
+    check(stub_closed() == 2, "connections without a request do not keep it open");
+    stub_refuse(1, 0);
+    check(has(ask(port), "\"temp_c\": null, \"util_pct\": null") && stub_opened() == 2, "refused at the opening: nulls");
+    stub_refuse(0, 1);
+    check(has(ask(port), "\"temp_c\": null, \"util_pct\": null") && stub_opened() == 3 && stub_closed() == 3, "no device: nulls, and closed again");
+    check(has(ask(port), "\"temp_c\": 61, \"util_pct\": 97") && stub_opened() == 4, "the next request has every value");
   }
   std::string rm = "rm -rf " + root;
   if (std::system(rm.c_str()) != 0) std::printf("     (left %s)\n", root.c_str());

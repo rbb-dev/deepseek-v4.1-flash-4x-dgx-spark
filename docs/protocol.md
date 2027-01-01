@@ -112,9 +112,11 @@ Protocol version 4. These are for the dashboard (`/dashboard`, [dashboard.md](da
   step runs, so no step graph changes; [batching.md](batching.md#the-speed-profile)) and `test_loan_gate` (the 17th, read only by
   fault builds); the front-end sends 16, fields 11 to 15 as -1. A field below 0, or one not sent, keeps its
   value; the engine checks each against its flag's range and ignores one outside it, applies the rest before its next
-  scheduling decision, and the next `STATS` shows what it runs. The settings last until the engine restarts. The
-  front-end sends it only for a signed-in dashboard's change ([dashboard.md](dashboard.md)); an engine without it
-  skips the frame.
+  scheduling decision, and the next `STATS` shows what it runs. A field of -2 asks for the value the engine
+  started with (`ssd_gib`: the size chosen before is given up). The front-end sends the settings chosen on the dashboard at every connection,
+  ahead of any request, and the engine takes no request while a `CONFIG` waits; its log names a value it does not take, and every setting
+  that is not the start's own. An
+  engine without it skips the frame.
 
 ## The ablit flag
 

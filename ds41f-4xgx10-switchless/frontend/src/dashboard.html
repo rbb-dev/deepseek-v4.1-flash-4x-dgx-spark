@@ -309,6 +309,9 @@ button.signout { font-family: var(--mono); font-size: 11px; letter-spacing: .08e
 @container (min-width: 400px) { [data-box="fans"] .settings { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .settings .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .settings .k { color: var(--t4); font-family: var(--mono); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.own { margin-left: 6px; color: var(--t5); font-family: var(--sans, inherit); font-size: 11px; letter-spacing: 0; text-transform: none; }
+.settings .back { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12px; color: var(--t4); }
+.settings .back button { background: var(--raise); border: 1px solid var(--line2); padding: 5px 9px; font-family: var(--mono); font-size: 11px; letter-spacing: .08em; color: var(--t4); }
 .settings .note { grid-column: 1 / -1; color: var(--t5); font-size: 12px; }
 .settings .field.check input { width: 18px; height: 18px; margin: 4px 0; accent-color: #9d8bd0; }
 .settings .note.bad { color: var(--bad); }
@@ -1417,6 +1420,14 @@ function cacheTile() {
 
 
 
+// The mark of a value the user chose (kept over restarts); its tip says what the engine runs when that is another
+const ownMark = () => h('span', { class: 'own', text: 'yours', hidden: true });
+function setOwn(el, own, runs, print) {
+  el.hidden = own === undefined;
+  const same = own === undefined || String(own) === String(runs);
+  setText(el, same ? 'yours' : 'yours: ' + print(own));
+  setTip(el, same ? 'Chosen here and kept over restarts.' : `Chosen here and kept over restarts. This engine runs ${print(runs)}; its log says why.`);
+}
 // Interleaved prefill's settings (the engine's --interleave-* flags), changed here at once: what the engine runs comes back in
 // its next status. Each list holds the useful values; a value set at start that is not in a list is shown too.
 function settingsBox() {
@@ -1427,6 +1438,7 @@ function settingsBox() {
     keep_days: (v) => v + (v === 1 ? ' day' : ' days'), engram_mib: (v) => whole.format(Number(v)) + ' MiB a Spark',
   };
   const FMT_OF = { share: FMT.share, gap_ms: FMT.gap_ms, push_rows: FMT.rows, whole_rows: FMT.rows, ssd_gib: FMT.ssd_gib, keep_days: FMT.keep_days, engram_mib: FMT.engram_mib };
+  let now = null, row = null;  // the last status, and the row with the way back
   const ROWS = [
     ['on', 'SPLIT LONG PROMPTS', 'On: a long prompt is processed in pieces while others decode. Off: every prompt is processed whole.', [[true, 'on'], [false, 'off']]],
     ['share', 'TIME FOR OTHERS', 'Of the time while a long prompt is processed, the part the decoding users get. More: they write faster, the prompt takes longer.', [10, 20, 30, 40, 50, 60, 70, 80, 90].map((v) => [v, FMT.share(v)])],
@@ -1438,7 +1450,7 @@ function settingsBox() {
     ['engram_mib', 'ENGRAM CACHE SIZE', 'The memory each Spark lends the Engram row cache, in MiB (part of it is memory the display normally holds). The pool lends it memory or takes it back when no step is running; a size the pool cannot lend is cut, and the engine\'s own largest size is the limit. The tile shows the size now and a change under way.', [2032, 4096, 6912].map((v) => [v, FMT.engram_mib(v)])],
   ];
   const note = h('span', { class: 'note' });
-  const sels = {};
+  const sels = {}, marks = {};
   const grid = h('div', { class: 'settings' }, ROWS.map(([key, label, tip, opts]) => {
     const check = opts === 'check';
     const sel = h(check ? 'input' : 'select', { type: check ? 'checkbox' : null, 'aria-label': label, disabled: true, onchange: async () => {
@@ -1457,11 +1469,44 @@ function settingsBox() {
       setText(note, r.ok ? label.toLowerCase() + (key === 'ssd_gib' ? ' set; the engine applies it when no request is in flight and shows it then' : ' set; the engine shows it within a second') : notSet(r));
     } }, check ? [] : opts.map(([v, text]) => h('option', { value: String(v), text })));
     sels[key] = sel;
-    return h('label', { class: check ? 'field check' : 'field', title: tip }, h('span', { class: 'k', text: label }), sel);
-  }), note);
-  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, and the size of the Engram cache (the speed profile and the context past 1M are switches in the header). Changes apply at once and last until the engine restarts; its start flags set them again.', grid);
+    marks[key] = ownMark();
+    return h('label', { class: check ? 'field check' : 'field', title: tip }, h('span', { class: 'k' }, label, marks[key]), sel);
+  }), back(), note);
+  // every choice given up, asked once more before
+  function back() {
+    const ask = h('span', { hidden: true }), yes = h('button', { type: 'button', text: 'YES, GO BACK', hidden: true }), no = h('button', { type: 'button', text: 'NO', hidden: true });
+    const go = h('button', { type: 'button', text: 'BACK TO INSTALLATION VALUES', title: 'Every setting marked "yours", here and in the header, goes back to the value the installation gives (pico.env). The fans and the GPU clock are not touched.' });
+    const asking = (on) => { go.hidden = on; for (const e of [ask, yes, no]) e.hidden = !on; };
+    go.addEventListener('click', () => {
+      const il = now, shrinks = il && il.own && il.own.ssd_gib && il.ssd_start_gib && il.ssd_start_gib < il.ssd_gib;
+      setText(ask, 'Give up every setting of yours?' + (shrinks ? ` The SSD cache goes from ${il.ssd_gib} to ${il.ssd_start_gib} GiB; conversations that no longer fit are dropped.` : ''));
+      asking(true);
+    });
+    no.addEventListener('click', () => asking(false));
+    yes.addEventListener('click', async () => {
+      asking(false);
+      let r = NO_ANSWER;
+      try {
+        r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reset: true }) });
+      } catch (e) {
+        // no answer: not set
+      }
+      note.classList.toggle('bad', !r.ok);
+      setText(note, r.ok ? 'every setting is back to the installation\'s value' : notSet(r));
+    });
+    row = h('div', { class: 'back', hidden: true }, go, ask, yes, no);
+    return row;
+  }
+  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, and the size of the Engram cache (the speed profile and the context past 1M are switches in the header). Changes apply at once and are kept over restarts; a value marked "yours" was chosen here, the others are the installation\'s.', grid);
   function update(st) {
-    const il = st && st.interleave;
+    const il = st && st.interleave, own = (il && il.own) || {};
+    now = il;
+    row.hidden = !(Object.keys(own).length || (st && st.loop_repair && st.loop_repair.own));
+    for (const [key, el] of Object.entries(marks)) setOwn(el, own[key], il && il[key], (v) => key === 'on' ? (v ? 'on' : 'off') : FMT_OF[key](Number(v)));
+    if (il && il.ssd_unkept) {
+      note.classList.add('bad');
+      setText(note, 'the SSD cache size could not be kept on every Spark, so it was not changed');
+    }
     for (const [key, sel] of Object.entries(sels)) {
       if (sel.dataset.sending) continue;
       sel.disabled = !il;
@@ -1807,6 +1852,7 @@ function headerTiles() {
   const rep = headSwitch('loop_repair', 'LOOP REPAIR', 'When the model loops in its reasoning (the same line again and again), the reasoning ends there and the model writes its answer in the same reply; the looped lines are also cut out of the next turn\'s history before the model reads it. Off: a looping reply ends without an answer. The idea of ending the thinking at a loop is xCreate\'s (Inferencer). Applied to the next request.',
     (il) => [il.loop_repair ? (il.repaired ? `${il.repaired} repaired` + (il.still_looped ? `, ${il.still_looped} looped again` : '') : 'Answers after a loop') : 'A loop ends the reply', !!il.still_looped],
     ['Answers after a loop', 'A loop ends the reply', '999 repaired, 99 looped again']);
+  const marks = [lossy, ext, rep].map((s) => { const m = ownMark(); s.k.nextSibling.append(m); return m; });
   const eng = strip('ENGINE', 'Whether the front-end is connected to the engine (rank 0), and for how long it has been connected. The engine\'s own start time is not reported to the front-end.');
   reserve(eng.v, ['Not answering', 'Not connected', 'Serving']);
   reserve(eng.q, ['connected 23 h 59 min', 'not connected']);  // dur(): at most 11 characters ('23 h 59 min', '59 min 59 s')
@@ -1837,6 +1883,10 @@ function headerTiles() {
     setText(ext.k, win ? `Allow ${posFmt(win)} context` : 'Allow 4M context');
     ext.update(st.interleave || null, st);
     rep.update(st.loop_repair || null, st);
+    const il = st.interleave || {}, own = il.own || {}, lr = st.loop_repair || {}, sw = (v) => v ? 'on' : 'off';
+    setOwn(marks[0], own.lossy, il.lossy, sw);
+    setOwn(marks[1], own.extend, il.extend, sw);
+    setOwn(marks[2], lr.own ? lr.loop_repair : undefined, lr.loop_repair, sw);
     setText(names.v, st.model_name || '');
     const [vline, vtip] = variantLine(st.ablit && st.ablit.variants);
     setText(names.q, vline);

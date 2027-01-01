@@ -29,7 +29,8 @@ enum : int32_t {
                    // higher; b < 0 is a bound of 0 (a restart at 0: nothing comes back); 0 means all (attach_bound). A request's command that attaches with b ends with kStDrop(h, q) for its restart point q <= b, which discards the tail above b that this
                    // did not bring back: nothing else may run on h in between (StoreCore::slot_attach)
   kStFlush,        // state_flush(h): an idle session's pieces in the pool that have no image get one
-  kStDiskSize,     // state_disk_resize(a * 64 KiB): the disk tier's file is resized to that length (the dashboard's SSD size)
+  kStDiskSize,     // state_disk_resize(a * 64 KiB): the disk tier's file is resized to that length (the dashboard's SSD size), once every rank has recorded it beside its
+                   // file (b > 0) or removed its record (b < 0: the installation's size again); nothing changes when a rank could not
   kStFactor,       // set_slot_factor(a, b): slot a rotates with YaRN factor b (16, 32, 64) from its next step; the store's
                    // session h (when > 0) is tagged with b (state_set_factor)
   kStUnreserve,    // slot_unreserve(a): slot a's reservation is set to 0 (its request has finished, so no reservation is held for anyone)

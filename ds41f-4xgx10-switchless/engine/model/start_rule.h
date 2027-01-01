@@ -27,6 +27,15 @@ inline uint64_t offer(uint64_t free, uint64_t own, uint64_t cap, uint64_t margin
   return std::min(cap, std::max(free > margin ? free - margin : 0, own));
 }
 
+// What a rank found on its disk (sizes in bytes; server/main.cpp gathers the four)
+struct Found {
+  uint64_t room = 0;    // free space less the margin, never less than what its own file holds
+  uint64_t fresh = 0;   // the same without its own file's
+  uint64_t cap = 0;     // --disk-gib
+  uint64_t chosen = 0;  // the size chosen on the dashboard, recorded beside the file (0: none)
+  uint64_t fit = 0, bytes = 0, ident = 0, want = 0;  // as in Check
+};
+
 struct Check {
   uint64_t offer = 0;    // the bytes this rank can give the tier
   uint64_t fit = 0;      // its file can be reused (0 for no file, a bad header, another layout or version, or --cache-wipe)
@@ -36,6 +45,20 @@ struct Check {
   uint64_t by_room = 0;  // 1: the offer is the room (below --disk-gib); 0: --disk-gib is the offer
   uint64_t fresh = UINT64_MAX;  // the offer to a new file
 };
+
+// The size chosen on the dashboard: the largest record of the four.
+inline uint64_t chosen_of(const Found all[4]) { return std::max({all[0].chosen, all[1].chosen, all[2].chosen, all[3].chosen}); }
+
+// What each rank brings to decide(): the chosen size takes the place of --disk-gib, and a file that is still smaller is to grow to it
+inline void checks_of(const Found all[4], Check out[4]) {
+  const uint64_t chosen = chosen_of(all);
+  for (int r = 0; r < 4; ++r) {
+    const Found& f = all[r];
+    const uint64_t cap = chosen ? chosen : f.cap;
+    out[r] = {std::min(cap, f.room), f.fit, f.bytes, f.ident, chosen > f.bytes ? std::max(f.want, chosen) : f.want, (uint64_t)(f.room < cap), std::min(cap, f.fresh)};
+  }
+}
+
 struct Decision {
   bool reuse = false;       // the files are reused (each rank opens its own file at its own size)
   bool keep = false;        // not reused, no tier this start, and every file is fit and alike: they are left as they are (never deleted for a short disk)

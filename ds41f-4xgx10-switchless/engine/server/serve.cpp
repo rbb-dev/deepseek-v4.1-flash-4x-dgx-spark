@@ -67,6 +67,7 @@
 #include "server/wait_note.h"
 #include "server/win_snaps.h"
 #include "model/cache_versions.h"
+#include "model/disk_want.h"
 #include "server/zone_part.h"
 #include "server/resend.h"
 #include "server/restart_plan.h"
@@ -107,6 +108,7 @@
 #include "model/copy.h"
 #include "model/lend.h"
 #include "server/lend_pace.h"
+#include "server/settings.h"
 #include "model/nvtx.h"
 #include "model/pool_rules.h"
 #include "common/frontend_protocol.h"
@@ -282,7 +284,7 @@ class Io {
     std::unique_lock<std::mutex> l(mu_);
     const bool got = cv_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return !ev_.empty() || woken_; });
     woken_ = false;
-    if (!got || ev_.empty()) return false;
+    if (!got || ev_.empty() || config_pending()) return false;  // the settings that came before a request are in force before it is taken
     e = std::move(ev_.front());
     ev_.pop_front();
     return true;
@@ -309,6 +311,8 @@ class Io {
     std::lock_guard<std::mutex> l(smu_);
     stats_ = std::move(f);
   }
+  // STATS asks, answered by the main loop
+  lendpace::StatsAsks<ConnP>& stats_asks() { return stats_asks_; }
   // The CONFIG frames since the main loop last took one, as one (each field as the latest frame that sets it), once
   bool config_pending() {  // a CONFIG frame is waiting for the main loop
     std::lock_guard<std::mutex> l(cmu_);
@@ -667,20 +671,14 @@ class Io {
       const size_t got = p.size() < 8 ? 0 : std::min<size_t>(x.n_fields, (p.size() - 8) / 8);
       int64_t* f = &x.on;
       for (size_t i = got; i < fe::kConfigFields; ++i) f[i] = -1;  // not sent: kept
-      std::lock_guard<std::mutex> l(cmu_);
-      if (cfg_new_) {  // a frame the main loop has not taken yet: what this one keeps (a negative field) is as that one set it
-        const int64_t* w = &cfg_.on;
-        for (size_t i = 0; i < fe::kConfigFields; ++i)
-          if (f[i] < 0) f[i] = w[i];
-      }
-      cfg_ = x, cfg_new_ = true;
-    } else if (h.type == fe::kStatsReq) {
-      std::vector<char> f;
       {
-        std::lock_guard<std::mutex> l(smu_);
-        f = stats_;
+        std::lock_guard<std::mutex> l(cmu_);
+        if (cfg_new_) settings::join(f, &cfg_.on, fe::kConfigFields);  // a frame the main loop has not taken yet
+        cfg_ = x, cfg_new_ = true;
       }
-      if (!f.empty()) send(c, std::move(f));
+      wake();
+    } else if (h.type == fe::kStatsReq) {
+      stats_asks_.add(c);  // the engine's thread answers
     }  // other types are skipped
     return true;
   }
@@ -736,8 +734,7 @@ class Io {
   bool woken_ = false;  // wake(): under mu_
   std::deque<Event> ev_;
   std::mutex wmu_;
-  std::mutex smu_;
-  std::vector<char> stats_;  // the latest STATS frame (publish_stats)
+  lendpace::StatsAsks<ConnP> stats_asks_;  // StatsReqs not answered yet
   std::mutex cmu_;
   fe::Config cfg_{};  // the CONFIG frames not taken yet, merged (take_config)
   bool cfg_new_ = false;
@@ -983,6 +980,7 @@ class Server {
                   o.kv_split_pass_ms, o.kv_split_budget);
     }
     engram_set_mib_ = engram_goal_mib_ = o.engram_mib;
+    ssd_kept_ = ssd_recorded();
     {  // DSGB10_COPY_DELTA (pmirror.h): only rank 0 reads it; the other ranks follow the command
       const char* e = std::getenv(pmirror::kEnv);
       pm_mode_ = pmirror::mode_from(e);
@@ -1394,16 +1392,22 @@ class Server {
   // rank, as the size in force itself: each drops its record of the size to grow back to (model/disk_want.h).
   void resize_idle() {
     if ((!ssd_pending_ && !ssd_chosen_) || !flying_.empty() || !rot_.empty() || !pfq_.empty()) return;
+    const bool back = std::exchange(ssd_back_, false);
     const uint64_t cap = m_.state_disk_capacity();  // whole blocks: the size in force is the block-rounded one
     int64_t pend = ssd_pending_, chosen = ssd_chosen_;
     if (pend && lendpace::ssd_in_force(pend, cap)) chosen = pend, pend = 0;  // the size that waited is the size in force by now
     ssd_pending_ = 0, ssd_chosen_ = 0;
     const int32_t grains = lendpace::ssd_op_grains(pend, chosen, cap);
-    state({{kStDiskSize, -1, grains, 0}});  // 64 KiB grains, every rank alike
+    state({{kStDiskSize, -1, grains, back ? -1 : 1}});  // 64 KiB grains, every rank alike
+    ssd_kept_ = ssd_recorded();
+    ssd_unkept_ = back ? ssd_kept_ != 0 : ssd_kept_ != (uint64_t)(uint32_t)grains << 16;
     if (!pend) return;
     forget_evicted();
     published_ = 0;
   }
+
+  // The size chosen on the dashboard, as recorded beside this Spark's cache file (bytes; 0: none)
+  uint64_t ssd_recorded() const { return m_.state_disk_path().empty() ? 0 : model::diskchoice::read(model::diskwant::base_of_spill(m_.state_disk_path())); }
 
   // The expert re-route the dashboard asked for (CONFIG lossy): one command, every rank alike (model::lossy_set), sent between
   // two commands, so no step mixes the two. Called at the top of the loop, right after the CONFIG is applied, where no command
@@ -3221,43 +3225,54 @@ class Server {
 
   // A CONFIG frame's settings: each field in its flag's range taken (main.cpp's checks), the others kept
   void apply_config(const fe::Config& c) {
+    std::string refused;
+    int64_t v = 0;
+    const il::Settings& s = o_.interleave;  // the start's values
     il::Settings n = il_;
-    if (c.on == 0 || c.on == 1) n.on = c.on == 1;
-    if (c.whole_rows >= n.prefill_rows && c.whole_rows <= o_.max_ctx) n.whole_rows = (int)c.whole_rows;
-    if (c.push_rows >= 0 && c.push_rows <= o_.max_ctx) n.push_rows = (int)c.push_rows;
-    if (c.gap_ms >= 100 && c.gap_ms <= 60000) n.gap_ms = (int)c.gap_ms;
-    if (c.share >= 10 && c.share <= 90) n.share = (int)c.share;
-    if (c.burst_max_ms >= 50 && c.burst_max_ms <= 60000) n.burst_max_ms = (int)c.burst_max_ms;
-    if (!o_.ced) n.on = false;  // --exact reads every prompt whole
+    if (settings::take("on", c.on, 0, 1, s.on, &v, &refused)) n.on = v == 1;
+    if (settings::take("whole_rows", c.whole_rows, n.prefill_rows, o_.max_ctx, s.whole_rows, &v, &refused)) n.whole_rows = (int)v;
+    if (settings::take("push_rows", c.push_rows, 0, o_.max_ctx, s.push_rows, &v, &refused)) n.push_rows = (int)v;
+    if (settings::take("gap_ms", c.gap_ms, 100, 60000, s.gap_ms, &v, &refused)) n.gap_ms = (int)v;
+    if (settings::take("share", c.share, 10, 90, s.share, &v, &refused)) n.share = (int)v;
+    if (settings::take("burst_max_ms", c.burst_max_ms, 50, 60000, s.burst_max_ms, &v, &refused)) n.burst_max_ms = (int)v;
+    if (!o_.ced && n.on) n.on = false, refused += std::string(refused.empty() ? "" : "; ") + "on 1: --exact reads every prompt whole";
     il_ = n;
-    if (c.keep_days >= 1 && c.keep_days <= 3650 && c.keep_days * 86400.0 != keep_age_s_) {
-      keep_age_s_ = c.keep_days * 86400.0;
-      std::printf("serve: sessions unused for %lld days are dropped\n", (long long)c.keep_days);
+    if (settings::take("keep_days", c.keep_days, 1, 3650, 0, &v, &refused)) {
+      const double age = v ? v * 86400.0 : o_.keep_age_s;
+      if (age != keep_age_s_) std::printf("serve: sessions unused for %g days are dropped\n", age / 86400);
+      keep_age_s_ = age;
     }
     // the disk tier's size: when nothing runs (resize_idle); the size in force takes back a size still waiting
-    if (const int64_t sp = lendpace::ssd_pending_after(c.ssd_gib, m_.state_disk_capacity(), ssd_pending_); sp != ssd_pending_) {
+    const uint64_t tier = m_.state_disk_capacity();
+    const int64_t gib = settings::ssd_asked(c.ssd_gib, std::max<int64_t>(1, o_.ssd_start_gib), ssd_kept_ || ssd_pending_ || ssd_chosen_, &ssd_back_);
+    if (settings::take("ssd_gib", gib, 1, 131071, 0, &v, &refused) && !tier) refused += std::string(refused.empty() ? "" : "; ") + "ssd_gib " + std::to_string(gib) + ": this start has no disk tier";
+    if (const int64_t sp = lendpace::ssd_pending_after(gib, tier, ssd_pending_); sp != ssd_pending_) {
       ssd_pending_ = sp;
       if (sp) std::printf("serve: the disk tier goes to %lld GiB when no request is in flight\n", (long long)sp);
-      else std::printf("serve: the disk tier stays at %lld GiB: the size that waited is not applied\n", (long long)c.ssd_gib);
+      else std::printf("serve: the disk tier stays at %lld GiB: the size that waited is not applied\n", (long long)gib);
     }
     // the size in force asked for again is a size chosen: its record of a size to grow back to goes (resize_idle)
-    ssd_chosen_ = lendpace::ssd_chosen_after(c.ssd_gib, m_.state_disk_capacity(), ssd_chosen_);
-    if ((c.lossy == 0 || c.lossy == 1) && (c.lossy == 1) != lossy_want_) {  // the expert re-route: between two commands (lossy_apply)
-      lossy_want_ = c.lossy == 1;
+    ssd_chosen_ = lendpace::ssd_chosen_after(gib, tier, ssd_chosen_);
+    if (settings::take("lossy", c.lossy, 0, 1, lossy_start_, &v, &refused) && (v == 1) != lossy_want_) {  // the expert re-route: between two commands (lossy_apply)
+      lossy_want_ = v == 1;
       std::printf("serve: the expert re-route goes %s between two steps\n", lossy_want_ ? "on (lossy)" : "off");
     }
-    if ((c.extend == 0 || c.extend == 1) && (c.extend == 1) != extend_) {
-      extend_ = c.extend == 1;
+    if (settings::take("extend", c.extend, 0, 1, o_.extend, &v, &refused) && (v == 1) != extend_) {
+      extend_ = v == 1;
       std::printf("serve: extend context %s: %s\n", extend_ ? "on" : "off",
                   extend_ ? "the factor per request, up to the context" : "the 1,048,576-token window only");
     }
-    const int64_t emib = std::min<int64_t>(c.engram_mib, o_.engram_max_mib);  // at most the block's address space (int32 on the ring)
-    if (emib >= 0 && m_.engram_lend_enabled() && emib != engram_set_mib_) {  // the Engram cache's size, MiB
-      engram_set_mib_ = engram_goal_mib_ = emib;
-      ++engram_gen_;  // a size that failed is tried again for a new setting
-      engram_next_ = 0;
-      busy_count_ = 0;
-      std::printf("serve: the Engram cache goes to %lld MiB at the next run boundary\n", (long long)emib);
+    if (settings::take("engram_mib", c.engram_mib, 0, INT32_MAX, o_.engram_mib, &v, &refused)) {
+      const int64_t emib = std::min<int64_t>(v, o_.engram_max_mib);  // at most the block's address space (int32 on the ring)
+      if (!m_.engram_lend_enabled() && v != o_.engram_mib) refused += std::string(refused.empty() ? "" : "; ") + "engram_mib " + std::to_string(v) + ": this start's Engram cache has one size";
+      else if (emib < v) refused += std::string(refused.empty() ? "" : "; ") + "engram_mib " + std::to_string(v) + " is over --engram-cache-max-mib: " + std::to_string(emib);
+      if (m_.engram_lend_enabled() && emib != engram_set_mib_) {  // the Engram cache's size, MiB
+        engram_set_mib_ = engram_goal_mib_ = emib;
+        ++engram_gen_;  // a size that failed is tried again for a new setting
+        engram_next_ = 0;
+        busy_count_ = 0;
+        std::printf("serve: the Engram cache goes to %lld MiB at the next run boundary\n", (long long)emib);
+      }
     }
 #ifdef DSGB10_TEST_FAULTS
     if (c.test_loan_gate >= 0 && c.test_loan_gate != test_loan_gate_) {  // the prefill loan's gate: the build's rule, never asked for, or the old reading
@@ -3276,6 +3291,12 @@ class Server {
     published_ = 0;  // the next STATS shows it
     std::printf("serve: interleave settings: %s, whole %d rows, push %d rows, gap %d ms, share %d %%, window at most %d ms\n",
                 il_.on ? "on" : "off", il_.whole_rows, il_.push_rows, il_.gap_ms, il_.share, il_.burst_max_ms);
+    const std::string other = settings::other_than_start({{"on", il_.on, s.on}, {"whole_rows", il_.whole_rows, s.whole_rows}, {"push_rows", il_.push_rows, s.push_rows},
+                                                          {"gap_ms", il_.gap_ms, s.gap_ms}, {"share", il_.share, s.share}, {"burst_max_ms", il_.burst_max_ms, s.burst_max_ms},
+                                                          {"keep_days", (int64_t)(keep_age_s_ / 86400), (int64_t)(o_.keep_age_s / 86400)}, {"extend", extend_, o_.extend},
+                                                          {"lossy", lossy_want_, lossy_start_}, {"engram_mib", engram_set_mib_, o_.engram_mib}});
+    if (!other.empty()) std::printf("serve: settings from the dashboard in place of this start's own (in brackets): %s\n", other.c_str());
+    if (!refused.empty()) std::printf("serve: settings not taken, the values in force stay: %s\n", refused.c_str());
   }
 
   cancel::Looked cancels_;
@@ -6839,13 +6860,8 @@ class Server {
 
   // Paused requests that their client cancelled, or that the server's stop ends, end now, not at their
   // turn; so do requests waiting for a slot.
-  // The dashboard's STATS frame (docs/dashboard.md), at most every half second, from this thread, the only one that
-  // touches the model: the chunk pool and its conversations, the disk tier and its counters since the start, the
-  // lines, interleaved prefill. The reader answers the front-end's StatsReq with the latest one.
-  // Called from the top of the loop while no prompt is queued, from step_hook once a step of a decoding run (in_run: after the next step was
-  // queued), from pf_piece between a chunk's launch and its wait and from idle_wait, and, forced, when a tenant's change landed or failed
-  // (lend_pace.h): a long response does not freeze it. It reads rank 0's state on the engine thread, nothing a step or a chunk computes.
-  void publish(bool in_run = false, double now = -1) {
+  // the dashboard's STATS frame (docs/dashboard.md), sent from this thread when asked for
+  void publish(double now = -1) {
     const double t = now < 0 ? now_s() : now;
     if (!lendpace::publish_due(t, published_, publish_forced_, in_run)) return;
     publish_forced_ = false;
@@ -6879,6 +6895,7 @@ class Server {
     sf.il_reading = reading, sf.il_queued = (uint64_t)pfq_.size() - reading;
     sf.keep_days = (uint64_t)(keep_age_s_ / 86400);
     sf.extend = extend_ ? 1 : 0;
+    sf.ssd_chosen_gib = (ssd_kept_ + (1ull << 29)) >> 30, sf.ssd_start_gib = (uint64_t)o_.ssd_start_gib, sf.ssd_unkept = ssd_unkept_;
     sf.lossy = model::lossy_on() ? 1 : 0, sf.lossy_want = lossy_want_ ? 1 : 0;
     change_wait_state(t, &sf.change_wait_ms, &sf.change_wait_why);
     sf.moved_numbers_total = m_.moved_numbers_total();
@@ -6932,10 +6949,10 @@ class Server {
       sf.copy_rows_accepted_total = copy_rows_accepted_total_, sf.copy_failing_requests_total = copy_failing_total_;
       for (int b = 0; b < 4; ++b) sf.copy_chance_pm[b] = ((uint64_t)copy_chance_[b] * 1000 + 32767) / 65535;
     }
-    io_.publish_stats(Frame(fe::kStats).add(&sf).take());
+    const std::vector<char> frame = Frame(fe::kStats).add(&sf).take();
+    for (const ConnP& c : who) io_.send(c, frame);
   }
-  double published_ = 0;
-  bool publish_forced_ = false;  // a tenant's change landed or failed: the next publish is not rate-limited
+  double change_seen_ = 0;
 
   // The memory watch (mem_watch.h): every memwatch::kEveryS seconds, between commands, one kStMemWatch on every rank. The lines the
   // server itself knows to be over their cap are named in its report.
@@ -7631,7 +7648,7 @@ class Server {
         }
         const model::Model::SplitStats b = m_.split_stats();
         const int now_split = (int)(b.split_pieces - a.split_pieces), deferred = (int)(b.split_deferred - a.split_deferred);
-        if (now_split > 0) demoted_.push_back({t, now_split});
+        if (now_split > 0) note_demoted(t, now_split);
         if (now_split > 0 || deferred > 0)
           std::printf("serve: session %016llx split: %d pieces%s; %llu quarter slots in %llu numbers, %llu ghosts (level %d, pressure %.2f, idle %.0f s of %.0f s)\n",
                       (unsigned long long)key, now_split,
@@ -7771,7 +7788,7 @@ class Server {
       const model::Model::SplitStats b = m_.split_stats();
       const int imaged = (int)(b.imaged - a.imaged), marked = (int)(b.split_pieces - a.split_pieces);
       if (imaged > 0 || marked > 0 || h > 0) {
-        if (marked > 0) demoted_.push_back({now_s(), marked});
+        if (marked > 0) note_demoted(now_s(), marked);
         uint64_t key = 0;
         if (h > 0) session_of(h, &key);
         // the counts are the settle's of the earlier commands; the conversation is the one this command queued
@@ -7882,10 +7899,16 @@ class Server {
     std::printf("serve: session %016llx dropped from L2: %lld numbers back (spare %lld, low %lld)\n", (unsigned long long)key,
                 (long long)(spare - spare_before), (long long)spare, (long long)split_marks_.low);
   }
+  void note_demoted(double t, int n) {
+    demoted_.push_back({t, n});
+    old_demoted(t);
+  }
+  void old_demoted(double t) {
+    while (!demoted_.empty() && t - demoted_.front().first > 10) demoted_.pop_front();
+  }
   // pieces demoted a second over the last 10 s
   uint64_t demote_pps() {
-    const double t = now_s();
-    while (!demoted_.empty() && t - demoted_.front().first > 10) demoted_.pop_front();
+    old_demoted(now_s());
     int n = 0;
     for (const auto& d : demoted_) n += d.second;
     return (uint64_t)(n / 10);
@@ -8024,7 +8047,7 @@ class Server {
     beside_lines();
     const double t = now_s();
     enc_gap_us_ = 0;  // a step ran: the encoder's time between two steps starts again (STATS encode_gap_max_us)
-    publish(true, t);
+    publish(t);
     const bool asks = lease_notes() && !ride_.limits();
     if (pausing) return false;
     lendpace::Why why = asks ? lendpace::Why::Lease : lendpace::Why::None;
@@ -8520,7 +8543,11 @@ class Server {
   bool extend_;  // --extend, changed live (CONFIG extend): a prompt is admitted, and a response crosses its window, under the setting of that moment
   int64_t ssd_pending_ = 0;  // a disk tier size the dashboard asked for (GiB), applied when nothing runs (resize_idle)
   int64_t ssd_chosen_ = 0;   // the size in force, asked for again (GiB): nothing to apply, its record goes when nothing runs (resize_idle)
+  bool ssd_back_ = false;    // what waits is the start's size: the choice is taken back
+  uint64_t ssd_kept_ = 0;    // the size chosen, as recorded (bytes; 0: none)
+  bool ssd_unkept_ = false;  // the last size chosen could not be recorded on every rank
   uint64_t whole_said_ = 0;  // Model::whole_rows at the last line that reported it
+  const bool lossy_start_ = model::lossy_on();
   bool lossy_want_ = model::lossy_on();  // the expert re-route the dashboard asked for (CONFIG lossy), applied between two commands (lossy_apply)
   double ckpt_at_ = 0;      // when the last checkpoint was written (checkpoint())
   uint64_t ckpt_ver_ = 0;   // the store's version it saw (Model::state_version)

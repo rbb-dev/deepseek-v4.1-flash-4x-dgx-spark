@@ -3,19 +3,18 @@
 //! before the model reads it again (`clean_history`). The idea of ending the thinking when a loop is detected is xCreate's (Inferencer:
 //! "Thinking Detection ... to stop thinking loops and gracefully continue the response").
 //!
-//! This module holds the switch (on by default, kept in a small file beside the session table so a dashboard change survives a
-//! restart), the counts the dashboard shows, the looped-span detector and the history cleanup for the three request formats.
+//! This module holds the switch (on by default; a choice made on the dashboard is kept in kept.rs), the counts the dashboard shows, the looped-span detector and the history cleanup for the three request formats.
 
-use serde_json::{json, Value};
-use std::path::PathBuf;
+use crate::kept::{Kept, NotKept};
+use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// The switch and its counts since the front-end started.
 pub struct LoopRepair {
+    default_on: bool,
     on: AtomicBool,
-    file: Option<PathBuf>,
-    /// one change at a time: the file and the switch change together
-    set_lock: std::sync::Mutex<()>,
+    kept: Arc<Kept>,
     /// replies whose reasoning was ended at a loop and answered
     pub repaired: AtomicU64,
     /// repaired replies whose answer looped too (ended as without Loop Repair)
@@ -25,17 +24,13 @@ pub struct LoopRepair {
 }
 
 impl LoopRepair {
-    /// `default_on` unless `file` holds a saved choice.
-    pub fn new(default_on: bool, file: Option<PathBuf>) -> LoopRepair {
-        let saved = file
-            .as_ref()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v.get("loop_repair").and_then(Value::as_bool));
+    /// `default_on` unless a choice is kept.
+    pub fn new(default_on: bool, kept: Arc<Kept>) -> LoopRepair {
+        let on = kept.get("loop_repair").and_then(|v| v.as_bool()).unwrap_or(default_on);
         LoopRepair {
-            on: AtomicBool::new(saved.unwrap_or(default_on)),
-            file,
-            set_lock: std::sync::Mutex::new(()),
+            default_on,
+            on: AtomicBool::new(on),
+            kept,
             repaired: AtomicU64::new(0),
             still_looped: AtomicU64::new(0),
             cleaned: AtomicU64::new(0),
@@ -46,23 +41,24 @@ impl LoopRepair {
         self.on.load(Ordering::Relaxed)
     }
 
-    /// Keep the choice in the file (written whole beside, then renamed over it), then set the switch: a choice that could not be
-    /// kept is not in force either. One change at a time.
-    pub fn set(&self, on: bool) -> Result<(), String> {
-        let _one = self.set_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = &self.file {
-            let tmp = f.with_extension("json.new");
-            std::fs::write(&tmp, json!({"loop_repair": on}).to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, f).map_err(|e| format!("{}: {e}", f.display()))?;
-        }
-        self.on.store(on, Ordering::Relaxed);
-        Ok(())
+    /// Puts a choice in force (None: the default again); called while it is kept.
+    pub fn put(&self, on: Option<bool>) {
+        self.on.store(on.unwrap_or(self.default_on), Ordering::Relaxed);
+    }
+
+    /// A choice that could not be kept is not in force either.
+    pub fn set(&self, on: bool) -> Result<(), NotKept> {
+        self.kept.change(&Map::from_iter([("loop_repair".to_string(), json!(on))]), &[], || {
+            self.put(Some(on));
+            true
+        })
     }
 
     /// What the dashboard shows: the switch and the counts.
     pub fn json(&self) -> Value {
         json!({
             "loop_repair": self.on(),
+            "own": self.kept.get("loop_repair").is_some_and(|v| v.is_boolean()),
             "repaired": self.repaired.load(Ordering::Relaxed),
             "still_looped": self.still_looped.load(Ordering::Relaxed),
             "cleaned": self.cleaned.load(Ordering::Relaxed),
@@ -205,7 +201,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dsfront-repair-set-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("repair.json.new")).unwrap(); // the write beside cannot happen: a directory is there
-        let r = super::LoopRepair::new(false, Some(dir.join("repair.json")));
+        let r = super::LoopRepair::new(false, Arc::new(Kept::open(Some(dir.join("repair.json")))));
         assert!(r.set(true).is_err());
         assert!(!r.on(), "the switch changed although the choice was not kept");
         let _ = std::fs::remove_dir_all(&dir);
@@ -264,15 +260,17 @@ mod tests {
     fn the_switch_is_kept_in_its_file() {
         let f = std::env::temp_dir().join(format!("dsfront-loop-repair-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&f);
-        let r = LoopRepair::new(true, Some(f.clone()));
-        assert!(r.on(), "on by default");
+        let open = |default_on| LoopRepair::new(default_on, Arc::new(Kept::open(Some(f.clone()))));
+        let r = open(true);
+        assert!(r.on() && r.json()["own"] == false, "on by default");
         r.set(false).unwrap();
-        assert!(!LoopRepair::new(true, Some(f.clone())).on(), "a restart reads the saved choice back");
-        let off = LoopRepair::new(true, Some(f.clone()));
+        assert!(!open(true).on(), "a restart reads the saved choice back");
+        assert_eq!(open(true).json()["own"], true);
+        let off = open(true);
         let mut body = json!({"messages": [{"role": "assistant", "reasoning_content": looped()}]});
         assert_eq!(off.clean(&mut body), 0, "off: nothing is cut");
         r.set(true).unwrap();
-        let on = LoopRepair::new(false, Some(f.clone()));
+        let on = open(false);
         assert!(on.on());
         assert_eq!(on.clean(&mut body), 1);
         assert_eq!(on.json()["cleaned"], 1);

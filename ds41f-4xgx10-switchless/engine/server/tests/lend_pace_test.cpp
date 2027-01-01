@@ -3,6 +3,7 @@
 // the watch too) the cases marked "red" fail. Host only.
 #include <cstdio>
 #include <string>
+#include <thread>
 
 #include "../lend_pace.h"
 #include "../memlimit.h"
@@ -309,6 +310,28 @@ int main() {
     memlimit::Pace p;
     p.hold = 5ull << 20;
     check(p.lower_at(false, 0) == 1e18 && p.lower_at(true, 0) == 1e18, "nothing lent, or no target sent: nothing to wait for");
+  }
+  {  // the statistics: a frame for those that asked, none otherwise
+    lendpace::StatsAsks<int> asks;
+    int frames = 0;
+    const auto step = [&] {
+      if (!asks.any()) return std::vector<int>{};
+      ++frames;
+      return asks.take();
+    };
+    for (int i = 0; i < 1000; ++i) step();
+    check(frames == 0, "red: a thousand steps nobody asked at make no frame");
+    asks.add(1), asks.add(2), asks.add(1);
+    check(step() == std::vector<int>{1, 2, 1} && frames == 1, "three asks: one frame, three answers");
+    check(step().empty() && frames == 1, "then none again");
+    std::thread reader([&] { for (int i = 0; i < 20000; ++i) asks.add(i); });
+    std::vector<int> got;
+    while (got.size() < 20000)
+      for (const int c : step()) got.push_back(c);
+    reader.join();
+    bool each = step().empty();
+    for (int i = 0; i < 20000; ++i) each = each && got[(size_t)i] == i;
+    check(each, "asks beside the steps: every one answered, once");
   }
   std::printf("%s\n", fails ? "lend_pace_test FAILED" : "lend_pace_test passed");
   return fails ? 1 : 0;

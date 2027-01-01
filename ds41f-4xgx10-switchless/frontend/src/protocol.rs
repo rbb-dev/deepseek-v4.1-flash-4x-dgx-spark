@@ -605,6 +605,11 @@ pub struct EngineStats {
     pub tier_none_freed_total: u64,
     /// The images read back from the SSD cache since the engine started, instead of encoded (stored image results)
     pub image_results_loaded_total: u64,
+    /// The disk tier's size chosen on the dashboard (GiB; 0: none), the one the engine's start gives, and 1 when the last size chosen
+    /// could not be recorded on every Spark and is not in force
+    pub ssd_chosen_gib: u64,
+    pub ssd_start_gib: u64,
+    pub ssd_unkept: u64,
 }
 
 impl EngineStats {
@@ -751,6 +756,9 @@ impl EngineStats {
             self.tier_copies_given_total,
             self.tier_none_freed_total,
             self.image_results_loaded_total,
+            self.ssd_chosen_gib,
+            self.ssd_start_gib,
+            self.ssd_unkept,
         ]
     }
 
@@ -886,14 +894,19 @@ impl EngineStats {
             tier_copies_given_total: f(138),
             tier_none_freed_total: f(139),
             image_results_loaded_total: f(140),
+            ssd_chosen_gib: f(141),
+            ssd_start_gib: f(142),
+            ssd_unkept: f(143),
         }
     }
 }
 
-/// Interleaved prefill's settings for rank 0 (docs/protocol.md, CONFIG): a field < 0 keeps the engine's value; the engine
+/// Interleaved prefill's settings for rank 0 (docs/protocol.md, CONFIG): a field of -1 keeps the engine's value; the engine
 /// takes each one in its flag's range and ignores the others; its next STATS shows what it runs.
 pub const CONFIG_VERSION: u32 = 3;
 pub const CONFIG_FIELDS: u32 = 16;
+/// A field asking for the value the engine started with (`ssd_gib`: the size chosen before is given up for the start's).
+pub const CONFIG_START: i64 = -2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigFrame {
     pub on: i64,
@@ -924,6 +937,12 @@ impl Default for ConfigFrame {
 }
 
 impl ConfigFrame {
+    /// Every setting back to the value the engine started with.
+    pub fn start() -> ConfigFrame {
+        let s = CONFIG_START;
+        ConfigFrame { on: s, whole_rows: s, push_rows: s, gap_ms: s, share: s, burst_max_ms: s, ssd_gib: s, keep_days: s, extend: s, engram_mib: s, lossy: s }
+    }
+
     fn fields(&self) -> [i64; CONFIG_FIELDS as usize] {
         [self.on, self.whole_rows, self.push_rows, self.gap_ms, self.share, self.burst_max_ms, self.ssd_gib, self.keep_days, self.extend, self.engram_mib,
          -1, -1, -1, -1, -1, self.lossy]
@@ -1873,7 +1892,7 @@ mod tests {
         assert_eq!((tb.len(), tat(133)), (8 + 8 + 8 * 141, 6), "141 fields in all");
         assert_eq!((tat(135), tat(136), tat(137), tat(138), tat(139)), (12, 3, 5, 2, 1), "cut pieces, cut bookmarks, freed, copies given up, freed with no tier: fields 135 to 139");
         assert_eq!(Frame::decode(T_STATS, &tb[8..], |_| 0).unwrap(), Frame::Stats(tl));
-        // the images read back from the SSD cache instead of encoded: the last field, 140; a frame from an engine without it has 0 there
+        // the images read back from the SSD cache instead of encoded: field 140; a frame from an engine without it has 0 there
         let ir = Frame::Stats(EngineStats { image_results_loaded_total: 9, ..Default::default() }).encode();
         assert_eq!(u64::from_le_bytes(ir[16 + 8 * 140..16 + 8 * 141].try_into().unwrap()), 9, "images read back: field 140");
         assert_eq!(Frame::decode(T_STATS, &ir[8..], |_| 0).unwrap(), Frame::Stats(EngineStats { image_results_loaded_total: 9, ..Default::default() }));

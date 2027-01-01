@@ -47,6 +47,7 @@ struct ServeOptions {
                                    // where it is, and goes further at its next run (serve.cpp need_now)
   // Kept sessions (docs/engine.md): a planned stop (SIGTERM) writes every conversation to the disk tier and syncs its file; the next start
   // takes the conversations back from the file's blocks (load_kept) when the four files are fit to reuse. Nothing is trimmed.
+  int64_t ssd_start_gib = 0;  // --disk-gib, whole GiB
   double keep_age_s = 30 * 86400.0;  // also while serving: an idle conversation unused this long is dropped
   // Extend context: on serves up to max_ctx, a YaRN factor per request, a conversation that outgrows its window read again
   // at the next factor; off serves the 1,048,576-token window only (as --max-ctx 1048576 does). Live: CONFIG extend.

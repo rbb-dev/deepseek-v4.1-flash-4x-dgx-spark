@@ -62,7 +62,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `limiter_test` | The memory-limit client against a stand-in helper: limits raised for what is lent, the order in which the two lines on rank 0's Spark move, set back when the engine stops. |
 | `mem_watch_test` | When a memory reading is a new low worth a log line. |
 | `memlimit_test` | The helper's lines, the borrowers' limits and when they are gathered. |
-| `node_stats_test` | A rail's counters and its PCIe link width and speed, from a fake sysfs tree. |
+| `node_stats_test` | A rail's counters and its PCIe link width and speed, from a fake sysfs tree; NVML opened by a request and closed when nobody asks, with a stand-in library. |
 | `pixels_test` | A request frame carrying pixels: the layout and the two kinds of wrong frame. |
 | `pmaudit_test` | The `DSGB10_COPY_DELTA=2` audit, with faults of the tail's path; red cases fail against the earlier audit (`-DPICO_PMAUDIT_V1`). |
 | `pmirror_test` | The prompt's tokens under `DSGB10_COPY_DELTA`: what rank 0 sends, the ranks' records, a record out of step. |

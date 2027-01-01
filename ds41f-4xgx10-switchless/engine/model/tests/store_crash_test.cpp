@@ -180,6 +180,7 @@ struct Hooks {
   std::set<int> no_file;  // ranks whose file is missing at the start
   bool wipe = false;      // --cache-wipe
   std::vector<uint64_t> offers;  // each rank's offer of space for the tier (a rank not listed offers more than any file)
+  uint64_t chosen = 0, disk_gib = 0;  // with disk_gib (bytes): the ranks have room for anything, and what they bring comes from it and the size chosen on the dashboard (checks_of)
   std::set<int> by_room;         // ranks whose offer is their free space (not --disk-gib): a cut that their offer makes is a loss of room
   std::map<int, size_t> file_blocks;  // ranks whose file is this many blocks long at the start (a cut that reached the others first), not the length it had
   std::function<void(int, std::vector<int>*)> tamper_plan;  // a rank's plan of the cut made to differ from the others' (a store that is not the same on every rank)
@@ -446,6 +447,11 @@ struct Run {
     model::startrule::Check checks[4];
     for (int k = 0; k < 4; ++k)
       checks[k] = {k < (int)hooks.offers.size() ? hooks.offers[k] : 1ull << 40, hooks.wipe ? 0 : gen[k], kb[k], ident[k], want_was[k], hooks.by_room.count(k) ? 1u : 0u};
+    if (hooks.disk_gib) {
+      model::startrule::Found found[4];
+      for (int k = 0; k < 4; ++k) found[k] = {1ull << 40, 1ull << 40, hooks.disk_gib, hooks.chosen, gen[k], kb[k], ident[k], want_was[k]};
+      model::startrule::checks_of(found, checks);
+    }
     model::startrule::Decision decision = model::startrule::decide(checks, hooks.floor);  // the files here are small: no floor unless a row asks for the engine's
     if (hooks.tamper_decision) hooks.tamper_decision(&decision);
     const bool reuse = decision.reuse;
@@ -1633,6 +1639,28 @@ int main() {
     bool no_grow = bo->reused && bo->grew_to == 0 && !bo->forgot;
     for (int k = 0; k < 4; ++k) no_grow = no_grow && bo->sp[k]->core->store_of().dpool.size() == cut_blocks * kBlock;
     check(no_grow, "K8: a decision with a cut and a growth cuts and grows nothing (the tier is " + std::to_string(cut_blocks) + " blocks)");
+  }
+
+  // ---- K9: a tier the dashboard made larger than --disk-gib: the next start keeps every conversation
+  {
+    const std::string d = dir + "/k9";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 120, 0, 6);
+    for (int h = 1; h <= 5; ++h) run.turn(h);
+    run.stop();
+    const size_t N = run.events();
+    Hooks hc;
+    hc.disk_gib = 40 * kBlock, hc.chosen = 120 * kBlock;
+    mkdir((d + "/chosen").c_str(), 0700);
+    const std::unique_ptr<Run> c = Run::after(run, {N, N, N, N}, kCuts[1], d + "/chosen", hc);
+    bool all5 = c->reused && !c->cut_to && !c->forgot;
+    for (int k = 0; k < 4; ++k) all5 = all5 && handles_of(*c->sp[k]->core).size() == 5 && c->sp[k]->core->store_of().dpool.size() == 120 * kBlock;
+    check(all5, "K9: 120 blocks chosen on the dashboard, --disk-gib 40 blocks: the files stay whole and all five conversations are back on all four ranks");
+    hc.chosen = 0;
+    mkdir((d + "/lost").c_str(), 0700);
+    const std::unique_ptr<Run> l = Run::after(run, {N, N, N, N}, kCuts[1], d + "/lost", hc);
+    check(l->reused && l->cut_to == 40 * kBlock && handles_of(*l->sp[0]->core).size() < 5,
+          "K9: the control: the same start without the chosen size cuts the files to 40 blocks, and only " + std::to_string(handles_of(*l->sp[0]->core).size()) + " of five conversations are left");
   }
 
   // ---- K4: images shared between conversations at a cut. B forks A at 20,480 positions and its save adopts A's images for the shared pieces (the image link); the start takes both back and the

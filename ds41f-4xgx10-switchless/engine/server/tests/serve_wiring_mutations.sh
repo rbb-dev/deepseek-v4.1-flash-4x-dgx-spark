@@ -52,6 +52,7 @@ for j in JUDGES:
 
 # (name, file, old, new): `old` must occur exactly once; new '' deletes it
 MUTS = [
+    # the statistics
     # a run's first drafts
     ("a run of one never gets first drafts", 'server/serve.cpp', 'c.spec && runstart::on() ? first_drafts(&f, {entry_of(c)}, c) : -1;', '-1;'),
     ("a shared run never gets first drafts", 'server/serve.cpp', 'const double silent = first_drafts(fl.data(), e, c);', 'const double silent = -1;'),

@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/ioctl.h>
@@ -12,6 +13,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,9 +43,10 @@ bool read_u64(const std::string& path, uint64_t& v) {
   return end != t.c_str();
 }
 
-// NVML, opened on the first request; a missing library or a refused call leaves its fields null
+// NVML open while asked; a failure leaves fields null
 struct Nvml {
   bool tried = false;
+  void* lib = nullptr;
   void* dev = nullptr;
   int (*temp)(void*, int, unsigned*) = nullptr;
   int (*util)(void*, unsigned*) = nullptr;  // nvmlUtilization_t {gpu, memory}
@@ -52,14 +55,16 @@ struct Nvml {
   int (*power)(void*, unsigned*) = nullptr;
   int (*reasons)(void*, unsigned long long*) = nullptr;
   void open() {
-    if (tried) return;
+    if (dev) return;
+    if (!tried) lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
     tried = true;
-    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
     auto init = reinterpret_cast<int (*)()>(dlsym(lib, "nvmlInit_v2"));
     auto by_index = reinterpret_cast<int (*)(unsigned, void**)>(dlsym(lib, "nvmlDeviceGetHandleByIndex_v2"));
-    if (!init || !by_index || init() != 0 || by_index(0, &dev) != 0) {
+    if (!init || !by_index || init() != 0) return;
+    if (by_index(0, &dev) != 0) {
       dev = nullptr;
+      shut();
       return;
     }
     temp = reinterpret_cast<decltype(temp)>(dlsym(lib, "nvmlDeviceGetTemperature"));
@@ -69,6 +74,14 @@ struct Nvml {
     power = reinterpret_cast<decltype(power)>(dlsym(lib, "nvmlDeviceGetPowerUsage"));
     reasons = reinterpret_cast<decltype(reasons)>(dlsym(lib, "nvmlDeviceGetCurrentClocksEventReasons"));
     if (!reasons) reasons = reinterpret_cast<decltype(reasons)>(dlsym(lib, "nvmlDeviceGetCurrentClocksThrottleReasons"));
+  }
+  void close() {
+    if (!dev) return;
+    dev = nullptr;
+    shut();
+  }
+  void shut() {
+    if (auto f = reinterpret_cast<int (*)()>(dlsym(lib, "nvmlShutdown"))) f();
   }
 };
 
@@ -108,6 +121,7 @@ struct Sampler {
   Memory mem;
   std::string rails[2];
   Nvml nvml;
+  int rest_ms = 10000;
   uint64_t cpu_busy0 = 0, cpu_total0 = 0;
 
   std::string sample() {
@@ -252,7 +266,13 @@ void serve(int fd, Sampler* s) {
   CPU_ZERO(&set);
   for (int c : {1, 2, 3, 4, 11, 12, 13, 14}) CPU_SET(c, &set);
   pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+  std::chrono::steady_clock::time_point rest;  // when NVML is closed if no GET comes
   for (;;) {
+    if (s->nvml.dev) {
+      const auto left = std::chrono::ceil<std::chrono::milliseconds>(rest - std::chrono::steady_clock::now()).count();
+      pollfd p{fd, POLLIN, 0};
+      if (left <= 0 || poll(&p, 1, (int)left) < 1) s->nvml.close();
+    }
     const int c = accept(fd, nullptr, nullptr);
     if (c < 0) continue;
     timeval tv{1, 0};
@@ -267,6 +287,7 @@ void serve(int fd, Sampler* s) {
     }
     if (n >= 4 && std::memcmp(req, "GET\n", 4) == 0) {
       const std::string out = s->sample();
+      rest = std::chrono::steady_clock::now() + std::chrono::milliseconds(s->rest_ms);
       size_t off = 0;
       while (off < out.size()) {
         const ssize_t k = send(c, out.data() + off, out.size() - off, MSG_NOSIGNAL);
@@ -332,7 +353,7 @@ std::string rail_json(const std::string& ib_dir) {
   return j + "}";
 }
 
-void start(int rank, const std::string& addr, int port, const Memory& mem, const std::string rails[2]) {
+void start(int rank, const std::string& addr, int port, const Memory& mem, const std::string rails[2], int rest_ms) {
   if (port <= 0) return;
   const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   int one = 1;
@@ -346,7 +367,7 @@ void start(int rank, const std::string& addr, int port, const Memory& mem, const
     if (fd >= 0) ::close(fd);
     return;
   }
-  auto* s = new Sampler{rank, mem, {rails[0], rails[1]}, {}, 0, 0};
+  auto* s = new Sampler{rank, mem, {rails[0], rails[1]}, {}, rest_ms, 0, 0};
   std::thread(serve, fd, s).detach();
   std::printf("rank %d: node sampler on %s:%d (rails %s, %s)\n", rank, addr.c_str(), port, rails[0].c_str(),
               rails[1].c_str());

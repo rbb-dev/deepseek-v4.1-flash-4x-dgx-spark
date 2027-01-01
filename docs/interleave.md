@@ -167,7 +167,7 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
 | `--interleave-rows N` | 0 | no | a fixed piece size (0 means from the gap) |
 
 Live settings go to the engine in a `CONFIG` frame ([protocol.md](protocol.md#the-dashboards-frames)); the dashboard's ENGINE SETTINGS box sets
-them (SPLIT LONG PROMPTS, TIME FOR OTHERS, MAX PAUSE FOR OTHERS, JUMP THE QUEUE UP TO, NO SPLIT UP TO; [dashboard.md](dashboard.md)). They last until the engine restarts; its flags set them again.
+them (SPLIT LONG PROMPTS, TIME FOR OTHERS, MAX PAUSE FOR OTHERS, JUMP THE QUEUE UP TO, NO SPLIT UP TO; [dashboard.md](dashboard.md)). They are kept over restarts ([dashboard.md](dashboard.md#settings-kept-over-restarts)).
 A value out of its flag's range is refused by the front-end and ignored by the engine.
 
 ## What the request's DONE says

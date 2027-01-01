@@ -231,6 +231,21 @@ MemWatchView mem_watch_view() {
   return v;
 }
 
+static void disk_size(model::Model& m, const StateOp& o) {
+  if (m.state_disk_path().empty()) return;
+  if (!g_ride.ring && m.has_host_ring()) die("disk tier size: rank %d has no ring", m.rank());
+  const size_t bytes = (size_t)(uint32_t)o.a << 16;
+  const auto all_kept = [](bool ok) {
+    uint32_t mine = ok, all[comm::kRanks] = {1, 1, 1, 1};
+    if (g_ride.ring) g_ride.ring->allgather_host(&mine, all, sizeof mine, comm::kCallDiskSize);
+    else all[0] = mine;
+    return std::all_of(all, all + comm::kRanks, [](uint32_t x) { return x != 0; });
+  };
+  const std::string base = model::diskwant::base_of_spill(m.state_disk_path());
+  if (!model::diskchoice::change(base, o.b > 0 ? (int64_t)bytes : o.b, all_kept, [&] { m.state_disk_resize(bytes); }))
+    std::printf("rank %d: the disk tier keeps its size: the one chosen could not be recorded beside every Spark's cache file\n", m.rank());
+}
+
 void apply_state(model::Model& m, const StateOp& o) {
   switch (o.op) {
     case kStSave: m.state_save(o.h, o.a, o.b); break;
@@ -251,10 +266,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStPin: break;  // apply_ops pinned its session
     case kStAttach: m.slot_attach(o.a, o.h, attach_bound(o.b)); break;
     case kStFlush: m.state_flush(o.h); break;
-    case kStDiskSize:
-      m.state_disk_resize((size_t)(uint32_t)o.a << 16);
-      if (!m.state_disk_path().empty()) model::diskwant::clear(model::diskwant::base_of_spill(m.state_disk_path()));
-      break;
+    case kStDiskSize: disk_size(m, o); break;
     case kStFactor:
       m.set_slot_factor(o.a, o.b);
       if (o.h > 0) m.state_set_factor(o.h, o.b);

@@ -47,7 +47,7 @@ pub(crate) fn answer(cfg: &ServerConfig, req: &Value) -> Result<Answer, String> 
     let thinking = r.get("thinking").map(|t| t["type"].as_str().unwrap_or("(not a string)").to_string());
     let effort = r.get("reasoning_effort").map(|e| e.as_str().unwrap_or("(not a string)").to_string());
     let body = serde_json::to_vec(&r).unwrap();
-    let repair = crate::repair::LoopRepair::new(false, None);
+    let repair = crate::repair::LoopRepair::new(false, Arc::new(crate::kept::Kept::open(None)));
     let (cr, asked) = convert::<ChatCompletionRequest>(cfg, &body, &repair, Api::Chat).map_err(|e| e.2)?;
     let tok = crate::tokenizer::synthetic::tokenizer();
     let (rendered, images) = render(&cr, extras.effort, &tok).map_err(|e| e.2)?;
