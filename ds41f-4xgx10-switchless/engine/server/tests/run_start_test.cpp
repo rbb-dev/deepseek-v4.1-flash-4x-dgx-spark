@@ -1,8 +1,10 @@
 // run_start.h: a run's first rows and their gap. Host only.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
 #include "../run_start.h"
+#include "model/pattern.h"
 
 namespace {
 int fails = 0;
@@ -16,24 +18,49 @@ int main() {
   using namespace runstart;
   int32_t t[kMost + 1] = {7, 11, 12, 13};
   Kept k;
-  k.take(100, 4, t, 100, 7, kMost);
+  k.take(100, 4, t, 100, 7);
   check(k.rows == 4 && k.pos0 == 100 && k.tok[3] == 13, "the rows after the last token are kept");
   check(rows_of(k, 100, 7, 1000, kMost) == 4, "the next run takes them all");
   check(rows_of(k, 100, 8, 1000, kMost) == 0, "another last token: none");
   check(rows_of(k, 101, 7, 1000, kMost) == 1, "another position: the rows chosen for the old one are nothing to it, it brings one");
   check(rows_of(k, 100, 7, 104, kMost) == 4, "rows up to the last position the run may compute");
   check(rows_of(k, 100, 7, 103, kMost) == 0, "past it: none, never a part of them");
-  k.take(101, 4, t, 100, 7, kMost);
+  k.take(101, 4, t, 100, 7);
   check(k.rows == 0 && rows_of(k, 100, 7, 1000, kMost) == 1, "rows past the history's end (a step whose tokens were dropped) are not kept, the ones before are gone, and it brings one row");
-  k.take(100, 4, t, 100, 9, kMost);
+  k.take(100, 4, t, 100, 9);
   check(k.rows == 0, "rows that do not start with the last token are not kept");
-  k.take(100, kMost + 1, t, 100, 7, 128);
-  check(k.rows == 0, "more rows than a shared step takes are not kept");
-  k.take(100, kAlone + 1, t, 100, 7, kAlone);
-  check(k.rows == 0, "nor a long copy's of a request alone");
-  k.take(100, kAlone + 1, t, 100, 7, kMost);
-  check(rows_of(k, 100, 7, 1000, kMost) == kAlone + 1 && rows_of(k, 100, 7, 1000, kAlone) == 0, "a shared step's longer rows go to a shared run, not to a run of one");
-  k.take(100, 0, t, 100, 7, kMost);
+  {  // a set longer than the next step takes
+    int32_t x[128] = {7};
+    for (int i = 1; i < 128; ++i) x[i] = 100 + i;
+    bool first = true;
+    for (const int n : {17, 29, 32, 64, 128}) k.take(100, n, x, 100, 7), first = first && k.rows == kMost && std::equal(x, x + kMost, k.tok);
+    check(first, "red: a long copy leaves its first rows");
+    bool alone = true, plain = true, shared = true;
+    for (int n = 1; n <= kMost; ++n) {
+      k.take(100, n, x, 100, 7);
+      const int a = rows_of(k, 100, 7, 1000, kMost, true), p = rows_of(k, 100, 7, 1000, kAlone, true);
+      const bool size = a <= kAlone || model::pattern::body_rows(a) == a;
+      alone = alone && size && a <= n && a >= std::min(n, kAlone) && n - a <= 1, plain = plain && p == std::min(n, kAlone), shared = shared && rows_of(k, 100, 7, 1000, kMost) == n;
+    }
+    check(alone, "red: a run of one takes all of them but one, a size its step has");
+    check(plain, "red: without those sizes it takes the first eight");
+    check(shared, "a shared run takes them all");
+    k.take(100, kMost, x, 100, 7);
+    check(rows_of(k, 100, 7, 113, kMost) == 13 && rows_of(k, 100, 7, 113, kMost, true) == 12 && rows_of(k, 100, 7, 107, kMost) == 0, "red: as many as fit below the run's end, never under eight");
+  }
+  {  // what the learners make of a set cut short whose rows were all right
+    using namespace model;
+    pattern::Learn cut{}, given{};
+    for (pattern::Learn* l : {&cut, &given}) *l = {40.f, 42.f, 100, 7, 6, -1};
+    pattern::learn(cut, true, 100, kAlone + 2, 5), pattern::learn(given, false, 100, 1, 5);
+    check(cut.right == 42 && cut.tried == 45 && given.right == pattern::kRight && given.tried == pattern::kTried, "record drafts: one miss at most; a step without them forgets all");
+    copy::Pend p{};
+    p.pos = 100, p.k = 7, p.n = p.m = 6, p.bucket = 1, p.whole = 1;
+    for (int j = 0; j < 6; ++j) p.tok[j] = 50 + j;
+    const copy::Taken w = copy::outcome(p, true, -1, 100, kAlone + 2, 52);
+    check(w.bucket == 1 && w.landed == 2 && w.fr == 1, "copies: no miss");
+  }
+  k.take(100, 0, t, 100, 7);
   check(k.rows == 0, "no rows chosen: none");
   check(rows_of(k, 100, 7, 1000, kMost) == 0, "rows chosen for this position and not taken: none, one row would count its drafts as wrong");
   check(rows_of(Kept{}, 50, 3, 1000, kMost) == 1, "a newcomer brings its one row");
@@ -55,10 +82,16 @@ int main() {
   {  // the one decision on it, for the plan and for the run
     const auto price = [](int r) { return 20.0 + 3.0 * r; };
     const auto rows = [](int) { return 4; };
-    const First a = first_step(4, 64, rows, price, 30, 100, 600);
-    check(a.rows == 16 && std::fabs(a.more_ms - 36.0) < 1e-9, "red: the rows kept and what they cost beyond a row a reply");
-    check(first_step(4, 64, rows, price, 30, 520, 600).rows == 0, "red: not where the gap would not hold");
-    check(first_step(4, 15, rows, price, 30, 100, 600).rows == 0 && first_step(4, 64, [](int k) { return k ? 4 : 0; }, price, 30, 100, 600).rows == 0, "red: nor more than a step takes, nor without one reply's");
+    const First a = first_step(4, 64, rows, price, 100, 600);
+    check(a.rows == 16 && std::fabs(a.ms - 68.0) < 1e-9, "red: the rows kept and their price");
+    check(first_step(4, 64, rows, price, 520, 600).rows == 0 && first_step(4, 64, rows, price, 520, 600).ms == price(4), "red: not where the gap would not hold");
+    check(first_step(4, 15, rows, price, 100, 600).rows == 0 && first_step(4, 64, [](int k) { return k ? 4 : 0; }, price, 100, 600).rows == 0, "red: nor more than a step takes, nor without one reply's");
+    int each[4];
+    const auto longs = [](int k) { return k == 1 ? 3 : 16; };
+    const First cut = first_step(4, 48, longs, price, 100, 600, each);
+    check(cut.rows == 48 && each[1] == 3 && each[0] + each[2] + each[3] == 45 && std::min({each[0], each[2], each[3]}) >= kAlone, "red: long sets give up what a step has no room for");
+    check(first_step(4, 51, longs, price, 100, 600, each).rows == 51 && each[0] == 16 && each[1] == 3, "what fits stays whole");
+    check(first_step(4, 26, longs, price, 100, 600, each).rows == 0, "none goes under its first eight");
     bool alike = true;  // fits() against first_step()
     for (int silent = 0; silent < 600; silent += 7)
       for (int r = 5; r <= 64; ++r) alike = alike && fits(4, r, price, silent, 600) == (first_step(4, 64, [&](int k) { return k ? 1 : r - 3; }, price, silent, 600).rows == r);
@@ -71,9 +104,9 @@ int main() {
   // a run's first drafts
   check(fresh(Kept{}, 50, 60), "a newcomer has no drafts");
   check(fresh(Kept{}, 50, 52) && !fresh(Kept{}, 50, 51), "it gets some while one fits below its end");
-  k.take(100, 4, t, 100, 7, kMost);
+  k.take(100, 4, t, 100, 7);
   check(!fresh(k, 100, 1000) && fresh(k, 101, 1000), "one with rows for its position has them, one whose history moved has none");
-  k.take(100, 0, t, 100, 7, kMost);
+  k.take(100, 0, t, 100, 7);
   check(!fresh(k, 100, 1000), "rows chosen and not taken are not made again");
   {
     const auto price = [](int r) {  // by the row up to 16, then by sizes

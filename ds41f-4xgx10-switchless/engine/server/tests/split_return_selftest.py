@@ -514,12 +514,13 @@ rd = open(os.path.join(HERE, '..', 'reclaim.h'), errors='replace').read()
 report('pausedslot', 'inline bool idle_for_taker(' in rd, 'reclaim.h defines idle_for_taker')
 # a cancel inside a batch run ends like a stop: DONE at once, done_sent, counted as an end for the pause check (a recorded run: no DONE for 10 s)
 cbb = src[src.index('const OnBatch cb = '):src.index('std::vector<BatchEnd> end(n);')]
+cbb = re.sub(r'\btell_end\(f, ([^;]*)\);', lambda m: body_of(src, 'void tell_end(').replace('f.rq, why,', 'f.rq, %s,' % m.group(1)), cbb)  # every end written out
 cc = cbb[cbb.index('if (Io::cancelled(f.rq))'):cbb.index('const int32_t t = o.row[row].token;')]
 report('cancel', 'done(f.rq, fe::kCancelled' in cc and 'f.done_sent = true' in cc and 'ended[k] = 1' in cc and 'pause_wanted(true, true)' in cc,
        'the batch callback\'s cancel branch sends the DONE at once (kCancelled, done_sent, ended[k]) and asks the pause check as an end')
 pk = body_of(src, 'int pick_slot(')
 sent, rec = cbb.count('f.done_sent = true'), cbb.count('run_ended_.insert(')
-report('endedslot', 'slot_free_for_arrival(' in pk and sent == rec >= 3 and src.count('run_ended_.insert(') == rec and 'run_ended_.clear()' in src,
+report('endedslot', 'slot_free_for_arrival(' in pk and sent == rec >= 3 and src.count('run_ended_.insert(') == 1 and 'run_ended_.clear()' in src,
        'pick_slot asks slot_free_for_arrival; each of the %d mid-run ends of the batch callback that sends its DONE at once (cancel, no token, stop/length) records its session (%d records); the run\'s end clears it' % (sent, rec))
 # the readers on the recorded journals
 _R = JOURNALS

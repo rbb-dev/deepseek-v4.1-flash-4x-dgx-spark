@@ -7,8 +7,8 @@
 # wiring_test memlimit_test lend_ride_test interleave_test.
 set -u
 E=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
-exec python3 - "$E" "${JUDGES:-wiring_test memlimit_test lend_ride_test interleave_test}" <<'PY'
-import os, queue, re, shutil, subprocess, sys, tempfile
+exec python3 - "$E" "${JUDGES:-wiring_test memlimit_test lend_ride_test interleave_test run_start_test run_chain_test}" <<'PY'
+import os, queue, re, shutil, signal, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 E, JUDGES = sys.argv[1], sys.argv[2].split()
@@ -18,8 +18,8 @@ failed = 0
 
 
 def flags(tree, test):
-    """Before the include path and behind the sources: lend_ride_test runs cmd.cpp's loops with stand-ins for the CUDA headers"""
-    if test != 'lend_ride_test':
+    """Before the include path and behind the sources: they run cmd.cpp's loops with stand-ins for the CUDA headers"""
+    if test not in ("lend_ride_test", "run_chain_test"):
         return [], []
     return ['-I%s/server/tests/loop_stub' % tree], ['-no-pie', '-Wl,--unresolved-symbols=ignore-all']
 
@@ -59,7 +59,17 @@ for j in JUDGES:
 
 # (name, file, old, new): `old` must occur exactly once; new '' deletes it
 MUTS = [
+    # a run's end
+    ("the last reply of a shared run leaves its queued step behind", 'server/cmd.cpp', "        paused = true;  // behind the step queued: its tokens are the entry's\n", "        end[k1].why = kEndPause, ending[k1] = 1, pend[k1] = 1;\n"),
+    ("a last token is fed with the drafts behind it", 'server/cmd.cpp', '      m.launch_spec(1, H, &toks.back(), c.sp, cfg), ++launched;\n      at = H, rows_at = 1;\n', '      verify(H), ++launched;\n      m.engram_late(o.next_pos0, o.next_rows, o.next_tok);\n'),
     ("the step that feeds a last token makes guesses", 'server/cmd.cpp', 'cfg.max_drafts = 0, cfg.yields = 0;', 'cfg.yields = 0;'),
+    ("a reply alone keeps eight rows for a shared run", 'server/cmd.cpp', 'if (by_count) e.kept.take(o.next_pos0, o.next_rows,', 'if (by_count) e.kept.take(o.next_pos0, std::min<int>(o.next_rows, runstart::kAlone),'),
+    ("a long copy leaves no rows", 'server/run_start.h', '    if (n < 1 || pos != end || t[0] != last) return;\n', '    if (n < 1 || n > kMost || pos != end || t[0] != last) return;\n'),
+    ("a run of one starts with a size no step of its own has", 'server/run_start.h', '  if (alone && r > kAlone) r -= r % 2;\n', ''),
+    ("the loop hands the device a size it has no form for", 'server/cmd.cpp', '&& model::pattern::body_rows(kept0) == kept0) ? kept0 : model::kMaxSessRows;', ') ? kept0 : model::kMaxSessRows;'),
+    ("sets over the step's room are all lost", 'server/run_start.h', '    if (longest <= kAlone) return 0;\n', '    return 0;\n'),
+    ("a set is cut into the drafter's own rows", 'server/run_start.h', '    if (longest <= kAlone) return 0;\n', ''),
+    ("a run's end takes the whole set", 'server/run_start.h', 'std::max(kAlone, std::min(most, pos_end - pos))', 'most'),
     # the statistics
     # a run's first drafts
     ("a run of one never gets first drafts", 'server/serve.cpp', 'c.spec && runstart::on() ? first_drafts(&f, {entry_of(c)}, c) : -1;', '-1;'),
@@ -70,10 +80,9 @@ MUTS = [
     ("the pass is not in the gap", 'server/serve.cpp', '{ return fl[k]; }) + pass;', '{ return fl[k]; });'),
     ("the pass asks by a price of its own", 'server/serve.cpp', '    const auto price = step_price(n);\n', '    const auto price = [&](int r) -> double { return prices_.set[model::ops::spec_body(r)]; };\n'),
     ("a pass is made with no room for a draft", 'server/serve.cpp', '    if (most <= others + m) return -1;\n', ''),
-    ("those that wait for a turn do not count", 'server/serve.cpp', ' && runstart::fits(n, r, price, first_ms_, wait, bound);', ';'),
-    ("behind a pass the start reads the clock again", 'server/serve.cpp', 'silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms);', 'silent_ms(n, flight), il_.gap_ms);'),
-    ("a shared run's start is not told the pass's silence", 'server/serve.cpp', 'return fl[(size_t)k]; }, end, silent);', 'return fl[(size_t)k]; }, end);'),
-    ("nor a run of one's", 'server/serve.cpp', '(int64_t)pos + c.max_new); }, silent);', '(int64_t)pos + c.max_new); });'),
+    ("those that wait for a turn do not count", 'server/serve.cpp', ' && runstart::fits(n, r, price, wait, bound);', ';'),
+    ("behind a pass the start reads the clock again", 'server/serve.cpp', 'silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms, each);', 'silent_ms(n, flight), il_.gap_ms, each);'),
+    ("a shared run's start is not told the pass's silence", 'server/serve.cpp', 'return fl[(size_t)k]; }, end, silent, each.data());', 'return fl[(size_t)k]; }, end, -1, each.data());'),
     ("the gate does not hear of the others", 'server/cmd.cpp', ', b.with_rows = c.pos0, b.with_tok = (float)c.spec_tok;', ';'),
     ("the other ranks keep no record of the pass's tokens", 'server/cmd.cpp', '      mirror_note(mirrors, e);\n      run_drafts(', '      run_drafts('),
     ("first drafts are made and not kept", 'server/serve.cpp', 'fl[who[j]].kept = got[j], ', ''),
@@ -171,7 +180,7 @@ MUTS = [
     ("a run looks for its pass on the standing set only", 'server/cmd.cpp', 'model.prefill_paused(cmd.weave_set) : 0)', 'model.prefill_paused(0) : 0)'),
     ("a slice goes on with the pass of the other row set", 'server/cmd.cpp', 'm.prefill_resume(c.cut, c.rows_set)', 'm.prefill_resume(c.cut, 0)'),
     ("a shared run queues no layers", 'server/cmd.cpp', '    if (!given && launched_n > 0) weave.before(launched_n);\n', ''),
-    ("a run of one queues no layers", 'server/cmd.cpp', 'weave.before(n), verify(bound);', 'verify(bound);'),
+    ("a run of one queues no layers", 'server/cmd.cpp', 'weave.before(n), verify(bound, behind_yields ? kCtlPause : 0, behind_stops);', 'verify(bound, behind_yields ? kCtlPause : 0, behind_stops);'),
     ("a part has no bound but the gap's", 'server/interleave.h', 'return std::min(room_ms, (1.0 + kPartOver) * part_ms);', 'return room_ms;'),
     ("a run carries the pass to its last cut", 'server/interleave.h', 'if (s.end == from || longest < least) least = longest, s.end = end;', 'least = longest, s.end = end;'),
     ("a short prompt is read whole", 'server/serve.cpp', 'if (goes_in_parts(f, rows, resume) || paused_on(f.whole_set))', 'if (paused_on(f.whole_set))'),

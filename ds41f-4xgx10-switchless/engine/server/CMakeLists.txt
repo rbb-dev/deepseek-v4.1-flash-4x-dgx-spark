@@ -33,6 +33,7 @@ add_executable(halves_test ../model/tests/halves_test.cpp)
 
 # run_start.h: a run's first rows and their gap (host only)
 add_executable(run_start_test tests/run_start_test.cpp)
+target_include_directories(run_start_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # ctl_word.h: rank 0's 64-bit control word, an entry's cancel bit at 32 + k, the low half as it was (host only)
 add_executable(ctl_word_test tests/ctl_word_test.cpp)
@@ -203,6 +204,12 @@ add_executable(lend_ride_test tests/lend_ride_test.cpp)
 target_include_directories(lend_ride_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/loop_stub ${CMAKE_SOURCE_DIR})
 target_link_options(lend_ride_test PRIVATE -no-pie "LINKER:--unresolved-symbols=ignore-all")
 target_link_libraries(lend_ride_test PRIVATE Threads::Threads)
+
+# the run loops' replies over a stand-in device (host only)
+add_executable(run_chain_test tests/run_chain_test.cpp)
+target_include_directories(run_chain_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/loop_stub ${CMAKE_SOURCE_DIR})
+target_link_options(run_chain_test PRIVATE -no-pie "LINKER:--unresolved-symbols=ignore-all")
+target_link_libraries(run_chain_test PRIVATE Threads::Threads)
 
 # win_snaps.h: which window snapshots a session keeps, its fork point (host only)
 add_executable(win_snaps_test tests/win_snaps_test.cpp)

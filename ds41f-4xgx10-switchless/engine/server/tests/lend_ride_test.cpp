@@ -540,7 +540,7 @@ struct Replies {
       const int k = who[0];
       r.op = srv::kCmdDecode, r.flags = srv::kYields, r.slot = k, r.handle = 41 + k, r.live[0] = 41 + k;
       r.pos0 = (int)out[k].size() - 1, r.tokens[0] = out[k].back(), r.max_new = c.tokens - (int)out[k].size(), r.limit = 1 << 20;
-      const int rows = runstart::rows_of(kept[k], r.pos0, r.tokens[0], r.pos0 + r.max_new, runstart::kAlone);
+      const int rows = runstart::rows_of(kept[k], r.pos0, r.tokens[0], r.pos0 + r.max_new, runstart::kMost, true);
       if (rows > 1) r.rows = rows, std::copy(kept[k].tok, kept[k].tok + rows, r.tokens);
       srv::bcast(*ring(), r);
       srv::apply_ops(M(), r);
@@ -556,7 +556,7 @@ struct Replies {
       r.op = srv::kCmdSpecBatch, r.n = (int)who.size(), r.slot = who[0], r.flags = srv::kBatchKeep | srv::kYields | window, r.groups = c.groups;
       std::vector<int> rows;
       for (size_t i = 0; i < who.size(); ++i) rows.push_back(runstart::rows_of(kept[who[i]], e[i].pos0, e[i].token, e[i].pos0 + e[i].max_new, runstart::kMost));
-      if (c.kept && runstart::may_start(r.turn_steps, window != 0) && runstart::sum_of((int)rows.size(), 64, [&](int i) { return rows[(size_t)i]; })) {
+      if (c.kept && runstart::may_start(r.turn_steps, window != 0) && runstart::sum_of((int)rows.size(), 64, [&](int i) { return rows[(size_t)i]; }, rows.data())) {
         r.flags |= srv::kBatchKept, ++S->t.kept;
         for (size_t i = 0; i < who.size(); ++i) e[i].rows = rows[i], std::copy(kept[who[i]].tok + 1, kept[who[i]].tok + rows[i], e[i].drafts);
       }

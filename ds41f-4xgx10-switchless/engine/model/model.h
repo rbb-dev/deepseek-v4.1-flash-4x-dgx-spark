@@ -107,6 +107,7 @@ struct SpecCfg {
   float step_ms[ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};  // 0..7 drafts (6 and 7: DSGB10_DRAFT_MAX)
   uint32_t yields = 0;  // StepIn::yields: launched behind a step that is not read yet
   const int32_t* stop = nullptr;  // StepIn::stop and n_stop, for a step launched behind one not read yet
+  int n_stop = 0;
 };
 
 // A batch spec step (docs/batching.md, B3: drafts across sessions; Model::launch_spec_batch and
@@ -498,6 +499,7 @@ class Model {
   // startup: ~0.2 GiB of device memory each)
   void spec_graphs();
   bool spec() const;
+  bool record_forms() const;  // one reply's step has forms of 10, 12, 14 and 16 rows
   uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c);
   uint64_t launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound);
   // B3 (docs/batching.md): drafts across sessions, a spec step of several sessions' rows (SpecBatch;

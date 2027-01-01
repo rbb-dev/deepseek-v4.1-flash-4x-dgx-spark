@@ -15,6 +15,8 @@ request for the same session waits for that, and its arrival pauses the run.
 Rank 0 looks for arrivals while it waits for a step, from a run's second step on. When the new request can have a line, the control word reaches the
 step in progress, and the run ends with it. The step queued behind it reads, on every Spark, the word that step was given, and gives way: none of its
 layers run, the replies' state stays as it is, and the rows chosen for it start the next run. A reply that ended in the step in progress gets its last
+token fed by a step of one row, for its next turn. Behind a reply that runs alone the queued step gives way as well when the step in progress fed the
+reply's stop token. A run keeps its first three steps whatever arrives: they run, and a request that comes in the first is
 seen at that step's end. So it is with every pause of a run: a cancel, a change of the pool's memory, a turn's end.
 
 One that no line is free for ends no run, and the window that decoding sessions have beside a prompt keeps its steps, unless the run carries that prompt's
@@ -63,7 +65,8 @@ drafts and other sampled ones. `3` (served) applies it to shared steps and to a 
 ### The first step of a run
 
 A run that ends for an arrival or at its turn leaves each reply the rows its last step chose, and the next run starts by checking them
-(`server/run_start.h`). A reply whose prompt was just read has none. For all such replies together every rank then runs one draft pass
+(`server/run_start.h`), up to 16 of a reply. A run of one takes up to 8 of them, or 10, 12, 14 or 16, the sizes its own steps have.
+Rows a step has no room for come off the longest sets. A reply whose prompt was just read has none. For all such replies together every rank then runs one draft pass
 and the gate alone before the run (`kCmdDrafts`, `Model::launch_drafts`), and the first step checks drafts like any other. The gate
 counts the rows and tokens the other replies bring to that step. The first token is already sent by then, and a request that ends with
 it never gets a pass.

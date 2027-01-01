@@ -633,12 +633,18 @@ void run_yield(cudaStream_t st) {
       uint32_t seq, counter;
       int step_rows;
     };
+    const auto ran = [&](uint32_t yields, uint32_t word, const std::vector<int>& words = {}, const std::vector<int>& stop = {}, int past = 0) {  // words: the step before's; past: a stale one behind them
       constexpr uint32_t kStep = 6;
       std::memset(ring, 0, ops::kInSlots * sizeof *ring), std::memset(outs, 0, ops::kOutSlots * sizeof *outs);
       ops::StepIn& in = ring[2];
       in.step = kStep, in.spec = ops::kSpecVerify, in.rows = 1, in.nsess = shared ? 3 : 1, in.sbatch = shared, in.pos_end = 1000, in.max_drafts = 5, in.force = -1, in.yields = yields;
       for (int k = 0; k < 3; ++k) in.sess_on[k] = 1, in.sess_slot[k] = k, in.scap[k] = 5, in.spos_end[k] = 1000;
       std::fill(in.fac, in.fac + model::kMaxRows, (int8_t)16), std::fill(in.sess_fac, in.sess_fac + ops::kMaxSess, (int8_t)16);
+      ops::SampleOut& before = outs[(kStep - 1) % ops::kOutSlots];
+      before.ctl = word, before.rows = (int)words.size(), outs[kStep % ops::kOutSlots].step_rows = 77;
+      for (size_t j = 0; j < words.size(); ++j) before.row[j].token = words[j];
+      if (past) before.row[words.size()].token = before.row[words.size() + 1].token = past;
+      if (!shared) in.n_stop = (int)stop.size(), std::copy(stop.begin(), stop.end(), in.stop);
       std::vector<ops::SpecState> was(ops::kMaxSess), now(ops::kMaxSess);
       for (int k = 0; k < 3; ++k) {
         ops::SpecState& s = was[(size_t)k];
@@ -669,6 +675,18 @@ void run_yield(cudaStream_t st) {
     check(gone.seq == 7 && gone.step_rows == 0 && gone.counter == 3, (who + "its end is told, with no rows").c_str());
     check(other.body == (shared ? 9 : 3) && other.pass && !other.same && other.seq == 7, (who + "without that bit it runs").c_str());
     check(never.body == other.body && never.pass == other.pass, (who + "one that does not yield runs behind a pause").c_str());
+    if (!shared) {
+      const auto runs = [&](const Ran& x) { return x.body == other.body && x.pass == other.pass && !x.same && x.step_rows != 0 && x.seq == 7; };
+      const auto gone_too = [&](const Ran& x) { return !x.body && !x.pass && x.same && x.step_rows == 0 && x.seq == 7 && x.counter == 3; };
+      std::vector<int> far(model::kMaxRows, 50), last = far, all(ops::kMaxSess);
+      far[far.size() - 2] = 1, last.back() = 1;
+      for (size_t k = 0; k < all.size(); ++k) all[k] = 900 + (int)k;
+      check(gone_too(ran(0, 5, {50, 1, 60}, {9, 1})) && gone_too(ran(0, 5, {1, 60}, {1})) && gone_too(ran(0, 5, far, {9, 1})) && gone_too(ran(0, 5, {50, all.back(), 60}, all)) &&
+                gone_too(ran(kPause, kPause, {50, 1, 60}, {1})),
+            "one reply's step: behind a step that fed a stop token nothing runs");
+      check(runs(ran(0, 5, {50, 60, 1}, {9, 1})) && runs(ran(0, 5, {1}, {1})) && runs(ran(0, 5, last, {9, 1})), "one reply's step: behind one whose last word is the stop token it runs, and feeds it");
+      check(runs(ran(0, 5, {50, 1, 60}, {})) && runs(ran(0, 5, {50, 1, 60}, {9, 2})) && runs(ran(0, 5, {50, 60}, {1}, 1)), "one reply's step: without that word among the step's it runs");
+    }
     cudaGraphExecDestroy(ge), cudaGraphDestroy(g);
   }
   cudaFreeHost(ring), cudaFreeHost(outs);

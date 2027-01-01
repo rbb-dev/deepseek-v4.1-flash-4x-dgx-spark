@@ -328,6 +328,7 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_NO_AHEAD=1` | No step queued behind the running one. |
 | `DSGB10_RUN_UP=0` | A conversation changed far back is read again from the last bookmark before the change, or from its start, instead of from 2,560 tokens before it. |
 | `DSGB10_KEEP_ROWS=0` | A decode run starts with one row a reply instead of the drafts it already had, and a reply gets none before its first step. |
+| `DSGB10_STOP_GATE=0` | The step queued behind a reply that ended alone by a stop token runs, though that token is fed already. |
 | `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step. |
 | `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget per gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
 | `DSGB10_PF_GROUP=0` | Prompts that wait at the same moment are read one after another, not by one pass. |

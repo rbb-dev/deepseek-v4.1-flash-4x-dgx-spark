@@ -170,6 +170,14 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
     reinterpret_cast<uint32_t*>(d)[i] = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
+  __shared__ int over;  // the step before fed the reply's stop token
+  if (threadIdx.x == 0) over = 0;
+  __syncthreads();
+  if (d->n_stop > 0) {
+    const ops::SampleOut& was = outs[(d->step + ops::kOutSlots - 1) % ops::kOutSlots];
+    for (int j = threadIdx.x; j < kMaxRows; j += blockDim.x)
+      if (ops::fed_stop(was, j, d->stop, d->n_stop)) over = 1;
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     if (d->spec == ops::kSpecVerify) {
@@ -201,6 +209,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
       for (int i = 0; i < b; ++i) j += (xmask >> i) & 1;
       body = (unsigned)(xbase + j);
     }
+    if (over || ops::gives_way(*d, outs)) {
       body = ops::kNoBody;
       d->rows = 0, d->spec = ops::kSpecGiven, d->max_drafts = 0, d->force = -1;  // no draft pass either (k_spec_dyn), k_spec_next keeps the state
       outs[d->step % ops::kOutSlots].step_rows = 0;
@@ -2157,6 +2166,8 @@ void Model::Impl::spec_fill(ops::StepIn& in, int mode, const SpecCfg& c) {
   in.pos_end = std::min(c.pos_end, opt.max_ctx);
   in.force = c.force;
   in.yields = c.yields;
+  in.n_stop = mode == ops::kSpecVerify ? std::clamp(c.n_stop, 0, ops::kMaxSess) : 0;
+  std::copy(c.stop, c.stop + in.n_stop, in.stop);
   std::copy(c.probe, c.probe + ops::kDrafts, in.probe);
   in.gate = c.gate;
   std::copy(c.step_ms, c.step_ms + ops::kDrafts + 1, in.step_ms);
@@ -2485,6 +2496,7 @@ bool Model::draft_depth(int* passes, float* late, int* longs, float* deep) const
   *passes = d.passes, *late = d.late, *longs = d.longs, *deep = d.deep;
   return true;
 }
+bool Model::record_forms() const { return d_->spec && d_->spec->numbers; }
 uint64_t Model::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c) {
   return d_->launch_spec(R, pos0, tokens, sp, c);
 }

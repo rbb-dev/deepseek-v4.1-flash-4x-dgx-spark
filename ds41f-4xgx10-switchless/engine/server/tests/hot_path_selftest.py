@@ -160,17 +160,21 @@ if 'V4' in rows:
 CALLBACKS = (('decode_one callback', serve, r'decode_loop\(m_, c, wd_, \[&\]'), ('decode_batch callback', serve, r'const OnBatch cb = \[&\]'))
 CLOCK = {
     'decode_one callback': (("the first token's dec1_ms", r'f\.tu\.dec1_ms < 0\) f\.tu\.dec1_ms = 1e3 \* \(now_s\(\)', 1),
-                            ("a token's time (note_token)", r'note_token\(f, now_s\(\)\);', 1)),
+                            ("a token's time (note_token)", r'note_token\(f, now_s\(\)\);', 1),
+                            ("a request's end (t_done)", r'done_sent = true, f\.t_done = now_s\(\);', 3)),
     'decode_batch callback': (("the first token's dec1_ms", r'f\.tu\.dec1_ms < 0\) f\.tu\.dec1_ms = 1e3 \* \(now_s\(\)', 1),
                               ("the step's time, once a step (`if (t_step == 0)`)", r'if \(t_step == 0\) t_step = now_s\(\);', 1),
                               ("a request's end (t_done)", r'done_sent = true, f\.t_done = now_s\(\);', 3)),
 }
 RIDES = ('ride', 'split_ride_run', 'state_ride', 'ride_split', 'ride_watch')
 if 'V2' in rows:
+    ends = body(serve, r'void tell_end\b') or ''
     for name, src, anchor in CALLBACKS:
         b = body(src, anchor)
         if not have('V2', b, name):
             continue
+        # tell_end, written out
+        b = re.sub(r'\btell_end\(f, [^;]*\);', lambda m: ends, b)
         hits = {w: count(r'\b%s\(' % w, b) for w in ('publish', 'lend_pause_due', 'ride_watch', 'ride_split')}
         report('V2', not any(hits.values()), '%s: %s' % (name, ', '.join('%s %d' % kv for kv in hits.items())))
         lines = [ln for ln in b.split('\n') if 'now_s()' in ln]

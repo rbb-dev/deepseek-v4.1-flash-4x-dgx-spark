@@ -3,9 +3,11 @@
 #include "dspark/dspark.h"
 #include "model/ahead.h"
 #include "model/disk_want.h"
+#include "model/pattern.h"
 #include "server/cmd.h"
 #include "server/memlimit_client.h"
 #include "server/ride_wire.h"
+#include "server/run_pos.h"
 #include "server/turns.h"
 
 #include <pthread.h>
@@ -125,6 +127,9 @@ struct SplitRideState {
 };
 SplitRideState g_ride;
 static_assert(runstart::kMost <= model::ops::kSessTok && runstart::kAlone <= model::kMaxSessRows, "the kept rows fit a step");
+static_assert(runstart::kAlone == 1 + model::ops::kLongDrafts, "a set cut short keeps the drafter's own");
+static_assert(runstart::kAlone == model::pattern::kPlainRows && runstart::kAlone + 2 == model::pattern::size_rows(0) && runstart::kMost == model::pattern::size_rows(model::pattern::kSizes - 1) &&
+                  runstart::kLater == model::pattern::kLater, "a run of one: the sizes of its steps");
 static_assert(ridewire::kLive == model::kMaxSlots && ridewire::kRanks == comm::kRanks, "the ride's wire is as wide as the engine's slot list and ring");
 using RideWire = ridewire::Wire;
 constexpr int kRideRoomProbe = 64;
@@ -610,6 +615,7 @@ void gave_way(model::Model& m, Watchdog& wd, uint64_t id) {
   wd.started = now_s();
   const model::SampleOut& o = m.wait(id);
   wd.started = 0;
+  if (o.step_rows != 0) die("decode: a step queued behind a pause or an end ran %d rows", o.step_rows);
 }
 
 // decode_loop with DSpark (cmd.h)
@@ -635,7 +641,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   SpecRate rate{c.spec_tok, c.spec_ms};
   model::SpecCfg cfg;
   cfg.max_drafts = c.spec_drafts;
-  cfg.pos_end = pos_end;
+  cfg.pos_end = runstart::rows_end(c.limit, c.pos0, c.max_new);
   cfg.gate = c.spec_gate;
   std::copy(c.spec_row_ms, c.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
   // DSGB10_RELAX_THRESH=T: a greedy one-session decode verifies drafts while survival >= T (fixed), the gate
@@ -649,15 +655,23 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   // shipped head's; a threshold only decides which drafts are verified, never a token)
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;
   auto gate_of = [&] { return rgate ? relax_thresh : rate.thresh(c) * cf_alpha; };
-  auto verify = [&](int bound) {
-    cfg.thresh = gate_of();
+  auto verify = [&](int bound, uint32_t yields = 0, int n_stop = 0) {
+    cfg.thresh = gate_of(), cfg.yields = yields, cfg.stop = c.stop, cfg.n_stop = n_stop;
     e.gate(cfg.thresh);
     return m.launch_verify(c.sp, cfg, std::min(bound, c.limit - 1));
   };
-  auto verify_next = [&](int bound, int n) { weave.before(n), verify(bound); };
+  bool behind_yields = false;  // the step queued last gives way to a pause
+  int behind_stops = 0;        // and to this many stop ids, once fed
+  auto verify_next = [&](int bound, int n, bool ahead = false) {
+    behind_yields = ahead && (c.flags & kYields) && turns::yields(n);
+    behind_stops = ahead && (c.flags & kStopGate) ? std::min(c.n_stop, model::ops::kMaxSess) : 0;
+    weave.before(n), verify(bound, behind_yields ? kCtlPause : 0, behind_stops);
+  };
   std::vector<int32_t> toks{c.tokens[0]};  // tok_0, tok_1, ...: positions pos0, pos0 + 1, ...
   int next_snap = c.snap_every > 0 ? (c.pos0 / c.snap_every + 1) * c.snap_every : INT32_MAX;
-  const int rows0 = std::max(1, c.rows);  // over 1: the last run's rows, verified by the first step
+  const int kept0 = std::max(1, c.rows);  // over 1: the last run's rows, verified by the first step
+  // over kMaxSessRows only as a record form of that size
+  const int rows0 = kept0 <= model::kMaxSessRows || (m.record_forms() && model::pattern::body_rows(kept0) == kept0) ? kept0 : model::kMaxSessRows;
   cfg.thresh = gate_of();
   if (rows0 == 1) e.gate(cfg.thresh);
 #ifdef DSGB10_DEV  // development builds only (engine/model/CMakeLists.txt DSGB10_DEV): upstream's step log and hidden-state dump
@@ -693,11 +707,13 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   }
   int launched = 1, prev_rows = rows0;
   int took = 0;  // the words of a text written ahead in the step that is read next
+  int at = c.pos0, rows_at = rows0;  // the next step's, as the host has them
   // c.turn_steps (the decoders' window as a count): no step is launched past it (turns::solo_may_launch)
   const bool counted = c.turn_steps > 0;
   bool paused = false;  // a step read the pause: what is launched runs to its end and every token of it counts
   lendride::Seen lend_seen;
-  if (c.ahead && c.pos0 + rows0 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused) &&
+  // no step behind one that may emit the last token
+  if (c.ahead && c.pos0 + rows0 < pos_end && turns::solo_may_launch(launched, c.turn_steps, paused) &&
       (rows0 == 1 || turns::solo_ahead_keeps_window(c.pos0, rows0, kR, next_snap)))
     verify_next(c.pos0 + rows0 + kR, launched, true), ++launched;
   for (int i = 0;; ++i) {
@@ -705,8 +721,13 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     if (g_log_detail) g_t_wait.push_back(now_s());
+    bool over = false;  // this step fed the reply's stop token
+    for (int j = 0; j + 1 < o.rows && !over; ++j) over = model::ops::fed_stop(o, j, c.stop, behind_stops);
+    const bool gone = i + 1 < launched && ((behind_yields && (o.ctl & kCtlPause)) || over);
     if (gone) gave_way(m, wd, first + i + 1), --launched;
     if (i + 1 < launched) m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
+    runpos::step(m.rank(), c.slot, i, o.pos0, o.step_rows, o.rows, o.next_pos0, at, rows_at);
+    at = o.next_pos0, rows_at = o.next_rows;
 #ifdef DSGB10_DEV
     if (mhf) {  // the step's rows of main_hidden
       const int32_t hd[4] = {i, o.pos0, o.step_rows, o.rows};
@@ -791,15 +812,18 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     // whose KV the next step's first row makes)
     const int F = o.pos0 + o.rows - 1, H = o.pos0 + u;
     bool next_ran = false;
-    if (stop && i + 1 == launched && H > F && H <= feed && turns::solo_feeds_last(by_count)) {  // the step that feeds the last token
-      verify(H), ++launched;
-      m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
+    if (stop && i + 1 == launched && H > F && H <= feed && turns::solo_feeds_last(by_count)) {  // the step that feeds the last token: no guesses
+      cfg.max_drafts = 0, cfg.yields = 0;
+      m.launch_spec(1, H, &toks.back(), c.sp, cfg), ++launched;
+      at = H, rows_at = 1;
     }
     if (stop && i + 1 < launched) {  // the queued step still runs
       wd.started = now_s();
       const model::SampleOut& q = m.wait(first + i + 1 + gone);
       wd.started = 0;
+      runpos::step(m.rank(), c.slot, i + 1, q.pos0, q.step_rows, q.rows, q.next_pos0, at, rows_at);
       e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kBlock));
+      if (e.why != kEndStop && e.why != kEndCancel) runpos::row_held(m.rank(), c.slot, H, q.pos0 + q.step_rows);
       next_ran = true;
     }
     const int kv_end = H <= F || next_ran ? H + 1 : F + 1;  // positions [pos0, kv_end) hold the history's KV
@@ -820,7 +844,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 #endif
       e.fed = kv_end - c.pos0;
       e.last = toks[e.fed - 1];
-      if (by_count) e.kept.take(o.next_pos0, o.next_rows, o.next_tok, H, toks.back(), runstart::kAlone);
+      if (by_count) e.kept.take(o.next_pos0, o.next_rows, o.next_tok, H, toks.back());
       return e;
     }
     ride_lend(lend_seen, o.ctl, m, wd);
@@ -829,7 +853,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
-    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps, paused) &&
+    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows < pos_end && turns::solo_may_launch(launched, c.turn_steps, paused) &&
         turns::solo_ahead_keeps_window(o.next_pos0, o.next_rows, kR, next_snap))
       verify_next(o.next_pos0 + o.next_rows + kR, launched, true), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
@@ -1112,7 +1136,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // per entry: the rows' bounds (spec_loop's pos_end and feed), live (not finished), ending (stopped, its
   // rows of one more step still to run: queued already (pend), or in the next step launched), the rows
   // of its next step as the last result chose them (nx), the drafts' rate, its history and snapshots
-  std::vector<int> pos_end(n), feed(n), next_snap(n), F(n, 0), H(n, 0);
+  std::vector<int> pos_end(n), feed(n), next_snap(n), F(n, 0), H(n, 0), rows_to(n, 0);
   std::vector<char> live(n, 1), ending(n, 0), pend(n, 0);
   std::vector<SpecRate> rate(n);
   std::vector<std::vector<int32_t>> toks(n);  // tok_0, tok_1, ..: positions pos0, pos0 + 1, ..
@@ -1311,12 +1335,14 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     if (g_log_detail) g_t_wait.push_back(now_s());
     for (int k = 0; k < n; ++k) {  // each entry's next rows, the device's choice
       if (!s.on[k]) continue;
+      runpos::step(m.rank(), e[k].slot, i, o.sess_pos0[k], o.sess_step_rows[k], o.sess_rows[k], o.next_spos0[k], nx[k].pos0, nx[k].rows);
       nx[k].rows = o.next_srows[k], nx[k].pos0 = o.next_spos0[k];
       std::copy(o.next_stok[k], o.next_stok[k] + model::ops::kSessTok, nx[k].tok);
     }
     const bool gone = !q.empty() && q.front().yields && (o.ctl & kCtlPause);
     if (gone) gave_way(m, wd, q.front().id), q.pop_front();
     if (!q.empty() && q.front().late) late_rows(q.front());  // the step queued ahead: its rows are known now
+    std::vector<char> feeds(gone ? (size_t)n : 0, 0);  // entries that ended in this step, last token not fed
     if (g_log_detail) g_t_late.push_back(now_s());
     if (i > 1 && prices) learn(m.gpu_ms(prev_id));  // the step before is done (the first is the given one)
     if (i > 4) {  // past the graphs' captures: its GPU time by its rows
@@ -1335,6 +1361,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (sr < 1 || er < 1 || er > sr || r0 < 0 || r0 + sr > o.step_rows)
         die("spec batch: entry %d: rows %d (%d emitted) from row %d of %d", k, sr, er, r0, o.step_rows);
       d.written = std::max(d.written, p0 + std::max(sr, er + kBlock));
+      rows_to[k] = p0 + sr;
       if (ending[k]) {  // its rows behind its end: their KV counts, their tokens do not
         snaps(k, H[k] + 1);
         finish(k, H[k] + 1);
@@ -1393,16 +1420,14 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int left = 0, k1 = -1;
       for (int k = 0; k < n; ++k)
         if (live[k] && !ending[k]) ++left, k1 = k;
-      if (left == 1) {
+      if (left == 1 && !q.empty() && q.front().on[k1]) {
+        paused = true;  // behind the step queued: its tokens are the entry's
+      } else if (left == 1) {
         end[k1].why = kEndPause;
         ending[k1] = 1;
-        if (!q.empty() && q.front().on[k1]) {
-          pend[k1] = 1;
-        } else {
-          const int kv_end = H[k1] <= F[k1] ? H[k1] + 1 : F[k1] + 1;
-          snaps(k1, kv_end);
-          finish(k1, kv_end);
-        }
+        const int kv_end = H[k1] <= F[k1] ? H[k1] + 1 : F[k1] + 1;
+        snaps(k1, kv_end);
+        finish(k1, kv_end);
       }
     }
     if (std::find(feeds.begin(), feeds.end(), 1) != feeds.end()) launch(true, false, feeds.data());
@@ -1432,7 +1457,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   for (int k = 0; k < n; ++k)
     if (live[k]) die("spec batch: entry %d is still live at the end of the run", k);
   for (int k = 0; k < n; ++k)
-    if (end[k].why == kEndPause || end[k].why == kEndTurn) end[k].kept.take(nx[k].pos0, nx[k].rows, nx[k].tok, H[k], toks[k].back(), runstart::kMost);
+    if (end[k].why != kEndStop && end[k].why != kEndCancel) runpos::row_held(m.rank(), e[k].slot, H[k], rows_to[k]);
+  for (int k = 0; k < n; ++k)
+    if (end[k].why == kEndPause || end[k].why == kEndTurn) end[k].kept.take(nx[k].pos0, nx[k].rows, nx[k].tok, H[k], toks[k].back());
   m.use_slot(slot0);
   if (prices && stats.steps > 1) learn(m.gpu_ms(prev_id));  // the run's last step
   if (st) *st = stats;
@@ -1458,7 +1485,7 @@ std::vector<runstart::Kept> run_drafts(model::Model& m, const Cmd& c, const std:
   const model::SampleOut& o = m.wait(m.launch_drafts(b));
   wd.started = 0;
   std::vector<runstart::Kept> kept(b.n);
-  for (int k = 0; k < b.n; ++k) kept[k].take(o.next_spos0[k], o.next_srows[k], o.next_stok[k], e[k].pos0, e[k].token, runstart::kMost);
+  for (int k = 0; k < b.n; ++k) kept[k].take(o.next_spos0[k], o.next_srows[k], o.next_stok[k], e[k].pos0, e[k].token);
   return kept;
 }
 

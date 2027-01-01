@@ -179,7 +179,8 @@ is freed on a timer; memory goes back when a consumer asks.
   its whole need. A single waiting request is parked only when a prompt's read waits for room for its images, and with no SSD tier
   nothing is ([Requests that wait for memory](how-it-works.md#requests-that-wait-for-memory)).
 - A client that left: the front-end cancels the request, every queue is swept (waiting for a line, held for its session, let go
-  to run) and admission looks first, so a cancelled request makes no window and takes no line.
+  to run) and admission looks first, so a cancelled request makes no window and takes no line. What was read for it stays, in its
+  conversation's first turn too, and the same prompt again goes on from there.
 - `DSGB10_STORE_CHECK=1` prints the store's digest after each window, state and reservation command; the four ranks' lines
   must agree.
 

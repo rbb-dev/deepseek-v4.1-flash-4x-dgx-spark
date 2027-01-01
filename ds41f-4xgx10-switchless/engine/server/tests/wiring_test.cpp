@@ -662,10 +662,9 @@ int main() {
     };
     check(before(one, "first_drafts(&f, {entry_of(c)}, c)", "start = first_step(1,"), "W27: a run of one gets drafts before it takes kept rows");
     check(before(start, "first_drafts(fl.data(), e, c)", "= first_step(n,"), "W27: a shared run too");
-    check(has(ask, "if (burst_ms_ > 0) return -1;"), "W27: no pass in the window beside a prompt in pieces");
-    check(has(ask, "if (!r) return -1;"), "W27: no pass for a run that starts with one row each");
-    check(has(ask, "silent = silent_ms(n, [&](int k) -> const Flight& { return fl[k]; }) + pass;") && has(ask, "runstart::fits(n, r, price, first_ms_, silent, il_.gap_ms) &&") && has(ask, "price = step_price(n);") &&
-              has(serve, "step_price(n), first_ms_, silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms);") && has(ask, "runstart::grown(others + m, step_most(n),"),
+    check(has(member(serve, "  Fresh fresh_of(int n"), "if (!r) return {};"), "W27: no pass for a run that starts with one row each");
+    check(has(ask, "silent = silent_ms(n, at) + pass;") && has(ask, "runstart::fits(n, r, price, silent, il_.gap_ms) &&") && has(ask, "price = step_price(n);") &&
+              has(serve, "step_price(n), silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms, each);") && has(ask, "runstart::grown(others + m, n > 1 ? step_most(n) : runstart::kAlone,"),
           "W27: the pass asks by the rule the run starts by, its own time in the silence");
     check(has(ask, "if (most <= others + m) return -1;") && has(ask, "c.rows = most - others,"), "W27: no pass without room for a draft, and the others keep their rows");
     check(has(ask, "wait = oldest_wait_ms(now_s()) + pass, bound = rot_.empty() ? 0.0 : (double)o_.wait_bound_ms;") && has(ask, "runstart::fits(n, r, price, wait, bound);"), "W27: those that wait for a turn count");
@@ -690,8 +689,7 @@ int main() {
     check(has(ask, "bcast_payload(ring_, x.data(), x.size() * sizeof(BatchEntry), 0);\n    mirror_note(pm_, x);") && has(ask, "run_drafts(m_, c, x, wd_)") &&
               has(region(cmd, "} else if (c.op == kCmdDrafts) {", "} else if (c.op == kCmdPromptEnd)"), "mirror_note(mirrors, e);\n      run_drafts(m, c, e, wd);"),
           "W27: every rank runs the same pass for the same replies");
-    check(has(ask, "fl[who[j]].kept = got[j]") && has(cmd, "kept[k].take(o.next_spos0[k], o.next_srows[k], o.next_stok[k], e[k].pos0, e[k].token, runstart::kMost);"), "W27: what the gate chose is kept as a run's");
-    check(has(ask, "kept_run_ = true;") && has(serve, "if (!kept_run_) edge_.observe(sil, reads);"), "W27: the edge of a run does not learn from one behind a pass");
+    check(has(ask, "fl[who[j]].kept = got[j]") && has(cmd, "kept[k].take(o.next_spos0[k], o.next_srows[k], o.next_stok[k], e[k].pos0, e[k].token);"), "W27: what the gate chose is kept as a run's");
     const std::string pass = region(spec, "uint64_t Model::Impl::launch_drafts(", "\n}\n");
     check(has(pass, "spec_fill_batch(in, ops::kSpecGiven, b);"), "W27 spec.cu: a given step to the learners, its proposal is scored by the step that verifies it");
     check(has(pass, "idx[k] = k, anchor[k] = pos - 1;") && has(pass, "s.count = 1, s.pos0 = pos - 1, s.bonus = b.token[k];"), "W27 spec.cu: drafts from the token behind the anchor");

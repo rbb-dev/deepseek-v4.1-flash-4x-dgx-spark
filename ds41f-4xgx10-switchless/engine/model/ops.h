@@ -94,11 +94,17 @@ struct StepIn {
   int32_t sess_on[kMaxSess];    // entry k takes part in this step (the host writes it before every launch)
   int32_t sess_slot[kMaxSess];  // entry k's session slot
   int32_t scap[kMaxSess];       // entry k's drafts for the next step, at most (0..kBatchDrafts)
-  int32_t spos_end[kMaxSess];   // entry k's rows stay below this position
+  union {
+    int32_t spos_end[kMaxSess];  // entry k's rows stay below this position
+    int32_t stop[kMaxSess];      // a one-session step's: the reply's stop ids, n_stop of them
+  };
   float sthresh[kMaxSess];      // entry k's threshold (kGateThresh)
   // night T2/T4: > 0: the next step's rows in all, at most (the entries' caps may sum past it); the gate then
   // keeps the drafts with the highest survival across the entries (lossless: only which drafts are verified)
-  int32_t rbudget;
+  union {
+    int32_t rbudget;
+    int32_t n_stop;  // a one-session step queued behind another (0: none): it gives way when that one fed a stop token (fed_stop)
+  };
   // wide64: with rbudget > kDecodeRows, rows past kDecodeRows keep only drafts whose survival is at least this
   float wsmin;
   // wide64: the gate's step cost (ms): R <= kDecodeRows:
@@ -217,6 +223,14 @@ struct SpecState {
 
 OPS_HD inline bool gives_way(const StepIn& d, const SampleOut* outs) {
   return d.yields && (reinterpret_cast<const volatile uint32_t&>(outs[(d.step + kOutSlots - 1) % kOutSlots].ctl) & d.yields);
+}
+// Word j of step `o` is a stop id with a word behind it: the reply ended there, and a row of that very step fed it
+OPS_HD inline bool fed_stop(const SampleOut& o, int j, const int32_t* stop, int n_stop) {
+  if (j + 1 >= reinterpret_cast<const volatile int32_t&>(o.rows)) return false;
+  const int32_t t = reinterpret_cast<const volatile int32_t&>(o.row[j].token);
+  for (int k = 0; k < n_stop; ++k)
+    if (t == stop[k]) return true;
+  return false;
 }
 constexpr unsigned kNoBody = 1u << 20;  // a switch's value past its bodies: none runs
 

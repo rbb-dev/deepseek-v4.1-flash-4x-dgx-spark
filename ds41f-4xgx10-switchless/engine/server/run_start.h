@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace runstart {
 
@@ -18,30 +19,75 @@ constexpr double kSpareMs = 20.0;  // and so much of the gap stays free
 struct Kept {
   int32_t pos0 = -1, rows = 0;  // rows 0: none; those chosen for pos0 were not taken
   int32_t tok[kMost] = {};
-  // after a step that chose `n` rows at `pos`: kept when they
-  // follow the history's end (its last token `last`, at `end`)
-  void take(int pos, int n, const int32_t* t, int end, int32_t last, int most) {
+  // after a step that chose `n` rows at `pos`: the first of them,
+  // when they follow the history's end (its last token `last`, at `end`)
+  void take(int pos, int n, const int32_t* t, int end, int32_t last) {
     pos0 = pos, rows = 0;
-    if (n < 1 || n > std::min(most, kMost) || pos != end || t[0] != last) return;
-    rows = n;
-    std::copy(t, t + n, tok);
+    if (n < 1 || pos != end || t[0] != last) return;
+    rows = std::min(n, kMost);
+    std::copy(t, t + rows, tok);
   }
 };
 
 // The rows a request brings to a run at `pos` with `last`;
 // 0: the run cannot start from kept rows.
 // None chosen for `pos`: one row; chosen and not usable: none
-inline int rows_of(const Kept& k, int pos, int32_t last, int pos_end, int most) {
+inline int rows_of(const Kept& k, int pos, int32_t last, int pos_end, int most, bool alone = false) {
   if (pos >= pos_end) return 0;
   if (k.pos0 != pos) return 1;
-  if (k.rows < 1 || k.rows > most || k.tok[0] != last || pos + k.rows > pos_end) return 0;
-  return k.rows;
+  int r = std::min(k.rows, std::max(kAlone, std::min(most, pos_end - pos)));
+  if (alone && r > kAlone) r -= r % 2;
+  if (r < 1 || k.tok[0] != last || pos + r > pos_end) return 0;
+  return r;
+}
+// A step of its own, ms by its rows; ms: those of 1 to kAlone
+inline double alone_ms(const float* ms, int r) {
+  return r <= kAlone ? ms[r - 1] : ms[kAlone - 1] + kLater * (r - kAlone) * (ms[kAlone - 1] - ms[kAlone - 2]);
 }
 
-// The first step from kept rows ends within the decoders' gap:
-// silent_ms so far, first_ms the step, more_ms the kept rows'
-inline bool in_gap(double silent_ms, double first_ms, double more_ms, double gap_ms) {
-  return gap_ms <= 0 || silent_ms + kSlack * (first_ms + std::max(0.0, more_ms)) + kSpareMs <= gap_ms;
+// A step's price in a plan: never under the set one
+inline double plan_price(double learned_ms, double set_ms) {
+#ifdef PICO_LEARNED_ALONE  // test only
+  return learned_ms;
+#else
+  return std::max(learned_ms, set_ms);
+#endif
+}
+// A first step of n replies and `rows` rows; price(r): ms
+template <class Price>
+inline double first_ms(int n, int rows, Price price) {
+#ifdef PICO_FIRST_FIXED  // test only
+  return std::max(75.0, (double)price(n)) + price(rows) - price(n);
+#else
+  (void)n;
+  return price(rows);
+#endif
+}
+// What the gap must leave it
+inline double need_ms(double first_ms) { return first_ms + kSpareMs; }
+// What a read must: as much again for its own plan, or what was
+// learned beyond the step (il::Edge)
+inline double read_leaves_ms(double first_ms, double beyond_ms = 0) { return need_ms(first_ms) + std::max(kSpareMs, beyond_ms); }
+inline bool in_gap(double silent_ms, double first_ms, double gap_ms) { return gap_ms <= 0 || silent_ms + need_ms(first_ms) <= gap_ms; }
+
+// The kept rows of n replies, rows(k) reply k's; 0: one each.
+// Those a step has no room for come off the longest sets.
+// each: what every reply brings
+template <class Rows>
+inline int sum_of(int n, int most, Rows rows, int* each = nullptr) {
+  int sum = 0;
+  std::vector<int> x((size_t)n);
+  for (int k = 0; k < n; ++k) {
+    if (!(x[(size_t)k] = rows(k))) return 0;
+    sum += x[(size_t)k];
+  }
+  for (; sum > most; --sum) {
+    int& longest = *std::max_element(x.begin(), x.end());
+    if (longest <= kAlone) return 0;
+    --longest;
+  }
+  if (each) std::copy(x.begin(), x.end(), each);
+  return sum == n ? 0 : sum;
 }
 
 // Whether that step fits the gap.
@@ -56,14 +102,16 @@ struct First {
   double ms = 0, pass_ms = 0;
 };
 template <class Rows, class Price>
-inline First first_step(int n, int most, Rows rows, Price price, double first_ms, double silent_ms, double gap_ms) {
-  const int sum = sum_of(n, most, rows);
-  if (!sum || !fits(n, sum, price, first_ms, silent_ms, gap_ms)) return {};
-  return {sum, (double)price(sum) - price(n)};
+inline First first_step(int n, int most, Rows rows, Price price, double silent_ms, double gap_ms, int* each = nullptr) {
+  const int sum = sum_of(n, most, rows, each);
+  if (!sum || !fits(n, sum, price, silent_ms, gap_ms)) return {0, first_ms(n, n, price)};
+  return {sum, first_ms(n, sum, price)};
 }
 
 // No rows chosen for `pos`, and room for a draft below pos_end
 inline bool fresh(const Kept& k, int pos, int pos_end) { return k.pos0 != pos && pos + 2 <= pos_end; }
+// The end of a lone run's rows: the last token's own row is one of them.
+inline int rows_end(int64_t limit, int64_t pos0, int64_t max_new) { return (int)std::min(limit, pos0 + max_new + 1); }
 // A draft pass for n replies, as the gap counts it
 inline double pass_ms(int n) { return 3.75 + 0.375 * (n - 1); }
 // The last of `from` to `most` rows up to which ok holds

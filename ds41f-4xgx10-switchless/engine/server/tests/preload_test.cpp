@@ -321,15 +321,13 @@ int main() {
   // at the run's end
   {
     const std::string sv = read("server/serve.cpp");
-    size_t sent = 0, stamped = 0;
-    for (size_t at = sv.find("f.done_sent = true"); at != std::string::npos; at = sv.find("f.done_sent = true", at + 1)) {
-      ++sent;
-      const size_t eol = sv.find('\n', at), next = sv.find('\n', eol + 1);
-      if (sv.substr(at, next - at).find("f.t_done = ") != std::string::npos) ++stamped;
-    }
+    size_t sent = 0, told = 0;
+    for (size_t at = sv.find("f.done_sent = true"); at != std::string::npos; at = sv.find("f.done_sent = true", at + 1)) ++sent;
+    for (size_t at = sv.find("tell_end(f, "); at != std::string::npos; at = sv.find("tell_end(f, ", at + 1)) ++told;
     const std::string fin = body_of(sv, "  void finish(Flight& f, uint32_t why, bool ran = true) {");
     const size_t td = fin.find("const double t_dec"), line_end = fin.find('\n', td);
-    check(sent >= 3 && stamped == sent, "every in-batch DONE stamps its time (f.t_done): " + std::to_string(stamped) + " of " + std::to_string(sent));
+    check(sent == 1 && told == 6 && body_of(sv, "  void tell_end(Flight& f, uint32_t why) {").find("f.done_sent = true, f.t_done = now_s();") != std::string::npos,
+          "a DONE inside a run goes out in one place and stamps its time (f.t_done): " + std::to_string(told) + " ends in runs of one and of several");
     check(td != std::string::npos && fin.substr(td, line_end - td).find("t_done") != std::string::npos,
           "finish()'s DONE line measures the decode to the DONE's time when it went out inside a batch, not to the run's end");
     // a request that ends in the queue, never begun, says nothing of its conversation: no DoneTail, and the epoch's record untouched; a

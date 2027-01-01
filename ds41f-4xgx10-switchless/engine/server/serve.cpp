@@ -6063,16 +6063,22 @@ class Server {
   uint64_t kept_starts_ = 0;  // runs so far that started from kept rows
   // runstart::first_step of n replies
   template <class FlightAt, class End>
-  runstart::First first_step(int n, FlightAt flight, End end, double silent = -1) const {  // silent: first_drafts' figure; -1: measured here
+  runstart::First first_step(int n, FlightAt flight, End end, double silent = -1, int* each = nullptr) const {  // silent: first_drafts' figure; -1: measured here
     return runstart::first_step(
-        n, step_most(n), [&](int k) { return kept_rows(flight(k), end(k), n); }, step_price(n), first_ms_, silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms);
+        n, step_most(n), [&](int k) { return kept_rows(flight(k), end(k), n); }, step_price(n), silent < 0 ? silent_ms(n, flight) : silent, il_.gap_ms, each);
   }
-  int step_most(int n) const { return n > 1 ? std::min(step_rows_cap(m_, n), dspark::Draft::accept_room(n)) : runstart::kAlone; }
+  int step_most(int n) const { return n > 1 ? std::min(m_.spec_batch_rows(), dspark::Draft::accept_room(n)) : m_.record_forms() ? runstart::kMost : runstart::kAlone; }
   // A step of n replies: ms by its rows
   auto step_price(int n) const {
     std::array<float, model::ops::kPriceBodies> p;
-    if (n < 2 || !prices_.fill(n, p.data())) std::copy_n(prices_.set, p.size(), p.begin());
-    return [p, n, this](int r) -> double { return n > 1 ? p[model::ops::spec_body(r)] : o_.spec_row_ms[r - 1]; };
+    if (n < 2 || !prices_.fill(n, p.data())) p.fill(0.f);
+    for (size_t b = 0; b < p.size(); ++b) p[b] = (float)runstart::plan_price(p[b], prices_.set[b]);
+    return [p, n, this](int r) -> double { return n > 1 ? p[model::ops::spec_body(r)] : runstart::alone_ms(o_.spec_row_ms, r); };
+  }
+  // A run's first step, a row for each of n replies: ms
+  double first_ms(size_t n) const {
+    const int k = (int)std::clamp<size_t>(n, 1, model::ops::kMaxSess);
+    return runstart::first_ms(k, k, step_price(k));
   }
   // ms since the oldest last token of n replies
   template <class FlightAt>
@@ -6128,14 +6134,14 @@ class Server {
     const double pass = runstart::pass_ms(m), silent = silent_ms(n, [&](int k) -> const Flight& { return fl[k]; }) + pass;
     const double wait = oldest_wait_ms(now_s()) + pass, bound = rot_.empty() ? 0.0 : (double)o_.wait_bound_ms;  // those that wait for a turn
     const auto price = step_price(n);
-    const int most = runstart::grown(others + m, step_most(n), [&](int r) {
-      return runstart::fits(n, r, price, first_ms_, silent, il_.gap_ms) && runstart::fits(n, r, price, first_ms_, wait, bound);
+    const int most = runstart::grown(others + m, n > 1 ? step_most(n) : runstart::kAlone, [&](int r) {
+      return runstart::fits(n, r, price, silent, il_.gap_ms) && runstart::fits(n, r, price, wait, bound);
     });
     if (most <= others + m) return -1;
     Cmd c = run;
     c.op = kCmdDrafts, c.n = m, c.rows = most - others, c.pos0 = others, c.spec_tok = tok, c.flags = 0;
     std::vector<BatchEntry> x;
-    for (const int k : who) x.push_back(e[k]), x.back().limit = std::min(e[k].limit, e[k].pos0 + (n > 1 ? runstart::kMost : runstart::kAlone));
+    for (const int k : who) x.push_back(e[k]), x.back().limit = std::min(e[k].limit, e[k].pos0 + (n > 1 ? runstart::kMost : runstart::kAlone)), x.back().max_new += n == 1;
     const double t0 = now_s();
     issue(c);
     bcast_payload(ring_, x.data(), x.size() * sizeof(BatchEntry), 0);
@@ -6154,9 +6160,10 @@ class Server {
     const double silent = first_drafts(fl.data(), e, c);
     const auto end = [&](int k) { return (int)std::min<int64_t>(e[k].limit, (int64_t)e[k].pos0 + e[k].max_new); };
     const int n = (int)fl.size();
-    const runstart::First s = first_step(n, [&](int k) -> const Flight& { return fl[(size_t)k]; }, end, silent);
+    std::vector<int> each((size_t)n);
+    const runstart::First s = first_step(n, [&](int k) -> const Flight& { return fl[(size_t)k]; }, end, silent, each.data());
     for (int k = 0; k < n && s.rows; ++k) {
-      e[k].rows = kept_rows(fl[k], end(k), n);
+      e[k].rows = each[(size_t)k];
       std::copy(fl[k].kept.tok + 1, fl[k].kept.tok + e[k].rows, e[k].drafts);
       fl[k].kept_runs += e[k].rows > 1;
     }
@@ -6539,6 +6546,14 @@ class Server {
     S.hist.resize(pos);
   }
 
+  // DSGB10_STOP_GATE=0: the step queued behind a reply's stop token runs (a test control)
+  static bool stop_gate() {
+    static const bool on = [] {
+      const char* e = std::getenv("DSGB10_STOP_GATE");
+      return !(e && *e && std::atoi(e) == 0);
+    }();
+    return on;
+  }
   // Flight f's run alone, in its slot: the decode loop (speculative with drafts, unless --no-spec) from its
   // next token on. Its end (fe::k*), or kPaused / kTurn.
   uint32_t decode_one(Flight& f, bool turns, int tsteps) {
@@ -6549,6 +6564,7 @@ class Server {
     rejoin(*S, pos, h.req_id);
     Cmd c{};
     c.op = kCmdDecode;
+    c.flags = (m_.step_gives_way() ? kYields | (stop_gate() ? kStopGate : 0u) : 0u) | (text_of_[S->slot] == h.req_id ? kTextStays : 0u);
     c.slot = S->slot;
     c.pos0 = pos;
     c.tokens[0] = f.out.back();
@@ -6572,8 +6588,9 @@ class Server {
     runstart::First start{0, first_ms(1)};
     const double silent = c.spec && runstart::on() ? first_drafts(&f, {entry_of(c)}, c) : -1;
     if (c.spec && runstart::may_start(0, burst_ms_ > 0))
-      start = first_step(1, [&](int) -> const Flight& { return f; }, [&](int) { return (int)std::min<int64_t>(c.limit, (int64_t)pos + c.max_new); }, silent);
-    if (start.rows) c.rows = start.rows, std::copy(f.kept.tok, f.kept.tok + start.rows, c.tokens), kept_run_ = true, ++kept_starts_, ++f.kept_runs;
+      start = first_step(1, [&](int) -> const Flight& { return f; }, [&](int) { return runstart::rows_end(c.limit, pos, c.max_new); }, silent);
+    if (start.rows) c.rows = start.rows, std::copy(f.kept.tok, f.kept.tok + start.rows, c.tokens), ++kept_starts_, ++f.kept_runs;
+    starts(1, start);
     if (o_.spec) c.turn_steps = window_count(start);
     if (o_.spec && !turns) weave_into(c);
     // the room for the bookmarks this run can cross (reclaim::run_reach), not for the whole reply's
@@ -6583,7 +6600,7 @@ class Server {
     il::StepClock clock{t_dec};
     issue(c);
     std::vector<int32_t> samples;
-    bool ctl = false, cancel = false, pause = false;
+    bool ctl = false, cancel = false, ended = false, pause = false;
     uint64_t word = 0;  // rank 0's control word: bit 0 stops the response, kCtlPause pauses the run at the end of what is launched
     pause_why_ = lendpace::Why::None;
     // an arrival or cancel ends the run with the queued step
@@ -6600,17 +6617,24 @@ class Server {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
       note_token(f, now_s());
-      if (cancel) return;
+      if (cancel || ended) return;
       if (Io::cancelled(f.rq)) {
         if (!ctl) m_.set_ctl(word |= 1);  // every rank stops after the step that reads it
         ctl = cancel = true;
+        tell_end(f, fe::kCancelled);
         return;
       }
       if (!emit(f, o, row, row + 1 < o.rows)) {  // a row with no token: not sent; the run stops
         if (!ctl) m_.set_ctl(word |= 1);
         ctl = cancel = true;
+        tell_end(f, fe::kError);
         return;
       }  // a paused request's last tokens are sent too: the session holds them
+      if (const bool stop = stop_id(f, f.out.back()); stop || (int)f.out.size() >= max_new) {
+        ended = true;
+        tell_end(f, stop ? fe::kStop : fe::kLength);
+        return;
+      }
       // a new request: this one pauses for its prefill; while long prompts are prefilled, at its window's end instead
       if (!ctl && pause_wanted(false, false)) {
         m_.set_ctl(word |= kCtlPause);
@@ -6779,10 +6803,7 @@ class Server {
         // for the pause check below. The run-end loop sends no second DONE (done_sent); why[k] is kCancelled by cancel[k]. PICO_OLD_RULES: the DONE waited for the run's end.
 #ifndef PICO_OLD_RULES
         ended[k] = 1;
-        run_ended_.insert(f.rq.h.session_id);
-        f.done_sent = true, f.t_done = now_s();
-        const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
-        done(f.rq, fe::kCancelled, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", &tail);
+        tell_end(f, fe::kCancelled);
         if (!(ctl & kCtlPause) && pause_wanted(true, true)) m_.set_ctl(ctl |= kCtlPause);
 #endif
         return;
@@ -6801,10 +6822,7 @@ class Server {
         m_.set_ctl(ctl |= ctlw::entry_bit(k));
 #ifndef PICO_OLD_RULES
         ended[k] = 1;
-        run_ended_.insert(f.rq.h.session_id);
-        f.done_sent = true, f.t_done = now_s();
-        const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
-        done(f.rq, fe::kError, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err, &tail);
+        tell_end(f, fe::kError);
         if (!(ctl & kCtlPause) && pause_wanted(true, true)) m_.set_ctl(ctl |= kCtlPause);
 #endif
         return;
@@ -6814,11 +6832,7 @@ class Server {
       const bool stop = stop_id(f, t), ends = stop || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (ends) {
         ended[k] = 1;
-        run_ended_.insert(f.rq.h.session_id);
-        f.done_sent = true, f.t_done = now_s();
-        // the history ends with the last token fed: the prompt and the response but its last token (this run's ids join `hist` below)
-        const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
-        done(f.rq, stop ? fe::kStop : fe::kLength, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", &tail);
+        tell_end(f, stop ? fe::kStop : fe::kLength);
       }
       if (!(ctl & kCtlPause) && (pause_wanted(true, ends) || (ends && refill_due())))
         m_.set_ctl(ctl |= kCtlPause);
@@ -7220,6 +7234,13 @@ class Server {
     return t;
   }
   std::vector<uint64_t> reported_kept_;
+  // ends a reply inside a run: sends its DONE, frees its line
+  void tell_end(Flight& f, uint32_t why) {
+    run_ended_.insert(f.rq.h.session_id);
+    f.done_sent = true, f.t_done = now_s();
+    const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
+    done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, why == fe::kError ? f.err : "", &tail);
+  }
 
   // A pulling request's read ended (pf_end): its image rows go back to the pool now, what it knew written with them (the next read encodes
   // again what it reaches), and its slots (a frame still coming for it is dropped).
