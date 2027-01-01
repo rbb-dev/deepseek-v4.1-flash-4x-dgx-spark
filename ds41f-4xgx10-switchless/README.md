@@ -148,11 +148,11 @@ directory, unless a step says otherwise; the times are this project's. Each comm
   engine converts its FP8 and FP4 weights to its own layout and re-quantises nothing.
 
 **2. Build** on rank 0, for `sm_121a` (GB10 alone) with CUDA 13.0's `nvcc`; the scripts copy the binaries
-to the other boxes. More jobs take more memory, and an OOM can hang a GB10:
+to the other boxes. Stop the engine first: it leaves a build too little memory, and an OOM can hang a GB10:
 
 ```bash
-cmake -S engine -B engine/build && cmake --build engine/build -j4    # 2 s + 54 s
-(cd frontend && cargo build --release -j4)                           # 13 s once its crates are fetched
+cmake -S engine -B engine/build && cmake --build engine/build -j"$(nproc)"
+(cd frontend && cargo build --release -j"$(nproc)")
 ```
 
 **3. The fleet file.** [`fleet/homelab.conf`](fleet/homelab.conf) describes this project's boxes. Copy it,
@@ -389,8 +389,8 @@ engine/                the engine, C++20/CUDA for sm_121a (CMake; one subdirecto
 frontend/              Rust: OpenAI API, chat encoding, BPE tokeniser (docs/protocol.md)
 ```
 
-Build the engine with `cmake -S engine -B engine/build && cmake --build engine/build -j4` (more jobs need
-more memory, and an OOM can hang a GB10), and the front-end, `dsfront`, with `cargo build --release` in
+Build the engine with `cmake -S engine -B engine/build && cmake --build engine/build -j"$(nproc)"` (with
+the engine stopped), and the front-end, `dsfront`, with `cargo build --release` in
 `frontend/`. `cargo test --release` there runs its unit tests, and `frontend/tools/smoke_test.py` (its
 header gives the commands) checks it end to end against `dsfront mock-engine`, with no GPU.
 

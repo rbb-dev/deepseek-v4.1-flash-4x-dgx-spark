@@ -133,7 +133,7 @@ On rank 0, from `ds41f-4xgx10-switchless`, for `sm_121a` with CUDA 13.0's `nvcc`
 jobs takes a lot of memory and an out-of-memory stop can hang a GB10:
 
 ```bash
-cmake -S engine -B engine/build && cmake --build engine/build -j"$(nproc)"
+cmake -S engine -B engine/build && cmake --build engine/build -j"$(nproc)" --target dsgb10_rank dsw_convert dsw_verify dsw_load engram_pack ring_test
 (cd frontend && cargo build --release -j"$(nproc)")
 ```
 

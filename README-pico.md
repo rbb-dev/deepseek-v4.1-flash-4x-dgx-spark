@@ -156,10 +156,11 @@ This is the exact build behind the numbers above (the engine source in this repo
   1  hardware ....... 4x DGX Spark (GB10, 128 GB), ConnectX-7 links. We run TP4 through a 200G RoCE
                       switch; upstream's switchless ring is the other supported cabling.
   2  base setup ..... follow ds41f-4xgx10-switchless/README.md "How to use" (build, fleet file,
-                      weights, Engram shards). Build from THIS repo, not upstream:
+                      weights, Engram shards). Build from THIS repo, not upstream,
+                      with the engine stopped:
                         cd ds41f-4xgx10-switchless
-                        cmake -S engine -B engine/build && cmake --build engine/build -j4
-                        (cd frontend && cargo build --release -j4)
+                        cmake -S engine -B engine/build && cmake --build engine/build -j"$(nproc)"
+                        (cd frontend && cargo build --release -j"$(nproc)")
   3  gate weights ... copy ds41f-4xgx10-switchless/tools/stack4/cfmlp_cml.bin to the SAME path on
                       all four boxes (e.g. ~/cfmlp_cml.bin). The engine exits at start without it.
   4  engine args .... the block below, through service.sh

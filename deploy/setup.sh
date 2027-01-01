@@ -244,8 +244,11 @@ step_build() {
   # every core unless setup.conf's BUILD_JOBS says otherwise: setup runs only with the engine stopped (refuse_beside_a_running_engine)
   local jobs=${BUILD_JOBS:-$(nproc)}
   [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "BUILD_JOBS in setup.conf is '$jobs': a whole number of jobs, or empty for every core"
+  # an engine of any kind holds most of a Spark's memory
+  local free; free=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' "${SETUP_MEMINFO:-/proc/meminfo}")
+  (( free >= 16 )) || die "only $free GiB of memory are free on this Spark: another engine or program holds the rest. Stop it, then run setup again"
   say "building the engine with $jobs jobs (the output goes to $LOG/setup-build.log)"
-  { cmake -S "$SRC/engine" -B "$B" && cmake --build "$B" -j"$jobs"; } > "$LOG/setup-build.log" 2>&1 || die "the engine's build failed: $LOG/setup-build.log"
+  { cmake -S "$SRC/engine" -B "$B" && cmake --build "$B" -j"$jobs" --target dsgb10_rank dsw_convert dsw_verify dsw_load engram_pack ring_test; } > "$LOG/setup-build.log" 2>&1 || die "the engine's build failed: $LOG/setup-build.log"
   say "building the front-end with $jobs jobs"
   (cd "$SRC/frontend" && cargo build --release -j"$jobs") >> "$LOG/setup-build.log" 2>&1 || die "the front-end's build failed: $LOG/setup-build.log"
   make -C "$REPO/deploy/fabric-xfer" >> "$LOG/setup-build.log" 2>&1 || die "the file copy's build failed: $LOG/setup-build.log"
@@ -617,6 +620,7 @@ print(f"  the API answers: {plain} and {', '.join(aliases)}, a text answer, and 
 EOF
   local lan; lan=$(sed -n 's/^LAN_ADDR=//p' "$PICO/pico.env")
   say "pico is serving: http://$lan:8000/v1 (OpenAI and Anthropic APIs), the dashboard at http://$lan:8000/dashboard, the key in $PICO/api-key"
+  say "ADVISED: reboot all four Sparks now. The engine takes its memory when it starts and is fastest when that memory is in one piece; without a reboot it writes 1 to 2 % slower. It starts by itself afterwards"
 }
 
 # setup replaces the binaries and starts the services; beside a running engine the old one would keep serving, and one that is starting
