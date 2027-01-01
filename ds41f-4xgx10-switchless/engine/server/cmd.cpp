@@ -604,6 +604,14 @@ struct Weave {
   }
 };
 
+// a queued step that gives way: only its end is read
+void gave_way(model::Model& m, Watchdog& wd, uint64_t id) {
+  m.engram_none();
+  wd.started = now_s();
+  const model::SampleOut& o = m.wait(id);
+  wd.started = 0;
+}
+
 // decode_loop with DSpark (cmd.h)
 DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on, const OnStep& step) {
   Weave weave(m, c);
@@ -691,12 +699,13 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   lendride::Seen lend_seen;
   if (c.ahead && c.pos0 + rows0 <= feed && turns::solo_may_launch(launched, c.turn_steps, paused) &&
       (rows0 == 1 || turns::solo_ahead_keeps_window(c.pos0, rows0, kR, next_snap)))
-    verify_next(c.pos0 + rows0 + kR, launched), ++launched;
+    verify_next(c.pos0 + rows0 + kR, launched, true), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     if (g_log_detail) g_t_wait.push_back(now_s());
+    if (gone) gave_way(m, wd, first + i + 1), --launched;
     if (i + 1 < launched) m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
 #ifdef DSGB10_DEV
     if (mhf) {  // the step's rows of main_hidden
@@ -788,7 +797,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     if (stop && i + 1 < launched) {  // the queued step still runs
       wd.started = now_s();
-      const model::SampleOut& q = m.wait(first + i + 1);
+      const model::SampleOut& q = m.wait(first + i + 1 + gone);
       wd.started = 0;
       e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kBlock));
       next_ran = true;
@@ -822,7 +831,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
     if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps, paused) &&
         turns::solo_ahead_keeps_window(o.next_pos0, o.next_rows, kR, next_snap))
-      verify_next(o.next_pos0 + o.next_rows + kR, launched), ++launched;
+      verify_next(o.next_pos0 + o.next_rows + kR, launched, true), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
     if (step) step();
   }
@@ -1150,6 +1159,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   };
   struct Step {
     uint64_t id = 0;
+    bool yields = false;  // gives way to a pause the step before reads
     bool late = false;  // a verify step whose Engram lookups wait for its rows (engram_late_rows)
     char on[model::ops::kMaxSess] = {};
     int S = 0, g = 0;  // the entries on; their group
@@ -1193,7 +1203,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // by their count; the first step given (one row per entry), the others verify steps (the rows the step
   // before chose), bound by their rows' last position at most: queued ahead, every draft of the step
   // before accepted and kD more rows after them.
-  auto launch = [&](bool given, bool ahead) {
+  auto launch = [&](bool given, bool ahead, const char* only = nullptr) {  // only: these entries
     model::SpecBatch b;
     Step s;
     int S = 0, bound = 0, lim = INT32_MAX;
@@ -1205,7 +1215,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     {
       int rows_in = 0;
       for (int k = 0; k < n; ++k)
-        if (turns::in_step(k, groups, cur, on_now(k), given || groups < 2)) take[k] = 1, ++S, rows_in += given ? 1 : nx[k].rows;
+        if (only ? only[k] != 0 : turns::in_step(k, groups, cur, on_now(k), given || groups < 2)) take[k] = 1, ++S, rows_in += given ? 1 : nx[k].rows;
       if (!given && groups > 1) {
         const int lim_rows = S >= 6 ? m.spec_batch_rows() : model::kDecodeRows;
         for (int k = 0; k < n; ++k)
@@ -1224,6 +1234,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.n = n;
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
+    s.yields = ahead && keep_q && groups < 2 && (c.flags & kYields) && turns::yields(launched_n);
+    b.cfg.yields = s.yields ? kCtlPause : 0;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
     std::copy(c.price, c.price + model::ops::kPriceBodies, b.price);
     b.nudge = given ? 0 : StepPrices::nudge(tick, c.trial_every);
@@ -1302,6 +1314,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       nx[k].rows = o.next_srows[k], nx[k].pos0 = o.next_spos0[k];
       std::copy(o.next_stok[k], o.next_stok[k] + model::ops::kSessTok, nx[k].tok);
     }
+    const bool gone = !q.empty() && q.front().yields && (o.ctl & kCtlPause);
+    if (gone) gave_way(m, wd, q.front().id), q.pop_front();
     if (!q.empty() && q.front().late) late_rows(q.front());  // the step queued ahead: its rows are known now
     if (g_log_detail) g_t_late.push_back(now_s());
     if (i > 1 && prices) learn(m.gpu_ms(prev_id));  // the step before is done (the first is the given one)
@@ -1363,7 +1377,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       const bool next_takes = groups < 2 || (q.empty() && turns::group_of(k, groups) == peek_group());
       const turns::Settle how = turns::settle(!q.empty() && q.front().on[k], H[k] > F[k] && H[k] <= feed[k], may_launch() && next_takes,
                                               d.why == kEndPause || d.why == kEndTurn);
-      if (how == turns::Settle::Pend) {  // its rows in the step queued still run: the KV of its last token too
+      if (gone && d.why != kEndPause && H[k] > F[k] && H[k] <= feed[k]) {  // the step that would have fed it gave way
+        feeds[(size_t)k] = pend[k] = 1, nx[k].rows = 1;
+      } else if (how == turns::Settle::Pend) {  // its rows in the queued step still run
         pend[k] = 1;
       } else if (how == turns::Settle::FedByNext) {  // the next step launched feeds its last token
         pend[k] = 0;
@@ -1389,6 +1405,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         }
       }
     }
+    if (std::find(feeds.begin(), feeds.end(), 1) != feeds.end()) launch(true, false, feeds.data());
     bool any = false;
     for (int k = 0; k < n; ++k) any |= on_now(k);
     if (!q.empty() || (any && may_launch())) ride_lend(lend_seen, o.ctl, m, wd);

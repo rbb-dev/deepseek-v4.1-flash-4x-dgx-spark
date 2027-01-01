@@ -250,6 +250,15 @@ inline bool solo_may_launch(int launched, int count, bool paused) {
   return count <= 0 || launched < count;
 #endif
 }
+// Whether the step queued as number `launched` of its run (from 0) gives way to a pause: a run keeps its first three steps.
+inline bool yields(int launched) {
+#ifdef PICO_QUEUED_RUNS  // test only
+  (void)launched;
+  return false;
+#else
+  return launched >= 3;
+#endif
+}
 // Whether spec_loop may queue a step behind one that is not read yet: that one has the rows [pos, pos + rows), the queued one starts behind its last accepted
 // row and its own last row lies at most `reach` further. A window bookmark at b copies the keys b - 128 .. b - 1 out of a ring of 256 when the step that passed
 // b is read, behind everything queued: a queued row at b + 128 or later would have taken their places. next: the first bookmark not made yet.

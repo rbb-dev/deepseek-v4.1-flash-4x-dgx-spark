@@ -93,10 +93,11 @@ def main(argv=None):
         gone[r] = n
         return 1e3 * (done(r)[0]['done']['t'] - t)
 
+    took_of = {}
     for n in LENS:
         writing()
         whole = done(go('ours', ours[n]))[0]
-        took = whole['t_tok'][0] - whole['t_submit']
+        took = took_of[n] = whole['t_tok'][0] - whole['t_submit']
         late, bad, cached = [], [], []
         for k in range(a.points):
             writing()
@@ -109,6 +110,18 @@ def main(argv=None):
         print('%d tokens, read in %.2f s beside the reply: ended %s ms after the client left; again with %s from the cache' % (n, took, ' '.join('%.0f' % x for x in late), ' '.join(map(str, cached))))
         check(equal(whole, refs[n]) and not bad, 'every reply is the one it gives alone' + (': not ' + ', '.join(bad) if bad else ''))
         check(max(late) <= a.limit_ms, 'within %.0f ms' % a.limit_ms)
+
+    def in_replay():
+        return any(of == 40 and at >= 20 and rows > 128 for _, rows, _, at, of in drops())
+
+    n, bad, tries = min(LENS), 0, 0
+    while not in_replay() and tries < 24:  # a prompt's replay is short: clients leave later and later until one meets it
+        writing()
+        s = next(sess)
+        leave(n, ours[n], s, took_of[n] * (0.5 + 0.5 * tries / 24))
+        bad += not equal(done(go('ours', ours[n], s))[0], refs[n])
+        tries += 1
+    check(not bad, '%d tokens, left %d more times towards the end of its read: every reply is the one it gives undisturbed' % (n, tries))
 
     def steps(t0):  # of the reply beside them since t0
         t = [x for x in e.recs[writers[-1]]['t_tok'] if x > t0]
@@ -157,7 +170,7 @@ def main(argv=None):
         print('  %d tokens: let go of before layer %s' % (n, ', '.join(mine) or '- (none)'))
     check(any(rows > 8192 and of == 20 for _, rows, _, _, of in all_drops), 'CONTROL: a pass that is not the last one, of more than 8,192 rows')
     check(any(of == 40 and at < 20 and rows > 128 for _, rows, _, at, of in all_drops), 'CONTROL: a prompt\'s last pass, before its replay')
-    check(any(of == 40 and at >= 20 and rows > 128 for _, rows, _, at, of in all_drops), 'CONTROL: one in its replay')
+    check(in_replay(), 'CONTROL: one in its replay')
     check(any(rows <= 128 for _, rows, *_ in all_drops), 'CONTROL: a pass of at most 128 rows')
     big, back = [d for d in all_drops if d[1] > 8192], [n for n in (int(m.group(1)) for m in BACK.finditer(log)) if n >= 5]
     check(len(back) >= len(big), 'the memory of each of %d passes of more than 8,192 rows went back to the pool (%s numbers)' % (len(big), ' '.join(map(str, back))))

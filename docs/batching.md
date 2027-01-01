@@ -10,6 +10,16 @@ A request whose output ends while others in its batch go on gets its DONE at onc
 completes a response only on DONE). The run goes on for the others and finishes that request's session at the run's end; a new
 request for the same session waits for that, and its arrival pauses the run.
 
+## A request that arrives while others decode
+
+Rank 0 looks for arrivals while it waits for a step, from a run's second step on. When the new request can have a line, the control word reaches the
+step in progress, and the run ends with it. The step queued behind it reads, on every Spark, the word that step was given, and gives way: none of its
+layers run, the replies' state stays as it is, and the rows chosen for it start the next run. A reply that ended in the step in progress gets its last
+seen at that step's end. So it is with every pause of a run: a cancel, a change of the pool's memory, a turn's end.
+
+One that no line is free for ends no run, and the window that decoding sessions have beside a prompt keeps its steps, unless the run carries that prompt's
+layers: any arrival ends such a run ([interleave.md](interleave.md)).
+
 ## Long prompts beside decoding sessions
 
 A long prompt is processed in pieces between the decoding sessions' steps, and the decoders get a set share of the time between
@@ -230,7 +240,7 @@ When more requests decode than a step holds, the decoders take turns by one rule
 - **Order.** The request longest without a token decodes first; of equals, the one that waited more recently goes first, then the
   lower request id. A request just prefilled goes by the same order, so in a burst the earliest arrivals decode first.
 - **Length.** A turn ends on the clock. After every step rank 0 holds L, the time between the run's last two steps, and F, the
-  measured time of a run's first step; the run pauses when `age + 3 L + F + m` reaches the bound `--wait-bound-ms` (2,000), with
+  learned price of the next run's first step; the run pauses when `age + 3 L + F + m` reaches the bound `--wait-bound-ms` (2,000), with
   `age` the time the request longest without a token has waited: one step until the next check, two for the pause to land, F for
   the waiter's first token, and m the margin: the largest amount by which the last 8 turns' measured gaps passed their forecast
   (one step until 8 turns are measured). The step count in the command is a plan from the last measured step of the run that ended.
@@ -238,8 +248,8 @@ When more requests decode than a step holds, the decoders take turns by one rule
   after every turn and when a request ends, and the run ends for it as soon as it can have what it waits for.
   Of the requests parked on the SSD only the one there longest is asked for. If a run was ended for nothing, that request is not asked about for a second; a queued
   request's question is not affected.
-- **Seats.** A seat that frees inside a run (a request that ended) is refilled when that pays, and a pause keeps the tokens of the
-  step already queued. An entry that ends by its length in a run's last step is finished at once, its history ending before its
+- **Seats.** A seat that frees inside a run (a request that ended) is refilled when that pays, and a pause keeps the tokens of a
+  queued step that still runs. An entry that ends by its length in a run's last step is finished at once, its history ending before its
   last token, which is what its DONE reports.
 - **Bound.** `--wait-bound-ms` is the longest a request goes without a token while others decode (0 means no turns; otherwise 100 or
   more). `--slice N` is a test control: turns of N tokens, a request out of its prompt first, 0 for
@@ -251,10 +261,11 @@ Tests: `turns_test`, `turns_gap_test.py`.
 
 Copy drafting appends at most 7 drafts to the bonus token of a session's step (8 rows) unless a copy holds for long. A request that decodes alone and rewrites text
 it holds can verify far more in one step. With `DSGB10_COPY_ROWS=32`, `64` or `128` (and `DSGB10_COPY=1`) the one-session step graph holds one
-more body for each of the buckets of 32, 64 and 128 rows up to it, captured with the exact kernels of [Exact shared steps](#exact-shared-steps) in
-force whatever `DSGB10_WIDE_EXACT` says, and a step of 29 to 32, 57 to 64 or 113 to 128 rows takes its bucket's body; steps of 1 to 8 rows keep
-their bodies (certified or plain). With `8`, the graph is the one without long steps, node for node. Each body ends with its own sampler
-launch (the exact ones' grid is 64 blocks, 128 for the 128-row body), the draft module accepts a long step's last 8 final rows first and the earlier ones in a
+more body for each of the buckets of 24 and 32 rows, of 48 and 64 rows from `64` on, and of 96 and 128 rows with `128`, captured with the exact
+kernels of [Exact shared steps](#exact-shared-steps) in force whatever `DSGB10_WIDE_EXACT` says, and a step of 21 to 24, 29 to 32, 41 to 48, 57 to
+64, 81 to 96 or 113 to 128 rows takes its bucket's body. With record drafts on, a copy step of 10, 12, 14 or 16 rows takes the record drafts' body
+of that size. Steps of 1 to 8 rows keep their bodies (certified or plain). With `8`, the graph is the one without long steps, node for node. Each
+body ends with its own sampler launch (the exact ones' grid is 64 blocks, 96 for the 96-row body, 128 for the 128-row body), the draft module accepts a long step's last 8 final rows first and the earlier ones in a
 loop of chunks of 8, and the three ratio-2 compressor carries, which keep a call's last 16 rows by position, get the step's last 16
 final rows back from the projections the body saved (a rejected row's projection must not stay in them). 128 rows are the most: with the 128
 positions before them they fill a window's ring of 256.
@@ -266,7 +277,7 @@ tail. A ladder of up to four rungs (7, 31, 63, 127 drafts) climbs by one after a
 walked the cursor, and enters from the first rung only when the match is at least `DSGB10_COPY_ENTER << fails` long; any other step
 sets it to the first rung. A long step not accepted whole adds one to `fails` (at most 3); one accepted whole clears it. A long
 step's drafts are the source's tokens alone (no chain drafts, no short proposal), cut at the first token that is not a real id and
-fitted to a body that exists (`copy_fit`: never 9 to 16 rows, never a bucket without an exact body). The learner's record of a
+fitted to a body that exists (`copy_fit`: never a bucket without an exact body, and of 9 to 16 rows only the record drafts' sizes). The learner's record of a
 long step is void, so its counts keep describing proposals of at most 7 rows. The cursor carries the position it was left at: a step
 run by another graph (the unit rode a batch step) does not match, and the cursor is dropped. A request's first step starts it over.
 
@@ -278,7 +289,8 @@ at most 0.6, so that they go first and push out no likely draft of another sessi
 (`verify_reach`) widen to 63 rows (127 with `128`), and the draft rate and the step-cost model are not fed by long steps.
 
 Settings (on every Spark; a value outside its range stops the start): `DSGB10_COPY_ROWS` 8 (no long steps; the engine's own default),
-32, 64 or 128 (served: 128; 32: the 32-row body, 31 drafts; 64: that and the 64-row body, 63 drafts; 128: all three, 127 drafts), `DSGB10_COPY_ENTER` 8 to 72, default 32. Memory: one more body each (a graph of the one-session
+32, 64 or 128 (served: 128; 32: the 24- and 32-row bodies, 31 drafts; 64: also the 48- and 64-row ones, 63 drafts; 128: also the 96- and
+128-row ones, 127 drafts), `DSGB10_COPY_ENTER` 8 to 72, default 32. Memory: one more body each (a graph of the one-session
 step is about 30 MiB per body, the start prints the figure) and 0.75 MiB of saved projections. Test-only: `DSGB10_TF_SOLO=1` with
 `DSGB10_TF_SESSROWS=1` runs the tool's teacher-forced given steps of more than 16 rows as an exact body. Based on pico-dgx-ds4's
 `0580fe6` by Pico.

@@ -34,9 +34,16 @@ def build(tree, out, test):
     return (None, 'build: ' + (c.stderr.strip().splitlines() or ['?'])[0][:120]) if c.returncode else (exe, '')
 
 
-def run(exe):
-    r = subprocess.run([exe], capture_output=True, text=True)
-    return r.returncode, next((l for l in r.stdout.splitlines() if l.startswith('FAIL')), '')[5:95]
+def run(exe, most=300):
+    """A defect can leave the ranks of a test waiting for each other: that is caught too"""
+    p = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        out = p.communicate(timeout=most)[0]
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return -1, 'it does not end within %d s' % most
+    return p.returncode, next((l for l in out.splitlines() if l.startswith('FAIL')), '')[5:95]
 
 
 # a test that includes engine files is built again for each
@@ -52,6 +59,7 @@ for j in JUDGES:
 
 # (name, file, old, new): `old` must occur exactly once; new '' deletes it
 MUTS = [
+    ("the step that feeds a last token makes guesses", 'server/cmd.cpp', 'cfg.max_drafts = 0, cfg.yields = 0;', 'cfg.yields = 0;'),
     # the statistics
     # a run's first drafts
     ("a run of one never gets first drafts", 'server/serve.cpp', 'c.spec && runstart::on() ? first_drafts(&f, {entry_of(c)}, c) : -1;', '-1;'),
@@ -69,7 +77,7 @@ MUTS = [
     ("the gate does not hear of the others", 'server/cmd.cpp', ', b.with_rows = c.pos0, b.with_tok = (float)c.spec_tok;', ';'),
     ("the other ranks keep no record of the pass's tokens", 'server/cmd.cpp', '      mirror_note(mirrors, e);\n      run_drafts(', '      run_drafts('),
     ("first drafts are made and not kept", 'server/serve.cpp', 'fl[who[j]].kept = got[j], ', ''),
-    ("the edge learns from a run behind a pass", 'server/serve.cpp', '    kept_run_ = true;\n    const double took', '    const double took'),
+    ("every run's is", 'server/serve.cpp', 'reads + (il_.edge_measured ? start_ms_ : start_more_)', 'reads'),
     ("the learners take the pass for a verify step", 'model/spec.cu', '  in.step = (uint32_t)n;\n  spec_fill_batch(in, ops::kSpecGiven, b);\n  step_rope(in, [&](int r) { return slot_fac[b.slot[std::min(r, S - 1)]]; });', '  in.step = (uint32_t)n;\n  spec_fill_batch(in, ops::kSpecVerify, b);\n  step_rope(in, [&](int r) { return slot_fac[b.slot[std::min(r, S - 1)]]; });'),
     ("first drafts start one position late", 'model/spec.cu', 'idx[k] = k, anchor[k] = pos - 1;', 'idx[k] = k, anchor[k] = pos;'),
     ("the depth rule learns from first drafts", 'model/spec.cu', '  spec_gate_entries(nullptr, b.with_rows, b.with_tok);', '  spec_gate_entries(sp.depth, b.with_rows, b.with_tok);'),
@@ -138,6 +146,14 @@ MUTS = [
     ("the attention's bulk end lets go of the stream", 'model/model.cu', 'a_pre, mid, yraw, sub, nullptr, st, keep);', 'a_pre, mid, yraw, sub, nullptr, st);'),
     ("the experts' end lets go of the stream", 'model/model.cu', 'next_pm, x, yraw, dumps ? sub : nullptr, st, keep);', 'next_pm, x, yraw, dumps ? sub : nullptr, st);'),
     ("the experts' bulk end lets go of the stream", 'model/model.cu', 'next_pm, x, yraw, sub, ymoe, st, keep);', 'next_pm, x, yraw, sub, ymoe, st);'),
+    ("a first step is planned with a fixed time", 'server/run_start.h', '  return price(rows);\n', '  return 75.0;\n'),
+    ("the learned price stands alone", 'server/run_start.h', 'return std::max(learned_ms, set_ms);', 'return learned_ms;'),
+    ("a read leaves nothing for its own plan", 'server/run_start.h', 'return need_ms(first_ms) + std::max(kSpareMs, beyond_ms);', 'return need_ms(first_ms) + beyond_ms;'),
+    ("there are no prices before the first shared run", 'server/serve.cpp', '    step_prices_start(prices_, m_), prices_.log = false;\n', ''),
+    ("a first step needs its price and no more", 'server/run_start.h', 'return first_ms + kSpareMs;', 'return first_ms;'),
+    ("a read leaves what lies beyond the step no room", 'server/serve.cpp', 'read_leaves_ms(first_ms(n), edge_.ms + edge_.margin())', 'read_leaves_ms(first_ms(n))'),
+    ("the clock forgets those that wait", 'server/serve.cpp', 'first_ms(rot_.size() + n)', 'first_ms(n)'),
+    ("a window of one step is two", 'server/interleave.h', '  if (kept && window_ms <= step_ms) return 1;\n', ''),
     ("a run's first step costs the same with any number of replies", 'server/serve.cpp', 'edge_of(decoders_now() + more)', 'edge_ms(plan_step_ms(decoders_now() + more))'),
     ("the lease notes wait for the run's end", 'server/serve.cpp', '    const bool asks = lease_notes() && !ride_.limits();\n', '    const bool asks = false;\n'),
     ("each lease note ends the run", 'server/serve.cpp', 'lease_notes() && !ride_.limits();', 'lease_notes();'),
@@ -160,7 +176,6 @@ MUTS = [
     ("a run carries the pass to its last cut", 'server/interleave.h', 'if (s.end == from || longest < least) least = longest, s.end = end;', 'least = longest, s.end = end;'),
     ("a short prompt is read whole", 'server/serve.cpp', 'if (goes_in_parts(f, rows, resume) || paused_on(f.whole_set))', 'if (paused_on(f.whole_set))'),
     ("a whole read on the row set of a paused pass", 'server/serve.cpp', 'if (goes_in_parts(f, rows, resume) || paused_on(f.whole_set)) return false;', 'if (goes_in_parts(f, rows, resume)) return false;'),
-    ("a read at once chooses its row set again", 'server/serve.cpp', 'r.whole && f.whole_set >= 0 && m_.prefill_rows_cap(f.whole_set) > 0 ? f.whole_set : rows_set_of(', 'rows_set_of('),
     ("a scored prompt is judged for the lent set", 'server/serve.cpp', 'rows_set_of((f.rq.h.flags & fe::kFlagPromptLp) != 0, rows);', 'rows_set_of(false, rows);'),
     ("a read whose pass another finished ends later", 'server/serve.cpp', '      if (first && first->r.pos >= first->r.n) read_ends(*first, false);\n', ''),
     ("a kept end is made of whatever pass sampled last", 'server/serve.cpp', 'snaps, r.sampled == sampled_)', 'snaps)'),
@@ -174,7 +189,6 @@ MUTS = [
     ("a read that cannot wait takes the paused pass's rows", 'server/serve.cpp', '      if (first) pf_piece(first->r, 0, 0);\n', ''),
     ("a run carries a pass that a resume has finished", 'server/serve.cpp', 'if (weave_rate_ < 1 || !m_.prefill_paused(weave_set_)) return;', 'if (weave_rate_ < 1) return;'),
     ("a scored prompt pauses", 'server/serve.cpp', ' && (resume || !(f.rq.h.flags & fe::kFlagPromptLp)) &&', ' &&'),
-    ("a prompt with images pauses", 'server/serve.cpp', 'm_.spec() && !image_read(f, rows, resume) &&', 'm_.spec() &&'),
     ("prompts that come together are always parted", 'server/serve.cpp', '(sliced ? !r.mid_rows : budget || !dec)', '!sliced && (budget || !dec)'),
     ("the replay's rows for the draft windows are left half made", 'model/prefill.cu', '  for (int L = 20; L < kLayers; ++L) {\n    if (L <= kSpecLayer0 && pause_at(L)) return;\n', '  for (int L = 20; L < kLayers; ++L) {\n    if (pause_at(L)) return;\n'),
     ("the replay never pauses", 'model/prefill.cu', '  for (int L = 20; L < kLayers; ++L) {\n    if (L <= kSpecLayer0 && pause_at(L)) return;\n', '  for (int L = 20; L < kLayers; ++L) {\n'),
@@ -183,13 +197,11 @@ MUTS = [
     ("both row sets share one paused pass", 'model/prefill.h', 'return slice[rs == &rows ? 0 : 1];', 'return slice[0];'),
     # a request whose client has left
     ("a run does not see a waiting client leave", 'server/serve.cpp', '    if (cancel_ends_run()) return true;\n', ''),
-    ("a cancel ends one reply's run with layers one step late", 'server/serve.cpp', 'if (!io_.submit_waiting() && !cancel_ends_run()) return false;\n        m_.set_ctl(word |= kCtlPause);', 'if (!io_.submit_waiting()) return false;\n        m_.set_ctl(word |= kCtlPause);'),
-    ("a cancel ends a shared run with layers one step late", 'server/serve.cpp', 'if (!io_.submit_waiting() && !cancel_ends_run()) return false;\n        m_.set_ctl(ctl |= kCtlPause);', 'if (!io_.submit_waiting()) return false;\n        m_.set_ctl(ctl |= kCtlPause);'),
+    ("a cancel ends one reply's run with layers one step late", 'server/serve.cpp', 'if (!arrival_ends(samples.empty()) && !(weaving_ && cancel_ends_run())) return false;', 'if (!arrival_ends(samples.empty())) return false;'),
+    ("a cancel ends a shared run with layers one step late", 'server/serve.cpp', 'if (!arrival_ends(steps_done == 0) && !(weaving_ && cancel_ends_run())) return false;', 'if (!arrival_ends(steps_done == 0)) return false;'),
     ("a closed connection ends no run", 'server/serve.cpp', '++g_cancels, shutdown(', 'shutdown('),
     ("a prompt that has begun waits for its turn to end", 'server/serve.cpp', '      if (x.begun) {\n        x.r.cancelled = true;\n        read_ends(x, false);\n', '      if (x.begun) {\n        ++i;\n'),
     ("a paused pass is read to its end for nobody", 'server/serve.cpp', '      if (more) drop_pass(r);\n', ''),
-    ("the window a dropped pass wrote over is trusted", 'server/serve.cpp', '    S->w = std::max(S->w, r.pos + r.mid_rows);\n', ''),
-    ("the bookmarks of a dropped pass stay", 'server/serve.cpp', '    state({{kStDrop, S->h, r.pos, 0}});\n', ''),
     ("an end bookmark is made of a dropped pass's rings", 'server/serve.cpp', 'pass_paused(&x) || !restartplan::ring_has(E, x.lo, x.w))', 'pass_paused(&x))'),
     ("a dropped pass's memory stays with the line", 'server/serve.cpp', '    if (S && S->slot >= 0 && !restartplan::ring_has((int)S->hist.size(), S->lo, S->w)) persist_slot(S->slot, true);', '    '),
     ("the ranks read on what rank 0 dropped", 'server/cmd.cpp', '  if (c.flags & kPfDrop) return m.prefill_drop(c.rows_set), ~0ull;\n', ''),
@@ -200,8 +212,8 @@ MUTS = [
     # the replies' drafts in the window beside a prompt
     ("the window throws the replies' drafts away", 'server/run_start.h', '  return on() && (window || steps != 1);', '  return on() && !window && steps != 1;'),
     ("a shared window throws them away", 'server/serve.cpp', 'runstart::may_start(c.turn_steps, burst_ms_ > 0)) start =', 'burst_ms_ <= 0 && runstart::may_start(c.turn_steps, false)) start ='),
-    ("the window is planned without its first step's drafts", 'server/serve.cpp', 'il::window_steps(burst_ms_, first_ms_ + s.more_ms, weave_step_ms_, s.rows > 0)', 'il::window_steps(burst_ms_, first_ms_, weave_step_ms_)'),
-    ("a part leaves no room for them", 'server/serve.cpp', '        if (dec && sliced) sz += next_first().more_ms;\n', ''),
+    ("the window is planned without its first step's drafts", 'server/serve.cpp', 'il::window_steps(burst_ms_, s.ms, weave_step_ms_, s.rows > 0)', 'il::window_steps(burst_ms_, first_ms(1), weave_step_ms_)'),
+    ("a part leaves no room for them", 'server/serve.cpp', 'return il_.edge_measured ? start_need(decoders_now()) :', 'return il_.edge_measured ? first_ms(decoders_now()) :'),
     ("the parts are chosen without the limit", 'server/serve.cpp', 'il::part_ms(slice_cost_.read_ms(left), step_ms(), il_.gap_ms)', 'il::part_ms(slice_cost_.read_ms(left), step_ms())'),
     # a long prompt beside short ones without end
     ("a long prompt never has its turn", 'server/serve.cpp', 'Long& Q = due_reader(burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : second ? *push_ : L));', 'Long& Q = burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : second ? *push_ : L);'),
@@ -211,8 +223,9 @@ MUTS = [
     ("its run goes on while a short one waits", 'server/serve.cpp', '          if (shorter_waits(*p)) weave_to_ = std::min(weave_to_, weave_from_ + il::due_layers(slice_cost_, part.rows, r.due_ms));\n', ''),
     ("two long prompts take turns", 'server/serve.cpp', '(one_pass(r) && r.n - r.q < q->r.n - q->r.q)', 'r.n - r.q < q->r.n - q->r.q'),
     # the parts of a read
-    ("a short step between two parts buys another", 'server/serve.cpp', 'true, planned && dec_end_ != ran ? weave_step_ms_ : 0.0);', 'true);'),
-    ("a window that ran nothing pays a step", 'server/serve.cpp', 'true, planned && dec_end_ != ran ? weave_step_ms_ : 0.0);', 'true, planned ? weave_step_ms_ : 0.0);'),
+    ("a short step between two parts buys another", 'server/serve.cpp', 'true, planned && dec_end_ != ran ? std::min(weave_step_ms_, part_owed_ms_) : 0.0);', 'true);'),
+    ("a window that ran nothing pays a step", 'server/serve.cpp', 'true, planned && dec_end_ != ran ? std::min(weave_step_ms_, part_owed_ms_) : 0.0);', 'true, planned ? weave_step_ms_ : 0.0);'),
+    ("a long prompt's part pays a whole step", 'server/serve.cpp', 'std::min(weave_step_ms_, part_owed_ms_) : 0.0', 'weave_step_ms_ : 0.0'),
     ("the step between two parts pays what another read owes", 'server/split_pace.h', 'if (planned_ms > ran_ms) ran_ms = planned_ms;', 'if (planned_ms > 0) return 0;'),
     ("a silence counts twice the prompt's wait", 'server/interleave.h', 'return part + (k - 1) * step_ms + 2.0 * over;', 'return 2.0 * part + (k - 1) * step_ms + 2.0 * over;'),
     ("a silence over half the limit costs nothing more", 'server/interleave.h', 'return part + (k - 1) * step_ms + 2.0 * over;', 'return part + (k - 1) * step_ms;'),
@@ -225,6 +238,26 @@ MUTS = [
     ("more rows than a group holds in one band", 'kernels/prefill.cu', 'QA + QB <= kBandGroup && (size_t)4', 'QA + QB <= 2 * kBandGroup && (size_t)4'),
     ("the last band runs twice", 'kernels/prefill.cu', 'band < (pair ? kBands - 1 : kBands);', 'band < kBands;'),
     ("both passes' rows go to the first", 'model/prefill_two.cu', 'dsk::prefill_comb_blocks(), B.rs->mid);', 'dsk::prefill_comb_blocks(), A.rs->mid);'),
+    # a queued step gives way to a pause
+    ("no queued step gives way", 'server/turns.h', '  return launched >= 3;\n', '  return false && launched;\n'),
+    ("a run is left with fewer than three steps", 'server/turns.h', '  return launched >= 3;\n', '  return launched >= 1;\n'),
+    ("one reply's later steps do not give way", 'server/cmd.cpp', 'verify_next(o.next_pos0 + o.next_rows + kR, launched, true), ++launched;', 'verify_next(o.next_pos0 + o.next_rows + kR, launched), ++launched;'),
+    ("its rows are looked up", 'server/cmd.cpp', '    if (gone) gave_way(m, wd, q.front().id), q.pop_front();\n    if (!q.empty() && q.front().late) late_rows(q.front());', '    if (!q.empty() && q.front().late) late_rows(q.front());\n    if (gone) gave_way(m, wd, q.front().id), q.pop_front();'),
+    ("nobody says that none are", 'server/cmd.cpp', '  m.engram_none();\n', ''),
+    ("a last token beside it is not fed", 'server/cmd.cpp', '    if (std::find(feeds.begin(), feeds.end(), 1) != feeds.end()) launch(true, false, feeds.data());\n', ''),
+    ("a step of two groups gives way", 'server/cmd.cpp', 'ahead && keep_q && groups < 2 && (c.flags & kYields)', 'ahead && keep_q && (c.flags & kYields)'),
+    ("the host counts a step that gave way", 'server/cmd.cpp', 'if (gone) gave_way(m, wd, first + i + 1), --launched;', 'if (gone) gave_way(m, wd, first + i + 1);'),
+    ("the step that feeds a last token gives way too", 'server/cmd.cpp', 'cfg.max_drafts = 0, cfg.yields = 0;', 'cfg.max_drafts = 0;'),
+    ("the device drafts behind it", 'model/spec.cu', 'd->rows = 0, d->spec = ops::kSpecGiven, d->max_drafts = 0, d->force = -1;', 'd->rows = 0;'),
+    ("an entry of it stays on", 'model/spec.cu', '    for (int k = 0; k < ops::kMaxSess; ++k) d->sess_on[k] = 0;\n', ''),
+    # an arrival inside a step
+    ("one reply's run sees an arrival at a step's end", 'server/serve.cpp', '      if (!arrival_ends(samples.empty()) && !(weaving_ && cancel_ends_run())) return false;\n      m_.set_ctl(word |= kCtlPause);', '      if (!weaving_ || !arrival_ends(false)) return false;\n      m_.set_ctl(word |= kCtlPause);'),
+    ("a shared run sees an arrival at a step's end", 'server/serve.cpp', '      if (!arrival_ends(steps_done == 0) && !(weaving_ && cancel_ends_run())) return false;\n      m_.set_ctl(ctl |= kCtlPause);', '      if (!weaving_ || !arrival_ends(false)) return false;\n      m_.set_ctl(ctl |= kCtlPause);'),
+    ("an arrival without room ends a run", 'server/serve.cpp', 'o.submit = true, o.admissible = !return_holds() && admissible();', 'o.submit = o.admissible = true;'),
+    ("an arrival ends a reader's window", 'server/split_pace.h', 'return !first && o.submit && o.admissible && !(o.pf && o.pf_busy);', 'return !first && o.submit && o.admissible;'),
+    ("an arrival takes a step from every short run", 'server/split_pace.h', 'return !first && o.submit && o.admissible', 'return o.submit && o.admissible'),
+    ("one reply's run does not know its first step", 'server/serve.cpp', '!arrival_ends(samples.empty())', '!arrival_ends(false)'),
+    ("a shared run does not", 'server/serve.cpp', '!arrival_ends(steps_done == 0)', '!arrival_ends(false)'),
     # a scored prompt's price
     ("a scored prompt has another's price", 'server/serve.cpp', 'return scored(f) ? score_cost_ : il_cost_; }', 'return il_cost_; }'),
     ("a scored prompt is read whole at another's price", 'server/serve.cpp', 'il::whole_read_ms(cost_of(f), rows,', 'il::whole_read_ms(il_cost_, rows,'),
@@ -234,7 +267,6 @@ MUTS = [
     ("a scored piece is never under 1,024 rows", 'server/interleave.h', 'c.replay_ms = 0, c.halves = true;', 'c.replay_ms = 0;'),
     # what lay beside a prompt's read
     ("the log takes a silence from the token that ends it", 'server/serve.cpp', '    if (!beside_.v.empty()) beside_.token(f.t_tok, t);\n    if (f.t_tok > 0) f.gap_max = std::max(f.gap_max, 1e3 * (t - f.t_tok));\n    f.t_tok = t;\n', '    if (f.t_tok > 0) f.gap_max = std::max(f.gap_max, 1e3 * (t - f.t_tok));\n    f.t_tok = t;\n    if (!beside_.v.empty()) beside_.token(f.t_tok, t);\n'),
-    ("a read never ends for the log", 'server/serve.cpp', '    if (il::BesideRead* const b = beside_.of(f.rq.h.req_id)) b->to = t_first;\n', ''),
     ("a record of a read without a token stays", 'server/serve.cpp', '    if (il::BesideRead* const b = beside_.of(f.rq.h.req_id)) b->to = now_s();\n', ''),
     ("the line does not wait for a reply without a seat", 'server/serve.cpp', 'il::decodes(f.parked, f.rq.wait.waits()) && f.t_tok > 0 && f.t_tok < to;', 'false && f.t_tok < to;'),
     ("the line comes only between two runs", 'server/serve.cpp', '  bool step_hook(uint64_t& word, bool pausing) {\n    beside_lines();\n', '  bool step_hook(uint64_t& word, bool pausing) {\n'),
@@ -253,7 +285,6 @@ MUTS = [
     ("the ranks do not compare what they hold", 'server/cmd.cpp', '  if (const std::string bad = lendride::differs(all, comm::kRanks); !bad.empty()) die("lend ride: rank %d: %s", m.rank(), bad.c_str());\n', ''),
     ("the run's pins are gone after a change", 'server/cmd.cpp', "  m.state_pin(run.used, run.live, run.last);  // the run's own\n", ''),
     ("no step is ever told to wait", 'model/model.cu', 'bool Model::step_waits() const { return d_->late.on; }', 'bool Model::step_waits() const { return false; }'),
-    ("a change is asked for again at every step", 'server/serve.cpp', 'if (ride_due_) ride_.asked = true, m_.set_ctl(word ^= kCtlLend);', 'if (ride_due_) m_.set_ctl(word ^= kCtlLend);'),
     ("a grow rides without the run's bookmarks' room", 'server/serve.cpp', ' * model::lend::kGroupNums + m_.state_bookmark_numbers(run_marks_), {}, 0, 0);', ' * model::lend::kGroupNums, {}, 0, 0);'),
     ("the work areas go back while the encoder works", 'server/serve.cpp', 'n.encoding = m_.vision_busy();', 'n.encoding = false;'),
     ("a change rides beside a join", 'server/serve.cpp', 'n.joining = join_active()', 'n.joining = false'),
@@ -305,8 +336,6 @@ MUTS = [
     ("a kept end's first token from the table, whoever has the entry by then", 'server/cmd.cpp', 'case kStEndTake: m.prompt_end_take(o.a, o.b); break;', 'case kStEndTake: break;'),
     ("the history one short of the store until a kept end's token", 'server/serve.cpp', 'S->hist.assign(prompt.begin(), prompt.begin() + at);', 'S->hist.assign(prompt.begin(), prompt.begin() + q);'),
     ("a kept end's last token twice in the history", 'server/serve.cpp', 'if (r.end < 0) S->hist.append(', 'S->hist.append('),
-    ("the count of rows takes another variant's kept end", 'server/serve.cpp', 'p, n, other, kept_end(*src, f, resume, p) >= 0).q);', 'p, n, other, kept_row(*src, prompt, f.rq.spans, p) >= 0).q);'),
-    ("the read-back stops at the kept end", 'server/serve.cpp', 'read = restartplan::read_upto(it->second, si, p, n, o_.ced, it->first != sid, kept_row(it->second, *pr.ids, *pr.spans, p) >= 0);', 'read = choose(it->second, false, p, n, it->first != sid, kept_row(it->second, *pr.ids, *pr.spans, p) >= 0).upto;'),
     ("a kept end waits for the others' pass", 'server/serve.cpp', '    if (b == Begin::Began && gather_ && x->r.end >= 0) return answer_kept(*x);\n', ''),
     ("a queued kept end waits for the others' pass", 'server/serve.cpp', '          answer_kept(q);\n          drop_long(&q);\n', '          seat(&q);\n'),
     ("a begun kept end waits for its turn", 'server/interleave.h', '    if (v[(size_t)i].kept) return i;\n', '    (void)i;\n'),
@@ -314,7 +343,6 @@ MUTS = [
     ("a kept end waits for a paused pass", 'server/serve.cpp', 'Long& P = taken() && !reads_nothing(Q) ?', 'Long& P = taken() ?'),
     ("an arrival is read before a begun kept end", 'server/serve.cpp', '!return_holds() && !answers && (', '!return_holds() && ('),
     ("a kept end waits where the pass would not take it", 'server/serve.cpp', 'if (!kept && !group_takes(g.sum, c, f)) {', 'if (!group_takes(g.sum, c, f)) {'),
-    ("a queued one too", 'server/serve.cpp', 'const bool kept = !q.begun && q.rows == 1 && starts_kept(q.f);', 'const bool kept = false;'),
     ("a kept end waits for a join", 'server/serve.cpp', 'const bool joins = L.joining && !answers;', 'const bool joins = L.joining;'),
     ("what is answered before a piece teaches the piece's cost", 'server/serve.cpp', 'const double ms = 1e3 * (now_s() - t0) - others;', 'const double ms = 1e3 * (now_s() - t0);'),
     ("a kept end teaches a piece's cost", 'server/serve.cpp', ' && r.pos > before && r.end < 0 && r.score', ' && r.pos > before && r.score'),
@@ -325,6 +353,8 @@ MUTS = [
     ("a group's price leaves out what follows its pass", 'server/serve.cpp', 'const double taught = all_on ? 1e3 * (now_s() - t0) : ms;', 'const double taught = ms;'),
     ("a pass without a replay teaches the price of one", 'server/interleave.h', '    if (!replay) return;\n', ''),
     ("every pass counts as one with a replay", 'server/serve.cpp', 'return x.ced; });', 'return true; });'),
+    ("follow-ups are priced with a whole replay", 'server/interleave.h', 'const double part = last_rows < kReplay ? ', 'const double part = last_rows < 0 ? '),
+    ("a pass of few rows costs nearly nothing", 'server/interleave.h', 'kFewShare = 0.3;', 'kFewShare = 0.0;'),
     ("a group's price is a mean", 'server/interleave.h', 'k = x > k ? std::min(x, kRise * k) : 0.8 * k + 0.2 * x;', 'k = 0.8 * k + 0.2 * x;'),
     ("a group's price stays up", 'server/interleave.h', 'k = x > k ? std::min(x, kRise * k) : 0.8 * k + 0.2 * x;', 'k = x > k ? std::min(x, kRise * k) : k;'),
     ("one stall turns a group's price", 'server/interleave.h', 'k = x > k ? std::min(x, kRise * k) :', 'k = x > k ? x :'),
@@ -353,12 +383,6 @@ MUTS = [
     ("the start line without the image stream's level", 'model/model.cu', ', sp.imager, sp.side,', ', sp.side,'),
     ("the start line does not say the side streams share the main stream's level", 'model/model.cu',
      '''sp.side_shares_main() ? " (the main stream's level: their small kernels no longer go ahead of its queued GEMV CTAs)" : ""''', '""'),
-    ("the copy at a request's end ignores the encoder", 'server/serve.cpp', 'const bool beside = h > 0 && (m_.vision_busy() || pf_encoding());', 'const bool beside = false;'),
-    ("the copy at a request's end does not look at the encoder's worker", 'server/serve.cpp', 'h > 0 && (m_.vision_busy() || pf_encoding())', 'h > 0 && pf_encoding()'),
-    ("the budget beside the encoder is not used", 'server/serve.cpp', 'splitpace::end_units(beside, rest_units_budget_, end_units_)', 'rest_units_budget_'),
-    ("the copy beside the encoder never learns from its time", 'server/serve.cpp', '    if (h > 0 && beside) end_units_ = splitpace::gap_units(budget0, (int)units, ns / 1e6);\n', ''),
-    ("the copy at a request's end is skipped beside the encoder again", 'server/serve.cpp', '    const double t0 = now_s();\n    const uint64_t done0 = m_.split_stats().imaged;\n    // h <= 0:',
-     '    if (beside) return;\n    const double t0 = now_s();\n    const uint64_t done0 = m_.split_stats().imaged;\n    // h <= 0:'),
     # S3: the SSD, burst and loan wiring
     ("burst_reader_state: a begun reader never waits", 'server/serve.cpp',
      'b.waits = x.begun ? x.r.pending >= 0 && (x.r.room || pull_waits(x)) : il::join_waits(x.joining, x.jw);', 'b.waits = false;'),
@@ -373,8 +397,6 @@ MUTS = [
     ("the read-back back-off is not asked", 'server/memlimit.h', 'std::min(limits_next_at(now, lags, reads_), ', 'std::min(now + 1.0, '),
     ("the loop sleeps 250 ms again whatever the store's steps", 'server/serve.cpp', 'rot_.empty() ? idle_ms(250) : 0', 'rot_.empty() ? 250 : 0'),
     ("the idle wait sleeps 50 ms again", 'server/serve.cpp', 'io_.pop(e, idle_ms(50))', 'io_.pop(e, 50)'),
-    ("the gap's budget ignores the last copy", 'server/serve.cpp', '    if (h <= 0) gap_units_ = splitpace::gap_units(budget0, (int)units, ns / 1e6);\n', ''),
-    ("the gap's budget is not used", 'server/serve.cpp', 'std::min(rest_units_budget_, gap_units_)', 'rest_units_budget_'),
     ("the writer never yields to a due poll or grant", 'server/serve.cpp',
      'while (idle() && imager_work() && !splitpace::writer_yields(m_.tenant_active(), now_s() >= engram_poll_at_, lease_due_now())) {', 'while (idle() && imager_work()) {'),
     ("failures outlive their asks", 'server/serve.cpp',
@@ -405,7 +427,6 @@ MUTS = [
     ("the verdict is not decided from the votes", 'server/main.cpp', 'const startvote::Verdict verdict = startvote::decide(all);', 'const startvote::Verdict verdict = startvote::Verdict::Ok;'),
     ("the cut's plans are not compared before the cut", 'server/main.cpp', 'comm::kCallMain0 + 8', 'comm::kCallMain0 + 7'),
     ("a start with no tier deletes fit files", 'server/main.cpp', 'if (!m.state_disk_capacity() && !keep_files) {', 'if (!m.state_disk_capacity()) {'),
-    ("the dashboard's size leaves the old record", 'server/cmd.cpp', 'diskwant::clear(', 'diskwant::read('),
     ("a start's disk tier refuses on plans that differ", 'model/start_cut.h', "    r.freed = o.sessions().size();\n    o.forget();\n    o.log(\"rank %d: kept sessions: %zu conversations of this rank's own store were freed with them (the server frees only what rank 0 lists)\\n\", rank, r.freed);\n    r.forgot = true;\n    return r;\n  }\n  if (d.shrink_to) {", "    refuse_start(\"plans differ\");\n  }\n  if (d.shrink_to) {"),
     ("after the cut a rank that differs still hands the server its kept conversations", 'model/start_cut.h', "      o.forget();\n      o.log(", "      o.log("),
     ("only rank 0's word counts after the cut", 'model/start_cut.h', "const bool all_good = goods[0] && goods[1] && goods[2] && goods[3];", "const bool all_good = goods[0];"),
@@ -414,10 +435,8 @@ MUTS = [
     ("a cut's drops reach the server after it listed the kept conversations", 'model/start_cut.h', "if (same) o.drain();", "(void)same;"),
     ("the second vote after the cut is gone", 'server/main.cpp', 'comm::kCallMain0 + 9', 'comm::kCallMain0 + 7'),
     ("a reused tier under 1 GiB is not opened", 'server/main.cpp', 'model::startrule::tier_opens(decision)', 'decision.bytes >= model::startrule::kMinTier'),
-    ("a CONFIG for the size in force is not kept as a size chosen", 'server/serve.cpp', "    ssd_chosen_ = lendpace::ssd_chosen_after(c.ssd_gib, m_.state_disk_capacity(), ssd_chosen_);\n", ""),
     ("a size chosen alone is not sent when the loop is idle", 'server/serve.cpp', "if ((!ssd_pending_ && !ssd_chosen_) ||", "if (!ssd_pending_ ||"),
     ("the size that waited is compared exactly with the tier's size", 'server/serve.cpp', "if (pend && lendpace::ssd_in_force(pend, cap)) chosen = pend", "if (pend && lendpace::ssd_tier_bytes(pend) == cap) chosen = pend"),
-    ("the dashboard's size clears the record only when the tier changed", 'server/cmd.cpp', "      m.state_disk_resize((size_t)(uint32_t)o.a << 16);\n      if (!m.state_disk_path().empty()) model::diskwant::clear(", "      if (m.state_disk_resize((size_t)(uint32_t)o.a << 16) && !m.state_disk_path().empty()) model::diskwant::clear("),
     ("the results' file side opens before the cut", 'server/main.cpp', 'm.state_disk(disk_base, reuse ? kbytes : bytes, 512ull << 20, reuse, all[0][4]);', 'm.state_disk(disk_base, reuse ? kbytes : bytes, 512ull << 20, reuse, all[0][4]);\n        m.results_open();'),
     # the disk tier and the imager
     ("the imager is on whether or not there is a disk tier", 'server/main.cpp', 'mo.imager = a.mode == "serve" && a.disk_gib > 0;', 'mo.imager = a.mode == "serve";'),
@@ -440,8 +459,6 @@ MUTS = [
      'target_compile_definitions(spill_test PRIVATE STORE_CORE_TEST_RULES)\ntarget_compile_definitions(dsmodel PRIVATE STORE_CORE_TEST_RULES)'),
     ("two later turns of image conversations are kept apart again", 'server/serve.cpp', 'beside = beside && may_read_beside(*y, x);', 'beside = beside && il::may_begin_beside(y->f.img.rows > 0, x.f.img.rows > 0);'),
     ("a begun read counts its images from its count, not from where it stands", 'server/serve.cpp', 'return x.begun ? pull::image_read(x.f.rq.spans, x.r.pos) : image_read(x.f, x.rows, x.resume);', 'return image_read(x.f, x.rows, x.resume);'),
-    ("a begin that reaches an image beside another image read goes on", 'server/serve.cpp', 'if (pull::holds_for_images(pull::reaches_images(f.rq.spans, q), !r.whole,', 'if (false && pull::holds_for_images(pull::reaches_images(f.rq.spans, q), !r.whole,'),
-    ("a begin that was held is not counted as an image request", 'server/serve.cpp', '      f.img_found = true;\n', ''),
     ("two image requests are read one after the other", 'server/serve.cpp', 'q.joining, images_beside());', 'q.joining);'),
     ("... at the front reader's yield", 'server/serve.cpp', 'const bool beside = may_read_beside(W, q);', 'const bool beside = il::may_begin_beside(reads_images(W), reads_images(q), q.joining);'),
     ("image requests are read together with no leases", 'server/serve.cpp', 'return o_.leases && il_.on && m_.vision_beside_sms() > 0;', 'return il_.on && m_.vision_beside_sms() > 0;'),

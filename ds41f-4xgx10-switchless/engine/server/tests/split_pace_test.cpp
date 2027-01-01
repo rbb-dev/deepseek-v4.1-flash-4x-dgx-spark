@@ -370,6 +370,21 @@ int main() {
   }
   check(slot_free_for_arrival(false, false) && !slot_free_for_arrival(true, false), "a slot with no request in flight is free; one with a request in flight is not");
   check(slot_free_for_arrival(true, true), "red (named control: false under OLD=1): the slot of a request that ended in the run is free for an arrival's question");
+  for (int k = 0; k < 16; ++k) {  // an arrival inside a step
+    PauseIn o;
+    o.submit = k & 1, o.admissible = k & 2, o.pf = k & 4, o.pf_busy = k & 8;
+    const bool want = o.submit && o.admissible && !(o.pf && o.pf_busy);
+    check(arrival_ends(o, false) == want, ((want ? "red: " : "") + std::string("an arrival inside a step, case ") + std::to_string(k)).c_str());
+    check(!arrival_ends(o, true), ((want ? "red: " : "") + std::string("not inside a run's first step, case ") + std::to_string(k)).c_str());
+    if (arrival_ends(o, false)) check(pause_for_others(o), "it ends no run that would not end for it at the step's end");
+  }
+  {  // a client that sends its next prompt when it has the last one's first token
+    PauseIn o;
+    o.submit = o.admissible = true;
+    const auto steps = [&](double at) { return arrival_ends(o, at < 1) ? (int)at + 2 : (int)at + 3; };  // of a run it ends, `at` steps after the begin
+    check(steps(0.1) == 3, "red: the replies keep the three steps between two such prompts");
+    check(steps(1.1) == 3 && steps(7.5) == 9, "one that comes later waits for two");
+  }
   // the decoders' owed time is settled by every decode run
   {
     check(near(owed_left(152, 289, false), 0), "red (named control, exch as built: 152): a run with no window of 289 ms pays a debt of 152");
@@ -402,6 +417,7 @@ int main() {
           check(il::next(p) == il::Next::Decode, ("red: the replies' turn goes on: " + name).c_str());
         }
       check(near(owed_left(152, 100, true, 0), 52), "any other window pays by its time");
+      check(near(owed_left(83, 52, true, std::min(step, 17.0)), 31), "a part that owes less than a step pays by its time");
     }
     il::State s;
     s.decoders = true, s.reader = true, s.owed_ms = owed_left(152, 2833, false);

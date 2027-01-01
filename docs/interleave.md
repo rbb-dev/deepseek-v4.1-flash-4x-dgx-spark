@@ -15,7 +15,7 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   computes 10K rows.
 - **Beside decoding sessions, a prompt's last pass goes in parts.** It pauses between layers and goes on in front of the decoders' next steps,
   whatever its size ([below](#the-last-pass-in-parts)), so even a short prompt does not stop the replies for its whole processing.
-- **The gap is the bound.** A prompt that cannot pause (images, log-probabilities asked for, an engine without drafts) is processed whole only when its processing plus the run's edge (the decoders' measured silence beyond a unit) fits
+- **The gap is the bound.** A prompt that cannot pause between layers (log-probabilities asked for, an engine without drafts) is processed whole only when its processing plus the run's edge (the decoders' measured silence beyond a unit) fits
   `--interleave-gap-ms` (600). Anything
   larger is processed in pieces, so nobody decoding waits longer than the gap for any prompt. A prompt whose log-probabilities are asked for runs every
   layer over every row, and the output head; its pieces are planned with that price and are smaller, 128 to 1,024 rows where others have several thousand.
@@ -40,10 +40,11 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
 - **Short prompts that wait together are read together** (`model/prefill_group.cu`), each with exactly the bits it gets alone: at most 16 prompts and 2,400
   rows a pass, text only. Beside decoding sessions the pass keeps the gap. Nobody waits for a request that has not come. Such a pass does not pause: one
   prompt after another in parts would make the last of them wait half as long again or more, and read the weights once for each.
-- **The run's edge (on by default, both bits, `DSGB10_RUN_EDGE=3`; `--setenv DSGB10_RUN_EDGE=1`, `=2` or `=0` are test controls; the start line says which runs).** Bit 1 charges what is measured: the runs' first step or
-  the measured edge, whichever is longer, plus the largest overrun of the last eight units, measured against the session longest
-  silent among the sessions the next run can take (one parked, waiting for the pool or held out of the runs is not counted); before any
-  unit, the first step and one step. Bit 2 makes the decoders' window between a reader's units a count of steps
+- **The run's edge (on by default, both bits, `DSGB10_RUN_EDGE=3`; `--setenv DSGB10_RUN_EDGE=1`, `=2` or `=0` are test controls; the start line says which runs).** Bit 1 charges what the next run's first step needs:
+  the learned price of its rows, never under the set one (`runstart::first_ms`, one row a reply; beside a pass read in parts the rows the replies kept), and 80 ms.
+  What silences had beyond their reads and that step is learned too, with the largest overrun of the last eight, and is charged
+  where it passes half of those 80. It is measured against the session longest silent among the sessions the next run can take (one parked, waiting
+  for the pool or held out of the runs is not counted). Bit 2 makes the decoders' window between a reader's units a count of steps
   (the first step and the steps that fit the rest of the window) that the run ends by itself: at least two, or one when its first step takes the drafts
   the replies kept from their last run. The window is planned with that step's own price, and a run takes the drafts only where the gap still holds. The run's end is labelled
   paused; with the turn rule, which the count needs, a pause and a turn's end both put the sessions back by their gap. The pause word
@@ -78,6 +79,9 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   sessions and judges that its resume was read in pieces as a brief reader (rank 0's log: `resumes in pieces: R rows`).
 - **Images.** Each conversation's images (their spans and rows) are kept with its slot and switched in with it, so the
   pieces of two image prompts processed in turns each see their own images only.
+  A piece waits until its images are encoded, then pauses between layers as a text prompt's last pass does ([the last pass in parts](#the-last-pass-in-parts));
+  its rows stay those of the piece. So an image prompt longer than a part is not processed whole beside decoders.
+  The pieces behind a prompt's last image are read as a text prompt's are.
 
 ## Full passes that pause between layers
 

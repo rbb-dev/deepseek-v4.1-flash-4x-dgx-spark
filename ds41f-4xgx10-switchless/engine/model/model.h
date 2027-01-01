@@ -105,6 +105,8 @@ struct SpecCfg {
   int probe[ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // EXPERIMENT (Options::tree_probe): the probe's path
   int gate = ops::kGateThresh;
   float step_ms[ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};  // 0..7 drafts (6 and 7: DSGB10_DRAFT_MAX)
+  uint32_t yields = 0;  // StepIn::yields: launched behind a step that is not read yet
+  const int32_t* stop = nullptr;  // StepIn::stop and n_stop, for a step launched behind one not read yet
 };
 
 // A batch spec step (docs/batching.md, B3: drafts across sessions; Model::launch_spec_batch and
@@ -510,6 +512,8 @@ class Model {
   int spec_batch_entries() const;
   // wide64: the rows a batch spec step may reach (kDecodeRows, or DSGB10_WIDE's)
   int spec_batch_rows() const;
+  bool step_gives_way() const;  // a reply's own step samples inside its bodies: StepIn::yields may be set
+  // text written ahead for the reply on slot, on every rank
   bool ahead_takes() const;
   void ahead_set(int slot, int pos, int n, const int32_t* tok);
   void ahead_drop(int slot);
@@ -526,6 +530,7 @@ class Model {
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
+  void engram_none();       // the launched step that waits for it gives way (StepIn::yields): nothing is looked up
   bool step_waits() const;  // a launched step waits for its engram_late()
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);

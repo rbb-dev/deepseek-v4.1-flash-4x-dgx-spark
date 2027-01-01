@@ -58,28 +58,20 @@ inline Cost scored_cost() {
   return c;
 }
 
-// `ms`: the moving average of a unit's silence less its time;
-// unset 2.5 steps, never under one. An encode unit's budget is
-// the gap less value(). PICO_OLD_RULES counts one step.
+// moving average of a unit's silence less its time
+// (edge_measured: less the first step too)
+// value() without edge_measured: 2.5 steps if unset, at least one
 struct Edge {
   double ms = 0;
   double over[8] = {};  // the last eight overruns
   int n_over = 0, at = 0;
+  int taught = 0;
   double value(double step_ms) const {
 #ifdef PICO_OLD_RULES
     return step_ms;
 #else
     return std::max(step_ms, ms > 0 ? ms : 2.5 * step_ms);
 #endif
-  }
-  double value(double step_ms, double first_ms, bool measured) const {
-#ifdef PICO_EDGE_V1
-    (void)first_ms, (void)measured;
-    return value(step_ms);
-#endif
-    if (!measured) return value(step_ms);
-    if (ms <= 0) return first_ms + step_ms;
-    return std::max(first_ms, ms) + margin();
   }
   double margin() const {
     double m = 0;
@@ -140,13 +132,6 @@ struct Silence {
     return learn;
   }
 };
-// How much longer a first step takes with more replies
-inline double longer_first(double price, double learned) {
-#ifdef PICO_FIRST_ALIKE  // test only
-  return 0.0;
-#endif
-  return std::max(0.0, price - learned);
-}
 // The decoders' window in steps; 0: none.
 inline int window_steps(double window_ms, double first_ms, double step_ms, bool kept = false) {
 #ifdef PICO_WINDOW_PLAIN  // test only
@@ -157,6 +142,7 @@ inline int window_steps(double window_ms, double first_ms, double step_ms, bool 
   return 0;
 #endif
   if (window_ms <= 0) return 0;
+  if (kept && window_ms <= step_ms) return 1;
   const int more = step_ms > 0 ? (int)std::ceil(std::max(0.0, window_ms - first_ms) / step_ms) : 1;
   return std::max(kept ? 1 : 2, 1 + more);
 }
@@ -828,7 +814,7 @@ struct SliceCost {
 // The layer the slice that starts at layer `from` pauses before; 0: it runs to the pass's end.
 // `layers`: the pass's (Model::prefill_layers).
 inline int slice_cut(const SliceCost& c, int rows, int from, bool last, double room_ms, int layers = kSliceLayers) {
-  const double one = c.layers_ms(rows, 1), start = from == 0 ? c.start_ms : 0.0;
+  const double one = c.layers_ms(rows, 1), start = from == 0 ? c.start(rows) : 0.0;
   if (start + (layers - from) * one + (last ? c.end_ms : 0.0) <= room_ms) return 0;
   const int k = std::max(1, (int)((room_ms - start) / one));
   return std::min(from + k, layers - 1) > from ? std::min(from + k, layers - 1) : 0;
@@ -908,6 +894,16 @@ inline int read_parts(double read_ms, double step_ms, double gap_ms = 0) {
   return k;
 }
 inline double part_ms(double read_ms, double step_ms, double gap_ms = 0) { return read_ms / read_parts(read_ms, step_ms, gap_ms); }
+// The parts of a piece with images.
+inline double piece_part_ms(const SliceCost& c, const Part& p, double step_ms, double gap_ms) {
+  const double ms = c.start(p.rows) + span_ms(c, p, 0, p.total());
+#ifdef PICO_IMAGE_WHOLE  // test only
+  (void)step_ms, (void)gap_ms;
+  return ms;
+#else
+  return part_ms(ms, step_ms, gap_ms);
+#endif
+}
 // The next part's room.
 inline double part_room(double part_ms, double room_ms) { return std::min(room_ms, (1.0 + kPartOver) * part_ms); }
 // A run's slices: last layer, layers a step in 1/1024.
@@ -1246,8 +1242,10 @@ inline bool burst_reads(const BurstReader& r) { return r.brief && (r.begun ? !r.
 struct GroupCost {
   double each_ms = 6.0;  // starting values
   double k = 1.1;
+  static constexpr double kFewShare = 0.3;  // of a pass whatever its rows
   static double base_ms(const Cost& c, double each_ms, int prompts, int rows, int last_rows) {
-    return c.piece_ms(rows) + c.replay_ms + c.k * c.per_row_ms * std::max(0, last_rows - kReplay) + each_ms * (prompts - 1);
+    const double part = last_rows < kReplay ? kFewShare + (1.0 - kFewShare) * last_rows / kReplay : 1.0;  // less than a whole replay
+    return part * (c.piece_ms(rows) + c.replay_ms) + c.k * c.per_row_ms * std::max(0, last_rows - kReplay) + each_ms * (prompts - 1);
   }
   double ms(const Cost& c, int prompts, int rows, int last_rows) const { return k * base_ms(c, each_ms, prompts, rows, last_rows); }
   static constexpr double kRise = 1.25;  // a pass's, at most

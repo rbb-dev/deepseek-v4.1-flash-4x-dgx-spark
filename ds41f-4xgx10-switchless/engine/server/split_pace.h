@@ -305,6 +305,16 @@ inline bool pause_for_others(const PauseIn& o) {
   return o.can_begin;
 #endif
 }
+// Whether an arrival ends the run at the step in progress; first: it is the run's first.
+inline bool arrival_ends(const PauseIn& o, bool first) {
+#ifdef PICO_ARRIVAL_AT_STEP  // test only
+  (void)o, (void)first;
+  return false;
+#else
+  return !first && o.submit && o.admissible && !(o.pf && o.pf_busy);
+#endif
+}
+constexpr double kAskAgainS = 0.005;
 // the decoders' owed time after a decode run of `ran_ms`. A run the interleaver gave a window pays the debt (as always); a run the loop started with no long
 // request queued pays it too (the decoders were served in kind), never below 0. PICO_OLD_RULES: only a run with a window.
 // planned_ms: the step planned between two parts of a prompt

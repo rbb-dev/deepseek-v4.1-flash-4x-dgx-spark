@@ -201,6 +201,10 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
       for (int i = 0; i < b; ++i) j += (xmask >> i) & 1;
       body = (unsigned)(xbase + j);
     }
+      body = ops::kNoBody;
+      d->rows = 0, d->spec = ops::kSpecGiven, d->max_drafts = 0, d->force = -1;  // no draft pass either (k_spec_dyn), k_spec_next keeps the state
+      outs[d->step % ops::kOutSlots].step_rows = 0;
+    }
     cudaGraphSetConditional(h, body);
   }
   __syncthreads();  // thread 0 has made the rows and positions: every entry's offset into the YaRN table, a thread an entry
@@ -389,6 +393,11 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
                             const pattern::Guess* pg = nullptr, pattern::Learn* pl = nullptr, ahead::Text* texts = nullptr) {
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
+  if (in->rows == 0) {  // it gave way
+    __threadfence_system();
+    st_release_sys_u32(&o.seq, in->step + 1);
+    return;
+  }
   const int P = ss->pos0 + ss->count;
   float surv[ops::kDrafts], given[ops::kDrafts], tx[ops::kDrafts];
   int32_t chain[ops::kDrafts];
@@ -545,7 +554,7 @@ struct IfHandles {
   cudaGraphConditionalHandle h[ops::kMaxSess];
   int n;  // entries with an if node (the batch graph's bents); the others' handles do not exist
 };
-__global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
+__global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d, ops::SampleOut* outs,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
                                 IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int rtail, ops::DraftDepth* dd, ops::PassBodies pb) {
   constexpr int n = sizeof(ops::StepIn) / 4;
@@ -553,7 +562,16 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
   for (int i = threadIdx.x; i < n; i += blockDim.x)
     reinterpret_cast<uint32_t*>(d)[i] = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
   __syncthreads();
-  if (threadIdx.x == 0) {
+  if (threadIdx.x == 0 && ops::gives_way(*d, outs)) {  // no entry is on: each keeps its state
+    for (int k = 0; k < ops::kMaxSess; ++k) d->sess_on[k] = 0;
+    d->rows = 0;
+    outs[d->step % ops::kOutSlots].step_rows = 0;
+    *counter += 1;
+    cudaGraphSetConditional(hsw, ops::kNoBody);
+    for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], 0u);
+    cudaGraphSetConditional(hpass, ops::kNoBody);
+    for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], 0u);
+  } else if (threadIdx.x == 0) {
     if (d->spec == ops::kSpecVerify) ops::spec_batch_layout(*d, ss, row0);  // spec_batch.h
     else ops::spec_batch_row0(*d, row0);  // a given step: the host's layout, one row per entry on
     for (int k = 0; k < ops::kMaxSess; ++k)
@@ -2138,6 +2156,7 @@ void Model::Impl::spec_fill(ops::StepIn& in, int mode, const SpecCfg& c) {
   in.max_drafts = std::max(0, std::min(dspark::draft_rows(), c.max_drafts));
   in.pos_end = std::min(c.pos_end, opt.max_ctx);
   in.force = c.force;
+  in.yields = c.yields;
   std::copy(c.probe, c.probe + ops::kDrafts, in.probe);
   in.gate = c.gate;
   std::copy(c.step_ms, c.step_ms + ops::kDrafts + 1, in.step_ms);
@@ -2413,6 +2432,7 @@ const uint16_t* Model::mh_dump(uint64_t n) const {
 
 void Model::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) { d_->bind_spec(wf, draft); }
 int Model::spec_batch_entries() const { return d_->spec ? d_->spec->bents : 0; }
+bool Model::step_gives_way() const { return d_->spec && d_->spec->xlong; }
 int Model::spec_batch_rows() const { return detail::spec_row_cap(); }
 bool Model::ahead_takes() const { return d_->spec && d_->spec->text; }
 void Model::ahead_set(int slot, int pos, int n, const int32_t* tok) {
@@ -2474,6 +2494,16 @@ uint64_t Model::launch_verify(const Sampling& sp, const SpecCfg& c, int pos_boun
 
 namespace copy::test {
   detail::k_spec_dyn<<<1, 32, 0, s>>>(in, ss, cp, nullptr, h, L);
+void step_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d, ops::SampleOut* outs, cudaGraphConditionalHandle h, cudaStream_t s) {
+}
+void step_in_shared(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d, ops::SampleOut* outs, int* lists, ops::DraftDepth* dd,
+                    cudaGraphConditionalHandle h, cudaGraphConditionalHandle pass, cudaStream_t s) {
+  constexpr int k = ops::kMaxSess;  // lists: row0 [k], stab [k * kMaxAcc], bent [k], pstab [k * kBatchDrafts]
+  ops::PassBodies pb{};
+  pb.ents = k;
+  detail::k_spec_in_batch<<<1, 128, 0, s>>>(ring, counter, ss, d, outs, lists, lists + k, lists + k * (1 + dspark::kMaxAcc), lists + k * (2 + dspark::kMaxAcc), h, detail::IfHandles{}, pass,
+}
+void publish_shared(const ops::StepIn* in, ops::SampleOut* outs, cudaStream_t s) { detail::k_spec_publish_batch<<<1, 32, 0, s>>>(in, outs); }
 void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr) {
   detail::k_spec_next<<<1, 32, 0, s>>>(in, ss, drafts, surv, outs, nullptr, cp, tr);
 }

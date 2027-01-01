@@ -10,6 +10,7 @@
 #include "model/pattern.h"
 
 namespace model::ops {
+struct DraftDepth;
 struct Trust;  // spec_batch.h
 }
 namespace model::copy {
@@ -33,8 +34,13 @@ struct Args {
 };
 
 // Test hooks (tests/copy_gate_test.cu): the two gate kernels of spec.cu launched on their own, with the arguments a spec step gives them
-// (k_spec_next; k_spec_gate_batch_all with no calibration, dump or trims past the row budget).
+// (k_spec_next, k_spec_gate_batch_all) and the draft pass switch
 namespace test {
+// The starts of the two steps: h the rows' bodies, pass the draft passes'.
+void step_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d, ops::SampleOut* outs, cudaGraphConditionalHandle h, cudaStream_t s);
+void step_in_shared(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d, ops::SampleOut* outs, int* lists, ops::DraftDepth* dd,
+                    cudaGraphConditionalHandle h, cudaGraphConditionalHandle pass, cudaStream_t s);
+void publish_shared(const ops::StepIn* in, ops::SampleOut* outs, cudaStream_t s);
 void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr = nullptr);
 void gate_batch(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride, const float* surv0, int surv_stride,
                 ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr = nullptr, int with_rows = 0, float with_tok = 0);

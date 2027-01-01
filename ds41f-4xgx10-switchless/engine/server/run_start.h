@@ -1,7 +1,6 @@
 // How a decode run starts. The run before leaves each request
 // the rows its last step chose: the next token and its drafts.
-// The first step verifies them, whole or not at all: a draft
-// proposed and not verified counts as a wrong one.
+// The first step verifies at least kAlone of them.
 // A reply without any gets them from a draft pass.
 #pragma once
 #include <algorithm>
@@ -45,27 +44,16 @@ inline bool in_gap(double silent_ms, double first_ms, double more_ms, double gap
   return gap_ms <= 0 || silent_ms + kSlack * (first_ms + std::max(0.0, more_ms)) + kSpareMs <= gap_ms;
 }
 
-// The kept rows of n replies, rows(k) reply k's; 0: one each
-template <class Rows>
-inline int sum_of(int n, int most, Rows rows) {
-  int sum = 0;
-  for (int k = 0; k < n; ++k) {
-    const int r = rows(k);
-    if (!r) return 0;
-    sum += r;
-  }
-  return sum == n || sum > most ? 0 : sum;
-}
-
-// Whether that step fits the gap; price(r): ms.
+// Whether that step fits the gap.
 template <class Price>
-inline bool fits(int n, int rows, Price price, double first_ms, double silent_ms, double gap_ms) {
-  return in_gap(silent_ms, std::max<double>(first_ms, price(n)), price(rows) - price(n), gap_ms);
+inline bool fits(int n, int rows, Price price, double silent_ms, double gap_ms) {
+  return in_gap(silent_ms, first_ms(n, rows, price), gap_ms);
 }
-// A run's first step: its rows (0: one a reply), their ms.
+// A run's first step: its rows (0: one a reply), its ms, the
+// draft pass before it.
 struct First {
   int rows = 0;
-  double more_ms = 0;
+  double ms = 0, pass_ms = 0;
 };
 template <class Rows, class Price>
 inline First first_step(int n, int most, Rows rows, Price price, double first_ms, double silent_ms, double gap_ms) {
@@ -77,12 +65,17 @@ inline First first_step(int n, int most, Rows rows, Price price, double first_ms
 // No rows chosen for `pos`, and room for a draft below pos_end
 inline bool fresh(const Kept& k, int pos, int pos_end) { return k.pos0 != pos && pos + 2 <= pos_end; }
 // A draft pass for n replies, as the gap counts it
-inline double pass_ms(int n) { return kSlack * (2.5 + 0.25 * (n - 1)); }
+inline double pass_ms(int n) { return 3.75 + 0.375 * (n - 1); }
 // The last of `from` to `most` rows up to which ok holds
 template <class Ok>
 inline int grown(int from, int most, Ok ok) {
   while (from < most && ok(from + 1)) ++from;
   return from;
+inline First planned(int n, int m, int most, Rows rows, Price price, double silent_ms, double gap_ms) {
+  const First kept = first_step(n, most, rows, price, silent_ms, gap_ms);
+    if (!r) return kept;
+  const int r = grown(sum, std::min(most, sum + (kFresh - 1) * m), [&](int x) { return fits(n, x, price, silent_ms + pass, gap_ms); });
+  return {r, first_ms(n, r, price), pass};
 }
 
 // DSGB10_KEEP_ROWS=0: every run starts with one row each

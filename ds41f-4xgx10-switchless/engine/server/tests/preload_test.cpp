@@ -665,11 +665,8 @@ int main() {
     check(sv.find("if (il::read_whole(il_, rows, whole_ms(f, rows, resume), edge + sp)) return true;") != std::string::npos,
           "an arrival is read whole only when it fits what this gap has left");
     check(sv.find("const il::Unit u = il::burst_unit(sr, cost, r.pos, r.n, r.ced, be, sp, budget_ran_);") != std::string::npos &&
-              sv.find("owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));") != std::string::npos,
-          "a brief reader's unit is the gap's budget, and the decoders run (the edge) when nothing more fits");
-    check(sv.find("resend::save_moves_end(info.end_pos, E, fork_restores_end, pass_paused(&x) ||") != std::string::npos &&
-              sv.find("choose(*src, src->slot >= 0 && !pass_paused(src), p, n, other, kept_end(*src, f, resume, p) >= 0)") != std::string::npos,
-          "a conversation whose pass is paused gives no end bookmark, and the choice of a fork's read counts on none");
+              sv.find("owe(il::burst_window_ms(st, sp, least_window_ms(), step_ms()));") != std::string::npos,
+          "a brief reader's unit is the gap's budget, and the decoders run a step when nothing more fits");
     const size_t pick = sv.find("Long& Q = due_reader(burst_reader("), held = sv.find("Long& P = taken() && !reads_nothing(Q) ? *paused_read() : Q;");
     const size_t same = sv.find("const Long* const p = paused_on(Q.r.rows_set); return p && p != &Q;");
     check(pick != std::string::npos && held != std::string::npos && held > pick && held < pick + 1000 && same > pick && same < held,
@@ -703,8 +700,10 @@ int main() {
           "DSGB10_RUN_EDGE is read at the server's start and printed there");
     size_t direct = 0;
     for (size_t at = sv.find("edge_.value("); at != std::string::npos; at = sv.find("edge_.value(", at + 1)) ++direct;
-    check(direct == 1 && sv.find("return edge_.value(step_ms, first_ms_, il_.edge_measured);") != std::string::npos,
-          "every charge of the edge goes through edge_ms (the measured form with bit 1)");
+    check(direct == 3 && sv.find("return il_.edge_measured ? start_need(decoders_now()) : edge_.value(step_ms);") != std::string::npos &&
+              sv.find("return il_.edge_measured ? start_need(n) : edge_.value(plan_step_ms(n));") != std::string::npos &&
+              sv.find("return il_.edge_measured ? next_first().ms : edge_.value(step_ms());") != std::string::npos,
+          "every charge of the edge asks bit 1: the next run's first step, or a full step");
     check(sv.find("silence_.token(now_s(), in_run_, il_.edge_measured, &sil, &reads)") != std::string::npos,
           "the edge's silence is measured against the oldest last token with bit 1");
     check(sv.find("window_steps_ = il_.window_counted && o_.turn_rule") != std::string::npos && sv.find("c.flags |= kBatchWindow;") != std::string::npos,

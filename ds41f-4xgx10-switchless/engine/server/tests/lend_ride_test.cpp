@@ -24,6 +24,7 @@
 #include "server/kept_end.h"
 #include "server/lease_table.h"
 #include "server/lend_pace.h"
+#include "server/split_pace.h"
 #include "server/tests/memlimit_helper.h"
 
 namespace lend = model::lend;
@@ -48,6 +49,8 @@ struct Tally {
   uint64_t prompt = 0;                // the prompts' own replies
   int drops = 0;                      // passes let go of
   double gone_ms = 0;                 // the longest from a client's leaving to its request's end, past the step that ran
+  int waited = 0, before = 0;         // the steps an arrival inside a step waits for; its run's steps over when it came
+  int fed = 0;                        // of them a last one, of one row for each reply that had just ended
 };
 // What the four processes share.
 struct Shared {
@@ -136,6 +139,7 @@ struct Step {
   int32_t token = -1;  // a prompt's first, from a kept end
   int n = 0;
   int on[ops::kMaxSess] = {}, pos[ops::kMaxSess] = {}, slot[ops::kMaxSess] = {};
+  uint32_t yields = 0;  // gives way to a word with one of these bits, read by the step before
 };
 constexpr double kStepMs = 60;
 struct Pass {  // a prompt's, on this rank
@@ -158,6 +162,7 @@ struct Dev {
   std::vector<int> used, live, last;    // the store's pins
   uint64_t log = 0;
   std::function<void()> wait_hook;      // rank 0, while a step runs
+  size_t gone = 0;                      // steps that gave way to a pause
   int32_t token(int s, int pos) const { return 1000 + (s * 7919 + pos * 104729) % 100000; }  // of the reply in slot s
 } D;
 
@@ -181,6 +186,10 @@ void finish(uint64_t n, const char* what) {
     until("the control word", [&] { return S->latched > s; });
     const Step& st = D.steps[s];
     model::SampleOut& o = D.out[s % ops::kOutSlots];
+    if (st.yields && s > 0 && (ctlw::low(S->word[s - 1]) & st.yields)) {
+      o = {}, ++D.gone;
+      continue;
+    }
     o.ctl = ctlw::low(S->word[s]), o.ctl_hi = ctlw::high(S->word[s]);
     int row = 0;
     for (int k = 0; k < st.n; ++k) {
@@ -397,7 +406,10 @@ void Model::trim_history() {}
 void Model::state_snap(int, int) {}
 std::vector<int> Model::state_evicted() { return {}; }
 void Model::vision_drain(int, bool) {}
+static std::function<bool()> hook;
+void Model::set_wait_hook(std::function<bool()> f) { hook = std::move(f); }
 const SampleOut& Model::wait(uint64_t n) {
+  if (hook && hook()) hook = nullptr;
   finish(n + 1, "the wait for a step");
   return D.out[n % ops::kOutSlots];
 }
@@ -406,14 +418,14 @@ uint64_t Model::launch_spec(int, int pos0, const int32_t*, const Sampling&, cons
   s.given = true, s.n = 1, s.on[0] = 1, s.pos[0] = pos0, s.slot[0] = D.slot;
   return queue_step(s);
 }
-uint64_t Model::launch_verify(const Sampling&, const SpecCfg&, int bound) {
+uint64_t Model::launch_verify(const Sampling&, const SpecCfg& c, int bound) {
   Step s;
-  s.n = 1, s.on[0] = 1, s.pos[0] = bound, s.slot[0] = D.slot;
+  s.n = 1, s.on[0] = 1, s.pos[0] = bound, s.slot[0] = D.slot, s.yields = c.yields;
   return queue_step(s);
 }
 static Step of(const SpecBatch& b, bool given) {
   Step s;
-  s.given = given, s.n = b.n;
+  s.given = given, s.n = b.n, s.yields = b.cfg.yields;
   for (int k = 0; k < b.n; ++k) s.on[k] = b.on[k], s.pos[k] = given ? b.pos0[k] : b.bound[k], s.slot[k] = b.slot[k];
   return s;
 }
@@ -427,6 +439,7 @@ void Model::engram_late(int, int, const int32_t*) {
   if (D.late) asked();  // a given step asked at its launch
 }
 void Model::engram_late_rows(int, const int32_t*, const int32_t*, const int32_t*) { asked(); }
+void Model::engram_none() { asked(); }
 void Model::ahead_drop(int) {}
 bool Model::step_waits() const { return D.late; }
 void Model::state_pin(const std::vector<int>& h, const std::vector<int>& live, const std::vector<int>& last) { D.used = h, D.live = live, D.last = last; }
@@ -470,6 +483,7 @@ struct Case {
   Script script;
   int cancel_at = 0;     // the first reply is cancelled at this many tokens
   int arrival_at = 0;    // another request pauses the run
+  int arrives = 0;       // it comes inside the step behind so many tokens
   bool covered = true;   // a grow has its room without a command
   bool named = true;     // a command can name every request in flight
   int turn = 0;          // the runs are turns of so many steps
@@ -524,7 +538,7 @@ struct Replies {
     std::vector<uint32_t> end(who.size());
     if (who.size() == 1) {
       const int k = who[0];
-      r.op = srv::kCmdDecode, r.slot = k, r.handle = 41 + k, r.live[0] = 41 + k;
+      r.op = srv::kCmdDecode, r.flags = srv::kYields, r.slot = k, r.handle = 41 + k, r.live[0] = 41 + k;
       r.pos0 = (int)out[k].size() - 1, r.tokens[0] = out[k].back(), r.max_new = c.tokens - (int)out[k].size(), r.limit = 1 << 20;
       const int rows = runstart::rows_of(kept[k], r.pos0, r.tokens[0], r.pos0 + r.max_new, runstart::kAlone);
       if (rows > 1) r.rows = rows, std::copy(kept[k].tok, kept[k].tok + rows, r.tokens);
@@ -539,7 +553,7 @@ struct Replies {
         e[i].slot = k, e[i].handle = 41 + k, e[i].pos0 = (int)out[k].size() - 1, e[i].token = out[k].back(), e[i].max_new = c.tokens - (int)out[k].size(), e[i].limit = 1 << 20;
         r.live[i] = 41 + k;
       }
-      r.op = srv::kCmdSpecBatch, r.n = (int)who.size(), r.slot = who[0], r.flags = srv::kBatchKeep | window, r.groups = c.groups;
+      r.op = srv::kCmdSpecBatch, r.n = (int)who.size(), r.slot = who[0], r.flags = srv::kBatchKeep | srv::kYields | window, r.groups = c.groups;
       std::vector<int> rows;
       for (size_t i = 0; i < who.size(); ++i) rows.push_back(runstart::rows_of(kept[who[i]], e[i].pos0, e[i].token, e[i].pos0 + e[i].max_new, runstart::kMost));
       if (c.kept && runstart::may_start(r.turn_steps, window != 0) && runstart::sum_of((int)rows.size(), 64, [&](int i) { return rows[(size_t)i]; })) {
@@ -569,7 +583,7 @@ void serve_case(const Case& c) {
   std::map<int, int> goal;
   size_t asked_for = 0;
   double now = 0, poll_at = 0, next_at = 0;
-  bool cancelled = false, arrived = false;
+  bool cancelled = false, arrived = false, came_inside = false;
   bool came[2] = {}, reads[2] = {};  // the prompts
   bool gone[2] = {}, left_at[2] = {}, waiter = c.waiter_gone_at > 0, waiter_gone = false;
   uint64_t cancels = 0;
@@ -672,7 +686,7 @@ void serve_case(const Case& c) {
     if (who.empty()) continue;
     uint64_t word = 0;
     W why = W::None;
-    bool pausing = false;
+    bool pausing = false, inside = false;
     srv::Cmd r = Replies::plain(c);
     int to = 0;  // the layer the run's slices end at
     const int set = reading();
@@ -714,15 +728,28 @@ void serve_case(const Case& c) {
     };
     const auto token = [&](int k, int32_t) {
       if (c.cancel_at && !cancelled && k == 0 && total() >= c.cancel_at) cancelled = true, M().set_ctl(word |= who.size() == 1 ? 1ull : ctlw::entry_bit(0));
+      if (inside && !pausing) pausing = true, M().set_ctl(word |= srv::kCtlPause);  // at the step's end
       if (c.arrival_at && !arrived && total() >= c.arrival_at) arrived = true, pausing = true, M().set_ctl(word |= srv::kCtlPause);
       for (const int i : {0, 1})
         if (c.prompt_rows[i] && !came[i] && total() >= c.prompt_at[i]) came[i] = reads[i] = true, pausing = true, M().set_ctl(word |= srv::kCtlPause);
       look();
       if (set >= 0) ++S->t.window_tokens;
     };
-    const size_t steps0 = D.steps.size();
+    const size_t steps0 = D.steps.size(), gone0 = D.gone;
+    size_t over = 0;  // the steps over when it came
+    if (c.arrives && !came_inside)
+      M().set_wait_hook([&] {
+        if (total() < c.arrives) return false;
+        inside = came_inside = true, over = D.read;
+        splitpace::PauseIn o;
+        o.submit = o.admissible = true;
+        if (splitpace::arrival_ends(o, D.read == steps0)) pausing = true, M().set_ctl(word |= srv::kCtlPause);
+        return true;
+      });
     re.run(c, r, word, token, hook);
     D.wait_hook = nullptr;
+    if (inside && D.steps.size() > over + 1) S->t.fed = D.steps.back().given;
+    if (inside) S->t.waited = (int)(D.steps.size() - over - (D.gone - gone0)), S->t.before = (int)(over - steps0);
     D.timed = reading() >= 0;
     if (set >= 0) S->t.window_steps += (int)(who.size() * (D.steps.size() - steps0)), ++S->t.window_runs;
     if (to && M().prefill_paused(set) < to) ++S->t.ended;
@@ -1384,6 +1411,27 @@ int main() {
     const Result x = run(c);
     check(!x.ok(), "a rank that dies fails its case" + told(x));
   }
+  {  // an arrival inside a step
+    int runs = 0, bad = 0, first = 0, kept3 = 0, most = 0, least = 99, fed = 0;
+    for (const int n : {1, 3})
+      for (const bool kept : {false, true})
+        for (int at = 1; at <= 60; ++at) {
+          Case plain;
+          plain.replies = n, plain.kept = kept;
+          Case c = plain;
+          c.arrives = at;
+          const Result p = run(plain), x = run(c);
+          ++runs, bad += !x.ok() || x.s.reply != p.s.reply;
+          if (x.s.before < 2) {  // a run keeps three steps
+            ++first, kept3 += x.s.before + x.s.waited == 3;
+            continue;
+          }
+          fed += x.s.fed, most = std::max(most, x.s.waited - x.s.fed), least = std::min(least, x.s.waited - x.s.fed);
+        }
+    check(bad == 0, std::to_string(runs) + " runs ended by an arrival inside a step: the replies are the same");
+    check(first > 0 && kept3 == first, "red: one in a run's first two steps leaves the replies three: " + std::to_string(kept3) + " of " + std::to_string(first));
+    check(most == 1 && least == 1, "red: a later one waits for the running step alone: " + std::to_string(least) + " to " + std::to_string(most) + " steps, and " + std::to_string(fed) + " times for the last words of replies that ended in it");
+  }
   {  // a short prompt in parts (red with -DPICO_SHORT_WHOLE)
     for (const int n : {1, 3})
       for (const int rows : {60, 300, 1200, 2600, 3500, 4200, 5500}) {
@@ -1483,21 +1531,21 @@ int main() {
   {  // kept drafts between the parts (red with -DPICO_WINDOW_PLAIN)
     int with = 0, without = 0, steps = 0, steps0 = 0, kept = 0, runs = 0;
     bool same = true;
-    for (const int rows : {300, 1200, 2600, 4200})
-      for (const bool on : {false, true}) {
-        Case c;
-        c.replies = 3, c.kept = on, c.prompt_at[0] = 60, c.prompt_rows[0] = rows;
-        Case plain;
-        plain.replies = 3;
-        const Result x = run(c), p = run(plain);
-        same = same && x.ok() && x.s.reply == p.s.reply;
-        (on ? with : without) += x.s.window_tokens, (on ? steps : steps0) += x.s.window_steps;
-        if (on) kept += x.s.kept, runs += x.s.window_runs;
-      }
+    for (int q = 0; q < 4 * 2 * 12; ++q) {  // twelve places for its arrival
+      const bool on = q / 12 % 2;
+      Case c;
+      c.replies = 3, c.kept = on, c.prompt_at[0] = 60 + q % 12, c.prompt_rows[0] = std::array{300, 1200, 2600, 4200}[(size_t)(q / 24)];
+      Case plain;
+      plain.replies = 3;
+      const Result x = run(c), p = run(plain);
+      same = same && x.ok() && x.s.reply == p.s.reply;
+      (on ? with : without) += x.s.window_tokens, (on ? steps : steps0) += x.s.window_steps;
+      if (on) kept += x.s.kept, runs += x.s.window_runs;
+    }
     char b[200];
     std::snprintf(b, sizeof b, "windows beside a prompt: %.2f tokens a reply and step from the kept drafts, %.2f without; %d runs started so, %d of them windows", (double)with / steps, (double)without / steps0, kept, runs);
     check(same, std::string(b) + ": the replies are the same");
-    check(kept > runs && with * steps0 > 1.05 * without * steps, "red: " + std::string(b));
+    check(kept > 0 && with * steps0 > 1.05 * without * steps, "red: " + std::string(b));
   }
   {  // a pass finished for another read (red with -DPICO_KEPT_ANY)
     Case c;

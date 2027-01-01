@@ -119,6 +119,8 @@ struct StepIn {
   // repeat the last row's). A batch spec step lays its rows out on the device: there it is entry k's sess_fac[k].
   int8_t fac[kMaxRows];
   int8_t sess_fac[kMaxSess];
+  // control bits; a queued step gives way when the one before read one
+  uint32_t yields;
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 
@@ -212,6 +214,11 @@ struct SpecState {
   int32_t next_rows, next_pos0;
   int32_t next_tok[kMaxRows];
 };
+
+OPS_HD inline bool gives_way(const StepIn& d, const SampleOut* outs) {
+  return d.yields && (reinterpret_cast<const volatile uint32_t&>(outs[(d.step + kOutSlots - 1) % kOutSlots].ctl) & d.yields);
+}
+constexpr unsigned kNoBody = 1u << 20;  // a switch's value past its bodies: none runs
 
 // The step's sampling for rows [0, in->rows) of this rank's logits [R][32320] (global ids from vocab0),
 // fused with its collective: every rank sends, per row, its max, partition sum, Gumbel winner and

@@ -331,8 +331,9 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step. |
 | `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget per gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
 | `DSGB10_PF_GROUP=0` | Prompts that wait at the same moment are read one after another, not by one pass. |
-| `DSGB10_RUN_EDGE=0\|1\|2\|3` | `3` (both bits) is the default, `0` neither. Bit 1: a unit of prompt work is charged the decoders' measured first step, plus the largest overrun of the last eight units, instead of a full step. Bit 2: the decoders' window between a reader's units is a count of steps the run ends itself, instead of milliseconds ended by the pause word. |
-| `DSGB10_REST_UNITS=N` | The budget of the copy at a request's end. |
+| `DSGB10_RUN_EDGE=0\|1\|2\|3` | `3` (both bits) is the default, `0` neither. Bit 1: a unit of prompt work is charged what the decoders' next first step needs, by the learned price of its rows, instead of a full step. Bit 2: the decoders' window between a reader's units is a count of steps the run ends itself, instead of milliseconds ended by the pause word. |
+| `DSGB10_REST_UNITS=N` | The budget of a copy to the SSD in a gap (default 32 units; `0`: none). |
+| `DSGB10_COPY_AGE_S=N` | How long a cache piece may wait for its copy on the SSD while others compute (default 300 s; `0`: the next gap). |
 | `DSGB10_IMAGE_SCRATCH=1` | Make a piece's image through device scratch. |
 | `DSGB10_MOE_HAND=0` | The experts' second kernel waits for the end of the first one and makes its own list of the experts, and each block of the first one works out every row's picks. By default the second starts on an expert when the first is done with it, reads the first one's list, and the first one's blocks share the routing. Same bits. |
 | `DSGB10_ATTN_ROW=N` | Steps of N rows and more compute a row's attention in one block of the kernel, without partial sums in memory (default 9; `0`: never). Same bits. |

@@ -1738,6 +1738,13 @@ void Model::Impl::engram_late_rows(int R, const int32_t* tok, const int32_t* pos
   late.on = false;
 }
 
+// for a step that gave way: no lookup is made
+void Model::Impl::engram_none() {
+  if (!store) return;
+  if (!late.on) die("model: engram_none with no step waiting for its tokens");
+  late.on = false;
+}
+
 const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   if (n >= n_steps) die("model: wait for step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
@@ -2235,6 +2242,7 @@ void Model::engram_late(int pos0, int R, const int32_t* tokens) { d_->engram_lat
 uint64_t Model::launch_batch(const Batch& b) { return d_->launch_batch(b); }
 void Model::engram_late_batch(const int32_t* tokens) { d_->engram_late_batch(tokens); }
 bool Model::step_waits() const { return d_->late.on; }
+void Model::engram_none() { d_->engram_none(); }
 void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot) {
   d_->engram_late_rows(R, tokens, pos, slot);
 }

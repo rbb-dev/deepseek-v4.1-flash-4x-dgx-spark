@@ -564,9 +564,121 @@ void run_join(cudaStream_t st) {
   check(blind < runs / 2, "join: the control without the others' rows chooses differently");
 }
 
+void run_yield(cudaStream_t st) {
+  constexpr int kBodies = 16;
+  const auto dev = [](size_t n) {
+    void* p;
+    CUDA_CHECK(cudaMalloc(&p, n));
+    return p;
+  };
+  ops::StepIn* ring;
+  ops::SampleOut* outs;
+  CUDA_CHECK(cudaMallocHost(&ring, ops::kInSlots * sizeof *ring));
+  CUDA_CHECK(cudaMallocHost(&outs, ops::kOutSlots * sizeof *outs));
+  ops::StepIn* const d = (ops::StepIn*)dev(sizeof *d);
+  ops::SpecState* const ss = (ops::SpecState*)dev(ops::kMaxSess * sizeof *ss);
+  uint32_t* const counter = (uint32_t*)dev(4);
+  int* const mark = (int*)dev(8);
+  int* const lists = (int*)dev((size_t)ops::kMaxSess * (2 + dspark::kMaxAcc + ops::kBatchDrafts) * 4);
+  int* const drafts = (int*)dev((size_t)ops::kMaxSess * 8 * 4);
+  float* const surv = (float*)dev((size_t)ops::kMaxSess * 16 * 4);
+  CUDA_CHECK(cudaMemset(drafts, 0, (size_t)ops::kMaxSess * 8 * 4));
+  CUDA_CHECK(cudaMemset(surv, 0, (size_t)ops::kMaxSess * 16 * 4));
+  for (const bool shared : {false, true}) {
+    cudaGraph_t g, cap;
+    cudaGraphExec_t ge;
+    cudaGraphConditionalHandle h, hp;
+    CUDA_CHECK(cudaGraphCreate(&g, 0));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&hp, g, 0, 0));
+    std::vector<cudaGraphNode_t> tail;
+    const auto section = [&](const auto& body) {
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), cudaStreamCaptureModeThreadLocal));
+      body();
+      cudaStreamCaptureStatus cs;
+      const cudaGraphNode_t* deps = nullptr;
+      size_t nd = 0;
+      CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+      tail.assign(deps, deps + nd);
+      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    };
+    const auto marks = [&](cudaGraphConditionalHandle which, int at, int bodies) {
+      cudaGraphNodeParams p{};
+      p.type = cudaGraphNodeTypeConditional;
+      p.conditional.handle = which, p.conditional.type = cudaGraphCondTypeSwitch, p.conditional.size = bodies;
+      cudaGraphNode_t sw;
+      CUDA_CHECK(cudaGraphAddNode(&sw, g, tail.data(), nullptr, tail.size(), &p));
+      for (int b = 0; b < bodies; ++b) {
+        CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, p.conditional.phGraph_out[b], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+        k_mark<<<1, 1, 0, st>>>(mark + at, b + 1);
+        CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+      }
+      tail.assign(1, sw);
+    };
+    section([&] {
+      if (shared) test::step_in_shared(ring, counter, ss, d, outs, lists, nullptr, h, hp, st);
+      else test::step_in(ring, counter, ss, d, outs, h, st);
+    });
+    marks(h, 0, kBodies);
+    if (!shared) section([&] { test::dyn(d, ss, Args{}, hp, 4, st); });
+    marks(hp, 1, shared ? kBodies : 2);
+    section([&] {
+      if (shared) test::gate_batch(d, ss, drafts, 8, surv, 16, outs, Args{nullptr, lists}, st), test::publish_shared(d, outs, st);
+      else test::gate_one(d, ss, drafts, surv, outs, Args{}, st);
+    });
+    CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+    struct Ran {
+      int body, pass;
+      bool same;  // the spec state
+      uint32_t seq, counter;
+      int step_rows;
+    };
+      constexpr uint32_t kStep = 6;
+      std::memset(ring, 0, ops::kInSlots * sizeof *ring), std::memset(outs, 0, ops::kOutSlots * sizeof *outs);
+      ops::StepIn& in = ring[2];
+      in.step = kStep, in.spec = ops::kSpecVerify, in.rows = 1, in.nsess = shared ? 3 : 1, in.sbatch = shared, in.pos_end = 1000, in.max_drafts = 5, in.force = -1, in.yields = yields;
+      for (int k = 0; k < 3; ++k) in.sess_on[k] = 1, in.sess_slot[k] = k, in.scap[k] = 5, in.spos_end[k] = 1000;
+      std::fill(in.fac, in.fac + model::kMaxRows, (int8_t)16), std::fill(in.sess_fac, in.sess_fac + ops::kMaxSess, (int8_t)16);
+      std::vector<ops::SpecState> was(ops::kMaxSess), now(ops::kMaxSess);
+      for (int k = 0; k < 3; ++k) {
+        ops::SpecState& s = was[(size_t)k];
+        s.count = 2, s.pos0 = 98 + 10 * k, s.bonus = 7 + k, s.next_rows = 3, s.next_pos0 = 100 + 10 * k;
+        for (int j = 0; j < 3; ++j) s.next_tok[j] = 7 + k + 20 * j;
+      }
+      const uint32_t at = 2;
+      const int none[2] = {};
+      Ran r{};
+      CUDA_CHECK(cudaMemcpyAsync(ss, was.data(), was.size() * sizeof was[0], cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(counter, &at, 4, cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(mark, none, 8, cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaGraphLaunch(ge, st));
+      CUDA_CHECK(cudaMemcpyAsync(now.data(), ss, now.size() * sizeof now[0], cudaMemcpyDeviceToHost, st));
+      int m[2];
+      CUDA_CHECK(cudaMemcpyAsync(m, mark, 8, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(&r.counter, counter, 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      r.body = m[0], r.pass = m[1], r.same = !std::memcmp(was.data(), now.data(), was.size() * sizeof was[0]);
+      r.seq = outs[kStep % ops::kOutSlots].seq, r.step_rows = outs[kStep % ops::kOutSlots].step_rows;
+      return r;
+    };
+    constexpr uint32_t kPause = 1u << 31;
+    const std::string who = shared ? "a shared step: " : "one reply's step: ";
+    const Ran gone = ran(kPause, kPause | 5), other = ran(kPause, 5), never = ran(0, kPause);
+    check(!gone.body && !gone.pass, (who + "behind a pause no body and no draft pass runs").c_str());
+    check(gone.same, (who + "every byte of the spec state stays").c_str());
+    check(gone.seq == 7 && gone.step_rows == 0 && gone.counter == 3, (who + "its end is told, with no rows").c_str());
+    check(other.body == (shared ? 9 : 3) && other.pass && !other.same && other.seq == 7, (who + "without that bit it runs").c_str());
+    check(never.body == other.body && never.pass == other.pass, (who + "one that does not yield runs behind a pause").c_str());
+    cudaGraphExecDestroy(ge), cudaGraphDestroy(g);
+  }
+  cudaFreeHost(ring), cudaFreeHost(outs);
+  for (void* p : {(void*)d, (void*)ss, (void*)counter, (void*)mark, (void*)lists, (void*)drafts, (void*)surv}) cudaFree(p);
+}
+
 int main() {
   cudaStream_t st;
   CUDA_CHECK(cudaStreamCreate(&st));
+  run_yield(st);
   // 1. a stream with phrases and little noise, and one whose copies mostly fail
   for (int variant = 0; variant < 2; ++variant) {
     const std::vector<int32_t> S = variant == 0 ? stream(40000, 40, 80, 20) : stream(40000, 40, 70, 400);
