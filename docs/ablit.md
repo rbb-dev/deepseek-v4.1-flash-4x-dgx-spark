@@ -24,12 +24,13 @@ in the front end's hold like any other and is checked when the engine is back.
 
 ## The variants and how setup builds them
 
-`deploy/ablit.conf` lists the variants, and `deploy/setup.sh` (its `settings` step) builds each one on rank 0: from its publisher's file at a pinned
-revision and the checkpoint's own weights, or from a file of this repository. Two are listed, in slot order:
+`deploy/ablit.conf` lists the variants, and `deploy/setup.sh` (its `settings` step) builds each one on rank 0 from a file of this repository
+or a publisher's file at a pinned revision, and where the edit needs them from the checkpoint's own weights. Two are listed, in slot order, both from files in
+[`deploy/ablit/`](../deploy/ablit/README.md):
 
 | Slot, name suffix | Source file | What it edits |
 |---|---|---|
-| 1, `ablit` | `abliteration-edit.npz` in mrfakename/DeepSeek-V4.1-Flash-1214-abliterated, revision `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7` (MIT), sha256 `a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4` | A rank-2 subspace with strength 1.6 on `wo_b` and on the shared expert of every layer 0-39: 80 sites |
+| 1, `ablit` | [`deploy/ablit/abliteration-edit.npz`](../deploy/ablit/README.md) of this repository, the file of mrfakename/DeepSeek-V4.1-Flash-1214-abliterated, revision `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7` (MIT), sha256 `a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4` | A rank-2 subspace with strength 1.6 on `wo_b` and on the shared expert of every layer 0-39: 80 sites |
 | 2, `derisked` | [`deploy/ablit/derisked-v2.npz`](../deploy/ablit/README.md) of this repository, read from Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8, revision `492de51351f7e1c579df7a09a947a4c27e98e1e3` (MIT), sha256 `36ec8c17a4ed56d981a0f766c0e961bc495758246f75be5268f31816b59116c4` | One output direction and one input vector per layer on `wo_b` of layers 14-37: 24 sites |
 
 The built files are `~/dsgb10/ablit/ablit.bin` (version 1, 778,624 bytes, sha256 `79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361`) and

@@ -1399,13 +1399,14 @@ class AgreeTests(unittest.TestCase):
             self.assertRegex(r[4], r"^[0-9a-f]{64}$")
             self.assertRegex(r[7], r"^[0-9a-f]{64}$")
         by = {r[0]: r for r in rows}
-        self.assertEqual(by["ablit"][2:6], ["3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7", "abliteration-edit.npz",
+        self.assertEqual(by["ablit"][1:6], ["-", "-", "deploy/ablit/abliteration-edit.npz",
                                              "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4", "edit"])
         self.assertEqual(by["ablit"][7], "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
         self.assertEqual(by["derisked"][1:4], ["-", "-", "deploy/ablit/derisked-v2.npz"])
-        with open(os.path.join(REPO, by["derisked"][3]), "rb") as f:
-            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), by["derisked"][4], "the repository's own file")
-        self.assertIn(by["derisked"][4], read("deploy/ablit/README.md"))
+        for r in rows:
+            with open(os.path.join(REPO, r[3]), "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), r[4], "the repository's own file")
+            self.assertIn(r[4], read("deploy/ablit/README.md"))
         self.assertEqual((by["derisked"][5], by["derisked"][6]), ("update", "-"))
         for doc in ("docs/setup.md", "docs/ablit.md"):
             for r in rows:

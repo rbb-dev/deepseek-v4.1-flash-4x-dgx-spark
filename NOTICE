@@ -31,8 +31,9 @@ with its licence:
   `make_ablit.py`; its notice is `tools/ablit/tests/NOTICE-blackfrost`.
 - Not vendored, made at setup (`deploy/ablit.conf`): the abliteration files for DeepSeek-V4.1-Flash-1214, built by
   `tools/ablit/make_ablit.py` from the checkpoint's weights (DeepSeek-V4.1-Flash-1214, MIT, Copyright (c) 2023 DeepSeek) and, each, from
-  a file: the abliteration edit `abliteration-edit.npz` of mrfakename/DeepSeek-V4.1-Flash-1214-abliterated (MIT), downloaded at a pinned revision, and
-  `deploy/ablit/derisked-v2.npz` of this repository.
+  a file of this repository, `deploy/ablit/abliteration-edit.npz` or `deploy/ablit/derisked-v2.npz`.
+- `deploy/ablit/abliteration-edit.npz`: the abliteration edit of mrfakename/DeepSeek-V4.1-Flash-1214-abliterated (Hugging Face, revision
+  `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7`, MIT), unchanged; its license file is `deploy/ablit/LICENSE-abliteration-edit`.
 - `deploy/ablit/derisked-v2.npz`: the change that Blackfrost AI's DeepSeek-V4.1-Flash-1214-DERISKED-FP8 (Hugging Face, Blackfrost-Research, revision
   `492de51351f7e1c579df7a09a947a4c27e98e1e3`, MIT) makes to DeepSeek-V4.1-Flash-1214 (MIT, Copyright (c) 2023 DeepSeek), read from the two models. The
   edit is Blackfrost AI's work; their license file is `deploy/ablit/LICENSE-derisked-v2`. `tools/ablit/check_update.py` rounds as their `fp8_codec.py` (MIT,

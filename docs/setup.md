@@ -164,7 +164,7 @@ is slower still (check the fabric's rate first: [NETWORK.md, section 6](../NETWO
 | `vision.rank<r>.dsw` | `dsw_convert --vision` | `~/dsgb10/vision/` of Spark r | you |
 | `engram-l1-r<r>of4.bin`, `engram-l14-r<r>of4.bin` | `engram_pack` | `~/dsgb10/engram/` of Spark r | you |
 | `engram_hashmap.bin` | `make_hashmap_stdlib.py` | `~/dsgb10/engram/` of every Spark | you |
-| `ablit/<suffix>.bin` | built by `deploy/setup.sh` from each publisher's pinned file ([ablit.md](ablit.md)) | `~/dsgb10/ablit/` of rank 0 | the start helper copies them to the workers |
+| `ablit/<suffix>.bin` | built by `deploy/setup.sh` from the files in `deploy/ablit/` ([ablit.md](ablit.md)) | `~/dsgb10/ablit/` of rank 0 | the start helper copies them to the workers |
 | `cfmlp_cml.bin` | in the repository (`tools/stack4/`) | `~/dsgb10/bin/` of every Spark | `pico-ctl.sh install` on rank 0, the start helper on the workers |
 | `copy-T.txt` (optional) | you (4 lines of 7 numbers, [batching.md](batching.md)) | the same path on every Spark | you |
 | the SSD cache | the engine | `~/dsgb10/spill/` | nothing to place |
@@ -207,7 +207,7 @@ Put both shards of rank `r` and `engram_hashmap.bin` in `~/dsgb10/engram/` of Sp
 map's constants at its start and names a bad file ([engram.md](../ds41f-4xgx10-switchless/docs/engram.md)).
 
 **5.4 The abliteration files** (`~/dsgb10/ablit/<suffix>.bin`, serve the `-ablit` and `-derisked` model names; [ablit.md](ablit.md)). `deploy/setup.sh settings` builds them
-on rank 0: it downloads mrfakename's edit at its pinned revision (under 1 MB) and takes Blackfrost's from `deploy/ablit/`, checks their sha256, builds the
+on rank 0: it takes mrfakename's and Blackfrost's edits from `deploy/ablit/`, checks their sha256, builds the
 variants with `tools/ablit/make_ablit.py`, the first from the checkpoint, and checks the built files' sha256. The step then writes `pico.env` anew from `pico.env.example`,
 with the `--ablit` and `--ablit-alias` arguments (a previous file that differs is kept as `pico.env.before-setup`), and each Spark's `media.env`. Nothing is
 to be copied by hand; to see the result:

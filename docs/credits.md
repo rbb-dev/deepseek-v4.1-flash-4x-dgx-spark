@@ -32,7 +32,7 @@ The work this project builds on, and what comes from where. Licences and files: 
 - **[deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) by DeepSeek** (MIT): the request conversion, prompt rendering
   and reply events of all three APIs; vendored with its encoding crate in `frontend/vendor/`.
 - **[DeepSeek-V4.1-Flash-1214-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated)** by mrfakename
-  (MIT): the published abliteration edit (`abliteration-edit.npz`) that `tools/ablit/make_ablit.py` turns into `~/dsgb10/ablit/ablit.bin` at setup.
+  (MIT): the published abliteration edit, kept in [`deploy/ablit/`](../deploy/ablit/README.md), that `tools/ablit/make_ablit.py` turns into `~/dsgb10/ablit/ablit.bin` at setup.
 - **[DeepSeek-V4.1-Flash-1214-DERISKED-FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8)** by Blackfrost Research
   (MIT): the edit behind the `-derisked` name, whose change to the original weights [`deploy/ablit/derisked-v2.npz`](../deploy/ablit/README.md) holds; and the direction banks and the projection method that `make_ablit.py --bank` follows.
 - **[dgx-spark-fan-control](https://github.com/christopherowen/dgx-spark-fan-control)** by christopherowen: the fan driver and

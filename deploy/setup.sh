@@ -24,7 +24,7 @@ NUMPY_VERSION=2.5.5                          # the numpy the abliteration builde
 # This release serves DeepSeek-V4.1-Flash-1214 at revision 1589ebaad349c28fa53ee02584ff0b48c1728522.
 # INDEX_SHA256 is the checkpoint's model.safetensors.index.json, which names its files: an edit or weights made for another
 # checkpoint are silently wrong. SETUP_INDEX_SHA256 is for the tests' stand-in checkpoint.
-# deploy/ablit.conf lists the abliteration variants, each built here from its publisher's pinned file (docs/ablit.md);
+# deploy/ablit.conf lists the abliteration variants, each built here from its pinned file (docs/ablit.md);
 # SETUP_ABLIT_CONF, SETUP_HUB and SETUP_GITHUB are for the tests.
 INDEX_SHA256=${SETUP_INDEX_SHA256:-defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e}
 ABLIT_CONF=${SETUP_ABLIT_CONF:-$REPO/deploy/ablit.conf}
