@@ -127,7 +127,8 @@ void sim_fp8_l2(uint8_t* w, int N, int K, cudaStream_t st);
 // The runner's part, at the start of layers 37, 38 and 39 (their input stream x [rows][4][5120], after Engram
 // where there is one): the mean of the 4 copies (torch's bf16 mean) into columns [5120 * slot, +5120) of
 // main_hidden [rows][15360] (rows <= kMaxHidden: a step's; accept() reads at most kMaxAcc of them), slot = layer - 37.
-void main_hidden(const uint16_t* x, int rows, int slot, uint16_t* mh, bool pdl, cudaStream_t s);
+// real (device, may be null): rows from *real on are left as they are
+void main_hidden(const uint16_t* x, int rows, int slot, uint16_t* mh, bool pdl, cudaStream_t s, const int* real = nullptr);
 
 // Coupled drafts (DSGB10_GCOUPLE; Draft::set_couple): a session on the Gumbel path (ops::kSampGumbel in StepSamp::top_k) has the
 // Markov chain pick its drafts with the request's own noise. A session's sampling as the runner's step input holds it
@@ -325,9 +326,11 @@ class Draft {
     const int* count;  // device: entry k's count at count[k * stride]
     const int* pos0;   // device: entry k's first position at pos0[k * stride]
     int stride;        // in ints
-    const int* row0;   // device [kMaxEnts]: entry k's first row of mh
+    const int* row0;   // device [kMaxEnts]: entry k's first row of mh, null: 0
     const int* slot;   // device [kMaxEnts][kMaxAcc]: entry k's slot table
     const int* on;     // device [kMaxEnts] or null: entry k takes part (0: skipped)
+    int rows = 0;      // rows it takes at most, 0: accept_room(n)
+    int* start = nullptr;  // where entry k's anchor goes, null: batch_start() + k
   };
   // More than kMaxAcc rows an entry: at most kAccLong entries of a step, up to twice as many each (a copying session, model/copy_run.h)
   static constexpr int kAccLong = 2;
@@ -371,6 +374,7 @@ class Draft {
   void draft_batch(const BatchPass& p, cudaStream_t s);
   size_t batch_arena_bytes() const;              // the batch buffers' bytes (0 before enable_batch)
   int* batch_start() const;                      // device [kMaxEnts]: accept()'s start_out + k
+  int* solo_start() const;                       // device [1]: accept()'s anchor without a start_out
   const int* batch_ids(int k) const;             // [6]
   const int* batch_tokens(int k) const { return batch_ids(k) + 1; }
   const float* batch_confidence(int k) const;    // [5]

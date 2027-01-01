@@ -58,7 +58,8 @@ NAMES = ['pool_numbers', 'pool_free', 'pool_held', 'pool_shared', 'pool_reserved
          'rest_copies_total', 'rest_copy_units_total', 'rest_copy_us_total', 'rest_copy_max_us',
          'take_copies_total', 'take_copy_units_total', 'take_copy_us_total', 'take_copy_max_us',
          'conv_written', 'conv_partly_written',
-         'tier_cut_pieces_total', 'tier_cut_bookmarks_total', 'tier_freed_total', 'tier_copies_given_total', 'tier_none_freed_total']
+         'tier_cut_pieces_total', 'tier_cut_bookmarks_total', 'tier_freed_total', 'tier_copies_given_total', 'tier_none_freed_total',
+         'image_results_loaded_total', 'ssd_chosen_gib', 'ssd_start_gib', 'ssd_unkept', 'copy_wait_s']
 S0 = 0x7374617400000000  # 'stat'
 fails = 0
 

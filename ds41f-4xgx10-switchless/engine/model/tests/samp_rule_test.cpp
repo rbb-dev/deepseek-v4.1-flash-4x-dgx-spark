@@ -71,7 +71,7 @@ int h1(F rule) {
               const bool real_k = k > 0;
               // the expectation, from the contract: logprobs keep a row off; greedy is certified; a sampled row needs
               // cert_samp, T <= 1, no real top-k and no top-p (the bit alone changes nothing)
-              const bool want = nt == 0 && (!(T > 0.f) || (cs && T <= 1.f && !real_k && !(P < 1.f)));
+              const bool want = nt == 0 && (!(T > 0.f) || (cs && !real_k && !(P < 1.f)));
               if (rule(nt, T, P, top_k, cs != 0) != want) ++bad;
             }
   return bad;

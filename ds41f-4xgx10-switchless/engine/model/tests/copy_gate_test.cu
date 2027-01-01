@@ -564,6 +564,9 @@ void run_join(cudaStream_t st) {
   check(blind < runs / 2, "join: the control without the others' rows chooses differently");
 }
 
+__global__ void k_mark(int* p, int v) { *p = v; }
+
+// a queued step that gives way keeps the state
 void run_yield(cudaStream_t st) {
   constexpr int kBodies = 16;
   const auto dev = [](size_t n) {
@@ -693,9 +696,69 @@ void run_yield(cudaStream_t st) {
   for (void* p : {(void*)d, (void*)ss, (void*)counter, (void*)mark, (void*)lists, (void*)drafts, (void*)surv}) cudaFree(p);
 }
 
+// The switch over the draft passes: which body runs for a step (0: none).
+void run_dyn(cudaStream_t st) {
+  ops::StepIn* din;
+  ops::SpecState* dss;
+  int* mark;
+  CUDA_CHECK(cudaMalloc(&din, sizeof *din));
+  CUDA_CHECK(cudaMalloc(&dss, sizeof *dss));
+  CUDA_CHECK(cudaMalloc(&mark, sizeof *mark));
+  cudaGraph_t g, body;
+  cudaGraphExec_t ge;
+  CUDA_CHECK(cudaGraphCreate(&g, 0));
+  cudaGraphConditionalHandle h;
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+  test::dyn(din, dss, Args{}, h, 4, st);
+  cudaStreamCaptureStatus cs;
+  const cudaGraphNode_t* deps = nullptr;
+  size_t nd = 0;
+  CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+  const std::vector<cudaGraphNode_t> head(deps, deps + nd);
+  CUDA_CHECK(cudaStreamEndCapture(st, &body));
+  cudaGraphNodeParams p{};
+  p.type = cudaGraphNodeTypeConditional;
+  p.conditional.handle = h;
+  p.conditional.type = cudaGraphCondTypeSwitch;
+  p.conditional.size = 2;
+  cudaGraphNode_t sw;
+  CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &p));
+  for (int b = 0; b < 2; ++b) {
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, p.conditional.phGraph_out[b], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+    k_mark<<<1, 1, 0, st>>>(mark, b + 1);
+    CUDA_CHECK(cudaStreamEndCapture(st, &body));
+  }
+  CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+  const auto ran = [&](int kind, int max_drafts, int force, int count) {
+    ops::StepIn in{};
+    in.spec = kind, in.max_drafts = max_drafts, in.force = force, in.rows = count, in.pos_end = 1000;
+    ops::SpecState ss{};
+    ss.count = count, ss.pos0 = 100;
+    const int none = 0;
+    int m = -1;
+    CUDA_CHECK(cudaMemcpyAsync(din, &in, sizeof in, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(dss, &ss, sizeof ss, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(mark, &none, sizeof none, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaGraphLaunch(ge, st));
+    CUDA_CHECK(cudaMemcpyAsync(&m, mark, sizeof m, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    return m;
+  };
+  check(ran(ops::kSpecVerify, 5, -1, 1) == 1, "a verify step drafts, the short pass after no accepted draft");
+  check(ran(ops::kSpecVerify, 5, -1, 6) == 2, "the long pass after five accepted drafts");
+  check(ran(ops::kSpecGiven, 5, -1, 1) == 1, "a given step that may take drafts makes them");
+  check(ran(ops::kSpecGiven, 0, 7, 1) == 1, "a forced step drafts for its reader");
+  check(ran(ops::kSpecGiven, 0, -1, 1) == 0, "a given step that may take none makes none");
+  check(ran(ops::kSpecGiven, 0, -1, 6) == 0, "nor after many rows");
+  cudaGraphExecDestroy(ge), cudaGraphDestroy(g);
+  cudaFree(din), cudaFree(dss), cudaFree(mark);
+}
+
 int main() {
   cudaStream_t st;
   CUDA_CHECK(cudaStreamCreate(&st));
+  run_dyn(st);
   run_yield(st);
   // 1. a stream with phrases and little noise, and one whose copies mostly fail
   for (int variant = 0; variant < 2; ++variant) {

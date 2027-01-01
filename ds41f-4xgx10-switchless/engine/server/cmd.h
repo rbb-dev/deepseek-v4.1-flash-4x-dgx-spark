@@ -386,7 +386,10 @@ void split_ride_run(model::Model& m, const RideReq& mine);
 // the entries it ends end as paused (kEndPause)
 // kBatchKept (kCmdSpecBatch, one group): the first step
 // verifies the entries' kept rows; else one row of each
-enum : uint32_t { kBatchSolo = 1, kBatchKeep = 2, kBatchWindow = 4, kBatchKept = 8 };
+// kYields (kCmdDecode, kCmdSpecBatch): a step behind a pause does not run
+// kTextStays (kCmdDecode): the slot's text is this reply's
+// kStopGate (kCmdDecode): a step behind a fed stop token does not run
+enum : uint32_t { kBatchSolo = 1, kBatchKeep = 2, kBatchWindow = 4, kBatchKept = 8, kYields = 16, kTextStays = 32, kStopGate = 64 };
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;      // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now

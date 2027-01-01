@@ -12,9 +12,10 @@
 namespace runstart {
 
 constexpr int kMost = 16;          // a request's rows of a shared step, at most
-constexpr int kAlone = 8;          // of a step of its own; a longer one is a long copy's
-constexpr double kSlack = 1.5;     // the first step's estimate counts as so much
-constexpr double kSpareMs = 20.0;  // and so much of the gap stays free
+constexpr int kAlone = 8;          // of a step of its own; the longer ones have even numbers of rows
+constexpr double kLater = .5;      // a row's price past kAlone, of the last one's below
+constexpr double kSpareMs = 40.0;  // what of the gap stays free behind a first step
+constexpr int kFresh = 4;          // a draft pass's rows for a reply, in a plan
 
 struct Kept {
   int32_t pos0 = -1, rows = 0;  // rows 0: none; those chosen for pos0 were not taken
@@ -119,10 +120,25 @@ template <class Ok>
 inline int grown(int from, int most, Ok ok) {
   while (from < most && ok(from + 1)) ++from;
   return from;
+}
+
+// first_step as a plan counts it, with the pass for m of the
+// replies when their drafts have room
+template <class Rows, class Price>
 inline First planned(int n, int m, int most, Rows rows, Price price, double silent_ms, double gap_ms) {
   const First kept = first_step(n, most, rows, price, silent_ms, gap_ms);
+#ifdef PICO_PLAN_PLAIN  // test only
+  return kept;
+#endif
+  int sum = 0;
+  for (int k = 0; k < n; ++k) {
+    const int r = rows(k);
     if (!r) return kept;
+    sum += r;
+  }
+  const double pass = pass_ms(m);
   const int r = grown(sum, std::min(most, sum + (kFresh - 1) * m), [&](int x) { return fits(n, x, price, silent_ms + pass, gap_ms); });
+  if (r <= sum) return kept;
   return {r, first_ms(n, r, price), pass};
 }
 

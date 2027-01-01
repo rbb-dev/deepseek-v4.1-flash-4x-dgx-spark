@@ -87,8 +87,9 @@ struct Edge {
   void observe(double silence_ms, double unit_ms) {
 #ifndef PICO_OLD_RULES
     const double s = std::max(0.0, silence_ms - unit_ms);
-    add_overrun(ms > 0 ? s - ms : 0.0);
-    ms = ms > 0 ? 0.8 * ms + 0.2 * s : s;
+    add_overrun(taught ? s - ms : 0.0);
+    ms = taught ? 0.8 * ms + 0.2 * s : s;
+    ++taught;
 #else
     (void)silence_ms, (void)unit_ms;
 #endif

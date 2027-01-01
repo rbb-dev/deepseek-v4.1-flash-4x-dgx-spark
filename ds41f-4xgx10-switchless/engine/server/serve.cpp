@@ -6155,8 +6155,16 @@ class Server {
   bool waits_beside() const {
     return std::any_of(rot_.begin(), rot_.end(), [](const Flight& f) { return !il::decodes(f.parked, f.rq.wait.waits()); });
   }
-  void first_measured(double ms, int n) { first_ms_ = 0.7 * first_ms_ + 0.3 * ms, first_n_ = 0.7 * first_n_ + 0.3 * n; }
-  bool kept_run_ = false;  // the run started from kept rows or behind a draft pass
+  // What a silence has beyond its reads and the first step
+  std::string taught() const {
+    char b[120];
+    std::snprintf(b, sizeof b, "; first step planned as %.1f ms; learned beyond it %.1f + %.1f ms (%d times)", start_ms_, edge_.ms, edge_.margin(), edge_.taught);
+    return b;
+  }
+  // The run's draft pass; its first step with it; what that has
+  // beyond a row for each of n replies: ms
+  double drafts_ms_ = 0, start_ms_ = 0, start_more_ = 0;
+  void starts(int n, const runstart::First& s) { start_ms_ = drafts_ms_ + s.ms, start_more_ = start_ms_ - first_ms(n); }
   uint64_t kept_starts_ = 0;  // runs so far that started from kept rows
   // runstart::first_step of n replies
   template <class FlightAt, class End>
@@ -6185,8 +6193,30 @@ class Server {
       if (const double t = flight(k).t_tok; t > 0) oldest = oldest > 0 ? std::min(oldest, t) : t;
     return oldest > 0 ? 1e3 * (now_s() - oldest) : 0.0;
   }
-  static int kept_rows(const Flight& f, int end, int n) {
-    return runstart::rows_of(f.kept, (int)(f.rq.prompt.size() + f.out.size()) - 1, f.out.back(), end, n > 1 ? runstart::kMost : runstart::kAlone);
+  int kept_rows(const Flight& f, int end, int n) const {
+    return runstart::rows_of(f.kept, (int)(f.rq.prompt.size() + f.out.size()) - 1, f.out.back(), end, n > 1 ? runstart::kMost : step_most(1), n == 1);
+  }
+  // The replies of a run without rows
+  struct Fresh {
+    std::vector<int> who;
+    int others = 0;  // the others' rows
+    double tok = 0;
+  };
+  // None when another reply has no usable rows
+  template <class FlightAt, class End>
+  Fresh fresh_of(int n, FlightAt flight, End end) const {
+    Fresh x;
+    for (int k = 0; k < n; ++k) {
+      const Flight& f = flight(k);
+      if (runstart::fresh(f.kept, (int)(f.rq.prompt.size() + f.out.size()) - 1, end(k))) {
+        x.who.push_back(k);
+        continue;
+      }
+      const int r = kept_rows(f, end(k), n);
+      if (!r) return {};
+      x.others += r, x.tok += f.spec_tok;
+    }
+    return x;
   }
   // The next run's first step.
   runstart::First next_first() const {
@@ -6194,12 +6224,15 @@ class Server {
     for (const Flight& f : rot_)
       if (il::decodes(f.parked, f.rq.wait.waits())) v.push_back(&f);
     const int n = (int)v.size();
-    if (!runstart::may_start(0, true) || !o_.spec || !m_.spec() || n < 1 || n > model::ops::kMaxSess || turns::step_groups(n, m_.spec_batch_rows()) > 1) return {};
-    return first_step(n, [&](int k) -> const Flight& { return *v[(size_t)k]; }, [&](int k) {
-      const Flight& f = *v[(size_t)k];
+    if (!runstart::may_start(0, true) || !o_.spec || !m_.spec() || n < 1 || n > model::ops::kMaxSess || turns::step_groups(n, m_.spec_batch_rows()) > 1) return {0, first_ms(n)};
+    const auto at = [&](int k) -> const Flight& { return *v[(size_t)k]; };
+    const auto end = [&](int k) {
+      const Flight& f = at(k);
       const int64_t pos = (int64_t)(f.rq.prompt.size() + f.out.size()) - 1;
-      return (int)std::min<int64_t>(cap_of(f.fac), pos + std::min((int)f.rq.h.max_new_tokens - (int)f.out.size(), std::max(1, f.upto - (int)pos)));
-    });
+      return (int)std::min<int64_t>(cap_of(f.fac), pos + (n == 1) + std::min((int)f.rq.h.max_new_tokens - (int)f.out.size(), std::max(1, f.upto - (int)pos)));
+    };
+    const int m = m_.spec_batch_entries() > 1 ? (int)fresh_of(n, at, end).who.size() : 0;
+    return runstart::planned(n, m, step_most(n), [&](int k) { return kept_rows(at(k), end(k), n); }, step_price(n), silent_ms(n, at), il_.gap_ms);
   }
   // A run of one as an entry
   static BatchEntry entry_of(const Cmd& c) {
@@ -6211,24 +6244,13 @@ class Server {
   // One draft pass for the replies of `run` without rows: the
   // silence it was made for, ms; -1: none
   double first_drafts(Flight* fl, const std::vector<BatchEntry>& e, const Cmd& run) {
-    if (burst_ms_ > 0) return -1;  // the window beside a prompt
+    if (!runstart::may_start(0, burst_ms_ > 0)) return -1;
     const int n = (int)e.size();
-    std::vector<int> who;
-    int others = 0;
-    double tok = 0;
-    for (int k = 0; k < n; ++k) {
-      const int end = (int)std::min<int64_t>(e[k].limit, (int64_t)e[k].pos0 + e[k].max_new);
-      if (runstart::fresh(fl[k].kept, e[k].pos0, end)) {
-        who.push_back(k);
-        continue;
-      }
-      const int r = kept_rows(fl[k], end, n);
-      if (!r) return -1;
-      others += r, tok += fl[k].spec_tok;
-    }
+    const auto at = [&](int k) -> const Flight& { return fl[k]; };
+    const auto [who, others, tok] = fresh_of(n, at, [&](int k) { return n > 1 ? (int)std::min<int64_t>(e[k].limit, (int64_t)e[k].pos0 + e[k].max_new) : runstart::rows_end(e[k].limit, e[k].pos0, e[k].max_new); });
     const int m = (int)who.size();
     if (m < 1 || m_.spec_batch_entries() < 2) return -1;
-    const double pass = runstart::pass_ms(m), silent = silent_ms(n, [&](int k) -> const Flight& { return fl[k]; }) + pass;
+    const double pass = runstart::pass_ms(m), silent = silent_ms(n, at) + pass;
     const double wait = oldest_wait_ms(now_s()) + pass, bound = rot_.empty() ? 0.0 : (double)o_.wait_bound_ms;  // those that wait for a turn
     const auto price = step_price(n);
     const int most = runstart::grown(others + m, n > 1 ? step_most(n) : runstart::kAlone, [&](int r) {
@@ -6748,8 +6770,8 @@ class Server {
     m_.set_wait_hook({});
     if (word) m_.set_ctl(0);
     if (g_log_detail && c.turn_steps > 0)
-      std::printf("serve: req %llu run of one: %d steps of %d counted, %s\n", (unsigned long long)h.req_id, e.vsteps + 1, c.turn_steps,
-                  e.why == kEndPause && !e.paused ? "ended by the window's count" : "ended otherwise");
+      std::printf("serve: req %llu run of one: %d steps of %d counted, %s%s\n", (unsigned long long)h.req_id, e.vsteps + 1, c.turn_steps,
+                  e.why == kEndPause && !e.paused ? "ended by the window's count" : "ended otherwise", taught().c_str());
     f.dec_s += now_s() - t_dec;
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
@@ -7050,8 +7072,8 @@ class Server {
             dr += b;
           }
       }
-      std::printf("serve: batch of %d: %zu steps in %.1f ms, %.2f ms a step (median); req, tokens, end: %s%s\n", n,
-                  g_t_wait.size(), 1e3 * dt, d.empty() ? 0.0 : d[d.size() / 2], ends.c_str(), dr.c_str());
+      std::printf("serve: batch of %d: %zu steps in %.1f ms, %.2f ms a step (median); req, tokens, end: %s%s%s\n", n,
+                  g_t_wait.size(), 1e3 * dt, d.empty() ? 0.0 : d[d.size() / 2], ends.c_str(), dr.c_str(), taught().c_str());
     }
     for (int k = 0; k < n; ++k)
       if (why[k] == kPaused) {

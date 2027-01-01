@@ -272,6 +272,9 @@ enum { kOldPicks = 1, kOldWindow = 2 };
 inline constexpr int kRowAttnMin = 9;
 int row_attn_min();
 void set_row_attn_min(int rows);
+// two splits a block: 0 off, 1 some steps, 2 always (tests)
+void set_attn_pair(int mode);
+bool attn_pair_takes(int rows, int kmax);  // under the mode set
 
 // ---- mHC ----------------------------------------------------------------------------------------
 // The residual stream is x [rows][4][5120] bf16 (kHcDim = 20480 flattened). A sublayer's mixes are
@@ -325,7 +328,7 @@ void hc_mix(const uint16_t* x, const float* chunks, int nchunks, int rows, const
             const uint16_t* norm_w, float* pre, float* post, float* comb, uint16_t* y, uint8_t* q, uint8_t* qs,
             bool pdl, cudaStream_t s, const float* pre_in = nullptr);
 // compressor_project for output rows [n0, n0 + n) of wkv (and the same rows of wgate, ratio 2), e.g. one
-// rank's share: kv/score [rows][n].
+// rank's share: kv/score [rows][n]
 void compressor_project_rows(const uint16_t* x, const CompressorWeights& w, int n0, int n, float* kv, float* score,
                              int rows, bool pdl, cudaStream_t s);
 // The rest of a step's preparation in one launch: q_norm of the gathered qa with its act_quant (wq_b's
@@ -415,12 +418,16 @@ size_t index_dense_scratch();
 void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows, int ratio,
                  IndexKeys ik, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride,
                  IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1, int part = 0,
-                 int nparts = 1, const ScanChoice* choice = nullptr);
+                 int nparts = 1, const ScanChoice* choice = nullptr, cudaGraphDeviceNode_t* node = nullptr);
+// node: gets the launch's device node handle (pick_nodes.h)
 // index_fused of a block-list scan (layer 20's pool: each row's nblocks blocks of 8, nblocks * 8 <= 32768)
 // on index_dense's grid, the same outputs bit for bit: a row's blocks are its own, so a row group is one row.
 void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows,
                         int ratio, IndexKeys ik, const int* blocks, int nblocks, uint16_t* keys, int keys_stride,
-                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1);
+                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1, cudaGraphDeviceNode_t* node = nullptr);
+// every entry of each row as its picks, without scores; whole: set to 1
+void index_lists(const int* pos, int rows, int ratio, IndexKeys ik, IndexSel top, IndexSel pool, uint32_t* whole,
+                 cudaStream_t s, cudaGraphDeviceNode_t* node = nullptr);
 // index_merge of the gathered candidates, and of the gathered pool candidates when pool.pos is given, in
 // one launch. rank_major_parts (> 0): the candidates are as comm::allgather_multi leaves them, [parts][rows][n / parts]
 // (part q of row r at q * rows * (n / parts) + r * (n / parts)), not [rows][n]; the picks are the same. Each part's

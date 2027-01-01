@@ -133,7 +133,7 @@ void compressor_project_rows(const uint16_t* x, const CompressorWeights& w, int 
     return true;
   }();
   (void)once;
-  if (rows < 1 || rows > kMaxDecodeRows || n0 < 0 || n0 + n > kHead)
+  if (rows < 1 || n0 < 0 || n0 + n > kHead)
     die("compressor_project_rows: %d rows, [%d, +%d)", rows, n0, n);
   int nout = w.ratio > 1 ? 2 * n : n;
   launch(rows > kDecodeGroup ? gemv_rows16_kernel : gemv_rows_kernel, dim3((nout + 7) / 8), dim3(256),

@@ -582,7 +582,8 @@ template <int FMT, int MT, int G, bool PRENORM>
 __global__ void __launch_bounds__(512, 1) k_gemv16_rg_masked(const uint8_t* __restrict__ mask, NormIn nin, int M, const uint8_t* __restrict__ W, int N, int K,
                                                               float* __restrict__ yf, int wn, int wk) {
   pdl_wait();
-  if (!mask[blockIdx.x]) return;
+  // a mask byte is 16 output rows: a CTA of MT 2, two of MT 1
+  if (!mask[MT == 2 ? blockIdx.x : blockIdx.x >> 1]) return;
   gemv16_rg_body<FMT, MT, G, PRENORM>(nin, M, W, N, K, yf, wn, wk);
 }
 
@@ -1168,7 +1169,7 @@ void prenorm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps
 
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
                             int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, const __nv_bfloat16* pre) {
-  if (M < 1 || M > (pre ? 64 : kMaxRows) || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
+  if (M < 1 || M > (pre ? kMidWideRows : kMaxRows) || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
     die("gemv_bf16x_norm_masked: unsupported call M=%d K=%d mt=%d", M, K, cfg.mt);
   const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
   const int rows_cta = cfg.wn * 8 * 2;
@@ -1180,7 +1181,16 @@ void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w,
     auto run = [&](auto* k) { launch_pdl(k, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), red, st, cfg.pdl, mask, nin2, M, X, N, K, yf, cfg.wn, cfg.wk); };
     if (M <= 32) run(k_gemv16_rg_masked<kBF16X, 2, 2, true>);
     else if (M <= 48) run(k_gemv16_rg_masked<kBF16X, 2, 3, true>);
-    else run(k_gemv16_rg_masked<kBF16X, 2, 4, true>);
+    else if (M <= 64) run(k_gemv16_rg_masked<kBF16X, 2, 4, true>);
+#if DSK_WIDE_ROWS > 64
+    else {  // 5 and 6 groups: one tile of 8 weight rows a warp, as dispatch16rg's
+      auto narrow = [&](auto* k) {
+        launch_pdl(k, dim3(N / (rows_cta / 2)), dim3(32 * cfg.wn * cfg.wk), red, st, cfg.pdl, mask, nin2, M, X, N, K, yf, cfg.wn, cfg.wk);
+      };
+      if (M <= 80) narrow(k_gemv16_rg_masked<kBF16X, 1, 5, true>);
+      else narrow(k_gemv16_rg_masked<kBF16X, 1, 6, true>);
+    }
+#endif
     return;
   }
   if (M > kLowRows) {  // the 16-row kernel: its shared memory holds the sums, the rows are normed as they are read

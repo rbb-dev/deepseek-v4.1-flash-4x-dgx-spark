@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 
+#include "attn/pick_nodes.h"
 #include "dspark/dspark.h"
 #include "model/ahead.h"
 #include "model/copy_dev.h"
@@ -56,6 +57,9 @@ struct Spec {
   pattern::Numbers* numbers = nullptr;  // device: record drafts (pattern.h, DSGB10_PATTERN); null: off
   pattern::Guess* guess = nullptr;      // [kMaxSess]
   pattern::Learn* learned = nullptr;    // [kMaxUnits]
+  static constexpr int kPickGraphs = 8;  // step graphs: one-session and batch, a window level each
+  attn::PickTable* picks = nullptr;      // device [kPickGraphs]: each graph's search and listing nodes (attn/pick_nodes.h)
+  attn::PickSlots pick_slots;
   ops::DraftDepth* depth = nullptr;  // device: the drafts an entry a batch pass makes (spec_batch.h; null: always kBatchDrafts)
   ops::DepthTimes dt;                // the time drafts 4 and 5, and 6 and 7, take
   ops::PassBodies pbod{};            // the draft passes' bodies
@@ -74,8 +78,10 @@ struct Spec {
   // wide_bucket_rows(i) rows), its accept of the final rows is chunked, and its carries are repaired after a long step
   bool xlong = false;
   int xmask = 0;
-  int* lacc = nullptr;       // device [3]: the step's last kMaxAcc final rows' accept: count, pos0, row0
-  int* clp = nullptr;        // device [16]: the loop over the final rows before them (count, pos0, row0, a dummy anchor, -, done, -, -, slot table [8])
+  int* zero = nullptr;       // device [1]: 0, the entry list of a lone step's packed accept
+  ahead::Text* text = nullptr;    // device [nunits]: a line's text written ahead (ahead.h); null: no long steps
+  int32_t* text_tok = nullptr;    // device [nunits][ahead::kMost]
+  std::vector<char> text_on;      // host: the lines that were given one
   float* csave = nullptr;    // device [3][2][kMaxRows][kHead]: the wide body's ratio-2 projections and scores, per source
   ~Spec();
 };

@@ -31,11 +31,13 @@ struct Dev {
 struct Args {
   Dev* dev = nullptr;
   const int* row0 = nullptr;  // batch steps: entry k's first row of the step (spec.cu's sp.row0)
+  int forms = 0;              // one-session steps: copy::kForms where the graph has the record forms' bodies
 };
 
 // Test hooks (tests/copy_gate_test.cu): the two gate kernels of spec.cu launched on their own, with the arguments a spec step gives them
 // (k_spec_next, k_spec_gate_batch_all) and the draft pass switch
 namespace test {
+void dyn(const ops::StepIn* in, const ops::SpecState* ss, Args cp, cudaGraphConditionalHandle h, int L, cudaStream_t s);
 // The starts of the two steps: h the rows' bodies, pass the draft passes'.
 void step_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d, ops::SampleOut* outs, cudaGraphConditionalHandle h, cudaStream_t s);
 void step_in_shared(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d, ops::SampleOut* outs, int* lists, ops::DraftDepth* dd,

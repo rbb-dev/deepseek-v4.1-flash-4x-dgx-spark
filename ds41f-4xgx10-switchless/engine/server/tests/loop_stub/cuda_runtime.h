@@ -20,4 +20,5 @@ enum cudaError_t { cudaSuccess = 0 };
 using cudaStream_t = void*;
 using cudaEvent_t = void*;
 using cudaGraphExec_t = void*;
+using cudaGraphDeviceNode_t = void*;
 inline const char* cudaGetErrorString(cudaError_t) { return "stub"; }

@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """Runs that start from the rows their replies kept (server/run_start.h), on the four Sparks through rank 0's socket.
 
-Every reply is first written alone with nothing arriving, then beside short requests that keep ending the run. Its tokens and
-log-probabilities must be the same, some of its runs must have started from kept rows (the engine's closing lines), and no reply
-may be silent longer than the gap. The same test on a start with DSGB10_KEEP_ROWS=0 (--control) must report no such run: it is
-the measure of silences and speed, written with --out and read with --against: a long prompt beside replies must be read
-as fast as there. A start with DSGB10_STEP_GROUPS=2 (--groups): shared runs keep no rows, the replies stay the same.
-The first steps: a reply's first step after its prompt verifies drafts too: alone, beside seven others, with a stop at its first token
-and inside its first step.
-The tokens: ids of real text, on random ones there is nothing to draft.
+Every reply is written alone and then beside short requests that keep ending the run: tokens and log-probabilities must be equal,
+some runs must start from kept rows, and no reply may be silent longer than the gap. --control: on a start with
+DSGB10_KEEP_ROWS=0, no such run. --groups: on a start with DSGB10_STEP_GROUPS=2, shared runs keep no rows. A reply's first step
+after its prompt is checked too.
+The tokens: ids of real text.
 
-  python3 engine/server/tests/run_start_gpu.py --socket S --log LOG [--control | --groups] [--out F] [--against F]
-"""
+  python3 engine/server/tests/run_start_gpu.py --socket S --log LOG [--control | --groups] [--out F] [--against F]"""
 import argparse
 import json
 import os
@@ -25,6 +21,8 @@ from slice_test import Mux  # noqa: E402
 
 S0 = 0x72756e7300000000  # 'runs'
 KEPT = re.compile(r'serve: req (\d+) session .*?(\d+) slices, [^\n]*?(?:(\d+) runs from kept rows|$)', re.M)
+BESIDE = re.compile(r'serve: req (\d+) beside replies: \d+ rows in \d+ parts, (\d+) windows, (\d+) from kept drafts')
+DRAFTED = re.compile(r'serve: req (\d+) read to (\d+) of \2,(?:(?!serve: batch of).)*?serve: first drafts for \d+ of \d+ replies(?:(?!serve: batch of).)*?serve: req \1 beside replies:', re.S)
 fails = 0
 
 
@@ -146,6 +144,50 @@ def first_steps(e, a, session, text, res, old):
             check(old[name] == json.loads(json.dumps(res[name])), "the control's replies and log-probabilities are the same")
 
 
+def while_read(e, a, session, text):
+    """Replies whose first token comes while a longer prompt is read: the next window starts from drafts, theirs too"""
+    print('%s, while another prompt is read' % FIRST, flush=True)
+    others = [dict(prompt=text(3_000_000 + 7000 * i, 1200 + 3 * i), max_new=500, n_top=0) for i in range(3)]
+    short = [dict(prompt=text(1_000_000 + 9000 * i, n), max_new=48, n_top=5) for i, n in enumerate((300, 900, 1500, 300, 900, 1500))]
+
+    def one(**kw):
+        r = e.start('alone', session(), **kw)
+        e.pump(lambda: e.finished(r))
+        return e.recs[r]
+
+    want, alone = [one(**o) for o in others], [one(**o) for o in short]
+    run = [e.start('beside%d' % i, session(), **o) for i, o in enumerate(others)]
+    e.pump(lambda: all(e.ntok(r) >= 8 for r in run))
+    at, ids, met = os.path.getsize(a.log), [], []
+    for i, o in enumerate(short):
+        long = e.start('long%d' % i, session(), text(5_000_000 + 31_000 * i, 12_000), max_new=3, n_top=0)
+        time.sleep(0.05)
+        r = e.start('short%d' % i, session(), **o)
+        e.pump(lambda: e.finished(r, long))
+        ids.append(r)
+        if e.recs[r]['t_tok'][1] < e.recs[long]['t_tok'][0]:  # a window in between
+            met.append((long, r))
+    beside = not e.finished(*run)
+    e.pump(lambda: e.finished(*run))
+    time.sleep(1.5)
+    with open(a.log, 'rb') as f:
+        f.seek(at)
+        tail = f.read().decode(errors='replace')
+    said = {int(m[1]): (int(m[2]), int(m[3])) for m in BESIDE.finditer(tail)}
+    drafted = {int(m[1]) for m in DRAFTED.finditer(tail)}
+    check(beside, 'the three wrote on beside every one of them')
+    check(len(met) >= 3, '%d of %d replies wrote while the longer prompt was read' % (len(met), len(ids)))
+    whole = sum(said.get(r, (1, 0))[0] == said.get(r, (1, 0))[1] for r, _ in met)
+    check(whole == 0 if a.control else 3 * whole >= 2 * len(met), 'beside %d of those prompts every window started from drafts' % whole)
+    first = sum(r in drafted for _, r in met)
+    if not a.control:
+        check(3 * first >= 2 * len(met), '%d of those replies checked drafts in their first step' % first)
+    check(all(e.recs[r]['ids'] == y['ids'] and e.recs[r]['lp'] == y['lp'] for r, y in zip(ids, alone)), 'the replies are the ones written alone')
+    check(all(e.recs[r]['ids'] == y['ids'] for r, y in zip(run, want)), 'and so are the three beside them')
+    worst = 1e3 * max(silence(e.recs[r]) for r in run)
+    check(worst <= a.gap_ms, 'no reply was silent for more than %.0f ms (%.0f)' % (a.gap_ms, worst))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
@@ -177,6 +219,8 @@ def main():
 
     if not a.only or a.only in FIRST:
         first_steps(e, a, session, text, res, old)
+        if not a.groups:
+            while_read(e, a, session, text)
     for c, (name, n, new, samp, top, every, arrival, before) in enumerate(CASES):
         if a.only and a.only not in name:
             continue

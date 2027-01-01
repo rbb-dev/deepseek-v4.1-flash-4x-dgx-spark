@@ -16,11 +16,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <set>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "attn/attn.h"
+#include "attn/pick_nodes.h"
 #include "attn/scan_rule.h"
 #include "fill.cuh"
 #include "kernels/dsk.h"
@@ -989,10 +992,235 @@ void test_choice(int rows, int ratio, int ctx, bool pool) {
   end();
 }
 
+// listing against the full search, with slots and chunk lists
+struct ListsCase {
+  static constexpr int kLen = 4;  // chunks a session
+  int rows, S, longest = 0;
+  std::vector<int> hp, hs;
+  Dev<int> pos, slot;
+  Dev<uint32_t> list, scratch;
+  Dev<float2> tab;
+  Dev<uint8_t> k, sc;
+  Dev<uint16_t> iq;
+  Dev<float> wp;
+  attn::IndexKeys ik{};
+  int max_scan(int ratio) const { return (longest + 4095) / 4096 * 4096 / ratio; }
+  ListsCase(int rows_, std::vector<int> ctx, int most) : rows(rows_), S((int)ctx.size()), hp(rows_), hs(rows_) {
+    std::vector<uint32_t> hl((size_t)S * kLen);
+    for (int r = 0, e = 0; e < S; ++e) {
+      const int n = rows / S + (e < rows % S);
+      for (int i = 0; i < n; ++i, ++r) hs[r] = S - 1 - e, hp[r] = ctx[e] - n + i;  // slots in reverse order
+    }
+    longest = most;
+    for (int i = 0; i < S * kLen; ++i) hl[i] = (uint32_t)(i ^ 1);
+    pos = Dev<int>(hp.data(), hp.size()), slot = Dev<int>(hs.data(), hs.size());
+    list = Dev<uint32_t>(hl.data(), hl.size()), scratch = Dev<uint32_t>(attn::index_dense_scratch() / 4);
+    tab = table(longest + 1, true);
+    const size_t ents = (size_t)S * kLen * attn::kChunkEntries;
+    k = Dev<uint8_t>(ents * 64), sc = Dev<uint8_t>(ents * 4);
+    fill::u8(k, 0xFF, 0);
+    fill::u8(sc, 7, 120);
+    iq = Dev<uint16_t>((size_t)rows * attn::kIdxHeads * attn::kIdxDim);
+    wp = Dev<float>(rows * attn::kIdxHeads);
+    fill::bf16(iq, 2.f);
+    fill::f32(wp, 1.f);
+    ik = attn::IndexKeys{k.p, sc.p, 0};
+    ik.list = list.p, ik.list_stride = kLen;
+    if (S > 1) ik.slot = slot.p;
+  }
+};
+
+void test_dense_lists(int rows, int ratio, std::vector<int> ctx, bool pool) {
+  std::string tag = "index_lists rows=" + std::to_string(rows) + " ratio=" + std::to_string(ratio) + " ctx";
+  for (int c : ctx) tag += " " + std::to_string(c);
+  begin(std::string(tag));  // not std::begin
+  ListsCase c(rows, ctx, *std::max_element(ctx.begin(), ctx.end()));
+  const int ms = c.max_scan(ratio), ks = (ms + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
+  IdxBufs full(rows, ks, kTopk, kPool), got(rows, ks, kTopk, kPool);
+  Dev<uint32_t> whole(1);
+  CUDA_CHECK(cudaMemset(whole.p, 0, 4));
+  for (int r0 = 0; r0 < rows; r0 += attn::kMaxDecodeRows) {  // as a large step's groups
+    const int m = std::min(attn::kMaxDecodeRows, rows - r0);
+    const size_t t = (size_t)r0 * kTopk, p = (size_t)r0 * kPool;
+    attn::IndexKeys g = c.ik;
+    if (g.slot) g.slot += r0;
+    attn::index_dense(c.iq.p + (size_t)r0 * attn::kIdxHeads * attn::kIdxDim, c.wp.p + (size_t)r0 * attn::kIdxHeads, c.pos.p + r0, c.tab.p, m,
+                      ratio, g, ms, full.keys.p + (size_t)r0 * ks, ks, full.bkeys.p + (size_t)r0 * (ks / 8), ks / 8,
+                      attn::IndexSel{kTopk, full.top.p + t, full.tkey.p + t, kTopk},
+                      pool ? attn::IndexSel{kPool, full.pool.p + p, full.pkey.p + p, kPool} : attn::IndexSel{}, c.scratch.p, true, g_s);
+    attn::index_lists(c.pos.p + r0, m, ratio, g, attn::IndexSel{kTopk, got.top.p + t, got.tkey.p + t, kTopk},
+                      pool ? attn::IndexSel{kPool, got.pool.p + p, got.pkey.p + p, kPool} : attn::IndexSel{}, whole.p, g_s);
+  }
+  sync();
+  same("top", full.top, got.top);
+  if (pool) same("pool", full.pool, got.pool);
+  ++g_checks;
+  if (whole.host()[0] != 1u) ++g_fail, std::printf("  FAIL the scan is not said to be whole\n");
+  if (pool) {  // the search of the block pool picks the same
+    IdxBufs bf(rows, kPool * 8, kTopk, kPool);
+    for (int r0 = 0; r0 < rows; r0 += attn::kDecodeGroup) {
+      attn::IndexKeys g = c.ik;
+      if (g.slot) g.slot += r0;
+      attn::index_dense_blocks(c.iq.p + (size_t)r0 * attn::kIdxHeads * attn::kIdxDim, c.wp.p + (size_t)r0 * attn::kIdxHeads, c.pos.p + r0,
+                               c.tab.p, std::min(attn::kDecodeGroup, rows - r0), ratio, g, full.pool.p + (size_t)r0 * kPool, kPool,
+                               bf.keys.p + (size_t)r0 * bf.kstride, bf.kstride,
+                               attn::IndexSel{kTopk, bf.top.p + (size_t)r0 * kTopk, bf.tkey.p + (size_t)r0 * kTopk, kTopk}, c.scratch.p, true, g_s);
+    }
+    sync();
+    same("top of the pool search", bf.top, got.top);
+  }
+  same("scratch left zero", c.scratch, Dev<uint32_t>(c.scratch.n));
+  end();
+}
+
+// a graph key keeps its table slot
+void test_pick_slots() {
+  begin(std::string("pick tables over reopened windows"));
+  attn::PickSlots slots;
+  std::map<std::pair<bool, int>, int> at;
+  bool steady = true;
+  std::set<int> all;
+  for (int open = 0; open < 8; ++open)
+    for (int sf : {16, 32, 64})
+      for (bool batch : {false, true}) {
+        const int i = slots.take(batch, 4096 * sf, sf);
+        const auto [it, fresh] = at.emplace(std::make_pair(batch, sf), i);
+        steady = steady && (fresh || it->second == i);
+        all.insert(i);
+      }
+  ++g_checks;
+  if (!steady || all.size() != 6 || *all.rbegin() != 5) ++g_fail, std::printf("  FAIL %zu tables for 6 graphs, the last %d\n", all.size(), *all.rbegin());
+  end();
+}
+
+__global__ void k_test_pick(attn::PickTable* t, const int* pos, int rows, const int* unserved) {
+  if (threadIdx.x == 0) attn::pick_choose(t, 0, pos, rows, kTopk, *unserved != 0);
+}
+__global__ void k_mark(uint32_t* m, uint32_t v) { atomicOr(m, v); }
+
+// the chooser turns on the search or the listing by position
+void test_pick_nodes() {
+  begin(std::string("pick_choose in a captured graph"));
+  constexpr int rows = 8;
+  ListsCase c(rows, {2048}, 2048);
+  IdxBufs f2(rows, c.max_scan(2), kTopk, kPool), f1(rows, c.max_scan(1), kTopk, kPool);
+  IdxBufs g2(rows, c.max_scan(2), kTopk, kPool), g1(rows, c.max_scan(1), kTopk, kPool);
+  auto search = [&](IdxBufs& b, int ratio, cudaStream_t s, cudaGraphDeviceNode_t* node) {
+    const int ks = b.kstride;
+    attn::index_dense(c.iq.p, c.wp.p, c.pos.p, c.tab.p, rows, ratio, c.ik, c.max_scan(ratio), b.keys.p, ks, b.bkeys.p, ks / 8,
+                      attn::IndexSel{kTopk, b.top.p, b.tkey.p, kTopk},
+                      ratio == 1 ? attn::IndexSel{kPool, b.pool.p, b.pkey.p, kPool} : attn::IndexSel{}, c.scratch.p, true, s, -1, 0, 1,
+                      nullptr, node);
+  };
+  search(f2, 2, g_s, nullptr), search(f1, 1, g_s, nullptr);  // the kernels' one-time setup, outside the capture
+  sync();
+  Dev<attn::PickTable> table(1);
+  Dev<int> unserved(1);
+  Dev<uint32_t> ran(1);
+  cudaStream_t gs;
+  CUDA_CHECK(cudaStreamCreate(&gs));
+  struct Made {
+    cudaGraph_t g;
+    cudaGraphExec_t x;
+  };
+  auto make = [&] {  // captured like a step graph, reusing the table
+    Made m;
+    attn::PickNode node[2] = {};
+    std::vector<cudaGraphDeviceNode_t> served, plain;
+    CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+    k_test_pick<<<1, 32, 0, gs>>>(table.p, c.pos.p, rows, unserved.p);
+    attn::PickSpan span;  // nodes made updatable after capture
+    span.mark(gs);
+    k_mark<<<1, 32, 0, gs>>>(ran.p, 1u);
+    k_mark<<<1, 32, 0, gs>>>(ran.p, 2u);
+    served = span.take();
+    span.mark(gs);
+    k_mark<<<1, 32, 0, gs>>>(ran.p, 4u);
+    plain = span.take();
+    for (int i = 0; i < 2; ++i) {
+      IdxBufs& b = i ? g1 : g2;
+      const int ratio = i ? 1 : 2;
+      node[i].when = ratio;
+      search(b, ratio, gs, &node[i].usual);  // the listing runs behind the search
+      attn::index_lists(c.pos.p, rows, ratio, c.ik, attn::IndexSel{kTopk, b.top.p, b.tkey.p, kTopk},
+                        ratio == 1 ? attn::IndexSel{kPool, b.pool.p, b.pkey.p, kPool} : attn::IndexSel{}, nullptr, gs, &node[i].other);
+    }
+    CUDA_CHECK(cudaStreamEndCapture(gs, &m.g));
+    auto host = attn::pick_blank();
+    if (node[0].usual && node[0].other && node[1].usual && node[1].other && served.size() == 2 && plain.size() == 1)
+      attn::pick_add(host[0], 0, {node[0], node[1], {served[0], plain[0], 0}, {served[1], nullptr, 0}});
+    CUDA_CHECK(cudaGraphInstantiate(&m.x, m.g, 0));
+    attn::pick_put(table.p, host[0], m.x, gs);
+    return m;
+  };
+  auto untouched = [](const Dev<uint16_t>& d) {
+    for (uint16_t v : d.host())
+      if (v != 0x5A5A) return false;
+    return true;
+  };
+  struct Step {
+    int last;  // the last row's position
+    bool fit2, fit1;
+    int unserved = 0;
+  };
+  auto run = [&](const Made& m, const std::vector<Step>& steps) {
+    for (const Step& st : steps) {
+      std::vector<int> hp(rows);
+      for (int r = 0; r < rows; ++r) hp[r] = st.last - rows + r;
+      CUDA_CHECK(cudaMemcpy(c.pos.p, hp.data(), rows * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(unserved.p, &st.unserved, 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemset(ran.p, 0, 4));
+      for (IdxBufs* b : {&g2, &g1}) CUDA_CHECK(cudaMemset(b->keys.p, 0x5A, b->keys.n * 2));
+      for (IdxBufs* b : {&g2, &g1}) CUDA_CHECK(cudaMemset(b->top.p, 0, b->top.n * 4));
+      search(f2, 2, g_s, nullptr), search(f1, 1, g_s, nullptr);
+      sync();
+      CUDA_CHECK(cudaGraphLaunch(m.x, gs));
+      CUDA_CHECK(cudaStreamSynchronize(gs));
+      same("top at ratio 2", f2.top, g2.top);
+      same("top at ratio 1", f1.top, g1.top);
+      same("pool", f1.pool, g1.pool);
+      g_checks += 2;
+      if (untouched(g2.keys) != st.fit2) ++g_fail, std::printf("  FAIL positions to %d: ratio 2 ran %s\n", st.last, st.fit2 ? "the search" : "the listing");
+      if (untouched(g1.keys) != st.fit1) ++g_fail, std::printf("  FAIL positions to %d: ratio 1 ran %s\n", st.last, st.fit1 ? "the search" : "the listing");
+      ++g_checks;
+      const uint32_t want = st.unserved ? 4u : 3u;
+      if (ran.host()[0] != want) ++g_fail, std::printf("  FAIL %s step ran the marks %u\n", st.unserved ? "an unserved" : "a served", ran.host()[0]);
+    }
+  };
+  auto drop = [](const Made& m) {
+    CUDA_CHECK(cudaGraphExecDestroy(m.x));
+    CUDA_CHECK(cudaGraphDestroy(m.g));
+  };
+  const Step shortA{300, true, true}, mixed{700, true, false}, longA{1500, false, false}, longB{2047, false, false}, shortB{301, true, true};
+  const Step shortU{300, true, true, 1}, longU{1500, false, false, 1};
+  Made m = make();
+  run(m, {shortA, mixed, longA, shortA, shortB});  // short, long and short again on one graph
+  run(m, {shortU, shortA, longU, longA, shortU});   // served and not, alone and with the positions
+  drop(m);
+  m = make();  // remade graph after a short step
+  run(m, {shortA, longB});
+  drop(m);
+  m = make();  // and after a long one
+  run(m, {longA, shortA, longB});
+  drop(m);
+  CUDA_CHECK(cudaStreamDestroy(gs));
+  end();
+}
+
 int main(int argc, char** argv) {
   CUDA_CHECK(cudaStreamCreate(&g_s));
   if (argc == 5 && !std::strcmp(argv[1], "keep-fills")) return keep_fills(std::atoi(argv[2]), argv[3], std::atoi(argv[4])), 0;
+  // the largest position that still fits
+  for (int rows : {1, 5, 8, 16}) {
+    for (int ctx : {40, 512}) test_dense_lists(rows, 1, {ctx}, true);
+    for (int ctx : {300, 1025}) test_dense_lists(rows, 2, {ctx}, false);
+  }
+  test_dense_lists(16, 1, {100, 500, 37}, true);
+  test_dense_lists(40, 1, {400}, true);
+  test_pick_slots();
+  test_pick_nodes();
   for (int rows : {17, 24, 33, 64, 128}) test_stream_keep(rows);
+  for (int rows : {17, 24, 33, 64, 128}) test_comp_proj(rows);
   for (int rows : {17, 24, 40, 128})
     for (int ctx : {900, 8000, 40000, 300000}) test_choice(rows, 1, ctx, true), test_choice(rows, 2, ctx, false);
   for (int rows : {1, 6, 8, 9, 12, 16}) {

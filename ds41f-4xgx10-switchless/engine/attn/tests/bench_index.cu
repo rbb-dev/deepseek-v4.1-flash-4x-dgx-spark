@@ -58,6 +58,7 @@ cudaStream_t g_s;
 int g_iters = 30, g_bad = 0;
 bool g_iqm = false;  // --iqm: report the interquartile mean (the timer ticks every ~2 us)
 bool g_table = false;  // --table: a slot table for one session too
+bool g_lists = false;  // --lists: time and check index_lists
 int g_split = 0;
 int g_part = 0;        // --part: 0 fused, 1 dense, 2 both (what scans a split's part)
 bool g_sweep = false;  // --sweep       // --split P: the decode scan split by positions over P ranks (P >= 2), timed and compared
@@ -169,6 +170,10 @@ struct Case {
     if (pool) ps = attn::IndexSel{kPool, pl.p, pkey.p, kPool};
     attn::index_fused(iq.p, wp.p, pos.p, tab.p, rows, ratio, ik(), scan(), max_scan, keys.p, kstride,
                       pool ? bkeys.p : nullptr, kstride / 8, t, ps, counters.p, false, g_s);
+  }
+  void listed() {
+    attn::index_lists(pos.p, rows, ratio, ik(), attn::IndexSel{kTopk, top.p, tkey.p, kTopk},
+                      pool && !blk ? attn::IndexSel{kPool, pl.p, pkey.p, kPool} : attn::IndexSel{}, nullptr, g_s);
   }
   void dense() {
     attn::IndexSel t{kTopk, top.p, tkey.p, kTopk}, ps{};
@@ -430,6 +435,7 @@ int main(int argc, char** argv) {
     if (a == "--iters" && i + 1 < argc) g_iters = std::atoi(argv[++i]);
     else if (a == "--iqm") g_iqm = true;
     else if (a == "--table") g_table = true;
+    else if (a == "--lists") g_lists = true;
     else if (a == "--equal") g_equal = true;
     else if (a == "--stride" && i + 1 < argc) g_stride = std::atoi(argv[++i]);
     else if (a == "--split" && i + 1 < argc) g_split = std::atoi(argv[++i]);
@@ -480,6 +486,7 @@ int main(int argc, char** argv) {
             g_equal = tie;
             if (R > attn::kMaxDecodeRows || kind == 2 || S < 1 || R % S) continue;
             Case c(R, kind ? 1 : 2, ctx, kind == 1, false, S);
+            CUDA_CHECK(cudaDeviceSynchronize());  // the host copies into the case
             c.dense();  // the kernels' one-time setup, then the whole scan timed before anything else is allocated
             const double tw0 = time_us([&] { c.dense(); });
             c.fused();
@@ -521,6 +528,7 @@ int main(int argc, char** argv) {
           if (S < 1 || R % S || (S > 1 && R > attn::kMaxDecodeRows)) continue;
           const uint32_t seed = fill::g_seed;  // the case's data: fills from this seed on (--seed0)
           Case c(R, kind ? 1 : 2, ctx, kind == 1, kind == 2, S);
+          CUDA_CHECK(cudaDeviceSynchronize());  // the host copies into the case
           c.fused();  // the kernels' one-time setup
           int bad = check(c);
           const Out fo = c.out();
@@ -548,6 +556,15 @@ int main(int argc, char** argv) {
                       bad ? "DIFFERENT" : "same", dbad || !same ? "DIFFERENT" : "same");
           g_bad += bad + dbad + !same;
           if (bad || dbad || !same || g_keep_all) keep(c, kind, seed, fo, dout);
+          if (g_lists && !many && ctx / (kind ? 1 : 2) <= kTopk) {  // every row fits the picks (the last at ctx - 1)
+            c.listed();
+            const Out lo = c.out();
+            const bool eq = lo.top == dout.top && lo.pl == dout.pl;
+            const double tl = time_us([&] { c.listed(); });
+            std::printf("%8d %4d %4d %-14s LISTS: search %9.1f | listing %9.1f us | %s\n", ctx, R, S,
+                        kind == 2 ? "24-36 (pool)" : kind ? "20 (+pool)" : "2, 8, 14", td, tl, eq ? "positions equal" : "POSITIONS DIFFER");
+            g_bad += !eq;
+          }
           if (g_split >= 2 && kind != 2 && !many) {  // the same selection by positions over g_split ranks, against dense (dout)
             c.split_init(g_split);
             for (int dp = 0; dp < 2; ++dp) {

@@ -4,7 +4,8 @@
 # Command: serve_wiring_mutations.sh [engine dir] (exit 0: the
 # tree passes, every defect caught); needs g++, python3 TMPDIR holds the copy. JUDGES="wiring_test
 # preload_test": the tests that must fail (any); default
-# wiring_test memlimit_test lend_ride_test interleave_test.
+# wiring_test memlimit_test lend_ride_test interleave_test
+# run_start_test run_chain_test.
 set -u
 E=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
 exec python3 - "$E" "${JUDGES:-wiring_test memlimit_test lend_ride_test interleave_test run_start_test run_chain_test}" <<'PY'
@@ -74,10 +75,12 @@ MUTS = [
     # a run's first drafts
     ("a run of one never gets first drafts", 'server/serve.cpp', 'c.spec && runstart::on() ? first_drafts(&f, {entry_of(c)}, c) : -1;', '-1;'),
     ("a shared run never gets first drafts", 'server/serve.cpp', 'const double silent = first_drafts(fl.data(), e, c);', 'const double silent = -1;'),
-    ("first drafts in the window beside a prompt in pieces", 'server/serve.cpp', '    if (burst_ms_ > 0) return -1;  // the window beside', '    // the window beside'),
-    ("a draft pass for a run whose others bring none", 'server/serve.cpp', '      if (!r) return -1;\n', ''),
+    ("a newcomer without room takes the others' away", 'server/run_start.h', '  if (r <= sum) return kept;', '  if (r <= sum) return {};'),
+    ("a newcomer's drafts get no room", 'server/run_start.h', 'return {r, first_ms(n, r, price), pass};', 'return {r, first_ms(n, n, price), pass};'),
+    ("a draft pass is left out of the plan", 'server/run_start.h', 'return {r, first_ms(n, r, price), pass};', 'return {r, first_ms(n, r, price)};'),
+    ("a draft pass for a run whose others bring none", 'server/serve.cpp', '      if (!r) return {};\n', ''),
     ("first drafts take the others' rows", 'server/serve.cpp', 'c.rows = most - others,', 'c.rows = most,'),
-    ("the pass is not in the gap", 'server/serve.cpp', '{ return fl[k]; }) + pass;', '{ return fl[k]; });'),
+    ("the pass is not in the gap", 'server/serve.cpp', 'silent = silent_ms(n, at) + pass;', 'silent = silent_ms(n, at);'),
     ("the pass asks by a price of its own", 'server/serve.cpp', '    const auto price = step_price(n);\n', '    const auto price = [&](int r) -> double { return prices_.set[model::ops::spec_body(r)]; };\n'),
     ("a pass is made with no room for a draft", 'server/serve.cpp', '    if (most <= others + m) return -1;\n', ''),
     ("those that wait for a turn do not count", 'server/serve.cpp', ' && runstart::fits(n, r, price, wait, bound);', ';'),
@@ -491,6 +494,9 @@ MUTS = [
     ("a digit separator in front of the end of the tier's block: it is closed before the call", 'server/main.cpp',
      '    if (disk) {\n      uint64_t own = 0;',
      "    if (disk) { const uint64_t kGrain = 4'096; }  // it's closed here\n    {\n      uint64_t own = 0;"),
+    ("the shared expert is not asked ahead", 'model/model.cu', 'dsk::l2pf_shared({m.sh_w1, m.sh_s1, m.sh_w3, m.sh_s3}, {nw, ns, nw, ns}, R, sc);', ';'),
+    ("its scales' size is taken for its weights'", 'model/model.cu', '{nw, ns, nw, ns}, R, sc);', '{ns, ns, ns, ns}, R, sc);'),
+    ("it is asked when window 4 is skipped", 'model/model.cu', ' && !(R >= k.lo && R <= k.hi && (k.wins & 16))) {', ') {'),
     # a queued fork restarts where it parts from the prompt being read
     ("a fork's restart point may be odd", 'server/interleave.h', 'const int at = std::min(shared, n - resend::kReplay) & ~1;', 'const int at = std::min(shared, n - resend::kReplay);'),
     ("a fork's restart point leaves nothing to replay", 'server/interleave.h', 'const int at = std::min(shared, n - resend::kReplay) & ~1;', 'const int at = shared & ~1;'),

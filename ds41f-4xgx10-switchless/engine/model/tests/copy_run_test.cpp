@@ -397,12 +397,12 @@ void h2_fit() {
       const int f = copy_fit(n, xb);
       const int R = 1 + f;
       bool ok = f <= n;
-      ok = ok && (R <= 8 || (R >= 29 && R <= 32) || (rows >= 64 && R >= 57 && R <= 64));
+      ok = ok && (R <= 8 || (R >= 21 && R <= 24) || (R >= 29 && R <= 32) || (rows >= 64 && ((R >= 41 && R <= 48) || (R >= 57 && R <= 64))));
       // the largest n' <= n with such a row count
       int best = 0;
       for (int m = 0; m <= n; ++m) {
         const int Rm = 1 + m;
-        if (Rm <= 8 || (Rm >= 29 && Rm <= 32) || (rows >= 64 && Rm >= 57 && Rm <= 64)) best = m;
+        if (Rm <= 8 || (Rm >= 21 && Rm <= 24) || (Rm >= 29 && Rm <= 32) || (rows >= 64 && ((Rm >= 41 && Rm <= 48) || (Rm >= 57 && Rm <= 64)))) best = m;
       }
       ok = ok && f == best;
       char what[96];
@@ -410,6 +410,22 @@ void h2_fit() {
       say(ok, what);
       ok = ok && f >= prev;
       prev = f;
+    }
+  }
+  // with the record forms' bodies: 10, 12, 14 and 16 rows too, never another count from 9 to 16
+  for (int rows : {32, 64}) {
+    auto there = [rows](int R) {
+      return R <= 8 || (R >= 10 && R <= 16 && R % 2 == 0) || (R >= 21 && R <= 24) || (R >= 29 && R <= 32) ||
+             (rows >= 64 && ((R >= 41 && R <= 48) || (R >= 57 && R <= 64)));
+    };
+    for (int n = 0; n <= 63; ++n) {
+      const int f = copy_fit(n, exact_mask(rows) | kForms);
+      int best = 0;
+      for (int m = 0; m <= n; ++m)
+        if (there(1 + m)) best = m;
+      char what[96];
+      std::snprintf(what, sizeof what, "H2: record forms, rows %d, n %d -> %d (largest there %d)", rows, n, f, best);
+      say(f == best, what);
     }
   }
   control("a 16-row body allowed", [&] {
@@ -421,7 +437,7 @@ void h2_fit() {
     for (int n = 8; n <= 15; ++n) say(1 + fit16(n) <= 8 || 1 + fit16(n) > 16, "never 9..16 rows");
   });
   say(copy_fit(63, exact_mask(32)) == 31 && copy_fit(40, exact_mask(32)) == 31, "H2: ROWS=32: 63 and 40 drafts fit to 31");
-  say(copy_fit(55, exact_mask(64)) == 31, "H2: ROWS=64: 55 drafts (a bucket without a body) fit to 31");
+  say(copy_fit(55, exact_mask(64)) == 47, "H2: ROWS=64: 55 drafts (a bucket without a body) fit to 47");
 }
 
 void h4_settings() {
@@ -438,11 +454,14 @@ void h4_settings() {
   say(run_env_error("16", nullptr, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_COPY_ROWS=16"), "H4: the refusal names the setting and its text");
   say(run_env_error("64", "5", msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_COPY_ENTER=5"), "H4: the second setting is checked too");
   say(cap_idx(8) == 0 && cap_idx(32) == 1 && cap_idx(64) == 2 && cap_idx(128) == 3, "H4: the ladder's top by ROWS");
-  say(exact_mask(128) == ((1 << 3) | (1 << 7) | (1 << 11)) && long_drafts(3) == 127 && kMaxLong == 127, "H4: ROWS=128: bodies of 32, 64 and 128 rows, 127 drafts");
-  say(copy_fit(127, exact_mask(128)) == 127 && copy_fit(126, exact_mask(128)) == 126 && copy_fit(111, exact_mask(128)) == 63 && copy_fit(64, exact_mask(128)) == 63 && copy_fit(50, exact_mask(128)) == 31,
+  say(exact_mask(128) == ((1 << 1) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11)) && long_drafts(3) == 127 && kMaxLong == 127,
+      "H4: ROWS=128: bodies of 24, 32, 48, 64, 96 and 128 rows, 127 drafts");
+  say(copy_fit(127, exact_mask(128)) == 127 && copy_fit(126, exact_mask(128)) == 126 && copy_fit(111, exact_mask(128)) == 95 && copy_fit(64, exact_mask(128)) == 63 && copy_fit(50, exact_mask(128)) == 47,
       "H2: ROWS=128: a count without a body falls to the next one below");
-  say(exact_mask(8) == 0 && exact_mask(32) == (1 << 3) && exact_mask(64) == ((1 << 3) | (1 << 7)), "H4: the exact buckets by ROWS");
-  say(bucket_rows(kBucket32) == 32 && bucket_rows(kBucket64) == 64, "H4: the bucket indices name 32 and 64 rows");
+  say(exact_mask(8) == 0 && exact_mask(32) == ((1 << 1) | (1 << 3)) && exact_mask(64) == ((1 << 1) | (1 << 3) | (1 << 5) | (1 << 7)), "H4: the exact buckets by ROWS");
+  say(bucket_rows(kBucket24) == 24 && bucket_rows(kBucket32) == 32 && bucket_rows(kBucket48) == 48 && bucket_rows(kBucket64) == 64 && bucket_rows(kBucket96) == 96 &&
+          bucket_rows(kBucket128) == 128,
+      "H4: the bucket indices name the bodies' rows");
   // the table of twelve (the wide bodies of a 96 and a 128 build): the eight before, then 80, 96, 112 and 128 rows; a copy step never
   // reaches them (63 drafts at most). RED on the table of ten: bucket 10 is not 112 rows, 97 rows fall into the 96-row bucket
   {

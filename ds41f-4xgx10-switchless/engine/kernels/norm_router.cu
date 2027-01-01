@@ -16,7 +16,7 @@ __global__ void __launch_bounds__(1024) k_rmsnorm(const __nv_bfloat16* __restric
   const size_t row = blockIdx.x;
   pdl_launch_dependents();
   pdl_wait();
-  rmsnorm_rows(x + row * D, D, w, 1, D, eps, red, y + row * D, D, q ? q + row * D : nullptr, D,
+  rmsnorm_rows(x + row * D, D, w, 1, D, eps, red, y ? y + row * D : nullptr, D, q ? q + row * D : nullptr, D,
                s ? s + row * (D / 32) : nullptr, nullptr, nullptr);
 }
 

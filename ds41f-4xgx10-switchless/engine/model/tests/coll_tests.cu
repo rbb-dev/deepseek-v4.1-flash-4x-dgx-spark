@@ -66,6 +66,7 @@
 #include "model/ops.h"
 #include "model/samp_rule.h"
 #include "model/samp_whole.h"
+#pragma nv_diag_suppress 20014  // HostRow is the host's
 #include "testutil.h"
 
 using namespace attn_test;

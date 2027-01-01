@@ -543,6 +543,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     e_send[e] = halloc<uint8_t>(kEngramSegMax);
     e_off[e] = halloc<uint32_t>((size_t)R * kEngramCols);
   }
+  e_key = halloc<uint32_t>((size_t)R * ops::kEngramKeyIds);
   e_done = halloc<uint64_t>(2);
   e_gath = dalloc<uint8_t>(kRanks * kEngramSegMax);
   e_xq = dalloc<uint8_t>((size_t)R * kEngramK);
@@ -1028,6 +1029,7 @@ void Model::Impl::engram_rows(int R, const int32_t* tok, const int32_t* pos, con
 }
 
 void Model::Impl::engram_submit(int R, const uint64_t seq[2]) {
+  std::copy(ids.begin(), ids.begin() + (size_t)R * ops::kEngramKeyIds, e_key);  // read where e_off is (engram_apply)
   for (int e = 0; e < 2; ++e) {
     engram::CellMap cm;
     cm.build(store->split(), e, ids.data(), R);
@@ -1049,7 +1051,18 @@ void Model::Impl::engram_apply(int L, int R) {
   const LayerW& w = lw[L];
   ops::wait_seq(&e_done[e], &in_d->e_wait[e], st);
   comm::allgather(ch, e_send[e], e_gath, engram_seg(R), st);
+  // a captured step of a few rows keeps its rows' kv: where every row's is kept, it is copied and the weights are not read
+  const bool kept = pick_nodes && seen.slots && R <= dsk::kLowRows;
+  if (kept && !e) ops::engram_seen_choose(seen, e_key, R, pick_table_dev, pick_body, st);
   ops::engram_pack(e_gath, e_off[e], R, e_xq, e_xs, st);
+  attn::PickSpan span;
+  std::vector<cudaGraphDeviceNode_t> copied;
+  if (kept) {
+    span.mark(st);
+    ops::engram_seen_get(seen, e_key, R, e, e_kv, st);
+    copied = span.take();
+    span.mark(st);
+  }
   const int eg = R > kDecodeRows ? ((wide_exact() & 16) ? kDecodeRows : 0)
                                  : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
   if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
@@ -1066,6 +1079,12 @@ void Model::Impl::engram_apply(int L, int R) {
     dsk::gemm_fp8_p(e_xq, e_xs, R, &es, 1, kEngramK, st);
   } else {
     dsk::gemv_fp8(e_xq, e_xs, R, w.e_wkv, w.e_skv, kEngramN, kEngramK, e_kv, c8k, st);
+  }
+  if (kept) {
+    ops::engram_seen_put(seen, e_key, R, e, e_kv, st);
+    const std::vector<cudaGraphDeviceNode_t> read = span.take();
+    for (size_t i = 0; i < std::max(read.size(), copied.size()); ++i)
+      pick_nodes->push_back({i < read.size() ? read[i] : nullptr, i < copied.size() ? copied[i] : nullptr, 3});
   }
   ops::engram_partial(x, e_kv, w.e_w, rank, R, e_part, st);
   comm::allgather(ch, e_part, e_pgath, (size_t)R * kEngramPartBytes, st);
@@ -1084,6 +1103,9 @@ void Model::Impl::engram_apply(int L, int R) {
 void Model::Impl::indexer(int L, int R, int ctx) {
   const int ratio = ratio_of(L), slot = idx_slot(L);
   const attn::IndexKeys ik0 = step_keys(kv_slot(kv_source(L)));
+  // a listing node beside each search; the input kernel picks one
+  const bool listed = pick_nodes != nullptr;
+  if (listed) fork(sx);
   for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
     const int m = std::min(kDecodeRows, R - r0);
     if (r0) CUDA_CHECK(cudaStreamWaitEvent(st, ev_keys, 0));  // each search behind that kernel, not the first alone
@@ -1092,26 +1114,31 @@ void Model::Impl::indexer(int L, int R, int ctx) {
     const attn::IndexSel top{kIdxTopk, topk[slot] + (size_t)r0 * kIdxTopk, topkey[slot] + (size_t)r0 * kIdxTopk, kIdxTopk};
     const uint16_t* iq = U(iqpre) + (size_t)r0 * kIdxQ;
     const float* wp = wproj + (size_t)r0 * kIdxHeads;
-    if (reindex(L)) {
-      attn::index_dense_blocks(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, pool + (size_t)r0 * kPoolBlocks, kPoolBlocks,
-                               scan().keys, scan().stride, top, dense_scratch, true, st);
-      continue;
-    }
     const attn::IndexSel ps = L == 20 ? attn::IndexSel{kPoolBlocks, pool + (size_t)r0 * kPoolBlocks,
                                                        poolkey + (size_t)r0 * kPoolBlocks, kPoolBlocks}
                                       : attn::IndexSel{};
-    if (pscan_split()) {  // this group's candidates; gather and merge behind the last
+    attn::PickNode node{};
+    node.when = ratio;
+    if (listed)
+      attn::index_lists(pos_d + r0, m, ratio, ik, top, ps, !reindex(L) && pscan_split() ? scan_whole : nullptr, sx, &node.other);
+    cudaGraphDeviceNode_t* const search = listed ? &node.usual : nullptr;
+    if (reindex(L)) {
+      attn::index_dense_blocks(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, pool + (size_t)r0 * kPoolBlocks, kPoolBlocks,
+                               scan().keys, scan().stride, top, dense_scratch, true, st, -1, search);
+    } else if (pscan_split()) {  // this group's candidates; gather and merge behind the last
       const size_t t = (size_t)rank * R * kIdxTopk + (size_t)r0 * kIdxTopk, p = ((size_t)rank * R + r0) * kPoolBlocks;
       const attn::ScanChoice choice{scan_whole, top, ps, R, pos_d, ik0.slot};  // short scans: whole on every rank, no gather, no merge
       const attn::IndexSel ctop{kIdxTopk, cand_pos + t, cand_key + t, kIdxTopk};
       const attn::IndexSel cpool = L == 20 ? attn::IndexSel{kPoolBlocks, pcand_pos + p, pcand_key + p, kPoolBlocks} : attn::IndexSel{};
       attn::index_dense(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
-                        scan().stride / 8, ctop, cpool, dense_scratch, true, st, -1, rank, kRanks, &choice);
-      continue;
+                        scan().stride / 8, ctop, cpool, dense_scratch, true, st, -1, rank, kRanks, &choice, search);
+    } else {
+      attn::index_dense(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
+                        scan().stride / 8, top, ps, dense_scratch, true, st, -1, 0, 1, nullptr, search);
     }
-    attn::index_dense(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
-                      scan().stride / 8, top, ps, dense_scratch, true, st);
+    if (listed) pick_nodes->push_back(node);
   }
+  if (listed) join(sx);
   if (reindex(L) || !pscan_split()) return;
   // each rank's quarter is in place: R rows of 512 positions and
   // keys and, on layer 20, of 2,048 pool blocks and keys, all
@@ -1157,38 +1184,38 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const bool wide = R > kDecodeRows;  // wide64 (docs/wide64.md): the prefill GEMMs
   const int wx = wide ? wide_exact() : 0;                       // exact: the families of a wide step on the decode kernels' sums
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;  // exact (test): the families of a 9..16-row step in groups of 8
+  // the normed rows in bf16 are read by an index layer's compressor and index query alone (and a dump)
+  bf16* const yn = dumps || idx_src(L) ? y : nullptr;
   if (lx & 1) {  // exact: the fused kernels of a step of at most 8 rows, in two groups
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
       const dsk::Fp8Seg g[2] = {{w.wqa, w.sqa, pqa + (size_t)r0 * kQaPart, kQaPart}, {w.wkv, w.skv, pkv + (size_t)r0 * kKvPart, kKvPart}};
       dsk::gemv_fp8_norm(yraw + (size_t)r0 * kDim, w.attn_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, 2, kDim, c8k, st,
-                         y + (size_t)r0 * kDim);
+                         yn ? yn + (size_t)r0 * kDim : nullptr);
     }
   } else if ((wx & 65) == 65) {  // exact wide: the 16-row GEMV's sums, one read of the weights
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, yn, yq, ys, st, norm_nt(c8k, R));
     dsk::GemvCfg ca = c8k;
     exact::use_form(ca, exact::fp8_form(wide_rs_mode(), exact::kRsWqaWkv, R));
     dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, ca, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, yn, yq, ys, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const dsk::Fp8Seg g[2] = {{w.wqa, w.sqa, pqa + (size_t)r0 * kQaPart, kQaPart}, {w.wkv, w.skv, pkv + (size_t)r0 * kKvPart, kKvPart}};
       dsk::gemv_fp8_multi(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), std::min(kDecodeRows, R - r0), g, 2, kDim, c8k, st);
     }
   } else if (wide) {
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, yn, yq, ys, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(yq, ys, R, seg, 2, kDim, st);
   } else if ((R == 1 || R > dsk::kLowRows) && unfused16()) {  // the norm in a launch of its own (same bits)
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, yn, yq, ys, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));
     dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);  // c8k: the fused call's split-K, same bits
   } else {
-    dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, y);
+    dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, yn);
   }
   if (dumps) dump(sink, L, "attn_in", pos0, R, y, kDim * 2);
   if (ncomp) {  // this rank's 128 rows of the compressor's wkv (and wgate)
     const attn::CompressorWeights cw{ratio_of(L), U(w.c_wkv), U(w.c_wgate), nullptr, nullptr, nullptr};
-    for (int r0 = 0; r0 < R; r0 += kDecodeRows)  // attn's rows per call (wide64: groups)
-      attn::compressor_project_rows(U(y) + (size_t)r0 * kDim, cw, 0, kCompPart, pck + (size_t)r0 * kCompPart,
-                                    pcs + (size_t)r0 * kCompPart, std::min(kDecodeRows, R - r0), true, st);
+    attn::compressor_project_rows(U(y), cw, 0, kCompPart, pck, pcs, R, true, st);
   }
   if (idx_src(L)) {  // the indexer's head weights need only y
     fork(sx);
@@ -1233,27 +1260,38 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                          kQLora, c8k, st);
     }
   } else if ((wx & 65) == 65) {  // exact wide
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
     dsk::GemvCfg cq = c8k;
     exact::use_form(cq, exact::fp8_form(wide_rs_mode(), idx_src(L) ? exact::kRsWqbIx : exact::kRsWqb, R));
     dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
       dsk::gemv_fp8_multi(oq + (size_t)r0 * kQLora, os + (size_t)r0 * (kQLora / 32), std::min(kDecodeRows, R - r0), g,
                           idx_src(L) ? 2 : 1, kQLora, c8k, st);
     }
   } else if (wide) {
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
   } else if ((R > dsk::kLowRows && unfused16()) || (R > 1 && rs_few() >= 3) || packed(w, R)) {  // wq_b's input normed once (oq/os are free until wo_a)
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));  // o: scratch for the bf16 copy; one row: the fused kernel's order
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, R == 1 ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R));  // one row: the fused kernel's order
     dsk::GemvCfg cq = c8k;
     if (packed(w, R)) {
       const dsk::Fp8zSeg z[2] = {{w.z_wqb, w.sqb, q, kQ}, {w.z_ixqb, w.ix_sqb, iqpre, kIdxQ}};
       cq.rs = 8;
-      dsk::gemv_fp8z(oq, os, R, z, idx_src(L) ? 2 : 1, kQLora, cq, st);
+      if (pick_nodes && idx_src(L) && dsk::fp8z_one_kernel(R, z, 2, kQLora, cq) && dsk::fp8z_one_kernel(R, z, 1, kQLora, cq)) {
+        // with and without the index query, one of the two on
+        attn::PickNode node{};
+        node.when = ratio_of(L);
+        fork(sx);
+        dsk::gemv_fp8z(oq, os, R, z, 1, kQLora, cq, sx, &node.other);
+        dsk::gemv_fp8z(oq, os, R, z, 2, kQLora, cq, st, &node.usual);
+        join(sx);
+        pick_nodes->push_back(node);
+      } else {
+        dsk::gemv_fp8z(oq, os, R, z, idx_src(L) ? 2 : 1, kQLora, cq, st);
+      }
     } else {
       cq.rs = rs_few() < 2 ? 0 : idx_src(L) ? 16 : 8;
       dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
@@ -1318,6 +1356,12 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   ablit::rows_bf16(U(part), R, kDim, ab, L, in_d, st, oq, os);  // this rank's partial: the all-reduce sums projected parts
   l2pf(4, L, R);
+  // 17 to 32 rows: prefetch of the shared expert
+  if (const L2pfSkip& k = l2pf_skip(); sc && sc_live && !(R >= k.lo && R <= k.hi && (k.wins & 16))) {
+    const auto& m = lw[L].moe;
+    const size_t nw = (size_t)kInterPart * kDim, ns = (size_t)((kInterPart + 31) / 32) * (kDim / 32);
+    dsk::l2pf_shared({m.sh_w1, m.sh_s1, m.sh_w3, m.sh_s3}, {nw, ns, nw, ns}, R, sc);
+  }
   join(sa);
   const bool keep = exact::stream_keep(R);
   if (two_rounds(ch, false, R)) {  // two rounds (same bits)
@@ -1342,6 +1386,13 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
 
 // Options::l2pf (kernels/l2pf.cu): a paced prefetch of layer
 // L's next weights, on sc.
+// when the index query is not read (packed weights)
+dsk::ShortRows Model::Impl::iq_unread(int L, int R) const {
+  static_assert(kPoolBlocks * 8 >= kIdxTopk, "the pool's picks hold every entry the top's do");
+  if (!idx_src(L) || !packed(lw[L], R)) return {};
+  return dsk::ShortRows{pos_d, R, ratio_of(L), kIdxTopk};
+}
+
 void Model::Impl::l2pf(int win, int L, int R) {
   if (!sc || L > opt.n_layers || (L == opt.n_layers && win != 1)) return;
   if (const L2pfSkip& k = l2pf_skip(); R >= k.lo && R <= k.hi && ((k.wins >> win) & 1)) return;  // DSGB10_L2PF_SKIP (no fork: see sc_live)
@@ -1370,7 +1421,7 @@ void Model::Impl::l2pf(int win, int L, int R) {
   fork(sc);
   sc_live = true;
   const bool coll = win != 3;  // the attention's window has no collective to stop it
-  dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc);
+  dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc, iq_unread(L, R));
 }
 
 // Behind the last layer: what is read next
@@ -2079,7 +2130,7 @@ void Model::Impl::cert4_setup(const uint8_t* head_raw) {
   f.xn = dalloc<float>(kCert4Rows);
   f.best = dalloc<comm::ArgMax>(kCert4Rows), f.gbest = dalloc<comm::ArgMax>(kCert4Rows);
   f.state = dalloc<int>(4);
-  f.ids = dalloc<int>(kVocabPart), f.masks = dalloc<uint64_t>(kVocabPart);
+  f.ids = dalloc<int>(kVocabPart), f.masks = dalloc<uint64_t>(2 * kVocabPart);
   f.mask = dalloc<uint8_t>(kVocabPart / 16);
   cert.stats = dalloc<uint32_t>(8);
   CUDA_CHECK(cudaMemset(cert.stats, 0, 32));
@@ -2149,28 +2200,53 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   // wide64: DSGB10_HEADG (default on; 0: off) runs a wide step's head in one read of the weights (the coded-head
   // GEMM, dsk::gemv_bf16_norm_rows: the same bits as the 16-row groups below)
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
-  if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
-  else if (R > kDecodeRows && headg) {
-    // DSGB10_HEADG=2: the rows are normalised once into hfin (the dumps' final_hidden otherwise) and the head
-    // kernel loads them
-    static const bool headpre = [] {
-      const bool on = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
-      if (on) std::fprintf(stderr, "wide steps: the head on rows normalised once (DSGB10_HEADG=2)\n");
-      return on;
-    }();
-    dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, R, head, head_coded, kVocabPart, kDim, logits, chead, st,
-                             headpre && !dumps ? hfin : nullptr);
-  } else
-  // wide64: the head GEMVs in groups of kDecodeRows rows (exact, DSGB10_R16_EXACT bit 32: a 9..16-row step in groups of 8)
-  for (int r0 = 0, hg = R > dsk::kLowRows && R <= kDecodeRows && (r16_exact() & 32) ? dsk::kLowRows : kDecodeRows; r0 < R; r0 += hg) {
-    const int m = std::min(hg, R - r0);
-    const bf16* hin = yraw + (size_t)r0 * kDim;
-    float* lo = logits + (size_t)r0 * kVocabPart;
-    if (head_coded) dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
-    else dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+  const auto full_head = [&](cudaStream_t s) {
+    if (R > kDecodeRows && headg) {
+      // DSGB10_HEADG=2: rows normalised once into hfin for the head
+      static const bool headpre = [] {
+        const bool on = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
+        if (on) std::fprintf(stderr, "wide steps: the head on rows normalised once (DSGB10_HEADG=2)\n");
+        return on;
+      }();
+      dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, R, head, head_coded, kVocabPart, kDim, logits, chead, s,
+                               headpre && !dumps ? hfin : nullptr);
+      return;
+    }
+    // head GEMVs in groups of rows
+    for (int r0 = 0, hg = R > dsk::kLowRows && R <= kDecodeRows && (r16_exact() & 32) ? dsk::kLowRows : kDecodeRows; r0 < R; r0 += hg) {
+      const int m = std::min(hg, R - r0);
+      const bf16* hin = yraw + (size_t)r0 * kDim;
+      float* lo = logits + (size_t)r0 * kVocabPart;
+      if (head_coded) dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, s);
+      else dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, s);
+    }
+  };
+  // both heads captured, the input kernel turns one on
+  const bool both = cert_cap && head_both && pick_nodes;
+  attn::PickSpan span;
+  std::vector<cudaGraphDeviceNode_t> whole, certified;
+  if (both) {
+    fork(sx);
+    span.mark(st);
+    full_head(sx);
+    whole = span.take();
+    span.mark(st);
+    cert_head(R);
+    certified = span.take();
+    join(sx);
+  } else if (cert_cap) {
+    cert_head(R);  // a certified body of the one-session graph
+  } else {
+    full_head(st);
   }
   if (exact::stream_keep(R)) join(sa);
-  if (!cert_cap) accept_fetch(kSampleUs);
+  if (both) span.mark(st);
+  if (!cert_cap || both) accept_fetch(kSampleUs);
+  if (both) {
+    for (cudaGraphDeviceNode_t n : span.take()) whole.push_back(n);
+    for (size_t i = 0; i < std::max(whole.size(), certified.size()); ++i)
+      pick_nodes->push_back({i < certified.size() ? certified[i] : nullptr, i < whole.size() ? whole[i] : nullptr, 0});
+  }
   if (flags & kFlagLogits) {
     comm::allgather(ch, logits, lgath, (size_t)R * kVocabPart * 4, st);
     if (lead) {

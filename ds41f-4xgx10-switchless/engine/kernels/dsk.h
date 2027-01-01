@@ -155,6 +155,38 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
   launch_pdl_co(kernel, grid, block, smem, st, pdl, -1, args...);
 }
 
+// launch_pdl; node non-null: keeps the node's device handle
+template <class... KArgs, class... Args>
+inline void launch_pdl_node(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st, bool pdl,
+                            cudaGraphDeviceNode_t* node, Args... args) {
+  if (!node) return launch_pdl(kernel, grid, block, smem, st, pdl, args...);
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = st;
+  cudaLaunchAttribute attr[3] = {};  // unused attribute bytes must be zero
+  int na = 0;
+  attr[na].id = cudaLaunchAttributeDeviceUpdatableKernelNode;
+  attr[na++].val.deviceUpdatableKernelNode.deviceUpdatable = 1;
+  if (pdl) {
+    attr[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[na++].val.programmaticStreamSerializationAllowed = 1;
+  }
+  if (const int carveout = carveout_pref(); carveout >= 0) {
+    attr[na].id = cudaLaunchAttributePreferredSharedMemoryCarveout;
+    attr[na++].val.sharedMemCarveout = carveout;
+  }
+  cfg.attrs = attr;
+  cfg.numAttrs = na;
+  const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
+  if (e != cudaSuccess) {
+    fprintf(stderr, "launch failed: %s\n", cudaGetErrorString(e));
+    abort();
+  }
+  *node = attr[0].val.deviceUpdatableKernelNode.devNode;
+}
+
 // One weight matrix of a multi-matrix GEMV: rows N, output y [M][N] bf16 (gemm_fp8_p: rows of ld
 // elements when ld is set).
 struct Fp8Seg {
@@ -243,8 +275,10 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
 // gemv_fp8_rows for a call whose rows that count are known only when it runs: the first *live (device memory, written by the kernel in front) of at most M (any number: a launch
-// for every kMidWideRows). The same bits for them; the outputs of the groups of 16 behind them are not written. Tiled weights.
-void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg, const int* live, cudaStream_t st);
+// for every kWideRows); rows behind the live ones are not written.
+// live0: this call's first row in the count at *live
+void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg, const int* live, cudaStream_t st,
+                        int live0 = 0);
 // The activation tile of the slice-serial kernel (gemv_fp8.cu): xq [M][K] and xs [M][K / 32] in the MMA's operand order for
 // G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes for groups 0..3 and, in the 96- and 128-row
 // builds, another (K / 64) 128 bytes for groups 4..7 right behind them (atile_scale_bytes). Dead rows: zeros and the scale 127.
@@ -554,7 +588,7 @@ struct PrefillTuning {
   int tord = -1;  // tile order: k > 0 one tile of the most-picked experts, then k of the fewest (0: descending; -1: the default)
   int upf = -1;  // up: weights prefetched into L2 this many chunks of 256 k ahead (0: none; -1: the default)
   int dgrp = -1, dring = 3;  // down: column blocks per CTA (0: one, k_moe_down_p; -1: the default), weight steps in flight (3 or 9)
-  int upk = -1;  // up: 0 k_moe_up_p; 1.. k_moe_up_ws's shapes (up_ws_shape); 7 k_moe_up_pipe; -1 the default (k_moe_up_pipe from 14,336 rows and in bands, else shape 1)
+  int upk = -1;  // up: which up kernel; -1: the default
   int dwk = -1;  // down (separate combine, one column block a CTA): 0 k_moe_down_p; 1.. k_moe_down_ws's shapes (down_ws_shape); -1 the default (shape 1 for chunks of kDownWsRows rows or more, see DSGB10_PF_DWS)
   // DSGB10_PF_TUNE (all 0 = off = the default tiles; each gives the default tiles' bits):
   int gate_m = 0;  // the router gate (gemm_bf16_p with N = 384) in 32x32 tiles for calls of up to gate_m rows
@@ -656,6 +690,12 @@ struct L2pfTarget {
   const void* p[4];
   size_t n[4];
 };
+// second output skipped where every row fits take
+struct ShortRows {
+  const int* pos = nullptr;  // [rows]
+  int rows = 0, ratio = 1, take = 0;
+};
+
 struct L2pfState {  // device memory: how far a layer's windows got (they run in order on one stream)
   int layer;
   uint32_t chunk;
@@ -665,7 +705,7 @@ struct L2pfState {  // device memory: how far a layer's windows got (they run in
 // 4 its all-reduce. arrived, finished: the ring's counters (comm::DevChannel::ready and ::seq), which end the
 // prefetch once the window's collective has arrived; nullptr for the attention.
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s);
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, const ShortRows& second = {});
 
 // What a window prefetches: the ranges of its queue in the order the step reads them (chunks of 8 KiB; end[i] = the
 // chunks up to and including range i), the chunk it starts at, and its budget in chunks (the window's time at the pace).
@@ -677,6 +717,7 @@ struct L2pfPlan {
   uint32_t n[kL2pfRanges];    // bytes (multiples of 16)
   uint32_t end[kL2pfRanges];  // chunks up to and including range i
   uint32_t first, budget, ns_chunk;
+  uint32_t skip_lo, skip_hi;  // chunks of wq_b's target past its first matrix
 };
 bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan* plan);
 bool l2pf_early(int R);  // window 3 starts with wq_b in place of the attention
@@ -692,5 +733,8 @@ struct L2pfWhen {  // a fetch runs while lo <= *v <= hi; null: always
   int lo = 0, hi = 0;
 };
 bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s, float us = 0, L2pfWhen when = {});
+// prefetch of the shared expert for 17 to 32 rows
+bool l2pf_shared_plan(const void* const (&p)[4], const size_t (&n)[4], int R, L2pfPlan* plan);
+bool l2pf_shared(const void* const (&p)[4], const size_t (&n)[4], int R, cudaStream_t s);
 
 }  // namespace dsk

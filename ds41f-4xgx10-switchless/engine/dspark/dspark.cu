@@ -59,10 +59,11 @@ __device__ __forceinline__ bool better(float v, int id, float bv, int bid) { ret
 // ---- kernels ------------------------------------------------------------------------------------------------
 
 // torch's bf16 mean over the 4 copies: an fp32 sum in copy order, times 1/4, rounded. Block (c, r): 256 columns.
-__global__ void __launch_bounds__(256) main_hidden_kernel(const uint16_t* x, int slot, uint16_t* mh) {
+__global__ void __launch_bounds__(256) main_hidden_kernel(const uint16_t* x, int slot, uint16_t* mh, const int* real) {
   pdl_trigger();
   pdl_wait();
   const int r = blockIdx.y, k = blockIdx.x * 256 + threadIdx.x;
+  if (real && r >= *real) return;  // a bucket's pad row: no accept reads it
   const uint16_t* p = x + (size_t)r * kHc * kDim + k;
   const float s = __fadd_rn(__fadd_rn(__fadd_rn(bf2f(p[0]), bf2f(p[kDim])), bf2f(p[2 * kDim])), bf2f(p[3 * kDim]));
   mh[(size_t)r * kMainK + slot * kDim + k] = f2bf(__fmul_rn(s, 0.25f));
@@ -961,9 +962,9 @@ int draft_see() {
   return v;
 }
 
-void main_hidden(const uint16_t* x, int rows, int slot, uint16_t* mh, bool pdl, cudaStream_t s) {
+void main_hidden(const uint16_t* x, int rows, int slot, uint16_t* mh, bool pdl, cudaStream_t s, const int* real) {
   if (rows < 1 || rows > kMaxHidden || slot < 0 || slot > 2) die("dspark::main_hidden: rows %d slot %d", rows, slot);
-  launch(main_hidden_kernel, dim3(kDim / 256, rows), dim3(256), 0, s, pdl, x, slot, mh);
+  launch(main_hidden_kernel, dim3(kDim / 256, rows), dim3(256), 0, s, pdl, x, slot, mh, real);
 }
 
 namespace {
@@ -1385,7 +1386,7 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
 void Draft::accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s) {
   Buf& b = *b_;
   if (!b.batch_arena) die("dspark::Draft: accept_all() before enable_batch()");
-  if (a.n < 1 || a.n > kMaxEnts || !a.ent || !a.count || !a.pos0 || !a.row0 || !a.slot || a.stride < 0)
+  if (a.n < 1 || a.n > kMaxEnts || !a.ent || !a.count || !a.pos0 || !a.slot || a.stride < 0)
     die("dspark::Draft: accept_all() of %d entries", a.n);
   constexpr int kKvChunk = 32;  // kv_write_sets' rows a call at most
   constexpr size_t A = kAccAllRows, kStreamB = (size_t)kWideRows * kHc * kDim * 2;  // bxa, bxb: kStreamB bytes each
@@ -1402,12 +1403,14 @@ void Draft::accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s) {
   int* const apos = reinterpret_cast<int*>(mkv + kBlocks * A * 512);
   int* const aslot = apos + A;
   int* const rows_n = aslot + A;
-  const int M = accept_room(a.n);
+  const int M = a.rows > 0 ? a.rows : accept_room(a.n);
+  if (M > (int)A) die("dspark::Draft: accept_all() of %d rows", M);
+  int* const start = a.start ? a.start : b.bstart;
   dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
   c8.tiled = c8k.tiled = true;
   int* const live = rows_n + 1;  // the rows there are: a step of eight sessions has about 16, not 64
   launch(accept_all_prep_kernel, dim3(kMainK / 256, M), dim3(256), 0, s, true, mh, a.ent, a.n, a.count, a.pos0, a.stride,
-         a.row0, a.slot, a.on, hq, hs, b.bstart, apos, aslot, rows_n, kKvChunk, live);
+         a.row0, a.slot, a.on, hq, hs, start, apos, aslot, rows_n, kKvChunk, live);
   {  // main_proj read once for up to kMidWideRows rows
     const dsk::Fp8Seg seg{w_.main_proj, w_.main_proj_s, bf(mp_r), kDim / kRanks};
     dsk::gemv_fp8_rows_live(hq, hs, M, &seg, 1, kMainK, c8, live, s);
@@ -1702,6 +1705,8 @@ void Draft::enable_batch() {
 }
 
 size_t Draft::batch_arena_bytes() const { return b_->batch_bytes; }
+
+int* Draft::solo_start() const { return b_->start; }
 
 int* Draft::batch_start() const {
   if (!b_->batch_arena) die("dspark::Draft: batch_start() before enable_batch()");

@@ -623,7 +623,8 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
   Half &A = h[0], &B = h[1];
   B.cut = B.rq >= kCutRows ? (B.rq / 2 + 127) & ~127 : 0;
   A.pair = !pf_apart && dsk::moe_band_pair(ch, A.rq, B.rq);
-  for (int k = 0; k < 2; ++k) h[k].local = h[k].M == kRanks * h[k].rq && h[k].a % 2 == 0 && h[k].rq >= 16, h[k].comp = h[k].comp_room ? h[k].box + (reinterpret_cast<uint8_t*>(p.joint.kvx[1]) - reinterpret_cast<uint8_t*>(p.joint.kvx[0])) / 4 : p.joint.comp[k];
+  // local: from an even position on, with 16 rows or more on the last rank that has any (the carry is made from them)
+  for (int k = 0; k < 2; ++k) h[k].local = !h[k].skip && h[k].a % 2 == 0 && h[k].rq >= 16 && h[k].M - (h[k].M - 1) / h[k].rq * h[k].rq >= 16, h[k].comp = h[k].comp_room ? h[k].box + (reinterpret_cast<uint8_t*>(p.joint.kvx[1]) - reinterpret_cast<uint8_t*>(p.joint.kvx[0])) / 4 : p.joint.comp[k];
   if (h[1].keys8) {
     const size_t place = (size_t)(p.joint.kvx[1] - p.joint.kvx[0]) * sizeof(bf16), slot = place / 16 * 3, half_slot = slot / 2;
     if ((size_t)M * kTopK * 4 > half_slot) die("model: the routes of %d rows in %zu bytes of the ring's room", M, half_slot);

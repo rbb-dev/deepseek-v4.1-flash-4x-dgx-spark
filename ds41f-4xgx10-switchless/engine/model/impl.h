@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include "attn/attn.h"
+#include "attn/pick_nodes.h"
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
@@ -523,6 +524,12 @@ struct Model::Impl {
   // (positions or pool entries, and keys); made only with --pscan ext or all
   int *cand_pos = nullptr, *pcand_pos = nullptr;
   uint32_t* scan_whole = nullptr;  // attn::ScanChoice's word
+  std::vector<attn::PickNode>* pick_nodes = nullptr;  // set while a step graph's body is captured: its nodes to switch
+  attn::PickTable* pick_table_dev = nullptr;  // ... and the captured graph's table and body
+  int pick_body = 0;
+  static constexpr int kSeenSlots = 4096;  // Engram rows kept from step to step (ops.h)
+  ops::EngramSeen seen{};
+  uint32_t* e_key = nullptr;  // the ids of the step's rows, for the device
   uint16_t *cand_key = nullptr, *pcand_key = nullptr;
   uint16_t *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;
@@ -749,6 +756,7 @@ struct Model::Impl {
   bool pscan_split() const { return opt.pscan == PScan::All || (opt.pscan == PScan::Ext && sf > 16); }
   void ffn(int L, int R, bool dumps, Sink* sink, int pos0);
   void l2pf(int w, int L, int R);  // window w's prefetch for layer L, on sc; n_layers: the head
+  dsk::ShortRows iq_unread(int L, int R) const;  // when nothing reads layer L's index query in a step of R rows
   void tail_fetch(const void* const* p, const size_t* n, int count, int site, float us, dsk::L2pfWhen when = {});  // on sc, joined by tail_join()
   void accept_fetch(float us, dsk::L2pfWhen when = {});
   bool accept_near = false;  // the graph part being captured holds the sampler too

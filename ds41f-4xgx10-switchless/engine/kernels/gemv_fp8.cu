@@ -342,16 +342,18 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
       }
     }
   };
-  load_w(ba, p0, GP == G);
+  const bool late = LIVE && live0 > 0;  // later chunks load after the count is read
+  if (!late) load_w(ba, p0, GP == G);
   pdl_launch_dependents();
   pdl_wait();
   if constexpr (LIVE) {
     const int n = min(M, max(0, __ldcg(live) - live0));
     rows_are(n);
     Gn = (n + RB - 1) / RB;
-    if (GP < G && Gn <= GP)
+    if (!late && GP < G && Gn <= GP)
       for (int p = p0; p < min(p0 + KUL, p1); ++p) l2_unmark(wrow[0] + (size_t)p * 512);
     if (!Gn) return;
+    if (late) load_w(ba, p0, GP == G || Gn <= GP);
   }
 #pragma unroll
   for (int qb = 0; qb < G; qb += GP) {
@@ -1426,25 +1428,28 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
   }
 }
 
-void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, const int* live, cudaStream_t st) {
+void gemv_fp8_rows_live(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, const int* live, cudaStream_t st, int live0) {
   if (M < 1 || K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16 || !cfg.tiled || !live)
     die("gemv_fp8_rows_live: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
   for (int i = 0; i < nseg; ++i)
     if (reinterpret_cast<uintptr_t>(seg[i].W) % 128) die("gemv_fp8_rows_live: segment %d's weights are not 128-byte aligned", i);
-  for (int r0 = 0; r0 < M; r0 += kMidWideRows) {
-    const int m = std::min(kMidWideRows, M - r0);
+  for (int r0 = 0; r0 < M; r0 += kWideRows) {
+    const int m = std::min(kWideRows, M - r0);
     Segs segs{};
     segs.n = nseg;
     segs.row0[0] = 0;
     for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.s[i].y = seg[i].y + (size_t)r0 * seg[i].N, segs.row0[i + 1] = segs.row0[i] + seg[i].N;
     const uint8_t *q = xq + (size_t)r0 * K, *qs = xs + (size_t)r0 * (K / 32);
     switch ((m + kMaxRows - 1) / kMaxRows) {
-      case 1: case 2: launch_fp8_rg<true, 2, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
-      case 3: launch_fp8_rg<true, 3, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
-      case 4: launch_fp8_rg<true, 4, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
+      case 1: case 2: launch_fp8_rg<true, 2, 1, true>(q, qs, m, segs, K, cfg, st, live, live0 + r0); break;
+      case 3: launch_fp8_rg<true, 3, 1, true>(q, qs, m, segs, K, cfg, st, live, live0 + r0); break;
+      case 4: launch_fp8_rg<true, 4, 1, true>(q, qs, m, segs, K, cfg, st, live, live0 + r0); break;
 #if DSK_WIDE_ROWS > 64
-      case 5: launch_fp8_rg<true, 5, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
-      case 6: launch_fp8_rg<true, 6, 1, true>(q, qs, m, segs, K, cfg, st, live, r0); break;
+      case 5: launch_fp8_rg<true, 5, 1, true>(q, qs, m, segs, K, cfg, st, live, live0 + r0); break;
+      case 6: launch_fp8_rg<true, 6, 1, true>(q, qs, m, segs, K, cfg, st, live, live0 + r0); break;
+#endif
+#if DSK_WIDE_ROWS > 96
+      case 7: case 8: launch_fp8_rg<true, 8, 1, true>(q, qs, m, segs, K, cfg, st, live, live0 + r0); break;
 #endif
     }
   }

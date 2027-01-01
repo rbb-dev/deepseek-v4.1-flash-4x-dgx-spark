@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
   cert4_build(raw, V, coarse, fine, b1, b2, st);
   c.coarse = coarse, c.fine = fine, c.b1 = b1, c.b2 = b2;
   c.y1 = dev<float>((size_t)kMax * V), c.cand = dev<uint64_t>((size_t)kMax * kCert4Sms * kCert4Warps), c.xn = dev<float>(kMax), c.best = dev<comm::ArgMax>(kMax);
-  c.gbest = dev<comm::ArgMax>(kMax), c.state = dev<int>(4), c.ids = dev<int>(V), c.masks = dev<uint64_t>(V), c.mask = dev<uint8_t>(V / 16);
+  c.gbest = dev<comm::ArgMax>(kMax), c.state = dev<int>(4), c.ids = dev<int>(V), c.masks = dev<uint64_t>(2 * V), c.mask = dev<uint8_t>(V / 16);
   float *full = dev<float>((size_t)kMax * V), *part = dev<float>((size_t)kMax * V);
   bf16 *x = dev<bf16>((size_t)kMax * K), *xn = dev<bf16>((size_t)kMax * K), *norm = dev<bf16>(K);
   ops::StepIn* in = dev<ops::StepIn>(1);
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
     ops::StepIn s{};
     s.rows = R, s.nsess = 1;
     for (int b = 0; b < R; ++b) s.sess[b] = b % ops::kMaxSess, s.pos[b] = 1000 + (int)(g() % 100000);
-    for (int b = 0; b < ops::kMaxSess; ++b) s.samp[b].top_p = 1.f, s.samp[b].seed = g(), s.samp[b].temperature = kind == 1 || (kind == 2 && b % 2) ? 0.3f + 0.1f * (float)(b % 8) : 0.f;
+    for (int b = 0; b < ops::kMaxSess; ++b) s.samp[b].top_p = 1.f, s.samp[b].seed = g(), s.samp[b].temperature = kind == 1 || (kind == 2 && b % 2) ? 0.3f + 0.1f * (float)(b % 8) + (g() % 2 ? 1.f : 0.f) : 0.f;  // up to 2
     if (kind == 3) s.samp[(R - 1) % ops::kMaxSess].temperature = 1.f, s.samp[(R - 1) % ops::kMaxSess].top_p = 0.9f;
     CUDA_CHECK(cudaMemcpy(in, &s, sizeof s, cudaMemcpyHostToDevice));
   };
@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
   float most = 0.f;
   char what[200];
   for (int trial = 0; trial < 40; ++trial)
-    for (const int R : {1, 2, 3, 5, 7, 8, 9, 12, 15, 16, 20, 24, 32, 40, 48, 64}) {
+    for (const int R : {1, 2, 3, 5, 7, 8, 9, 12, 15, 16, 20, 24, 32, 40, 48, 64, 65, 80, 81, 96}) {
       const int kind = trial % 4;
       const bool other = trial % 8 >= 4 && kind != 3;
       set_x(R, trial % 3 == 0 ? 0.f : trial % 3 == 1 ? 0.15f : 0.5f), rows(R, kind);
@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
               (double)left / (double)steps, V, (double)ctas / (double)steps, V / 16);
   // ties: step rows along a head row that exists twice (greedy): the lower id wins, and both rows stay. A NaN in x leaves every CTA of the exact head
   {
-    std::vector<uint16_t> e((size_t)40 * K), nw(K);
+    std::vector<uint16_t> e((size_t)kMax * K), nw(K);
     CUDA_CHECK(cudaMemcpy(nw.data(), norm, K * 2, cudaMemcpyDeviceToHost));
     auto f32 = [](uint16_t b) {
       const uint32_t u = (uint32_t)b << 16;
@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
     for (size_t i = (size_t)16 * K; i < e.size(); ++i) e[i] = e[i % ((size_t)16 * K)];  // a wide step's other rows
     e[(size_t)3 * K + 77] = 0x7FC0;
     CUDA_CHECK(cudaMemcpy(x, e.data(), e.size() * 2, cudaMemcpyHostToDevice));
-    for (const int R : {4, 16, 40}) {
+    for (const int R : {4, 16, 40, 96}) {
       rows(R, 0), chain(R, c, false);
       CUDA_CHECK(cudaStreamSynchronize(st));
       std::vector<uint8_t> m(V / 16);
@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
     }
     Cert4 k = c;
     k.b1 = s1, k.b2 = s2;
-    for (const int R : {16, 40, 64}) {
+    for (const int R : {16, 40, 64, 96}) {
       int wrong = 0;
       for (int trial = 0; trial < 20; ++trial) {
         set_x(R, 0.f), rows(R, trial % 2), chain(R, k, false);
@@ -302,7 +302,7 @@ int main(int argc, char** argv) {
       CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
       return ms * 5.f;
     };
-    for (const int R : {1, 2, 4, 8, 9, 12, 16, 20, 32, 40, 64}) {
+    for (const int R : {1, 2, 4, 8, 9, 12, 16, 20, 32, 40, 64, 80, 96}) {
       set_x(R, 0.5f), rows(R, 1);
       const float a = us([&] { R > 16 ? dsk::gemv_bf16_norm_rows(x, norm, 1e-6f, R, coded, true, V, K, full, ch, st, xn) : exact(R); });
       const float b = us([&] { chain(R, c, false); });

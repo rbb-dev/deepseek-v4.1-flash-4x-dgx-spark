@@ -5,6 +5,7 @@
 #include <cstddef>
 
 #include "attn/attn.h"
+#include "attn/pick_nodes.h"
 #include "common/check.h"
 #include "common/embed_shard.h"
 #include "model/config.h"
@@ -191,6 +192,54 @@ __global__ void k_engram_partial(const bf16* x, const bf16* kv, const float* w, 
   if (threadIdx.x == 0) {
     reinterpret_cast<float*>(o)[c] = dot;
     reinterpret_cast<float*>(o)[4 + c] = sq;
+  }
+}
+
+__device__ __forceinline__ int engram_slot(const uint32_t* id, int slots) {
+  uint64_t h = 0x9E3779B97F4A7C15ull;
+  for (int i = 0; i < kEngramKeyIds; ++i) h = (h ^ id[i]) * 0x100000001B3ull;
+  return (int)((h ^ (h >> 32)) & (uint64_t)(slots - 1));
+}
+
+// one block, a thread a row
+__global__ void k_engram_seen(EngramSeen c, const uint32_t* ids, int R, attn::PickTable* t, int body) {
+  __shared__ int miss[32];
+  const int r = threadIdx.x;
+  if (r < R) {
+    const uint32_t* id = ids + (size_t)r * kEngramKeyIds;
+    const int s = engram_slot(id, c.slots);
+    int ok = c.held[s];
+    for (int i = 0; i < kEngramKeyIds; ++i) ok &= c.key[(size_t)s * kEngramKeyIds + i] == id[i];
+    miss[r] = !ok;
+  }
+  __syncthreads();
+  if (r) return;
+  int any = 0;
+  for (int q = 0; q < R; ++q) any |= miss[q];
+  attn::pick_seen(t, body, !any);
+}
+
+__global__ void k_engram_seen_get(EngramSeen c, const uint32_t* ids, int e, bf16* kv) {  // grid R
+  const size_t s = (size_t)engram_slot(ids + (size_t)blockIdx.x * kEngramKeyIds, c.slots);
+  const bf16* src = c.rows + (s * 2 + e) * kEngramN;
+  bf16* dst = kv + (size_t)blockIdx.x * kEngramN;
+  for (int j = threadIdx.x; j < kEngramN; j += blockDim.x) dst[j] = src[j];
+}
+
+__global__ void k_engram_seen_put(EngramSeen c, const uint32_t* ids, int R, int e, const bf16* kv) {  // grid R
+  const int r = blockIdx.x;
+  const uint32_t* id = ids + (size_t)r * kEngramKeyIds;
+  const int s = engram_slot(id, c.slots);
+  for (int q = r + 1; q < R; ++q)
+    if (engram_slot(ids + (size_t)q * kEngramKeyIds, c.slots) == s) return;  // a later row of the step takes the slot
+  if (threadIdx.x == 0 && e == 0) c.held[s] = 0;
+  bf16* dst = c.rows + ((size_t)s * 2 + e) * kEngramN;
+  const bf16* src = kv + (size_t)r * kEngramN;
+  for (int j = threadIdx.x; j < kEngramN; j += blockDim.x) dst[j] = src[j];
+  __syncthreads();
+  if (threadIdx.x == 0 && e == 1) {
+    for (int i = 0; i < kEngramKeyIds; ++i) c.key[(size_t)s * kEngramKeyIds + i] = id[i];
+    c.held[s] = 1;
   }
 }
 
@@ -409,6 +458,21 @@ void mul_bf16(const bf16* a, const bf16* b, float* out, int n, cudaStream_t s) {
 
 void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, uint8_t* xs, cudaStream_t s) {
   k_engram_pack<<<R, 256, 0, s>>>(rows, off, xq, xs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void engram_seen_choose(const EngramSeen& c, const uint32_t* ids, int R, attn::PickTable* t, int body, cudaStream_t s) {
+  k_engram_seen<<<1, 32, 0, s>>>(c, ids, R, t, body);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void engram_seen_get(const EngramSeen& c, const uint32_t* ids, int R, int e, bf16* kv, cudaStream_t s) {
+  k_engram_seen_get<<<R, 256, 0, s>>>(c, ids, e, kv);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void engram_seen_put(const EngramSeen& c, const uint32_t* ids, int R, int e, const bf16* kv, cudaStream_t s) {
+  k_engram_seen_put<<<R, 256, 0, s>>>(c, ids, R, e, kv);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -13,7 +13,7 @@ namespace model {
 namespace {
 namespace h4 = ::head4;
 constexpr int kDim4 = h4::kDim, kSeeds = 8, kCta = 16;  // kCta: output rows of a CTA of the exact head
-static_assert(kDim4 == kDim && kCert4Rows == 64);
+static_assert(kDim4 == kDim && kCert4Rows == 96 && kCert4Narrow == 64);
 
 __device__ __forceinline__ uint64_t once_policy() {
   uint64_t p;
@@ -85,7 +85,7 @@ struct Fine {  // group: 8 rows of the list
   }
 };
 template <int MT>
-constexpr int kSlices = MT == 8 ? 1 : MT == 16 ? 2 : MT == 64 ? 10 : 5;
+constexpr int kSlices = MT == 8 ? 1 : MT == 16 ? 2 : MT >= 64 ? 10 : 5;
 template <int MT>
 constexpr int kWords = MT == 8 ? 2 : 4;
 template <int MT>
@@ -345,29 +345,38 @@ __device__ __forceinline__ float upper(const CertRow& cr, float y, float bound, 
   return cr.samp ? hi * cr.invT - cert_noise(cr.base, id) + 1e-3f : hi;
 }
 
-// ---- keep: a thread a row of the vocabulary; bit b of its mask: the step's row b may have it as its winner
+// ---- keep: a thread a row of the vocabulary; bit b of its mask: the step's row b may have it as its winner. N: the rows
+// of its forms, kCert4Narrow or kCert4Rows
+template <int N>
 __global__ void __launch_bounds__(256) k_cert4_keep(Cert4 a, int R, int vocab0, const ops::StepIn* __restrict__ in, float* __restrict__ logits) {
-  __shared__ CertRow cr[kCert4Rows];
-  __shared__ float T[kCert4Rows], xn[kCert4Rows];
+  constexpr bool kTwo = N > kCert4Narrow;
+  __shared__ CertRow cr[N];
+  __shared__ float T[N], xn[N];
   dsk::pdl_wait();
   if (!a.state[0]) return;
   const int tid = threadIdx.x, lane = tid & 31, v = blockIdx.x * 256 + tid;
   if (tid < R) cr[tid] = cert_row(in, tid), T[tid] = a.gbest[tid].v, xn[tid] = a.xn[tid];
   __syncthreads();
-  uint64_t m = 0;
+  uint64_t m = 0, m2 = 0;  // m2: rows 64 on
   if (v < a.rows)
     for (int b = 0; b < R; ++b) {
       logits[(size_t)b * a.rows + v] = -INFINITY;
       // a threshold or a norm that is no number leaves every row
       const float hi = upper(cr[b], a.y1[(size_t)b * a.rows + v], xn[b] * a.b1[v], vocab0 + v);
-      if (!(hi < T[b]) || !(fabsf(T[b]) < INFINITY)) m |= 1ull << b;
+      if (!(hi < T[b]) || !(fabsf(T[b]) < INFINITY)) {
+        if (kTwo && b >= 64) m2 |= 1ull << (b - 64);
+        else m |= 1ull << b;
+      }
     }
-  const uint32_t on = __ballot_sync(0xffffffffu, m != 0);
+  const uint32_t on = __ballot_sync(0xffffffffu, (m | m2) != 0);
   if (!on) return;
   const int first = __ffs((int)on) - 1;
   int at = lane == first ? atomicAdd(a.state + 1, __popc(on)) : 0;
   at = __shfl_sync(0xffffffffu, at, first) + __popc(on & ((1u << lane) - 1));
-  if (m) a.ids[at] = v, a.masks[at] = m;
+  if (!(m | m2)) return;
+  a.ids[at] = v;
+  if (kTwo) a.masks[2 * at] = m, a.masks[2 * at + 1] = m2;
+  else a.masks[at] = m;
 }
 
 // ---- refine: the rows left against the fine plane; a row that may still win sets its CTA of the exact head
@@ -389,7 +398,11 @@ __global__ void __launch_bounds__(kCert4Warps * 32, 1) k_cert4_refine(Cert4 a, c
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
         const int i = group * 8 + 2 * t + e;
-        if (i >= n || !(a.masks[i] >> b & 1)) continue;
+        if (i >= n) continue;
+        uint64_t rows_of;
+        if constexpr (MT > kCert4Narrow) rows_of = a.masks[2 * i + (b >> 6)] >> (b & 63);
+        else rows_of = a.masks[i] >> b;
+        if (!(rows_of & 1)) continue;
         const int v = a.ids[i];
         const float hi = upper(cr, a.y1[(size_t)b * a.rows + v] + d[h >> 1][2 * (h & 1) + e], xn * a.b2[v], vocab0 + v);
         if (!(hi < T) || !(fabsf(T) < INFINITY)) a.mask[v / kCta] = 1;
@@ -415,7 +428,8 @@ void by_rows(int R, F f) {
   else if (R <= 16) go(std::integral_constant<int, 16>{});
   else if (R <= 32) go(std::integral_constant<int, 32>{});
   else if (R <= 48) go(std::integral_constant<int, 48>{});
-  else go(std::integral_constant<int, 64>{});
+  else if (R <= kCert4Narrow) go(std::integral_constant<int, kCert4Narrow>{});
+  else go(std::integral_constant<int, kCert4Rows>{});
 }
 }  // namespace
 
@@ -431,7 +445,8 @@ void cert4_scan(const Cert4& c, const __nv_bfloat16* x, int R, int vocab0, const
 }
 
 void cert4_rest(const Cert4& c, const __nv_bfloat16* x, int R, int vocab0, const ops::StepIn* in, float* logits, cudaStream_t st) {
-  attn::launch(k_cert4_keep, dim3((c.rows + 255) / 256), dim3(256), 0, st, true, c, R, vocab0, in, logits);
+  const auto keep = R <= kCert4Narrow ? k_cert4_keep<kCert4Narrow> : k_cert4_keep<kCert4Rows>;
+  attn::launch(keep, dim3((c.rows + 255) / 256), dim3(256), 0, st, true, c, R, vocab0, in, logits);
   by_rows(R, [&](auto mt) { attn::launch(k_cert4_refine<decltype(mt)::value>, dim3(kCert4Sms), dim3(kCert4Warps * 32), kXBytes<decltype(mt)::value>, st, true, c, x, R, vocab0, in); });
 }
 

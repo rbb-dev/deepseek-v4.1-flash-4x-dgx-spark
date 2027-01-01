@@ -16,9 +16,10 @@
 
 namespace model {
 
-constexpr int kCert4Rows = 64, kCert4Sms = 48, kCert4Warps = 16;
+// kCert4Narrow: up to here a winner's rows are one 64-bit mask, above it two
+constexpr int kCert4Rows = 96, kCert4Narrow = 64, kCert4Sms = 48, kCert4Warps = 16;
 // The rows whose bounds go through the exchange: a body's own number of rows, 16 at least (those at or past R are -inf)
-constexpr int cert4_best_rows(int R) { return R <= 16 ? 16 : R <= 32 ? 32 : 64; }
+constexpr int cert4_best_rows(int R) { return R <= 16 ? 16 : R <= 32 ? 32 : R <= kCert4Narrow ? kCert4Narrow : kCert4Rows; }
 struct Cert4 {
   int rows = 0;  // of the vocabulary's slice, a multiple of 16
   const uint8_t *coarse = nullptr, *fine = nullptr;
@@ -29,7 +30,7 @@ struct Cert4 {
   comm::ArgMax *best = nullptr, *gbest = nullptr;  // [kCert4Rows]: this rank's lower bounds, the largest over the ranks
   int* state = nullptr;                        // [0] the step is served, [1] rows left by keep
   int* ids = nullptr;                          // [rows]
-  uint64_t* masks = nullptr;                   // [rows]: bit b: the step's row b may have this one as its winner
+  uint64_t* masks = nullptr;                   // [2 rows]: bit b: the step's row b may have this one as its winner; two words a row above kCert4Narrow
   uint8_t* mask = nullptr;                     // [rows / 16]: the head's CTAs to run
 };
 // The planes and the bounds of the raw bf16 head (tile_fp8's order with 2K bytes a row)

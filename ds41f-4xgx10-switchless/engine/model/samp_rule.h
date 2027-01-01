@@ -44,10 +44,10 @@ SAMP_HD inline int32_t gsample_top_k_mode(int mode, int32_t top_k, float tempera
 }
 
 // The certified head's row test (spec.cu k_spec_in): a row takes the certified bodies when it asks no top logprobs and is
-// greedy, or (cert_samp) samples with the temperature alone, up to 1: no real top-k, no top-p.
+// greedy, or (cert_samp) samples with the temperature alone: no real top-k, no top-p.
 SAMP_HD inline bool cert_row_ok(int32_t n_top, float temperature, float top_p, int32_t top_k, bool cert_samp) {
   return n_top <= 0 && (!(temperature > 0.f) ||
-                        (cert_samp && temperature <= 1.f && samp_top_k(top_k) == 0 && !(top_p < 1.f)));
+                        (cert_samp && samp_top_k(top_k) == 0 && !(top_p < 1.f)));
 }
 
 // ---- the noise --------------------------------------------------------------------------------------------------------

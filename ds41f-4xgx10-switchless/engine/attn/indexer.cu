@@ -969,6 +969,34 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
   }
 }
 
+// index_lists: CTA r writes row r's
+struct ListsArgs {
+  const int* pos;
+  int ratio;
+  IndexSel top, pool;
+  const uint32_t* list;
+  int list_stride;
+  const int* slot;
+  uint32_t* whole;
+};
+__global__ void __launch_bounds__(kSelThreads) lists_kernel(ListsArgs a) {
+  const int r = blockIdx.x, tid = threadIdx.x;
+  if (a.whole && r == 0 && tid == 0) *a.whole = 1;
+  const int n = (__ldg(a.pos + r) + 1) / a.ratio;
+  const uint32_t* lrow = a.list ? list_row(a.list, a.list_stride, a.slot, r) : nullptr;
+  int* opos = a.top.pos + (size_t)r * a.top.stride;
+  for (int i = tid; i < a.top.kmax; i += kSelThreads) {
+    uint32_t e = (uint32_t)i;
+#ifdef DSGB10_POOL_CORRUPT  // the negative control, as select_bins
+    if ((e >> kChunkShift) == 0) e ^= 1u;
+#endif
+    opos[i] = i >= n ? -1 : lrow ? (int)pool_ent(lrow, e) : i;
+  }
+  if (!a.pool.pos) return;
+  int* bpos = a.pool.pos + (size_t)r * a.pool.stride;
+  for (int i = tid; i < a.pool.kmax; i += kSelThreads) bpos[i] = i < (n + 7) / 8 ? i : -1;
+}
+
 // index_merge of one or two candidate sets (grid.y) in one launch
 template <bool kRM>
 __global__ void __launch_bounds__(kSelThreads) merge_kernel(SelectArgs a0, SelectArgs a1) {
@@ -1145,7 +1173,7 @@ int dense_sms() {  // the SM count; also the kernels' shared memory limit, once 
 void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows, int ratio,
                  IndexKeys ik, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride,
                  IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand, int part,
-                 int nparts, const ScanChoice* choice) {
+                 int nparts, const ScanChoice* choice, cudaGraphDeviceNode_t* node) {
   if (choice && (nparts < 2 || !choice->whole || choice->top.stride != top.stride || choice->top.kmax != top.kmax || !choice->pool.pos != !pool.pos ||
                  choice->pool.stride != pool.stride || choice->pool.kmax != pool.kmax))
     die("index_dense: a choice of scan needs parts and selections like the launch's own");
@@ -1175,12 +1203,12 @@ void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, Rop
     if (a.all_rows > kSelThreads || !a.all_pos || !a.all_slot != !ik.slot) die("index_dense: a choice over %d rows", a.all_rows);
     a.whole = choice->whole, a.w_top = choice->top.pos, a.w_topkey = choice->top.key, a.w_pool = choice->pool.pos, a.w_poolkey = choice->pool.key;
   }
-  launch(dense_kernel(ik.slot, rows, bkeys_stride > 131072, choice != nullptr), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
+  launch_node(dense_kernel(ik.slot, rows, bkeys_stride > 131072, choice != nullptr), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, node, a);
 }
 
 void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows,
                         int ratio, IndexKeys ik, const int* blocks, int nblocks, uint16_t* keys, int keys_stride,
-                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand) {
+                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand, cudaGraphDeviceNode_t* node) {
   if (rows < 1 || rows > kMaxDecodeRows || !blocks || keys_stride < nblocks * 8 || nblocks * 8 > kDenseBmax)
     die("index_dense_blocks: %d rows, %d blocks, stride %d", rows, nblocks, keys_stride);
   const int sms = dense_sms();
@@ -1199,7 +1227,14 @@ void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* p
   a.top.list = ik.list, a.top.list_stride = ik.list_stride;
   a.scratch = scratch;
   a.cap = cand < 0 ? kDenseCand : std::min(cand, kDenseCand);
-  launch(dense_kernel(ik.slot, rows, false, false), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);
+  launch_node(dense_kernel(ik.slot, rows, false, false), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, node, a);
+}
+
+void index_lists(const int* pos, int rows, int ratio, IndexKeys ik, IndexSel top, IndexSel pool, uint32_t* whole,
+                 cudaStream_t s, cudaGraphDeviceNode_t* node) {
+  check_slots(ik, "index_lists");
+  const ListsArgs a{pos, ratio, top, pool, ik.list, ik.list_stride, ik.slot, whole};
+  launch_node(lists_kernel, dim3(rows), dim3(kSelThreads), 0, s, false, node, a);
 }
 
 void index_merge2(int rows, const int* cand_pos, const uint16_t* cand_key, int n, IndexSel top, const int* pcand_pos,

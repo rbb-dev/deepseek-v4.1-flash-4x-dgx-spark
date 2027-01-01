@@ -59,10 +59,40 @@ void conditions() {
     check(c.runs ? us >= 900 : us < 600, c.runs ? "gpu: a fetch runs with its value in range" : "gpu: a fetch ends at once outside", c.value, us);
   }
   printf("gpu: %ld us a whole fetch\n", all);
+  const void* const sh[4] = {buf, buf + (4 << 20), buf + (8 << 20), buf + (12 << 20)};
+  const size_t nsh[4] = {576 * 5120, 18 * 160, 576 * 5120, 18 * 160};
+  check(dsk::l2pf_shared(sh, nsh, 24, 0) && !cudaDeviceSynchronize(), "gpu: the shared expert asked at 24 rows");
   cudaFree(buf), cudaFree(v);
 }
 
 }  // namespace
+
+// a short step's window skips wq_b's second matrix
+void short_step() {
+  uint8_t* buf = nullptr;
+  int* pos = nullptr;
+  dsk::L2pfState* state = nullptr;
+  constexpr size_t kBig = (size_t)64 << 20;
+  if (cudaMalloc(&buf, kBig + ((size_t)4 << 20)) || cudaMalloc(&pos, 4) || cudaMalloc(&state, sizeof(*state))) return check(false, "gpu: memory");
+  dsk::L2pfTarget t[dsk::kL2pfTargets] = {};
+  const size_t n[4] = {64 * kChunk, 8 * kChunk, 64 * kChunk, 8 * kChunk};  // wq_b, its scales, the index query's, its scales
+  size_t at = 0;
+  for (int j = 0; j < 4; ++j) t[dsk::kL2pfWqb].p[j] = buf + at, t[dsk::kL2pfWqb].n[j] = n[j], at += n[j];
+  t[dsk::kL2pfWoa].p[0] = buf + at, t[dsk::kL2pfWoa].n[0] = kBig;
+  dsk::L2pfPlan pl;
+  if (!dsk::l2pf_plan(t, 2, 1, &pl) || pl.budget <= 144) return check(false, "gpu: a window that reaches past the target", pl.budget);
+  const struct { int pos, ratio; bool passed; const char* what; } cases[] = {
+      {511, 1, true, "gpu: a short step passes the index query's ranges"}, {512, 1, false, "gpu: a row over the mark: everything is fetched"},
+      {1023, 2, true, "gpu: short at ratio 2"}, {1025, 2, false, "gpu: over the mark at ratio 2"}};
+  for (const auto& c : cases) {
+    if (cudaMemcpy(pos, &c.pos, 4, cudaMemcpyHostToDevice) || cudaMemset(state, 0, sizeof(*state))) check(false, "gpu: a copy");
+    dsk::l2pf_window(t, 0, 2, 1, nullptr, nullptr, state, nullptr, dsk::ShortRows{pos, 1, c.ratio, 512});
+    dsk::L2pfState got{};
+    if (cudaDeviceSynchronize() || cudaMemcpy(&got, state, sizeof got, cudaMemcpyDeviceToHost)) check(false, "gpu: a run");
+    const long want = (long)pl.first + pl.budget + (c.passed ? 72 : 0);
+    check((long)got.chunk == want, c.what, got.chunk, want);
+  }
+}
 
 int main(int argc, char** argv) {
   using namespace dsk;
@@ -161,6 +191,22 @@ int main(int argc, char** argv) {
     const size_t zero[1] = {0};
     check(!l2pf_draft_plan(none, zero, 1, 0, &d), "draft: no ranges, no plan");
   }
+  // the shared expert ahead: its rows, and every chunk within the budget
+  {
+    const void* const p[4] = {fake(1), fake(2), fake(3), fake(4)};
+    const size_t n[4] = {576 * 5120, 18 * 160, 576 * 5120, 18 * 160};
+    for (int R : {1, 8, 9, 16, 33, 128}) {
+      L2pfPlan d{};
+      check(!l2pf_shared_plan(p, n, R, &d), "shared ahead: no plan at these rows", R);
+      check(!l2pf_shared(p, n, R, 0), "shared ahead: nothing asked at these rows", R);
+    }
+    for (int R : {17, 24, 32}) {
+      L2pfPlan d{};
+      const bool ok = l2pf_shared_plan(p, n, R, &d);
+      check(ok && d.count == 4 && d.first == 0 && d.p[0] == fake(1) && d.p[1] == fake(2) && d.p[2] == fake(3) && d.p[3] == fake(4), "shared ahead: the four ranges", R);
+      check(ok && d.end[3] == chunks(576 * 5120) * 2 + 2 && d.budget >= d.end[3], "shared ahead: all of them within the budget", R, ok ? d.budget : 0);
+    }
+  }
   // DSK_HIDE2's setting: unset is 10 (wq_b on two tiles and the draft pass's prefetch); 0, 2, 8 and 10 are the values, any
   // other stops the start
   {
@@ -171,7 +217,7 @@ int main(int argc, char** argv) {
     for (const char* bad : {"1", "4", "15", "3", "12", "-1", "16", "", "x", "10x", " 10", "2.0"})
       check(hide2_parse(bad) == -1, bad, hide2_parse(bad));
   }
-  if (argc > 1 && !strcmp(argv[1], "--gpu")) conditions();
+  if (argc > 1 && !strcmp(argv[1], "--gpu")) conditions(), short_step();
   printf("l2pf_plan_test: %d ok, %d FAIL\n", g_ok, g_fail);
   return g_fail ? 1 : 0;
 }

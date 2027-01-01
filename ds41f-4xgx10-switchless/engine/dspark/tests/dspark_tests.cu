@@ -43,6 +43,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <utility>
 #include <barrier>
 #include <chrono>
 #include <cmath>
@@ -314,6 +316,7 @@ struct Args {
   int couple = 0;
   int accept_all = 0;
   long synthetic = -1;  // --synthetic SEED (A1 only): generated weights, no files
+  int accept_count = 0;  // --accept-count ROWS: one rank's accepts (with --synthetic)
 };
 
 struct Test {
@@ -897,6 +900,30 @@ struct Test {
   // scales [4][160]; main_norm bf16 [5120], kv_norm bf16 [512].
   std::vector<std::unique_ptr<Dev<uint8_t>>> syn8;
   std::vector<std::unique_ptr<Dev<uint16_t>>> syn16;
+  dspark::Weights syn_rank0{};
+  // one rank's accept calls and packed pass for a long step
+  void accept_count(int c) {
+    dspark::Draft d(syn_rank0, 0, dspark::standin_comm(), table.p, kAccSlots);
+    d.enable_batch();
+    Dev<uint16_t> amh((size_t)dspark::Draft::kAccAllRows * kMainK);
+    CUDA_CHECK(cudaMemset(amh.p, 0, (size_t)dspark::Draft::kAccAllRows * kMainK * 2));
+    Dev<int> st2(8), parts(4 * 64), dummy(1), zero(1), stab(kMaxAcc);
+    const std::vector<int> z{0}, sl(kMaxAcc, 5), hs{c, 300, 0, 0, 0, 0, 0, 0};
+    zero.up(z.data(), 1), stab.up(sl.data(), sl.size()), st2.up(hs.data(), hs.size());
+    std::vector<std::array<int, 3>> calls{{kMaxAcc, hs[1] + c - kMaxAcc, c - kMaxAcc}};
+    for (int done = 0; done < c - kMaxAcc; done += kMaxAcc) calls.push_back({std::min(kMaxAcc, c - kMaxAcc - done), hs[1] + done, done});
+    std::vector<int> h3;
+    for (const auto& q : calls) h3.insert(h3.end(), q.begin(), q.end());
+    parts.up(h3.data(), h3.size());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (size_t i = 0; i < calls.size(); ++i)
+      d.accept(amh.p, parts.p + 3 * i, parts.p + 3 * i + 1, s0, stab.p, parts.p + 3 * i + 2, i ? dummy.p : d.batch_start());
+    dspark::Draft::AcceptAll aa{zero.p, 1, st2.p, st2.p + 1, 8, nullptr, stab.p, nullptr};
+    aa.rows = c <= dsk::kMidWideRows ? dsk::kMidWideRows : dsk::kWideRows;
+    d.accept_all(amh.p, aa, s0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::printf("%d rows: %zu calls of accept, then one packed pass with room for %d\n", c, calls.size(), aa.rows);
+  }
   void synthetic_weights(long seed) {
     shared = std::make_unique<Shared>();
     CUDA_CHECK(cudaStreamCreate(&s0));
@@ -939,6 +966,7 @@ struct Test {
         w.b[b].wkv = fp8((size_t)128 * kDim), w.b[b].wkv_s = ue8((size_t)(128 / 32) * (kDim / 32));
         w.b[b].kv_norm = norm(512);
       }
+      if (r == 0) syn_rank0 = w;
       CUDA_CHECK(cudaStreamCreate(&st[r]));
       comms.push_back(std::make_unique<EmuComm>(r, shared.get()));
       drafts.push_back(std::make_unique<dspark::Draft>(w, r, comms[r].get(), table.p, kAccSlots));
@@ -1048,6 +1076,7 @@ struct Test {
           .add(differ == 0 ? 1 : 0, 1);
       stat("A1 n=" + std::to_string(n) + ": the accepts wrote (the check sees the windows)", kExact).add(written > 0 ? 1 : 0, 1);
     }
+    accept_long_test(amh);
     accept_prompt_test(amh);
   }
   // a prompt's window groups packed, against accept() a group
@@ -1092,6 +1121,42 @@ struct Test {
     std::printf("  %d groups: %d packed passes, %zu of %zu bytes differ, anchors %d and %d\n", kN, passes, differ, A.size(), lastA, lastB);
     stat(std::to_string(kN) + " groups of a prompt: packed passes equal one accept a group", kExact).add(differ == 0 && lastA == lastB ? 1 : 0, 1);
   }
+  // a long step in one packed pass, against accept()'s calls
+  void accept_long_test(Dev<uint16_t>& amh) {
+    constexpr int kSlot = 5;
+    Dev<int> st2(8), parts(4 * 64), dummy(1), zero(1), stab(kMaxAcc);
+    const std::vector<int> z{0}, sl(kMaxAcc, kSlot);
+    zero.up(z.data(), 1), stab.up(sl.data(), sl.size());
+    for (const auto& [c, room] : {std::pair{9, 96}, {16, 96}, {40, 96}, {96, 96}, {97, 128}, {128, 128}, {40, 0}}) {
+      const std::vector<int> hs{c, 300 + c, 0, 0, 0, 0, 0, 0};
+      st2.up(hs.data(), hs.size());
+      std::vector<std::array<int, 3>> calls{{kMaxAcc, hs[1] + c - kMaxAcc, c - kMaxAcc}};  // count, pos0, row0
+      for (int done = 0; done < c - kMaxAcc; done += kMaxAcc) calls.push_back({std::min(kMaxAcc, c - kMaxAcc - done), hs[1] + done, done});
+      std::vector<int> h3;
+      for (const auto& q : calls) h3.insert(h3.end(), q.begin(), q.end());
+      parts.up(h3.data(), h3.size());
+      acc_clear();
+      on_ranks([&](int r) {
+        for (size_t i = 0; i < calls.size(); ++i)
+          drafts[r]->accept(amh.p, parts.p + 3 * i, parts.p + 3 * i + 1, st[r], stab.p, parts.p + 3 * i + 2,
+                            i ? dummy.p : drafts[r]->batch_start());
+      });
+      const std::vector<uint8_t> A = acc_state();
+      acc_clear();
+      on_ranks([&](int r) {
+        dspark::Draft::AcceptAll aa{zero.p, 1, st2.p, st2.p + 1, 8, nullptr, stab.p, nullptr};
+        aa.rows = room;
+        drafts[r]->accept_all(amh.p, aa, st[r]);
+      });
+      const std::vector<uint8_t> B = acc_state();
+      size_t differ = 0;
+      for (size_t i = 0; i < A.size(); ++i) differ += A[i] != B[i];
+      std::printf("  %d rows, room %d (%zu calls of accept): %zu of %zu bytes differ\n", c, room, calls.size(), differ, A.size());
+      const std::string name = std::to_string(c) + " rows, room " + std::to_string(room);
+      stat(name + (room ? ": one pass equals accept's calls" : ": the check sees the rows past the room"), kExact)
+          .add((differ == 0) == (room != 0) ? 1 : 0, 1);
+    }
+  }
 };
 
 }  // namespace
@@ -1108,7 +1173,14 @@ int main(int argc, char** argv) {
     else if (k == "--couple") t.a.couple = std::stoi(v);
     else if (k == "--accept-all") t.a.accept_all = std::stoi(v);
     else if (k == "--synthetic") t.a.synthetic = std::stol(v);
+    else if (k == "--accept-count") t.a.accept_count = std::stoi(v);
     else die("unknown argument %s", k.c_str());
+  }
+  if (t.a.accept_count > 0) {
+    if (t.a.synthetic < 0 || t.a.accept_count > dsk::kWideRows) die("--accept-count: at most %d rows, with --synthetic SEED", dsk::kWideRows);
+    t.synthetic_weights(t.a.synthetic);
+    t.accept_count(t.a.accept_count);
+    return 0;
   }
   if (t.a.accept_all) {  // A1 alone: the weights (or generated ones), no reference data
     if (t.a.synthetic >= 0) t.synthetic_weights(t.a.synthetic);

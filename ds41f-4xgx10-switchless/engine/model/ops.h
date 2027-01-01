@@ -16,6 +16,10 @@
 #define OPS_HD
 #endif
 
+namespace attn {
+struct PickTable;  // attn/pick_nodes.h
+}
+
 namespace model::ops {
 
 using bf16 = __nv_bfloat16;
@@ -309,6 +313,20 @@ void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStre
 // A prompt's rows, in place: x [R][4][5120] and, for row p, row[p]'s keys and value in kv ([rows][6400] of every rank, ld elements apart; -1: none, its value is 0): the
 // bytes that engram_partial of every rank and engram_combine give
 void engram_rows(bf16* x, const bf16* kv, size_t ld, const float* w, const int* row, int R, cudaStream_t s);
+// Engram rows kept from step to step: a row's kv of both layers depends on its table ids alone. One slot a hash of the ids;
+// key, held, rows: [slots] of them
+constexpr int kEngramKeyIds = 2 * kEngramCols;
+struct EngramSeen {
+  uint32_t* key;  // [slots][kEngramKeyIds]
+  int* held;      // [slots]: the rows below are the key's
+  bf16* rows;     // [slots][2][kEngramN]
+  int slots;      // a power of two
+};
+// ids: [R][kEngramKeyIds], R <= 32. choose: are all rows held, and body's nodes set (attn/pick_nodes.h). get: layer e's
+// kept rows into kv. put: layer e's rows of kv kept, the second layer's last
+void engram_seen_choose(const EngramSeen& c, const uint32_t* ids, int R, attn::PickTable* t, int body, cudaStream_t s);
+void engram_seen_get(const EngramSeen& c, const uint32_t* ids, int R, int e, bf16* kv, cudaStream_t s);
+void engram_seen_put(const EngramSeen& c, const uint32_t* ids, int R, int e, const bf16* kv, cudaStream_t s);
 
 // allreduce_hc in two rounds, two collectives, for many rows.
 // The same bits.

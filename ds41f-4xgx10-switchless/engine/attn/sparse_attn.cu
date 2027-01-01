@@ -84,6 +84,27 @@ __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const
 // grid (splits, rows), 4 warps. Block b of a row: b < nwin are window positions wlo + 64b + i (up to whi),
 // the rest compressed entries topk[r][64(b-nwin) + i]. Warp w scores keys 16w..16w+15 and owns output dims
 // 128w..128w+127.
+// PAIR: writes this split's partials, starts the next
+__device__ __forceinline__ void next_split(const AttnArgs& a, int r, int& split, float& m0, float& m1, float& l0, float& l1, float (&o)[16][4]) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const size_t base = ((size_t)r * a.splits + split) * kHeads;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int d = warp * 128 + i * 8 + 2 * t;
+    *reinterpret_cast<float2*>(a.po + (base + g) * kHead + d) = make_float2(o[i][0], o[i][1]);
+    *reinterpret_cast<float2*>(a.po + (base + g + 8) * kHead + d) = make_float2(o[i][2], o[i][3]);
+    o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+  }
+  if (warp == 0 && t == 0) {
+    *reinterpret_cast<float2*>(a.pml + (base + g) * 2) = make_float2(m0, l0);
+    *reinterpret_cast<float2*>(a.pml + (base + g + 8) * 2) = make_float2(m1, l1);
+  }
+  m0 = m1 = -1e30f, l0 = l1 = 0.f;
+  ++split;
+}
+
+// PAIR: block x takes splits 2x and 2x + 1
+template <bool PAIR>
 __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   __shared__ float e2m1_lut[16];  // e2m1_to_f by table: the compressed blocks' decode is ALU-bound otherwise
@@ -95,7 +116,7 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
   uint16_t* ps = ks + kBlk * kRowS;                      // [16][kPS]
   float* red = reinterpret_cast<float*>(ps + kHeads * kPS);  // [2][4][16]
   int* kvalid = reinterpret_cast<int*>(red + 2 * 4 * kHeads);
-  int r = blockIdx.y, split = blockIdx.x;
+  int r = blockIdx.y, split = PAIR ? 2 * blockIdx.x : blockIdx.x;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   int p = a.pos[r];
   const Window win = win_at(a.win, r);  // the row's session's
@@ -106,7 +127,7 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
   float o[16][4];
 #pragma unroll
   for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
-  int b0 = split * a.per_split, b1 = min(a.nblocks, b0 + a.per_split);
+  int b0 = split * a.per_split, b1 = min(a.nblocks, b0 + (PAIR ? 2 : 1) * a.per_split);
   // Blocks past this row's window are skipped (uniform in the CTA); the others run in order.
   auto skipped = [&](int bk) { return bk < a.nwin && wlo + bk * kBlk > whi; };
   auto first_live = [&](int bk) {
@@ -175,6 +196,8 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
     *reinterpret_cast<uint4*>(qs + h * kRowS + c) = v;
   }
   while (blk < b1) {
+    if constexpr (PAIR)
+      while (blk >= (split + 1) * a.per_split) next_split(a, r, split, m0, m1, l0, l1, o);
     __syncthreads();  // the previous block's ks/ps are consumed (and qs is ready)
     if (lane < 16) kvalid[warp * 16 + lane] = my_kp >= 0;
     if (blk < a.nwin) {
@@ -303,7 +326,10 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
     }
     blk = nxt;
   }
-  if (a.splits == 1) {
+  if constexpr (PAIR) {
+    const int s1 = min(a.splits, 2 * (int)blockIdx.x + 2);
+    while (split < s1) next_split(a, r, split, m0, m1, l0, l1, o);
+  } else if (a.splits == 1) {
     float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[g + 8], m1)));
     uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
 #pragma unroll
@@ -908,6 +934,10 @@ int row_attn_min() {
   return g_row_min;
 }
 void set_row_attn_min(int rows) { g_row_min = rows; }
+
+static int g_pair = 1;
+void set_attn_pair(int mode) { g_pair = mode; }
+bool attn_pair_takes(int rows, int kmax) { return g_pair == 2 || (g_pair == 1 && rows >= 5 && rows <= 8 && kmax > 0); }
 // The CTAs a row: as many as leave one an SM (GB10: 48)
 static int row_attn_parts(int rows) { return rows <= 12 ? 4 : rows <= 24 ? 2 : 1; }
 
@@ -915,7 +945,8 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
                  AttnScratch scratch, cudaStream_t s, bool pdl, int old) {
   static bool once = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
     CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
     CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
     CUDA_CHECK(cudaFuncSetAttribute(attn_row_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(RowSmem)));
@@ -974,7 +1005,11 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, c == 4 ? attn_fold_kernel<4> : c == 2 ? attn_fold_kernel<2> : attn_fold_kernel<1>, a));
     return;
   }
-  launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
+  // a block a split, or (PAIR) two splits a block
+  if (a.splits > 1 && attn_pair_takes(rows, kmax))
+    launch(attn_kernel<true>, dim3((a.splits + 1) / 2, rows), dim3(128), kAttnSmem, s, pdl, a);
+  else
+    launch(attn_kernel<false>, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
   CUDA_CHECK(cudaGetLastError());
   if (a.splits > 1) {
     launch(attn_combine_kernel, dim3(rows, kHeads), dim3(kHead / 4), 0, s, pdl, (const float*)scratch.o,

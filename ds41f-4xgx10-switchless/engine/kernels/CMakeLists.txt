@@ -56,6 +56,8 @@ target_compile_definitions(test_kernels_red128 PRIVATE TK_RG_MAX=128)
 target_link_libraries(test_kernels_red128 dsk_kernels)
 
 find_package(CUDAToolkit REQUIRED)
+add_executable(rows_live_test EXCLUDE_FROM_ALL tests/rows_live_test.cu)
+target_link_libraries(rows_live_test dsk_kernels CUDA::cuda_driver)
 add_executable(bench_kernels tests/bench_kernels.cu)
 target_link_libraries(bench_kernels dsk_kernels CUDA::cuda_driver)
 # whether the e4m3 x e2m1 MMA ignores the e2m1 container's padding bits, and the unpack forms' SASS (not run by the build)

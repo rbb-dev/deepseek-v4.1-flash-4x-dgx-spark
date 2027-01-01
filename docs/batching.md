@@ -71,9 +71,10 @@ and the gate alone before the run (`kCmdDrafts`, `Model::launch_drafts`), and th
 counts the rows and tokens the other replies bring to that step. The first token is already sent by then, and a request that ends with
 it never gets a pass.
 
-One rule (`runstart::fits`) says whether a first step of so many rows keeps the replies' longest silence within the gap. The start of
-the run asks it, and so does the pass before, with its own time added; without room for a draft there is no pass. None is made in the
-replies' window beside a prompt that is being read. Which drafts are made changes no token.
+One rule (`runstart::fits`) says whether a first step of so many rows, at its learned price and with 40 ms to spare, keeps the replies' longest silence within the gap. The start of
+the run asks it, and so does the pass before, with its own time added; without room for a draft there is no pass. The replies'
+window beside a prompt that is being read is no exception: the part before it is cut with their drafts counted in
+(`runstart::planned`). Which drafts are made changes no token.
 
 Tests: `run_start_test`, `wiring_test`, `copy_gate_test`, `run_start_gpu.py`.
 

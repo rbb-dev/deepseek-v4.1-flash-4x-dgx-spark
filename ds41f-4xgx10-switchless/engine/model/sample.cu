@@ -271,6 +271,9 @@ template <int RB>
 constexpr int sample_grid() { return RB < 16 ? RB : RB <= 96 ? 16 : 32; }
 // a post+wait grid: within the SMs beside decode leaves (comm/grid_blocks.h)
 static_assert(sample_grid<kMaxRows>() <= comm::kMainFixedGrid, "sample grid within the static SM budget");
+// least top 24 bits of unit() reaching noise k, with margin
+__constant__ uint32_t kNoiseFrom[18] = {6171984, 11613191, 14653598, 15962372, 16472719, 16664543, 16735672, 16761916, 16771580,
+                                        16775137, 16776446, 16776927, 16777104, 16777170, 16777194, 16777202, 16777206, 16777207};
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint64_t* ctl, SampleOut* outs,
@@ -333,6 +336,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     // a sampled row that asks for log-probabilities reports the model's own distribution, not the one its temperature made
     const bool own = n_top > 0 && !greedy;
     const uint64_t base = mix64(sp.seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
+    // noise: for sampled rows not cut, or cut on the Gumbel path
+    const bool noisy = !greedy && (!trunc || gum);
+    // the top word's noisy score, in logits; -inf: skip none
+    const float lim = noisy && T >= 1e-3f && T <= 1e3f ? (m * invT - logf(-logf(unit(mix64(base + (uint64_t)mi * 0xD1B54A32D192ED03ull))))) * T : -INFINITY;
     for (int i = t; i < kVec; i += kThreads) {
       const float4 q = l4[i];
       const float e[4] = {q.x, q.y, q.z, q.w};
@@ -340,10 +347,14 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       for (int c = 0; c < 4; ++c) {
         z += expf((e[c] - m) * invT);
         if (own) z1 += expf(e[c] - m);
-        if (!greedy) {
+        if (noisy) {
           const int id = vocab0 + 4 * i + c;
-          const float g = e[c] * invT - logf(-logf(unit(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull))));
-          if (g > gv) gv = g, gi = id, gl = e[c];
+          const uint64_t h = mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull);
+          const float under = (lim - e[c]) * invT;
+          if (!(under >= 0.5f) || (uint32_t)(h >> 40) >= kNoiseFrom[min((int)(under - 0.5f), 17)]) {
+            const float g = e[c] * invT - logf(-logf(unit(h)));
+            if (g > gv) gv = g, gi = id, gl = e[c];
+          }
         }
       }
     }

@@ -842,9 +842,7 @@ void run(const Opts& o) {
       }
       if (kv_src(L)) {
         const attn::CompressorWeights cw{L < 20 ? 2 : 1, U(d.cwkv), U(d.cwg), nullptr, nullptr, nullptr};
-        for (int r0 = 0; r0 < R; r0 += attn::kMaxDecodeRows)  // attn's rows per call
-          attn::compressor_project_rows(U(y) + (size_t)r0 * kD, cw, 0, kCompPart, pck + r0 * kCompPart,
-                                        pcs + r0 * kCompPart, std::min(R - r0, attn::kMaxDecodeRows), true, st);
+        attn::compressor_project_rows(U(y), cw, 0, kCompPart, pck, pcs, R, true, st);
       }
       if (idx_src(L)) {
         fork(sb);

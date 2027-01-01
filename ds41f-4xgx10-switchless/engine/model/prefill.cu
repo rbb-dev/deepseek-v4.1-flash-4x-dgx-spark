@@ -626,7 +626,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     uint8_t* wide = Q >= 128 ? reinterpret_cast<uint8_t*>(p.rs->qa + (rank == 0 ? (size_t)Q * kQLora : 0)) : nullptr;
     rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->o, st, wide, runup::low(up));
   } else
-    dsk::sparse_attn_p(U(p.rs->q), p.rs->pos, M, tab, win, ckv, tk, kmax, w.sink, U(p.rs->o), st, std::max(win_lo, 0));
+    dsk::sparse_attn_p(U(p.rs->q + (size_t)s0 * kQ), p.rs->pos + s0, nq, tab, win, ckv, tk ? tk + (size_t)s0 * kIdxTopk : nullptr, kmax, w.sink, U(p.rs->o + (size_t)s0 * kQ), st,
+                       runup::low(up));
   // the window's last 256 positions back into the ring; snapshots of it inside the chunk
   ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
   for (const auto& sn : snaps) {
@@ -879,16 +880,18 @@ void Model::Impl::ced_project(int M) {
   }
   const KvSrc& k = kvs[kv_slot(L)];
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-  if (M == kRanks * p.rq) {  // each rank makes its own rows' entries (one a row) and sends those
-    attn::compressor_emit(p.rs->ckvf + (size_t)p.r0 * kHead, nullptr, p.rs->pos + p.r0, p.n, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(),
-                          k.compressed(), k.keys(), nullptr, 0, st);
+  if (!skip) {
+    // each rank makes its own rows' entries (one a row) and sends those: rank j holds the rows from j rq on, the last ones fewer or none
+    if (p.n > 0)
+      attn::compressor_emit(p.rs->ckvf + (size_t)p.r0 * kHead, nullptr, p.rs->pos + p.r0, p.n, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(), k.compressed(), k.keys(),
+                            nullptr, 0, st);
     uint8_t* const all = reinterpret_cast<uint8_t*>(p.rs->cscf);  // no scores at this layer
     const size_t piece = (size_t)p.rq * attn::kCompEntryBytes;
     attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(p.a_cur + p.r0), p.n, all + rank * piece, true, st);
     const comm::AgSeg own{all + rank * piece, all, piece};
     comm::allgather_multi(ch, &own, 1, st);
     for (int j = 0; j < kRanks; ++j)
-      if (j != rank) attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(p.a_cur + j * p.rq), p.rq, all + j * piece, false, st);
+      if (j != rank) attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(p.a_cur + j * p.rq), std::min(p.rq, M - j * p.rq), all + j * piece, false, st);
     return;
   }
   const comm::AgSeg ag{p.rs->ckvf + (size_t)p.r0 * kHead, p.rs->ckvf, (size_t)p.rq * kHead * 4};

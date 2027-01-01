@@ -156,7 +156,7 @@ bool refused_as(const std::string& path, int rank) {
   const pid_t c = fork();
   if (c < 0) die("fork");
   if (c == 0) {
-    std::freopen("/dev/null", "w", stderr);
+    if (!std::freopen("/dev/null", "w", stderr)) std::_Exit(0);  // 0: not refused
     dsw::WeightFile wf(path, rank, 4);
     std::_Exit(0);
   }
@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
     expect(rc == 0, "dsw_convert --vision rank " + std::to_string(r) + " (exit " + std::to_string(rc) + ")");
     if (rc != 0) {
       std::string tail = "tail -5 " + work + "/convert" + std::to_string(r) + ".log";
-      std::system(tail.c_str());
+      if (std::system(tail.c_str()) != 0) std::printf("no log\n");
     }
   }
   bool made = true;
@@ -334,7 +334,7 @@ int main(int argc, char** argv) {
   if (!made) {
     std::printf("FAILED\n");
     std::string rm = "rm -rf " + work;
-    std::system(rm.c_str());
+    if (std::system(rm.c_str()) != 0) std::printf("%s was not removed\n", work.c_str());
     return 1;
   }
 

@@ -57,8 +57,13 @@ struct Fp8zSeg {
   int N;
 };
 // gemv_fp8_rs of at most 16 rows on packed weights: the same bits. at, sc: atile_fp8's. cfg.rs: warps a block; cfg.wk: the slices of the sum.
-void gemv_fp8z_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st);
+// node: gets the weight kernel's device node handle
+void gemv_fp8z_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st,
+                  cudaGraphDeviceNode_t* node = nullptr);
 // gemv_fp8_rows with cfg.rs (the activation tile, then the call above)
-void gemv_fp8z(const uint8_t* xq, const uint8_t* xs, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st);
+// whether gemv_fp8z of these takes one kernel (no tile kernel in front)
+bool fp8z_one_kernel(int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg);
+void gemv_fp8z(const uint8_t* xq, const uint8_t* xs, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st,
+               cudaGraphDeviceNode_t* node = nullptr);
 
 }  // namespace dsk

@@ -144,18 +144,38 @@ int main() {
     check(room(8, 1, 80, 1e6, 0) == 80, "no gap set: all the rows a step takes");
     check(room(8, 1, 20, 0, 600) == 29, "the others' rows fill the step: no pass");
     check(pass_ms(8) > pass_ms(1) && pass_ms(1) > 0, "a pass for more replies counts more");
+    {  // a part of a prompt cut to the gap, then the run with the newcomers' pass
+      int cut = 0, lost = 0, none = 0;
+      for (int n = 1; n <= 16; ++n)
+        for (int m = 1; m <= n; ++m)
+          for (int silent = 0; silent < 450; silent += 9) {
+            const int rest = 4 * (n - m), most = n > 1 ? 80 : kAlone;
             const First p = planned(n, m, most, [&](int k) { return k < m ? 1 : 4; }, price, silent, 600);
             const double left = 600 - p.pass_ms - need_ms(p.ms) - silent;
+            if (left < 0) continue;
             const int got = grown(rest + m, most, [&](int r) { return fits(n, r, price, silent + left - 1e-6 + pass_ms(m), 600); });
+            ++cut, lost += got < p.rows, none += got <= rest + m;
+          }
       check(cut > 1000 && lost == 0 && none < cut / 100, "red: a part leaves the newcomers' drafts their room");
+      const auto one_new = [](int k) { return k ? 4 : 1; };
       check(planned(4, 1, 80, one_new, price, 100, 600).rows == 12 + kFresh, "a newcomer counts with as many rows as a pass brings");
       check(planned(1, 1, 2, one_new, price, 0, 600).rows == 2, "not more than a step takes");
       check(planned(8, 1, 80, one_new, price, 500, 600).ms == price(8), "no room for a draft or the others' rows: a row each");
       check(planned(4, 1, 80, [](int k) { return k == 2 ? 0 : k ? 4 : 1; }, price, 100, 600).rows == 0, "one whose rows cannot be taken: a row each");
       const First full = planned(2, 1, 16, [](int k) { return k ? 15 : 1; }, price, 100, 600);
       check(full.rows == 16 && full.ms == price(16) && full.pass_ms == 0, "red: a full step beside a newcomer: the others' rows keep their room");
+      int less = 0, only = 0;
+      for (int n = 2; n <= 16; ++n)
+        for (int m = 0; m < n; ++m)
+          for (const int own : {2, 4, 15})
+            for (int silent = 0; silent < 600; silent += 3) {
+              const auto rows = [&](int k) { return k < m ? 1 : own; };
               const First p = planned(n, m, n < 3 ? 16 : 80, rows, price, silent, 600), kept = first_step(n, n < 3 ? 16 : 80, rows, price, silent, 600);
               less += p.rows < kept.rows || p.ms < kept.ms, only += m > 0 && kept.rows && p.rows == kept.rows;
+            }
+      check(less == 0 && only > 100, "red: never less than for the rows the others kept");
+    }
+  }
   {  // first steps the engine ran: replies, rows, ms, and the price it had learned for them then
     struct Seen {
       int n, rows;

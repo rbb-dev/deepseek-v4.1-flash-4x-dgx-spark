@@ -47,7 +47,8 @@ __device__ __forceinline__ unsigned long long gtimer() {
 // *state.
 __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, int layer, uint32_t first,
                                              uint32_t budget, uint32_t ns_chunk, const unsigned long long* arrived,
-                                             const unsigned long long* finished, L2pfState* state, uint32_t ask) {
+                                             const unsigned long long* finished, L2pfState* state, uint32_t ask,
+                                             uint32_t skip_lo, uint32_t skip_hi, const ShortRows second) {
   const int lane = threadIdx.x;
   uint32_t c0 = 0;
   unsigned long long a0 = 0;
@@ -56,7 +57,14 @@ __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, in
     if (arrived) a0 = ld_volatile(arrived);
   }
   c0 = max(__shfl_sync(~0u, c0, 0), first);
-  const uint32_t total = q.count ? q.end[q.count - 1] : 0, last = min(total, c0 + budget);
+  int pass = 0;  // chunks skip_lo .. skip_hi are skipped for short steps
+  if (lane == 0 && second.pos && skip_hi > skip_lo) {
+    pass = 1;
+    for (int r = 0; r < second.rows; ++r) pass &= (__ldg(second.pos + r) + 1) / second.ratio <= second.take;
+  }
+  pass = __shfl_sync(~0u, pass, 0);
+  const uint32_t total = q.count ? q.end[q.count - 1] : 0;
+  uint32_t last = min(total, c0 + budget);
   const unsigned long long t0 = __shfl_sync(~0u, gtimer(), 0);
   uint32_t done = min(c0, last);
   while (done < last) {
@@ -71,8 +79,15 @@ __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, in
     }
     if (__shfl_sync(~0u, quit, 0)) break;
     t = __shfl_sync(~0u, t, 0);
+    if (pass && done >= skip_lo && done < skip_hi) {  // the pace and the window's end move on with it
+      const uint32_t on = skip_hi - done;
+      c0 += on, done = skip_hi, last = min(total, last + on);
+      continue;
+    }
     const unsigned long long by_now = c0 + (t - t0) / ns_chunk + 1;
-    const uint32_t cap = min(last, done + 32), due = by_now < cap ? (uint32_t)by_now : cap;
+    uint32_t cap = min(last, done + 32);
+    if (pass && done < skip_lo) cap = min(cap, skip_lo);
+    const uint32_t due = by_now < cap ? (uint32_t)by_now : cap;
     const uint32_t c = done + lane;
     if (c < due) {
       int i = 0;
@@ -157,6 +172,7 @@ bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan*
     const int i = k ? k - 1 : kL2pfKeys;  // the keys' tables, then the rest in reading order
     if (!(targets >> i & 1)) continue;
     for (int j = 0; j < 4; ++j) {
+      if (i == kL2pfWqb && j == 2) q.skip_lo = q.skip_hi = c;
       const size_t n = t[i].n[j] & ~(size_t)15;
       if (!t[i].p[j] || n < 16) continue;
       if (q.count == kRanges) die("l2pf_window: more than %d ranges", kRanges);
@@ -164,6 +180,7 @@ bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan*
       q.n[q.count] = (uint32_t)n;
       c += (uint32_t)((n + kChunk - 1) / kChunk);
       q.end[q.count++] = c;
+      if (i == kL2pfWqb && j >= 2) q.skip_hi = c;
     }
     if (i == kL2pfKeys ? window > 1 : i < kFrom[window]) first = c;
   }
@@ -184,14 +201,15 @@ bool l2pf_plan(const L2pfTarget (&t)[kL2pfTargets], int window, int R, L2pfPlan*
 }
 
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s) {
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, const ShortRows& second) {
   if (!arrived != !finished) die("l2pf_window: arrived and finished go together");
   L2pfPlan pl;
   if (!l2pf_plan(t, window, R, &pl)) return;
   Queue q{};
   q.count = pl.count;
   for (int i = 0; i < pl.count; ++i) q.p[i] = pl.p[i], q.n[i] = pl.n[i], q.end[i] = pl.end[i];
-  k_l2pf<<<1, 32, 0, s>>>(q, layer, pl.first, pl.budget, pl.ns_chunk, arrived, finished, state, R > kLowRows && R <= 2 * kMaxRows ? kAsk : 1u);
+  k_l2pf<<<1, 32, 0, s>>>(q, layer, pl.first, pl.budget, pl.ns_chunk, arrived, finished, state, R > kLowRows && R <= 2 * kMaxRows ? kAsk : 1u,
+                          pl.skip_lo, pl.skip_hi, second);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -227,6 +245,15 @@ bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cuda
   k_l2pf_d<<<1, 32, 0, s>>>(q, pl.budget, pl.ns_chunk, when);
   CUDA_CHECK(cudaGetLastError());
   return true;
+}
+
+bool l2pf_shared_plan(const void* const (&p)[4], const size_t (&n)[4], int R, L2pfPlan* plan) {
+  return R > kMaxRows && R <= 2 * kMaxRows && l2pf_draft_plan(p, n, 4, 0, plan);
+}
+
+bool l2pf_shared(const void* const (&p)[4], const size_t (&n)[4], int R, cudaStream_t s) {
+  L2pfPlan q;
+  return l2pf_shared_plan(p, n, R, &q) && l2pf_draft(p, n, 4, 0, s);
 }
 
 }  // namespace dsk

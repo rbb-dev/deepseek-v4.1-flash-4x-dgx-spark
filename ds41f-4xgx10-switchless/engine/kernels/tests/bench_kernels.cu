@@ -1828,11 +1828,11 @@ static int bench_downg() {
     CUDA_CHECK(cudaMemcpy(out.data(), yf, out.size() * 4, cudaMemcpyDeviceToHost));
   };
   auto differ = [&](const std::vector<float>& a, std::vector<float> b, int salt) {
-    if (red) {
+    if (const size_t at = b.size() / 2 + (size_t)salt * 7; red && at < b.size()) {
       uint32_t bits;
-      memcpy(&bits, &b[b.size() / 2 + (size_t)salt * 7], 4);
+      memcpy(&bits, &b[at], 4);
       bits ^= 1u;
-      memcpy(&b[b.size() / 2 + (size_t)salt * 7], &bits, 4);
+      memcpy(&b[at], &bits, 4);
     }
     size_t d = 0;
     for (size_t i = 0; i < a.size(); ++i) d += memcmp(&a[i], &b[i], 4) != 0;

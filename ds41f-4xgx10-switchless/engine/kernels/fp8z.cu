@@ -525,18 +525,32 @@ static bool words_apart(const Fp8zSeg* seg, int nseg) {
   return true;
 }
 
-void gemv_fp8z(const uint8_t* xq, const uint8_t* xs, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st) {
+// the one-kernel form's case for a call (2 x blocks + carry), 0: none of the instances
+static int par_case(int K, int wk) {
+  uint32_t starts = 0;
+  for (int u = 0; u < K / 64 && u < 32; ++u) starts |= (uint32_t)slice_starts(u, K / 64, wk) << u;
+  bool carry = false;
+  for (int b = 0; b < K / kZCols; ++b) carry |= ((starts >> (2 * b)) & 3) != 1;  // a border inside a block, or none at its start
+  const int c = 2 * (K / kZCols) + carry;
+  return c == 3 || c == 21 || c == 32 ? c : 0;
+}
+
+bool fp8z_one_kernel(int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg) {
   static const int form = getenv("DSK_FP8Z_FORM") ? atoi(getenv("DSK_FP8Z_FORM")) : 2;  // 1: the walk; 2: a warp a block of columns; for measuring
-  if (form == 2 && M >= 1 && M <= kMaxRows && nseg >= 1 && nseg <= kMaxSegs && K % kZCols == 0 && cfg.wk >= 1 && cfg.wk <= K / 64 && par_ok(K, cfg.wk) && words_apart(seg, nseg)) {
+  return form == 2 && M >= 1 && M <= kMaxRows && nseg >= 1 && nseg <= kMaxSegs && K % kZCols == 0 && cfg.wk >= 1 && cfg.wk <= K / 64 && par_ok(K, cfg.wk) &&
+         words_apart(seg, nseg) && par_case(K, cfg.wk) != 0;
+}
+
+void gemv_fp8z(const uint8_t* xq, const uint8_t* xs, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st,
+               cudaGraphDeviceNode_t* node) {
+  if (fp8z_one_kernel(M, seg, nseg, K, cfg)) {
     ZSegs segs{};
     segs.n = nseg;
     for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
     uint32_t starts = 0;
     for (int u = 0; u < K / 64 && u < 32; ++u) starts |= (uint32_t)slice_starts(u, K / 64, cfg.wk) << u;
-    bool carry = false;
-    for (int b = 0; b < K / kZCols; ++b) carry |= ((starts >> (2 * b)) & 3) != 1;  // a border inside a block, or none at its start
-    auto par = [&](auto* lo, auto* hi) { launch_pdl(M > 8 ? hi : lo, dim3(segs.row0[nseg] / 8), dim3(32 * (K / kZCols)), 0, st, cfg.pdl, xq, xs, M, segs, K, starts); };
-    switch (2 * (K / kZCols) + carry) {
+    auto par = [&](auto* lo, auto* hi) { launch_pdl_node(M > 8 ? hi : lo, dim3(segs.row0[nseg] / 8), dim3(32 * (K / kZCols)), 0, st, cfg.pdl, node, xq, xs, M, segs, K, starts); };
+    switch (par_case(K, cfg.wk)) {
       case 3: return par(k_gemv_fp8z_par<1, 8, false, true>, k_gemv_fp8z_par<1, 8, true, true>);
       case 21: return par(k_gemv_fp8z_par<10, 4, false, true>, k_gemv_fp8z_par<10, 4, true, true>);
       case 32: return par(k_gemv_fp8z_par<16, 3, false, false>, k_gemv_fp8z_par<16, 2, true, false>);
@@ -545,9 +559,10 @@ void gemv_fp8z(const uint8_t* xq, const uint8_t* xs, int M, const Fp8zSeg* seg, 
   uint8_t *at, *sc;
   fp8_tile_scratch(&at, &sc);
   atile_fp8(xq, xs, M, K, at, sc, cfg.pdl, st);
-  gemv_fp8z_rs(at, sc, M, seg, nseg, K, cfg, st);
+  gemv_fp8z_rs(at, sc, M, seg, nseg, K, cfg, st, node);
 }
-void gemv_fp8z_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st) {
+void gemv_fp8z_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8zSeg* seg, int nseg, int K, GemvCfg cfg, cudaStream_t st,
+                  cudaGraphDeviceNode_t* node) {
   if (M < 1 || M > kMaxRows || nseg < 1 || nseg > kMaxSegs || K % kZCols || K / kZCols > kZMaxBlocks || (cfg.rs != 4 && cfg.rs != 8 && cfg.rs != 16) ||
       cfg.wk < 1 || cfg.wk > K / 64)
     die("gemv_fp8z: unsupported call M=%d K=%d wk=%d rs=%d", M, K, cfg.wk, cfg.rs);
@@ -556,7 +571,7 @@ void gemv_fp8z_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8zSeg* se
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
   const int ntile = segs.row0[nseg] / 8, w = cfg.rs;
   static const int ahead = getenv("DSK_FP8Z_AHEAD") ? atoi(getenv("DSK_FP8Z_AHEAD")) : 3;  // blocks a thread has in flight, for measuring
-  auto run = [&](auto* k) { launch_pdl(k, dim3((ntile + w - 1) / w), dim3(32 * w), 0, st, cfg.pdl, at, sc, M, segs, K, cfg.wk); };
+  auto run = [&](auto* k) { launch_pdl_node(k, dim3((ntile + w - 1) / w), dim3(32 * w), 0, st, cfg.pdl, node, at, sc, M, segs, K, cfg.wk); };
   switch (ahead) {
     case 2: run(k_gemv_fp8z_rs<2>); break;
     case 3: run(k_gemv_fp8z_rs<3>); break;

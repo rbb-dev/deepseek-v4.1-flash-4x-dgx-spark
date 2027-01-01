@@ -391,7 +391,7 @@ pub struct Done {
 
 /// The fields of a STATS frame, in wire order (docs/protocol.md, "The dashboard's frames"); a frame of another version is refused.
 pub const STATS_VERSION: u32 = 2;
-pub const STATS_FIELDS: usize = 141;
+pub const STATS_FIELDS: usize = 145;
 
 /// The engine's own counters for the dashboard: the chunk pool and its conversations (rank 0's; every rank's are the same),
 /// the disk tier, interleaved prefill. Counters count from the engine's start.
@@ -904,6 +904,7 @@ impl EngineStats {
             ssd_chosen_gib: f(141),
             ssd_start_gib: f(142),
             ssd_unkept: f(143),
+            copy_wait_s: f(144),
         }
     }
 }
@@ -1911,9 +1912,9 @@ mod tests {
                                engram_lookups: 1000, engram_hits: 900, engram_lend_ok_total: 3, engram_lend_failed_total: 1,
                                lent_owed_groups: 2, engram_huge_pct: 97, engram_evictions: 55, ..Default::default() };
         let be = Frame::Stats(en).encode();
-        assert_eq!(STATS_FIELDS, 141);
-        assert_eq!(be.len(), 8 + 8 + 8 * 141);
-        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 141, "n_fields 141");
+        assert_eq!(STATS_FIELDS, 145);
+        assert_eq!(be.len(), 8 + 8 + 8 * 145);
+        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 145, "n_fields 145");
         let wr = Frame::Stats(EngineStats { conv_written: 6, conv_partly_written: 2, ..Default::default() }).encode();
         let wat = |i: usize| u64::from_le_bytes(wr[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((wat(133), wat(134)), (6, 2), "written, partly written: fields 133 and 134");
@@ -1922,14 +1923,14 @@ mod tests {
                                conv_written: 6, ..Default::default() };
         let tb = Frame::Stats(tl).encode();
         let tat = |i: usize| u64::from_le_bytes(tb[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
-        assert_eq!((tb.len(), tat(133)), (8 + 8 + 8 * 141, 6), "141 fields in all");
+        assert_eq!((tb.len(), tat(133)), (8 + 8 + 8 * 145, 6), "145 fields in all");
         assert_eq!((tat(135), tat(136), tat(137), tat(138), tat(139)), (12, 3, 5, 2, 1), "cut pieces, cut bookmarks, freed, copies given up, freed with no tier: fields 135 to 139");
         assert_eq!(Frame::decode(T_STATS, &tb[8..], |_| 0).unwrap(), Frame::Stats(tl));
         // the images read back from the SSD cache instead of encoded: field 140; a frame from an engine without it has 0 there
         let ir = Frame::Stats(EngineStats { image_results_loaded_total: 9, ..Default::default() }).encode();
         assert_eq!(u64::from_le_bytes(ir[16 + 8 * 140..16 + 8 * 141].try_into().unwrap()), 9, "images read back: field 140");
         assert_eq!(Frame::decode(T_STATS, &ir[8..], |_| 0).unwrap(), Frame::Stats(EngineStats { image_results_loaded_total: 9, ..Default::default() }));
-        let mut old = ir[8..ir.len() - 8].to_vec();
+        let mut old = ir[8..ir.len() - 8 * 5].to_vec();
         old[4..8].copy_from_slice(&140u32.to_le_bytes());
         let Frame::Stats(got) = Frame::decode(T_STATS, &old, |_| 0).unwrap() else { panic!("a STATS frame") };
         assert_eq!(got.image_results_loaded_total, 0, "an engine before the field: 0");

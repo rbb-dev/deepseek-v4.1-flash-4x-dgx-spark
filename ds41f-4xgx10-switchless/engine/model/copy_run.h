@@ -16,6 +16,7 @@ constexpr int kMaxFails = 3;
 constexpr int kStepRows = 8;                            // rows of one session's step before long steps (config.h kMaxSessRows)
 constexpr int kSoloLong = 17;                           // the fewest rows of a long step of a session alone; 10 .. 16 hold record drafts (pattern.h)
 constexpr int kMaxLong = 127;                           // the most drafts of a long step: 128 rows less the bonus
+constexpr int kForms = 1 << 16;                         // beside the bucket bits (xb): the graph has the record forms' bodies, 10 .. 16 rows
 // The ladder: drafts a step may hold at rung 0 / 1 / 2 / 3. (Functions, not arrays: the device reads them too.)
 CPY_HD constexpr int long_drafts(int idx) { return idx >= 3 ? 127 : idx == 2 ? 63 : idx == 1 ? 31 : kMaxDrafts; }
 // The rows of wide bucket i: ops::wide_bucket_rows (spec.cu checks the two agree at the start).
@@ -24,12 +25,15 @@ CPY_HD constexpr int bucket_rows(int i) {
          : i == 9 ? 96 : i == 10 ? 112 : 128;
 }
 constexpr int kNumBuckets = 12;                         // the list's length (ops::kNumWideBuckets)
-constexpr int kBucket32 = 3, kBucket64 = 7, kBucket128 = 11;  // the buckets that have an exact body. 128 rows and the 128 before them are what a window's ring holds
+// buckets with an exact body
+constexpr int kBucket24 = 1, kBucket32 = 3, kBucket48 = 5, kBucket64 = 7, kBucket96 = 9, kBucket128 = 11;
 
 // The ladder's top for a DSGB10_COPY_ROWS value: 0 (8: no long steps), 1 (32), 2 (64), 3 (128).
-CPY_HD inline int cap_idx(int rows) { return rows >= 128 ? 3 : rows >= 64 ? 2 : rows >= 32 ? 1 : 0; }
-// The buckets with an exact body, as a mask over kBucketRows: 32 -> {32 rows}, 64 -> {32, 64}, 128 -> {32, 64, 128}.
-CPY_HD inline int exact_mask(int rows) { return (rows >= 32 ? 1 << kBucket32 : 0) | (rows >= 64 ? 1 << kBucket64 : 0) | (rows >= 128 ? 1 << kBucket128 : 0); }
+CPY_HD constexpr int cap_idx(int rows) { return rows >= 128 ? 3 : rows >= 64 ? 2 : rows >= 32 ? 1 : 0; }
+// exact bodies as a mask over bucket_rows, for a COPY_ROWS value
+CPY_HD constexpr int exact_mask(int rows) {
+  return (rows >= 32 ? 1 << kBucket24 | 1 << kBucket32 : 0) | (rows >= 64 ? 1 << kBucket48 | 1 << kBucket64 : 0) | (rows >= 128 ? 1 << kBucket96 | 1 << kBucket128 : 0);
+}
 
 // The smallest bucket that holds R rows (R in 17..128).
 CPY_HD inline int bucket_of_rows(int R) {
@@ -37,12 +41,12 @@ CPY_HD inline int bucket_of_rows(int R) {
   while (i < kNumBuckets - 1 && bucket_rows(i) < R) ++i;
   return i;
 }
-// A one-session step holds 1 + n rows when that is at most 8 rows (the bodies of before) or its bucket has an exact body (xb: bit
-// i = kBucketRows[i]); n drafts become the most drafts below them that do. Never 9..16 rows, never a bucket without an exact body.
+// n drafts cut so that 1 + n rows have a body: up to 8 rows,
+// a record form (kForms) or an exact bucket of xb
 CPY_HD inline int copy_fit(int n, int xb) {
   while (n > kMaxDrafts) {
     const int R = 1 + n;
-    if (R <= 16) return kMaxDrafts;
+    if (R <= 16) return (xb & kForms) && R >= 10 ? (R & ~1) - 1 : kMaxDrafts;
     const int b = bucket_of_rows(R);
     if ((xb >> b) & 1) return n;
     n = (b > 0 ? bucket_rows(b - 1) : 16) - 1;
@@ -126,6 +130,7 @@ CPY_HD inline int run_plan(const Run& r, const Unit& u, int P, int room, int xb,
 // The whole of k_spec_next's cursor work for one step, in order: a given step starts over, a verify step walks and climbs; then
 // the cursor is found if there is none, stamped, and the plan made. pos0 / count / rows / bonus: the step just verified; step_rows:
 // its rows; P: the bonus' position; cap / enter / xb: the settings. Returns run_plan's drafts.
+// own false: the step came from another source
 CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int step_rows, int count, const int32_t* rows, int32_t bonus,
                            int P, int room, int cap, int enter, int xb, int32_t* out, bool own = true) {
   if (!verify) {
