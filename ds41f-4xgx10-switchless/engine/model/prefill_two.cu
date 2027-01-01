@@ -315,7 +315,8 @@ void Model::Impl::half_pre(Half& h, int L) {
     if (n > 0) {
       // The experts' sums lie in the room of the stream between the attention and the experts (r.mid), which nobody wrote: boundary_p calculates it again. The
       // attention reads y as bytes only, but in the layers that compress.
-      ablit_ffn(L - 1, r.mid, n, h.jr + h.r0, h.jm);
+      ablit_ffn(L - 1, r.mid, n, h.jr + h.r0, h.jm, r.yq + h.r0 * kDim, r.ys + h.r0 * (kDim / 32));
+      steer_capture(L - 1, h.a + (int)h.r0, n, r.yq + h.r0 * kDim, r.ys + h.r0 * (kDim / 32), r.mid);
       const Before att{r.sub, r.a_post, r.a_comb, L < kEncoderLayers && !kv_src(L)};
       boundary_p(n, r.mid, r.x, r.f_post, r.f_comb, r.pm, r.x, eng ? -1 : L, 0, r.a_pre, r.a_post, r.a_comb, &att);
     }
@@ -481,10 +482,11 @@ void Model::Impl::half_rest(Half& h, int L) {
 }
 
 // The abliteration's share in the experts' sums `y` of layer L: rows [row, row + n) of the `rows` both passes have (ffn_p; both_up made the dot products)
-void Model::Impl::ablit_ffn(int L, bf16* y, int n, int row, int rows) {
+void Model::Impl::ablit_ffn(int L, bf16* y, int n, int row, int rows, const uint8_t* yq, const uint8_t* ys) {
   const int slot = ablit::slot_of(pf_ablit);
   if (ab.slot_shexp(slot, L)) ablit::shexp_apply_bf16(U(y), n, kDim, row, rows, ab, L, pf_ablit, st);
   if (ab.slot_ffn_all(slot, L)) ablit::ffn_rows_bf16_lam(U(y), n, kDim, ab, L, pf_ablit, st);
+  if (yq && ab.slot_steer(slot, L)) ablit::steer_bf16_lam(U(y), n, kDim, yq, ys, ab, L, pf_ablit, st);
 }
 
 // Layer L's Engram cells of both passes, where it takes any, while the experts of the layer before work. In one exchange that starts before them: a second kernel would

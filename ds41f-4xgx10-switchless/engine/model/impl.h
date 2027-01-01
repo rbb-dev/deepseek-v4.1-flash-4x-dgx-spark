@@ -823,7 +823,8 @@ struct Model::Impl {
   void half_use(const Half& h);
   void half_pre(Half& h, int L);
   void half_rest(Half& h, int L);
-  void ablit_ffn(int L, bf16* y, int n, int row, int rows);
+  void ablit_ffn(int L, bf16* y, int n, int row, int rows, const uint8_t* yq = nullptr, const uint8_t* ys = nullptr);
+  void steer_capture(int L, int pos0, int n, const uint8_t* yq, const uint8_t* ys, const bf16* out);
   void both_cells(Half& A, Half& B, int L);
   void both_up(Half& A, Half& B, int L);
   void both_down(Half& A, Half& B, int L);

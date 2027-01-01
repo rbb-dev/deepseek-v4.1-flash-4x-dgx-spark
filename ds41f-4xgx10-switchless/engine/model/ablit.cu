@@ -242,6 +242,59 @@ __global__ void k_shexp_apply(__nv_bfloat16* y, int ld, const float* c_all, int 
   }
 }
 
+// S^T h of one row: h the normed FFN input's e4m3 codes and their ue8m0 scale per 32, S [5120][2]
+__device__ __forceinline__ void dots_s(const uint8_t* hq, const uint8_t* hs, const float* __restrict__ S, float& c0, float& c1) {
+  c0 = 0.f, c1 = 0.f;
+  for (int j = threadIdx.x; j < kDimA; j += kThreads) {
+    const float h = e4m3(hq[j]) * dsk::ue8m0_to_f32(hs[j / 32]);
+    c0 = fmaf(S[2 * j], h, c0);
+    c1 = fmaf(S[2 * j + 1], h, c1);
+  }
+  block_sum2(c0, c1);
+}
+
+struct SteerArg {
+  const float* Q[kMaxSlots];
+  const float* S[kMaxSlots];
+  float s[kMaxSlots];
+  int n;
+};
+
+// A steering file's edit on a step's fp32 partial y: y[r] -= s Q (S^T h[r])
+__global__ void k_steer(float* y, int ld, const uint8_t* yq, const uint8_t* ys, SteerArg a, const ops::StepIn* in) {
+  const int r = blockIdx.x;
+  hand_through();
+  const int slot = row_slot(in, r);
+  if (slot < 1 || slot > a.n) return;
+  const float *Q = nullptr, *S = nullptr;
+  float s = 0.f;
+  switch (slot) {
+    case 1: Q = a.Q[0], S = a.S[0], s = a.s[0]; break;
+    case 2: Q = a.Q[1], S = a.S[1], s = a.s[1]; break;
+    case 3: Q = a.Q[2], S = a.S[2], s = a.s[2]; break;
+    case 4: Q = a.Q[3], S = a.S[3], s = a.s[3]; break;
+    default: return;
+  }
+  if (s == 0.f || !Q || !S) return;
+  float c0, c1;
+  dots_s(yq + (size_t)r * kDimA, ys + (size_t)r * (kDimA / 32), S, c0, c1);
+  float* row = y + (size_t)r * ld;
+  for (int i = threadIdx.x; i < kDimA; i += kThreads) row[i] -= s * fmaf(Q[2 * i], c0, Q[2 * i + 1] * c1);
+}
+
+// The same on n rows of a chunk's bf16 sum y, from the h rows at yq / ys
+__global__ void k_steer_bf16(__nv_bfloat16* y, int ld, const uint8_t* yq, const uint8_t* ys, const float* __restrict__ Q,
+                             const float* __restrict__ S, float s) {
+  const int r = blockIdx.x;
+  float c0, c1;
+  dots_s(yq + (size_t)r * kDimA, ys + (size_t)r * (kDimA / 32), S, c0, c1);
+  __nv_bfloat16* row = y + (size_t)r * ld;
+  for (int j = threadIdx.x; j < kDimA; j += kThreads) {
+    const float v = __bfloat162float(row[j]);
+    row[j] = __float2bfloat16_rn(v - s * fmaf(Q[2 * j], c0, Q[2 * j + 1] * c1));
+  }
+}
+
 }  // namespace
 
 int load(Pack& p, const std::string& path, int rank) {
@@ -257,22 +310,26 @@ int load(Pack& p, const std::string& path, int rank) {
       inter != (uint32_t)kInterA || k < 1 || k > (uint32_t)kK)
     bad_file("unsupported version or shape", path);
   if (version == 1 && flags != 0) bad_file("v1 file with non-zero flags", path);
-  if (version == 2 && (flags & ~(kFlagPerLayerQ | kFlagRowScale | kFlagFfnAll | kFlagInput)) != 0) bad_file("unsupported v2 flags", path);
+  if (version == 2 && (flags & ~(kFlagPerLayerQ | kFlagRowScale | kFlagFfnAll | kFlagInput | kFlagSteer)) != 0)
+    bad_file("unsupported v2 flags", path);
   const bool input = version == 2 && (flags & kFlagInput) != 0;
   if (input && flags != (kFlagInput | kFlagPerLayerQ)) bad_file("the input vectors (bit 3) go with bit 0 alone", path);
+  const bool steer = version == 2 && (flags & kFlagSteer) != 0;
+  if (steer && flags != (kFlagSteer | kFlagPerLayerQ)) bad_file("the steering vectors (bit 4) go with bit 0 alone", path);
   const bool per_layer_q = version == 2 && (flags & kFlagPerLayerQ) != 0;
   const bool has_row_scale = version == 2 && (flags & kFlagRowScale) != 0;
   const bool ffn_all = version == 2 && (flags & kFlagFfnAll) != 0;
 
   const size_t q_layers = per_layer_q ? (size_t)layers : 1u;
   std::vector<float> q(q_layers * dim * k), sc((size_t)layers * 2);
-  const bool has_g = !ffn_all && !input;
+  const bool has_g = !ffn_all && !input && !steer;
   std::vector<float> g(has_g ? (size_t)layers * inter * k : 0u);
-  std::vector<float> zin(input ? (size_t)layers * kInputA * k : 0u);
+  const size_t zin_rows = input ? (size_t)kInputA : (size_t)kDimA;
+  std::vector<float> zin(input || steer ? (size_t)layers * zin_rows * k : 0u);
   std::vector<float> rscale(has_row_scale ? (size_t)layers * dim : 0u);
   if (std::fread(q.data(), 4, q.size(), f) != q.size() || std::fread(sc.data(), 4, sc.size(), f) != sc.size() ||
       (has_g && std::fread(g.data(), 4, g.size(), f) != g.size()) ||
-      (input && std::fread(zin.data(), 4, zin.size(), f) != zin.size()) ||
+      ((input || steer) && std::fread(zin.data(), 4, zin.size(), f) != zin.size()) ||
       (has_row_scale && std::fread(rscale.data(), 4, rscale.size(), f) != rscale.size()))
     bad_file("short file", path);
   if (std::fgetc(f) != EOF) bad_file("trailing bytes", path);
@@ -280,6 +337,9 @@ int load(Pack& p, const std::string& path, int rank) {
   if (input)
     for (int L = 0; L < kLayers; ++L)
       if (sc[(size_t)L * 2 + 1] != 0.f) bad_file("a file with input vectors edits wo_b alone", path);
+  if (steer)
+    for (int L = 0; L < kLayers; ++L)
+      if (sc[(size_t)L * 2] != 0.f) bad_file("a steering file edits the FFN output alone", path);
 
   Slot& sl = p.slots[p.n_slots];
   // the file's fingerprint: its bytes in the order read (head, Q, the scales, G (none with bits 2 and 3), the row scale, Z)
@@ -288,9 +348,10 @@ int load(Pack& p, const std::string& path, int rank) {
   print = ::ablit_print::fnv1a64(sc.data(), sc.size() * 4, print);
   print = ::ablit_print::fnv1a64(g.data(), g.size() * 4, print);
   if (has_row_scale) print = ::ablit_print::fnv1a64(rscale.data(), rscale.size() * 4, print);
-  if (input) print = ::ablit_print::fnv1a64(zin.data(), zin.size() * 4, print);
+  if (input || steer) print = ::ablit_print::fnv1a64(zin.data(), zin.size() * 4, print);
   sl.print = print;
   sl.ffn_all = ffn_all;
+  sl.steer = steer;
   std::vector<float> q2((size_t)kDimA * kK, 0.f);
   if (!per_layer_q) {
     for (int i = 0; i < kDimA; ++i)
@@ -321,6 +382,13 @@ int load(Pack& p, const std::string& path, int rank) {
         for (uint32_t c = 0; c < k; ++c) z2[(size_t)j * kK + c] = zin[((size_t)L * kInputA + j) * k + c];
       CUDA_CHECK(cudaMalloc(&sl.Z[L], z2.size() * 4));
       CUDA_CHECK(cudaMemcpy(sl.Z[L], z2.data(), z2.size() * 4, cudaMemcpyHostToDevice));
+    }
+    if (steer && sl.s[L][1] != 0.f) {
+      std::vector<float> s2((size_t)kDimA * kK, 0.f);
+      for (int j = 0; j < kDimA; ++j)
+        for (uint32_t c = 0; c < k; ++c) s2[(size_t)j * kK + c] = zin[((size_t)L * kDimA + j) * k + c];
+      CUDA_CHECK(cudaMalloc(&sl.S[L], s2.size() * 4));
+      CUDA_CHECK(cudaMemcpy(sl.S[L], s2.data(), s2.size() * 4, cudaMemcpyHostToDevice));
     }
     if (has_g && sl.s[L][1] != 0.f) {
       std::fill(gr.begin(), gr.end(), 0.f);
@@ -435,6 +503,25 @@ void ffn_rows_bf16_lam(uint16_t* y, int n, int ld, const Pack& p, int L, float a
     a.s[i] = p.slots[i].ffn_all ? p.slots[i].s[L][1] : 0.f;
   }
   k_rows<__nv_bfloat16><<<n, kThreads, 0, st>>>(reinterpret_cast<__nv_bfloat16*>(y), ld, a, nullptr, slot);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void steer_f32(float* y, int R, int ld, const Pack& p, int L, const ops::StepIn* in, cudaStream_t st, const uint8_t* yq, const uint8_t* ys) {
+  if (!p.on || !p.any_steer(L) || R <= 0) return;
+  SteerArg a{};
+  a.n = p.n_slots;
+  for (int i = 0; i < p.n_slots; ++i) {
+    a.Q[i] = p.slots[i].Q[L], a.S[i] = p.slots[i].steer ? p.slots[i].S[L] : nullptr,
+    a.s[i] = p.slots[i].steer ? p.slots[i].s[L][1] : 0.f;
+  }
+  attn::launch(k_steer, dim3(R), dim3(kThreads), 0, st, true, y, ld, yq, ys, a, in);
+}
+
+void steer_bf16_lam(uint16_t* y, int n, int ld, const uint8_t* yq, const uint8_t* ys, const Pack& p, int L, float ablit, cudaStream_t st) {
+  const int slot = slot_of(ablit);
+  if (!p.on || !p.slot_steer(slot, L) || n <= 0) return;
+  const Slot& sl = p.slots[slot - 1];
+  k_steer_bf16<<<n, kThreads, 0, st>>>(reinterpret_cast<__nv_bfloat16*>(y), ld, yq, ys, sl.Q[L], sl.S[L], sl.s[L][1]);
   CUDA_CHECK(cudaGetLastError());
 }
 

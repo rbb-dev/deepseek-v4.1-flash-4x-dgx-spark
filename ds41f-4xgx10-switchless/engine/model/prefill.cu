@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/embed_shard.h"
@@ -683,6 +684,58 @@ void Model::Impl::ablit_input_p(int L, int n, int Q, const uint8_t* xq, const ui
   ablit::input_rows_bf16_lam(U(sub), n, kDim, x, ab, L, pf_ablit, st);
 }
 
+// ---- steering calibration capture (DSGB10_STEER_CAPTURE=<dir>; data collection only) -----------------------------
+// One file per layer, prefill chunk and rank: the normed FFN input h in the quantised form the MoE reads (e4m3 yq, ue8m0 ys
+// per 32) and the layer's FFN output sum (bf16) for this rank's rows. The thinkingless solver (tools/thinkingless) buckets the
+// rows by position and solves a steering vector for it (docs/thinkingless.md). Never set while serving users.
+static const std::string& steer_capture_dir() {
+  static const std::string d = [] {
+    const char* e = std::getenv("DSGB10_STEER_CAPTURE");
+    return e && *e ? std::string(e) : std::string();
+  }();
+  return d;
+}
+static bool steer_capture_layer(int L) {
+  static const std::pair<int, int> r = [] {
+    int lo = 20, hi = 35;
+    if (const char* e = std::getenv("DSGB10_STEER_CAPTURE_LAYERS")) {
+      if (std::sscanf(e, "%d-%d", &lo, &hi) != 2) lo = 20, hi = 35;
+    }
+    return std::make_pair(std::max(0, lo), std::min(kLayers - 1, hi));
+  }();
+  return L >= r.first && L <= r.second;
+}
+
+// A chunk every rank takes part in writes a file on every rank, rows or none (n = 0: the header alone), so the files of one
+// chunk keep one sequence on every rank.
+void Model::Impl::steer_capture(int L, int pos0, int n, const uint8_t* yq, const uint8_t* ys, const bf16* out) {
+  if (steer_capture_dir().empty() || !steer_capture_layer(L) || n < 0) return;
+  static uint64_t seq = 0;
+  char path[1024];
+  std::snprintf(path, sizeof path, "%s/c%07llu.L%02d.r%d.bin", steer_capture_dir().c_str(), (unsigned long long)seq++, L, rank);
+  FILE* f = std::fopen(path, "wb");
+  if (!f) {
+    std::fprintf(stderr, "steer capture: cannot write %s\n", path);
+    return;
+  }
+  const int32_t head[6] = {L, rank, pos0, n, kDim, 0};
+  std::fwrite("DSGBCAP1", 1, 8, f);
+  std::fwrite(head, 4, 6, f);
+  if (n > 0) {
+    sync();
+    std::vector<uint8_t> buf((size_t)n * kDim);
+    CUDA_CHECK(cudaMemcpy(buf.data(), yq, buf.size(), cudaMemcpyDeviceToHost));
+    std::fwrite(buf.data(), 1, buf.size(), f);
+    buf.resize((size_t)n * (kDim / 32));
+    CUDA_CHECK(cudaMemcpy(buf.data(), ys, buf.size(), cudaMemcpyDeviceToHost));
+    std::fwrite(buf.data(), 1, buf.size(), f);
+    buf.resize((size_t)n * kDim * 2);
+    CUDA_CHECK(cudaMemcpy(buf.data(), out, buf.size(), cudaMemcpyDeviceToHost));
+    std::fwrite(buf.data(), 1, buf.size(), f);
+  }
+  std::fclose(f);
+}
+
 // ---- FFN ---------------------------------------------------------------------------------------------
 
 // On entry y / yq / ys hold this rank's rows' normed input and f_post / f_comb their mixes.
@@ -774,10 +827,16 @@ void Model::Impl::ffn_p(int L, int M) {
     ablit::shexp_dots(ab, L, M, hq, 576, hs, 18, st, ab_slot);
     comm::allgather(ch, ab.c_part, ab.c_all, (size_t)((M + 1) & ~1) * ablit::kK * 4, st);
   }
-  if (n == 0) return;
+  if (n == 0) {
+    steer_capture(L, p.a_cur + (int)r0, 0, nullptr, nullptr, nullptr);
+    return;
+  }
   if (fuses) ops::f32_to_bf16(p.ysum, p.rs->sub, n * kDim, st);
   if (ab_sh) ablit::shexp_apply_bf16(U(p.rs->sub), n, kDim, r0, M, ab, L, pf_ablit, st);
   if (ab.slot_ffn_all(ab_slot, L)) ablit::ffn_rows_bf16_lam(U(p.rs->sub), n, kDim, ab, L, pf_ablit, st);
+  if (ab.slot_steer(ab_slot, L))
+    ablit::steer_bf16_lam(U(p.rs->sub), n, kDim, p.rs->yq + (size_t)r0 * kDim, p.rs->ys + (size_t)r0 * (kDim / 32), ab, L, pf_ablit, st);
+  steer_capture(L, p.a_cur + (int)r0, n, p.rs->yq + (size_t)r0 * kDim, p.rs->ys + (size_t)r0 * (kDim / 32), p.rs->sub);
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;

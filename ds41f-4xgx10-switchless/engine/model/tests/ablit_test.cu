@@ -222,6 +222,123 @@ void input_vectors(std::mt19937& g, const std::string& v1, ops::StepIn in, ops::
   expect((write(bad, flags, 0.f, -1, true), refused(bad, "short file")), "a short file is refused", 0, 1);
 }
 
+// Bit 4: y' = y - s Q (S^T h), h the normed FFN input (e4m3 yq, ue8m0 ys per 32)
+void steer_vectors(std::mt19937& g, const std::string& v1, ops::StepIn in, ops::StepIn* in_d, const int* sess, int R, int L) {
+  std::uniform_real_distribution<float> u(-1.f, 1.f);
+  const std::vector<double> qb = basis(g);
+  std::vector<float> q((size_t)kL * kD, 0.f), sv((size_t)kL * kD, 0.f), sc(2 * kL, 0.f);
+  sc[2 * L + 1] = -1.5f;
+  for (int i = 0; i < kD; ++i) {
+    q[(size_t)L * kD + i] = (float)qb[2 * i];
+    sv[(size_t)L * kD + i] = 0.05f * u(g);
+  }
+  // a file complete for its flags
+  auto write = [&](const std::string& path, uint32_t flags, float wob, int s_at = -1, bool cut = false) {
+    std::vector<float> s2 = sc, sv2 = sv;
+    s2[2 * L] = wob;
+    if (s_at >= 0) sv2[s_at] += 1.f;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    const uint32_t h[6] = {2, (uint32_t)kL, (uint32_t)kD, (uint32_t)kI, 1, flags};
+    const uint8_t sha[32] = {};
+    std::fwrite("DSGB10AB", 1, 8, f), std::fwrite(h, 4, 6, f), std::fwrite(sha, 1, 32, f);
+    std::fwrite(q.data(), 4, q.size(), f);
+    std::fwrite(s2.data(), 4, s2.size(), f);
+    std::fwrite(sv2.data(), 4, sv2.size() - (cut ? 1 : 0), f);
+    std::fclose(f);
+  };
+  const uint32_t flags = ablit::kFlagPerLayerQ | ablit::kFlagSteer;
+  const std::string path = "/tmp/ablit_test_steer.bin", other = "/tmp/ablit_test_steer_b.bin";
+  write(path, flags, 0.f);
+  write(other, flags, 0.f, L * kD + 1234);
+
+  // slot 1: the v1 file, slot 2: the steering file
+  ablit::Pack P[kRanks];
+  for (int r = 0; r < kRanks; ++r) ablit::load(P[r], v1, r), expect(ablit::load(P[r], path, r) == 2, "steering: slot 2", 2, 2);
+  expect(P[0].slots[1].S[L] && !P[0].slots[1].S[L + 1] && !P[0].slots[1].Z[L] && !P[0].slots[1].G[L] && !P[0].slots[0].S[L],
+         "S on the edited layer alone", 0, 0);
+  expect(P[0].any_steer(L) && P[0].slot_steer(2, L) && !P[0].slot_steer(1, L) && !P[0].slot_shexp(2, L) &&
+             !P[0].any_ffn_all(L) && !P[0].slot_ffn_all(2, L) && !P[0].any_input(L) && !P[0].slot_input(2, L),
+         "a steering slot takes part in no other edit", 0, 0);
+
+  // the quantised normed FFN input: e4m3 [R][5120] with a ue8m0 scale per 32
+  std::uniform_int_distribution<int> code(0, 255), ex(118, 128);
+  std::vector<uint8_t> yq((size_t)R * kD), ys((size_t)R * (kD / 32));
+  for (auto& v : yq) {
+    do v = (uint8_t)code(g); while ((v & 0x7f) == 0x7f);
+  }
+  for (auto& v : ys) v = (uint8_t)ex(g);
+  std::vector<double> dot(R, 0.0);
+  for (int r = 0; r < R; ++r)
+    for (int j = 0; j < kD; ++j)
+      dot[r] += (double)sv[(size_t)L * kD + j] * e4m3(yq[(size_t)r * kD + j]) * std::ldexp(1.0, ys[(size_t)r * (kD / 32) + j / 32] - 127);
+  uint8_t *yq_d, *ys_d;
+  CUDA_CHECK(cudaMalloc(&yq_d, yq.size()));
+  CUDA_CHECK(cudaMalloc(&ys_d, ys.size()));
+  CUDA_CHECK(cudaMemcpy(yq_d, yq.data(), yq.size(), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(ys_d, ys.data(), ys.size(), cudaMemcpyHostToDevice));
+  std::vector<float> ym((size_t)R * kD), ym2(ym.size());
+  for (auto& v : ym) v = u(g) * 2.f;
+  float* ym_d;
+  CUDA_CHECK(cudaMalloc(&ym_d, ym.size() * 4));
+  auto put = [&] { CUDA_CHECK(cudaMemcpy(ym_d, ym.data(), ym.size() * 4, cudaMemcpyHostToDevice)); };
+  auto get = [&](std::vector<float>& v) { CUDA_CHECK(cudaMemcpy(v.data(), ym_d, v.size() * 4, cudaMemcpyDeviceToHost)); };
+
+  // a step with slot 1, stock and slot 2
+  in.samp[0].ablit = 1.f, in.samp[1].ablit = 0.f, in.samp[2].ablit = 2.f;
+  CUDA_CHECK(cudaMemcpy(in_d, &in, sizeof in, cudaMemcpyHostToDevice));
+  put();
+  ablit::steer_f32(ym_d, R, kD, P[0], L, in_d, 0, yq_d, ys_d);
+  get(ym2);
+  double moved = 0;
+  for (int r = 0; r < R; ++r) {
+    const int sl = ablit::slot_of(in.samp[sess[r]].ablit);
+    if (sl == 2) {
+      moved = std::max(moved, std::fabs(dot[r]));
+      for (int i = 0; i < kD; ++i) {
+        const double want = ym[(size_t)r * kD + i] - sc[2 * L + 1] * qb[2 * i] * dot[r];
+        expect(std::fabs(ym2[(size_t)r * kD + i] - want) <= 1e-4 * std::fabs(want) + 1e-4, "steer_f32: edited row", ym2[(size_t)r * kD + i], want);
+      }
+    } else {
+      expect(!std::memcmp(&ym2[(size_t)r * kD], &ym[(size_t)r * kD], (size_t)kD * 4), "steer_f32: other rows keep their bits", sl, sl);
+    }
+  }
+  expect(moved > 0.5, "the steering edit is large enough to be seen", moved, 0.5);
+
+  // prefill: n rows of a chunk's bf16 sum from the h rows at yq / ys
+  const int r0 = 2, n = 3;
+  std::vector<uint16_t> yb((size_t)R * kD), yb2(yb.size());
+  for (auto& v : yb) v = bits(u(g) * 4.f);
+  uint16_t* yb_d;
+  CUDA_CHECK(cudaMalloc(&yb_d, yb.size() * 2));
+  CUDA_CHECK(cudaMemcpy(yb_d, yb.data(), yb.size() * 2, cudaMemcpyHostToDevice));
+  ablit::steer_bf16_lam(yb_d, n, kD, yq_d + (size_t)r0 * kD, ys_d + (size_t)r0 * (kD / 32), P[0], L, 2.f, 0);
+  CUDA_CHECK(cudaMemcpy(yb2.data(), yb_d, yb.size() * 2, cudaMemcpyDeviceToHost));
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < kD; ++j) {
+      const double want = bf((float)(from_bits(yb[(size_t)i * kD + j]) - sc[2 * L + 1] * qb[2 * j] * dot[r0 + i]));
+      expect(std::fabs(from_bits(yb2[(size_t)i * kD + j]) - want) <= 0.01 * std::fabs(want) + 1e-2, "steer_bf16_lam: edited row",
+             from_bits(yb2[(size_t)i * kD + j]), want);
+    }
+  }
+  expect(!std::memcmp(&yb2[(size_t)n * kD], &yb[(size_t)n * kD], (size_t)(R - n) * kD * 2), "steer_bf16_lam: the rows past n keep their bits", 0, 0);
+  CUDA_CHECK(cudaMemcpy(yb_d, yb.data(), yb.size() * 2, cudaMemcpyHostToDevice));
+  ablit::steer_bf16_lam(yb_d, n, kD, yq_d + (size_t)r0 * kD, ys_d + (size_t)r0 * (kD / 32), P[0], L, 1.f, 0);
+  CUDA_CHECK(cudaMemcpy(yb2.data(), yb_d, yb.size() * 2, cudaMemcpyDeviceToHost));
+  expect(yb2 == yb, "steer_bf16_lam: slot 1 (no bit 4) is untouched", 0, 0);
+
+  ablit::Pack c;
+  ablit::load(c, other, 0);
+  expect(c.any_steer(L) && !c.any_shexp(L) && !c.any_ffn_all(L) && !c.any_input(L), "a steer-only pack sets any_steer alone", 0, 0);
+  expect(c.slots[0].print != P[0].slots[1].print, "one steering value changed: another print", 0, 0);
+  const std::string bad = "/tmp/ablit_test_steer_bad.bin";
+  const char* alone = "bit 0 alone";
+  expect((write(bad, flags | ablit::kFlagFfnAll, 0.f), refused(bad, alone)), "bit 4 with bit 2 is refused", 0, 1);
+  expect((write(bad, flags | ablit::kFlagInput, 0.f), refused(bad, alone)), "bit 4 with bit 3 is refused", 0, 1);
+  expect((write(bad, ablit::kFlagSteer, 0.f), refused(bad, alone)), "bit 4 without bit 0 is refused", 0, 1);
+  expect((write(bad, flags, 1.f), refused(bad, "FFN output alone")), "bit 4 with a wo_b scale is refused", 0, 1);
+  expect((write(bad, flags, 0.f, -1, true), refused(bad, "short file")), "a short file is refused", 0, 1);
+}
+
 }  // namespace
 
 int main() {
@@ -626,6 +743,7 @@ int main() {
   }
 
   input_vectors(g, path, in, in_d, sess, R, L);
+  steer_vectors(g, path, in, in_d, sess, R, L);
 
   CUDA_CHECK(cudaDeviceSynchronize());
   std::printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);

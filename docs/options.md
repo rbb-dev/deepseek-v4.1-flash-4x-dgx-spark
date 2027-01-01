@@ -354,7 +354,8 @@ Each runs a comparison arm on one binary; none is for serving.
 ### Diagnostics and dumps
 
 `DSGB10_COMM_STATS=S` (ring statistics every S seconds while there is traffic), `DSGB10_STORE_TRACE=DIR` (a trace of every store
-operation, replayable on any machine), `DSGB10_ROUTE_DUMP`, `DSGB10_FEAT_DUMP=DIR` with `DSGB10_FEAT_RANK`, `DSGB10_TF_DUMP=FILE`,
+operation, replayable on any machine), `DSGB10_ROUTE_DUMP`, `DSGB10_FEAT_DUMP=DIR` with `DSGB10_FEAT_RANK`, `DSGB10_STEER_CAPTURE=DIR` with `DSGB10_STEER_CAPTURE_LAYERS=LO-HI`
+(default 20-35: the normed FFN input and FFN output rows of every prefill chunk, for the steering solver, docs/thinkingless.md), `DSGB10_TF_DUMP=FILE`,
 `DSGB10_CF_DBG`, `DSGB10_HEAP_CAP_MIB=N` (the process heap's cap in MiB, 1,024 by default, for a run under
 compute-sanitizer or nsys).
 

@@ -1536,6 +1536,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     ablit::shexp(ymoe, R, kDim, hq, 576, hs, 18, ab, L, in_d, st);
   }
   if (ab.any_ffn_all(L)) ablit::ffn_rows_f32(ymoe, R, kDim, ab, L, in_d, st);
+  // a steering file (bit 4): a rank-1 edit of the FFN output from the normed FFN input, on rank 0's partial so the
+  // all-reduce adds it once
+  if (ab.any_steer(L) && rank == 0) ablit::steer_f32(ymoe, R, kDim, ab, L, in_d, st, yq, ys);
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
   join(sa);  // the mixes (posted: hc_project_post and mix_finish; nothing between takes a ring number)
