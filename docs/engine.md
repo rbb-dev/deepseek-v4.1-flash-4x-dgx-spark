@@ -220,7 +220,7 @@ stops) is pico-dgx-ds4's; what changed is what it stores and when:
   waited and how long the oldest finished conversation waited for its copy; `serve: SSD reserve: …` says how often the reserve gave up a conversation early.
 - **Size and expiry while serving.** The dashboard's SSD CACHE SIZE (`CONFIG` `ssd_gib`) grows or shrinks the tier, applied when
   no request is in flight or paused. It grows at most by the free space less 32 GiB on the fullest Spark; a smaller size gives up
-  the images past the new end and cuts the file, every rank alike. A conversation unused for `--keep-days` (30; FORGET UNUSED
+  the images past the new end and cuts the file, every rank alike. A conversation unused for `--keep-days` (3650; FORGET UNUSED
   AFTER, `CONFIG` `keep_days`) is dropped while nothing runs.
 
 ### The split cache
@@ -360,7 +360,8 @@ server's memory (`--ids-host-mib`) only for a conversation that is wholly out of
 back different from its checksum (`state: session …: ERROR: … differ from what was written`) cuts its conversation below it on every rank alike: each
 rank's first bad position is shared and every rank cuts at the smallest, so no turn continues from a wrong state.
 
-**What a crash loses.** What was not yet written and synced. The file is synced by its own thread every `--ssd-sync-ms` (5,000) or past `--ssd-sync-mib`
+**What a crash loses.** What was not yet written and synced. While others compute, a conversation's new pieces are written 5 minutes after the
+first of them at the latest ([split.md](split.md#how-the-imager-runs)). The file is synced by its own thread every `--ssd-sync-ms` (5,000) or past `--ssd-sync-mib`
 (1,024) MiB. While nothing runs, at most every `--ssd-flush-s` (30 s), the server saves the conversation on each idle line (its caches to its history's end
 and its end bookmark; the line keeps it) so the imager writes it; a conversation that went on after its last write restarts at the position written, and
 the turn since is read again from the history the client sends. A freed block is the last in the queue to be written over, and the reserve (`--ssd-reserve-pct`)

@@ -614,6 +614,8 @@ pub struct EngineStats {
     pub ssd_chosen_gib: u64,
     pub ssd_start_gib: u64,
     pub ssd_unkept: u64,
+    /// Seconds the oldest cache piece at rest has waited for its SSD copy (0: every one has it)
+    pub copy_wait_s: u64,
 }
 
 impl EngineStats {
@@ -763,6 +765,7 @@ impl EngineStats {
             self.ssd_chosen_gib,
             self.ssd_start_gib,
             self.ssd_unkept,
+            self.copy_wait_s,
         ]
     }
 

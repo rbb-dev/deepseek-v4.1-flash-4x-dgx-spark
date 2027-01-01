@@ -7,6 +7,9 @@
 //   by rows:  rank r's rows with all 64 heads, through row_attn.h's own functions, every scratch buffer overwritten first.
 // Every byte of the M x 5,120 outputs must be equal, and they must be real (no infinity or NaN, under 1 % zeros), at passes of --rows
 // (default 20,128,1001,1023,1024,2520,2521,8192,16384: at 20 rows rank 3 owns none), with 512 selected entries and with the window alone.
+// Then which keys a row looks at, for the three forms (by heads, by rows with the window keys as stored and widened): one key changed changes
+// the rows from it to 127 after it and no other; with a first row read (run_up.h) nothing before it matters and the rows from 127 after it on
+// are those of the whole window.
 // Controls, each of which must DIFFER: two head groups' sinks swapped; two ranks' quarters of wo_a swapped; a rank's rows at rank 0's
 // positions.
 //   row_attn_test [--rows M,M,..] [--time]
@@ -94,6 +97,7 @@ struct Pass {
   Dev<uint16_t> qa, qr, q, o, part, heads, rows;
   Dev<uint8_t> wkv, wsc, ckv, csc, qq, qs, oq, os, oqa, osa, wide;
   Dev<int> pos, topk;
+  bool cut = false, as_stored = false;  // cut: no key before kA is there; as_stored: by rows without the widened keys
 
   Pass(int M_, int kmax_) : M(M_), Q(model::detail::q_rows(M_)), kmax(kmax_), ncap((kA + M_) / 2 + 1) {
     const size_t m = M, m4 = (size_t)kRanks * Q, mm = std::max(m, m4);
@@ -125,7 +129,9 @@ struct Pass {
   }
   int n_of(int r) const { return std::max(0, std::min(Q, M - r * Q)); }
   attn::Rope tab() const { return kmax ? attn::rope_yarn_calc(16) : attn::rope_plain_calc(); }  // layers 2-19, layers 0-1
-  attn::Window win() const { return attn::Window{wkv.p, wsc.p, -1, kA - 127}; }
+  attn::Window win() const { return cut ? attn::Window{wkv.p + 127 * 512, wsc.p + 127 * 16, -1, kA} : attn::Window{wkv.p, wsc.p, -1, kA - 127}; }
+  int low() const { return cut ? kA : 0; }
+  uint8_t* wider() const { return as_stored ? nullptr : wide.p; }
   attn::Compressed comp() const {
     return kmax ? attn_test::listed(attn::Compressed{ckv.p, csc.p, ncap}, ncap) : attn::Compressed{nullptr, nullptr, 0};
   }
@@ -135,7 +141,7 @@ struct Pass {
   void heads_of(const Layer& l, int k) {
     const dsk::Fp8Seg seg{l.wqb.p + k * ra::kQb, l.sqb.p + k * ra::kQbS, B(q.p), kQ};
     dsk::gemm_fp8_p(qq.p, qs.p, M, &seg, 1, kQLora, 0);
-    dsk::sparse_attn_p(q.p, pos.p, M, tab(), win(), comp(), tk(0), kmax, l.sink.p + k * kHeads, o.p, 0);
+    dsk::sparse_attn_p(q.p, pos.p, M, tab(), win(), comp(), tk(0), kmax, l.sink.p + k * kHeads, o.p, 0, low());
     dsk::gemm_woa_p(B(o.p), M, l.woa.p + k * ra::kOa, l.soa.p + k * ra::kOaS, kOPart, kWoaK, kOGroupRows, nullptr,
                     oq.p + (size_t)k * M * kOPart, os.p + (size_t)k * M * (kOPart / 32), 0);
   }
@@ -167,8 +173,8 @@ struct Pass {
     if (n == 0) return;
     ra::queries(w, B(norm), n, Q, B(qa.p) + (size_t)r0 * kQLora, B(qr.p) + (size_t)r0 * kQLora, qq.p + (size_t)r0 * kQLora,
                 qs.p + (size_t)r0 * (kQLora / 32), B(q.p), 0);
-    ra::attend(w, n, Q, B(q.p), pos.p + (at0 ? 0 : r0), tab(), win(), comp(), tk(r0), kmax, B(o.p), 0, wide.p);
-    ra::output(w, n, Q, B(o.p), oqa.p, osa.p, B(part.p), B(rows.p) + (size_t)r0 * kDim, 0, wide.p != nullptr);
+    ra::attend(w, n, Q, B(q.p), pos.p + (at0 ? 0 : r0), tab(), win(), comp(), tk(r0), kmax, B(o.p), 0, wider(), low());
+    ra::output(w, n, Q, B(o.p), oqa.p, osa.p, B(part.p), B(rows.p) + (size_t)r0 * kDim, 0, wider() != nullptr);
   }
   void by_rows(const ra::Weights& w, const uint16_t* norm, bool at0 = false) {
     auto scrub = [](auto& d) { CUDA_CHECK(cudaMemset(d.p, 0x5A, d.n * sizeof(*d.p))); };
@@ -300,6 +306,46 @@ int main(int argc, char** argv) {
     control("every rank's rows at rank 0's positions", l.view(), true);
     p.by_rows(l.view(), l.norm.p);
     say(p.differing() == 0, "after the controls the unchanged weights are equal again");
+  }
+  for (const int form : {0, 1, 2}) {  // which keys a row looks at
+    static const char* const kForm[] = {"by heads", "by rows, the keys as stored", "by rows, the keys widened"};
+    for (const int kmax : {kIdxTopk, 0}) {
+      constexpr int M = 2688, kAt = 700;
+      Pass p(M, kmax);
+      p.as_stored = form == 1;
+      const auto out = [&] {
+        if (form) p.by_rows(l.view(), l.norm.p);
+        else p.by_heads(l);
+        return (form ? p.rows : p.heads).host();
+      };
+      const auto differs = [&](const std::vector<uint16_t>& x, const std::vector<uint16_t>& y) {
+        std::vector<int> d;
+        for (int r = 0; r < M; ++r)
+          if (std::memcmp(&x[(size_t)r * kDim], &y[(size_t)r * kDim], kDim * 2)) d.push_back(r);
+        return d;
+      };
+      const auto keys = [&](int row, int n, int code, int scale) {  // rows from kA + row on
+        CUDA_CHECK(cudaMemset(p.wkv.p + (size_t)(127 + row) * 512, code, (size_t)n * 512));
+        CUDA_CHECK(cudaMemset(p.wsc.p + (size_t)(127 + row) * 16, scale, (size_t)n * 16));
+      };
+      const std::vector<uint16_t> whole = out();
+      const std::vector<uint8_t> kv = p.wkv.host(), sc = p.wsc.host();
+      keys(kAt, 1, 0x3F, 127);
+      std::vector<int> d = differs(whole, out());
+      std::snprintf(what, sizeof what, "%s, kmax=%d: the key of row %d changed: %zu rows change, %d to %d [128, %d to %d]", kForm[form], kmax, kAt, d.size(), d.empty() ? -1 : d.front(),
+                    d.empty() ? -1 : d.back(), kAt, kAt + 127);
+      say(d.size() == 128 && d.front() == kAt && d.back() == kAt + 127, what);
+      CUDA_CHECK(cudaMemcpy(p.wkv.p, kv.data(), kv.size(), cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(p.wsc.p, sc.data(), sc.size(), cudaMemcpyHostToDevice));
+      p.cut = true;
+      const std::vector<uint16_t> cut = out();
+      d = differs(whole, cut);
+      std::snprintf(what, sizeof what, "%s, kmax=%d: no key before the pass: %zu rows change, %d to %d [127, 0 to 126]", kForm[form], kmax, d.size(), d.empty() ? -1 : d.front(), d.empty() ? -1 : d.back());
+      say(d.size() == 127 && d.back() == 126, what);
+      keys(-127, 127, 0x7F, 254);
+      std::snprintf(what, sizeof what, "%s, kmax=%d: what lies before the buffer does not matter", kForm[form], kmax);
+      say(differs(cut, out()).empty(), what);
+    }
   }
   if (timed)
     for (const int M : sizes)

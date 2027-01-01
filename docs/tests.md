@@ -90,7 +90,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `vit_slots_test` | The encoder's output slots beside decode: a randomized run of the engine and the worker. |
 | `vit_drops_test` | The encoder beside decode and a flight freed before its jobs end: a dropped job leaves no record, a dropped stored image's load is released only after its worker ended it, a later job of the same name is not taken for it. |
 | `wait_note_test` | What a request that waits for memory says, and when; the protocol versions that get the frame. |
-| `wiring_test` | Reads the sources and checks that the engine is wired to use what the other host tests prove: named stream priorities, the copy at a request's end, the burst, loan, limits and writer wiring in `serve.cpp`, the encoder's start vote, the order of the disk tier's start, and a disk tier only with the imager on. `serve_wiring_mutations.sh` puts each defect into a copy of the tree and requires this test to fail on it. |
+| `wiring_test` | Reads the sources and checks that the engine is wired to use what the other host tests prove: named stream priorities, the burst, loan, limits and writer wiring in `serve.cpp`, the encoder's start vote, the order of the disk tier's start, and a disk tier only with the imager on. `serve_wiring_mutations.sh` puts each defect into a copy of the tree and requires this test to fail on it. |
 | `win_snaps_test` | Which window snapshots a session keeps, and its fork point. |
 | `zone_part_test` | The server's part of a marker's record describes the conversation as it was at the marker, and reads back whole. |
 
@@ -220,7 +220,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `model/vmm_giveback` | A window's memory leaves the pool and comes back; a graph over the arrays replays after. | Engine stopped |
 | `model/embed_shard_dev_test` | The embedding lookup's kernels for all 129,280 ids against the replicated row. | Engine stopped |
 | `model/group_rows_test` | A prompt's rows inside a pass of several prompts and in a pass of their own, every kernel of the pass, bit for bit, with controls. | On request, engine stopped |
-| `model/row_attn_test` | Attention by rows and by heads from the same inputs, bit for bit, with three controls. | On request, engine stopped |
+| `model/row_attn_test` | Attention by rows and by heads from the same inputs, bit for bit, with three controls; which window keys a row looks at. | On request, engine stopped |
 | `dspark/dspark_tests` | The DSpark drafter at TP=4 against the reference, four ranks emulated on one GPU. | |
 | `dspark/lite_tests` | The draft pass's cheaper formats reproduce their simulations bit for bit; a pass's word chain picks what each reply's own chain picks, its confidence network gives one thread's bits (`--only chain` needs no file). | |
 | `vision/vit_test` | Every encoder kernel and the tower, split against unsplit, in bytes; wrong builds must differ. | |
@@ -266,6 +266,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `resend_test.py`, `fork_end_test.py` | A regenerate, an edit and a fork restart where they should, bit for bit. |
 | `fork_test.py` | Forks share their base's chunks; next turns are bit-equal after the base is rolled back and freed. A build with `-DDSGB10_POOL_NOCOW` must fail it. |
 | `ahead_gpu.py` | Replies beside texts written ahead for them, right, half right and wrong: every one is the reply written without. |
+| `run_up_gpu.py` | A conversation changed far back, as a fork, in place, off its line, with an image, cancelled and sent again: every reply is the one of a cold read. |
 | `fork_point_test.py` | A conversation that began as a fork keeps a restart point where it left its base. |
 | `snap_test.py` | Window snapshots thinned with distance from a session's end; forks at many distances equal cold runs. |
 | `growth_test.py` | A request reserves a horizon, not its whole window: six 1M-token outputs decode together on a small pool. |

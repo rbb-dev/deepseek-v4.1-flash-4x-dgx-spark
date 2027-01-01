@@ -554,6 +554,8 @@ struct StatsFrame {
   // the disk tier's size chosen on the dashboard (0: none), the one this engine's start gives (--disk-gib), in GiB, and whether the last size chosen could not be kept
   // on every Spark (it is not in force then)
   uint64_t ssd_chosen_gib, ssd_start_gib, ssd_unkept;
+  // seconds the oldest cache piece at rest has waited for its SSD copy (0: every one has it)
+  uint64_t copy_wait_s;
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -612,7 +614,8 @@ static_assert(offsetof(StatsFrame, lease_groups) == 8 + 8 * 124);
 static_assert(offsetof(StatsFrame, rest_copies_total) == 8 + 8 * 125);
 static_assert(offsetof(StatsFrame, conv_written) == 8 + 8 * 133);
 static_assert(offsetof(StatsFrame, tier_none_freed_total) == 8 + 8 * 139);
-static_assert(offsetof(StatsFrame, image_results_loaded_total) + sizeof(StatsFrame::image_results_loaded_total) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, ssd_chosen_gib) == 8 + 8 * 141);
+static_assert(offsetof(StatsFrame, copy_wait_s) + sizeof(StatsFrame::copy_wait_s) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);

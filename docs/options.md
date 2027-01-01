@@ -104,7 +104,7 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 | `--disk-dir DIR` | the fleet file's `RANK<r>_SPILL` | the same | The tier's directory. |
 | `--disk-tag T` | none (the units pass `service`) | none | Names the files `rank<r>.T.spill`, so runs of another tag never touch them. At most 32 of a-z, 0-9, `_`, `-`. |
 | `--keep-gib G` | none | none | Accepted and ignored; a start that is given it says so. The cache file is always kept whole, and a planned stop (SIGTERM) writes every conversation to it and syncs it. |
-| `--keep-days D` | 30 | 30 | Drop a conversation unused this long, while nothing runs (a start does not look at age). Live from the dashboard. |
+| `--keep-days D` | 3650 | 3650 | Drop a conversation unused this long, while nothing runs (a start does not look at age). A full file drops the oldest first in any case. Live from the dashboard. |
 | `--ssd-flush-s S` | 30 | 30 | While nothing runs and the store's images changed, the conversations on idle lines are saved to the store, and so written to the SSD, at most this often (at least 1 s). |
 | `--ssd-sync-ms N` | 5000 | 5000 | The cache file is synced by a thread of its own every N ms when anything was written since the last sync. 0 means the file is never synced by this thread (a planned stop still syncs it), and `--ssd-sync-mib` does nothing. What was written and synced survives a crash. |
 | `--ssd-sync-mib N` | 1024 | 1024 | The file is also synced as soon as N MiB were written since the last sync; at most half the free-block reserve, so a small file syncs more often. 0 means no bound by size. |
@@ -326,6 +326,7 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_SESS_MAX=N` | At most N entries in a run (the comparison with 16-entry steps). |
 | `DSGB10_STEP_GROUPS=1\|2` | Force the groups a run of more than 16 entries steps in. |
 | `DSGB10_NO_AHEAD=1` | No step queued behind the running one. |
+| `DSGB10_RUN_UP=0` | A conversation changed far back is read again from the last bookmark before the change, or from its start, instead of from 2,560 tokens before it. |
 | `DSGB10_KEEP_ROWS=0` | A decode run starts with one row a reply instead of the drafts it already had, and a reply gets none before its first step. |
 | `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step. |
 | `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget per gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |

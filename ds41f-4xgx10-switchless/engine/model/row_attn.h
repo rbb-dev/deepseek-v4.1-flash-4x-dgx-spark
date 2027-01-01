@@ -43,12 +43,12 @@ inline void queries(const Weights& w, const __nv_bfloat16* norm, int n, int q, c
 // Sparse attention of the n rows at pos (consecutive), qo [4][q][8192] -> o [4][q][8192]: all 64 heads of a row in one launch with `wide`, scratch of
 // dsk::sparse_attn_p64_scratch(n) bytes; without it a launch a group of 16 heads. topk [n][kmax].
 inline void attend(const Weights& w, int n, int q, const __nv_bfloat16* qo, const int* pos, attn::Rope tab, attn::Window win,
-                   attn::Compressed ckv, const int* topk, int kmax, __nv_bfloat16* o, cudaStream_t st, uint8_t* wide = nullptr) {
+                   attn::Compressed ckv, const int* topk, int kmax, __nv_bfloat16* o, cudaStream_t st, uint8_t* wide = nullptr, int win_lo = 0) {
   if (n <= 0) return;
-  if (wide) return dsk::sparse_attn_p64(u16(qo), (size_t)q * kQ, pos, n, tab, win, ckv, topk, kmax, w.sink, wide, u16(o), st);
+  if (wide) return dsk::sparse_attn_p64(u16(qo), (size_t)q * kQ, pos, n, tab, win, ckv, topk, kmax, w.sink, wide, u16(o), st, win_lo);
   for (int k = 0; k < kRanks; ++k)
     dsk::sparse_attn_p(u16(qo + (size_t)k * q * kQ), pos, n, tab, win, ckv, topk, kmax, w.sink + k * kHeads,
-                       u16(o + (size_t)k * q * kQ), st);
+                       u16(o + (size_t)k * q * kQ), st, win_lo);
 }
 
 // o [4][q][8192] -> wo_a a group into oqa / osa [4][q][2048] (where the all-to-all of the path by heads puts them), wo_b a group into part

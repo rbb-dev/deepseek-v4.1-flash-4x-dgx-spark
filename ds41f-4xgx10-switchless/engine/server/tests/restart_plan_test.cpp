@@ -136,6 +136,33 @@ int main() {
     expect(choose(s, Info{1000, -1, {960}}, false, 1000, 1050), 960, kSnap, 960, 960, "a snapshot of every layer serves a short tail");
   }
 
+  // ---- a run-up: from the stored keys alone ----
+  {
+    const auto up = [](const Plan& best, bool live, int saved, int p, int n, int q, const std::string& what) {
+      const Plan pl = restartplan::run_up(best, live, saved, p, n);
+      const bool ran = pl.how == restartplan::kRunUp;
+      check(q < 0 ? !ran && pl.q == best.q && pl.first() == best.q : ran && pl.q == q && pl.from == q - 2560 && pl.first() == q - 2560 && pl.upto == q,
+            what + " (q " + std::to_string(pl.q) + " from " + std::to_string(pl.from) + ")");
+    };
+    const auto at = [](int q) { Plan b; b.q = q, b.how = q ? kSnap : kCold; return b; };
+    up(at(0), false, 100000, 50001, 60000, 50000, "a change at an odd place: the pair before it is whole");
+    up(at(0), false, 40000, 50000, 60000, 40000, "no further than the saved caches");
+    up(at(0), true, 0, 50000, 60000, 50000, "on a line the saved caches set no end");
+    up(at(0), false, 100000, 50000, 50100, 49972, "the last 128 positions are new rows: they replay the decoder");
+    up(at(0), false, 100000, 50000, 50099, 49970, "the same with an odd end");
+    up(at(47440), false, 100000, 50000, 60000, -1, "a bookmark as near: from the bookmark");
+    up(at(47438), false, 100000, 50000, 60000, 50000, "one pair further back: the run-up");
+    up(at(0), false, 100000, 2560, 60000, -1, "the run-up would begin at 0: cold");
+    up(at(0), false, 100000, 2562, 60000, 2562, "the first place it serves");
+    Plan e = at(50000);
+    e.end = true;
+    up(e, false, 100000, 99999, 100000, -1, "a kept end stays");
+    const Sess s = whole(100000);
+    const Info i{100000, 100000, {32768}};
+    check(restartplan::read_upto(s, i, 50000, 60000, true, false, false, true) == 50000 && restartplan::read_upto(s, i, 50000, 60000, true, false, false) == 32768,
+          "read back as far as the run-up's first new row");
+  }
+
   // ---- the same prompt sent again (kept_end.h) ----
   {
     const auto end = [](const Sess& s, const Info& i, bool live, int p, int n, bool oth = false) { return restartplan::choose(s, i, live, p, n, true, oth, true); };

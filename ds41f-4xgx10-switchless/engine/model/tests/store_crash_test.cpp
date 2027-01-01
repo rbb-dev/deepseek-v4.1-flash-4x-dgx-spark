@@ -340,16 +340,16 @@ struct Run {
     done_at[h] = events();
   }
   // conversation h, already saved to `from`, goes on to `pos`, writing only the numbers that are its own alone (the others are shared with a fork)
-  void extend_own(int h, int from, int pos) {
+  void extend_own(int h, int from, int pos, bool image = true) {
     phase([&](int k) {
       StoreCore& c = *sp[k]->core;
       FakeDev& d = sp[k]->dev;
       c.slot_reserve(0, 40, 0), c.slot_attach(0, h);
       c.ensure(0, pos);
       const Store::Sess& x = c.store_of().sess.at(h);
-      for (const Refs& l : x.lists)
-        for (const Ref r : l)
-          if (r && c.refs[r.num()] == 1) d.wrote(r.num());  // the numbers that are its own alone (the shared ones are the fork's too and are not touched)
+      for (int l = 0; l < kKvSlots; ++l)
+        for (size_t i = (size_t)(from / (l < 3 ? 2 : 1) / sgeom::kChunkEntries); i < x.lists[l].size(); ++i)  // the full pieces below `from` stay as they are
+          if (const Ref r = x.lists[l][i]; r && c.refs[r.num()] == 1) d.wrote(r.num());  // the numbers that are its own alone (the shared ones are the fork's too and are not touched)
       c.save(h, from, pos, 0);
       for (int at = kEvery; at <= pos; at += kEvery)
         if (const Nums* b = c.snap_buf(h, at))
@@ -363,11 +363,12 @@ struct Run {
           for (const Ref r : x.lists[l]) e[l].push_back(d.tag_of(r.num()));
         exp[h] = e;
       }
+      if (!image) return;
       const int q = c.image(h, 1000, {});
       c.settle(c.image_seq(), {});
       if (k == 0) queued[h] = q;
     });
-    done_at[h] = events();
+    if (image) done_at[h] = events();
   }
   // a planned stop, as the server's keep() does it: every conversation is written out (spilled: what has no image gets one, then it leaves memory), then every rank syncs its file
   void stop() {
@@ -873,6 +874,39 @@ int main() {
     for (int h = 1; h <= 7; ++h) all = all && with.positions.count(h) && with.positions.at(h) == kPos;
     check(without.convs.empty(), "P: the control: with no sync a power cut loses every conversation");
     check(all, "P: after the stop a power cut loses nothing: all seven conversations are back with their " + std::to_string(kPos) + " positions, every piece as written (" + std::to_string(with.convs.size()) + " back)");
+  }
+
+  // ---- V: a copy that comes later. Conversation 1 is copied, goes on and is not copied for a while, as others are; a crash at any event of that time
+  // brings it back with what it had at its last copy. Then its copy is made, and it is back at its full length.
+  {
+    const std::string d = dir + "/v";
+    mkdir(d.c_str(), 0700);
+    Run run(d, 400, 5, 6);
+    constexpr int kFirst = 3 * kEvery;
+    run.turn(1, true, 0, kFirst);
+    const size_t from = run.events();
+    const Expect::mapped_type was = run.exp.at(1);
+    run.extend_own(1, kFirst, kPos, false);
+    const Expect::mapped_type is = run.exp.at(1);
+    for (int h = 2; h <= 8; ++h) run.turn(h);
+    const size_t to = run.events();
+    run.exp[1] = was;
+    int least = kPos;
+    std::string bad;
+    for (size_t n = from; n <= to; ++n) {
+      const Back b = restart(run, {n, n, n, n}, kCuts[1], d);
+      if (b.wrong) bad = b.wrong_what + " after " + std::to_string(n) + " events";
+      least = std::min(least, b.positions.count(1) ? b.positions.at(1) : 0);
+    }
+    check(bad.empty() && least == kFirst, "V: not copied since it went on: a crash brings back the " + std::to_string(kFirst) + " positions of its last copy (" + std::to_string(least) + ") " + bad);
+    run.exp[1] = is;
+    run.phase([&](int k) {
+      StoreCore& c = *run.sp[k]->core;
+      c.image(1, 1000, {}), c.settle(c.image_seq(), {});
+    });
+    const size_t n = run.events();
+    const Back b = restart(run, {n, n, n, n}, kCuts[1], d);
+    check(!b.wrong && b.positions.count(1) && b.positions.at(1) == kPos, "V: copied later: back at its full length");
   }
 
   // ---- W: --cache-wipe. A start with it makes the files anew, and nothing is kept on any rank. The next start, without it, keeps what was saved in between.

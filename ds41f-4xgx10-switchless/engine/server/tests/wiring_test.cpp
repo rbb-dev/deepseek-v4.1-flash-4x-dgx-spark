@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "model/lend.h"
+
 #ifndef ENGINE_SRC
 #error "ENGINE_SRC: the engine's source directory"
 #endif

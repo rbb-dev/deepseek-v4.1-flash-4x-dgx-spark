@@ -30,6 +30,7 @@
 #include "kernels/fp8z.h"
 #include "model/cert4.h"
 #include "model/ablit.h"
+#include "kernels/copy_pieces.h"
 #include "model/chunks.h"
 #include "model/img_results.h"
 #include "model/img_rows.h"
@@ -670,6 +671,7 @@ struct Model::Impl {
     bool shared = false;  // shared steps too
   } cert;
   bool cert_cap = false;  // capturing a certified body
+  bool head_both = false;  // both heads captured, one of them turned on
   void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
   void cert_head(int R);
   void pack8(int L);  // DSGB10_PACK8: the layer's packed copies
@@ -867,6 +869,15 @@ struct Model::Impl {
   uint8_t* bk_at(const std::vector<uint32_t>& n, size_t off) const;
   void bk_copy(const std::vector<uint32_t>& n, size_t off, uint8_t* dev, size_t bytes, bool to_bk, cudaStream_t on = nullptr);  // on: the stream (default: the model's)
   void bk_zero(const std::vector<uint32_t>& n, size_t bytes);  // the bookmark's first `bytes` bytes zero
+  dsk::CopyPieces* bk_pieces = nullptr;  // set: bk_copy on the model's stream leaves its pieces here
+  template <class F>
+  void bk_together(F copies) {  // a bookmark's copies as one kernel
+    dsk::CopyPieces p(st);
+    bk_pieces = &p;
+    copies();
+    bk_pieces = nullptr;
+    p.run();
+  }
   void slot_attach(int s, int h, int upto = INT32_MAX);  // slot s's unit holds session h (its rows are h's lists); only what lies below `upto` comes back, the tail waits for the command's drop (StoreCore::slot_attach)
   void pool_grow(size_t more);     // model.cu: more numbers in the pool, made and mapped
   // a new bookmark's numbers (the caller fills them: bk_copy), nullptr: no room

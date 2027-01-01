@@ -184,9 +184,8 @@ constexpr int kRidePieces = 4;    // --kv-split-ride-pieces: pieces a ride queue
 constexpr int kRideRaised = 64;   // pieces a ride queues under the low mark
 
 // Whether a decoding run carries work for the store between
-// two of its steps: never. A conversation is written by its
-// request's end (rest_leftover, Server::finish) and by the
-// idle engine. PICO_RIDES: the other gate, for
+// two of its steps: never. A conversation is written in a gap
+// and by the idle engine. PICO_RIDES: the other gate, for
 // split_pace_test.
 inline bool ride_due(Mode mode, int64_t ready, const Marks& m, bool pending, double now, double last, bool pausing, bool flip_waiting,
                      double ride_ms = kRideMs, bool waiter = false) {
@@ -210,17 +209,46 @@ inline bool quiet_write(const Quiet& q) { return !q.encoding && !q.reader_woke &
 // Whether the writer ends its pass for the store's own steps: a tenant's change is due to be polled, or the
 // loop would grant or admit an image request now.
 inline bool writer_yields(bool change_active, bool poll_due, bool lease_due) { return (change_active && poll_due) || lease_due; }
-// The copy in a gap between two decoding runs: decoders wait for their next run, no prompt computes, not
-// yet in this gap, and not within kRideMs of the last one.
-inline bool gap_copy_due(bool decoders, bool prompt_computes, bool copied_this_gap, double since_last_s) {
-  return decoders && !prompt_computes && !copied_this_gap && since_last_s >= kRideMs / 1e3;
-}
 
-// ---- the copy at a request's end ---------------------------------------------------------------------------------------------
-// kRestUnits: the most units (a cache piece's quarter or a window bookmark's slice is one, an end bookmark's three, two without the draft module) the command of a request's end
-// images for the conversation that just came to rest; every rank waits for its own image stream before the command ends. What the conversation
-// did not need of it goes, in a second command of the same pause, to the least recently used other conversation at rest that still has units
-// without a copy (a long conversation's remainder is written over the following ends, and by the idle engine).
+// ---- when the cache at rest is copied ----
+// Nobody computes: at once. Else in a gap, when the pool has little to take at once or at the age.
+constexpr double kCopyAgeS = 300;  // since a conversation's first piece without a copy
+constexpr double kCopyGapS = 1;    // an aged piece waits this long for a gap, then a run is ended for it
+inline int64_t copy_mark(int64_t numbers) { return numbers / 8; }
+// A conversation at rest with pieces that have no copy
+struct Bare {
+  int h = -1, units = 0;
+  double since = 0;
+  uint64_t used = 0;
+  bool off_line = false;
+};
+// room: what frees numbers first, the least recently used; else the longest without a copy
+inline bool copy_before(const Bare& a, const Bare& b, bool room) {
+  if (!room) return a.since < b.since;
+  return a.off_line != b.off_line ? a.off_line : a.used < b.used;
+}
+struct CopyClock {
+  double age_s = kCopyAgeS;
+  double oldest = 0;     // since when a piece at rest has no copy, 0: none
+  bool room = false;     // the pool has little to take at once
+  double sampled = 0, last = 0;
+  bool this_gap = false;
+
+  bool aged(double since, double now, double more = 0) const { return since > 0 && now - since >= age_s + more; }
+  // a conversation comes to rest
+  void rests(double since) {
+    if (since > 0 && (oldest <= 0 || since < oldest)) oldest = since;
+  }
+  bool sample_due(double now) const { return now - sampled >= 1; }
+  void sample(double now, double oldest_, bool room_) { sampled = now, oldest = oldest_, room = oldest_ > 0 && room_; }
+  // a copy now: once in a gap between two runs, and not within kRideMs of the last one
+  bool gap(double now, bool decoders) const {
+    return (room || aged(oldest, now)) && !(decoders && this_gap) && now - last >= kRideMs / 1e3;
+  }
+  bool ends_run(double now) const { return aged(oldest, now, kCopyGapS) && now - last >= kCopyGapS; }
+  void copied(double now, bool any) { this_gap = true, last = any ? now : now + 30; }  // none was made: no try for a while
+};
+// A unit: a cache piece's quarter or a window bookmark's slice; an end bookmark is three, two without the draft module.
 constexpr int kRestUnits = 32;
 constexpr int kGapUnitsMin = 4;
 inline int gap_units(int units, int wrote, double ms) {
@@ -228,11 +256,6 @@ inline int gap_units(int units, int wrote, double ms) {
   if (ms < 1.5 && wrote >= units) return std::min(kRestUnits, units * 2);
   return units;
 }
-inline int rest_leftover(int budget, int done) { return done >= budget ? 0 : budget - (done > 0 ? done : 0); }
-// The units the copy at a request's end writes. Beside the image encoder its launches share the SMs with
-// the encoder's grids, so it takes the units the last copy beside it allowed; the rest goes to the gap
-// copy, the idle writer and the next end.
-inline int end_units(bool beside_encoder, int budget, int beside_units) { return beside_encoder ? std::min(budget, beside_units) : budget; }
 
 // The pieces a ride queues: `pieces` normally, kRideRaised under the low mark (the pool is short: the imager must outrun the takers)
 inline int ride_pieces(int64_t ready, const Marks& m, int pieces = kRidePieces, bool waiter = false) {

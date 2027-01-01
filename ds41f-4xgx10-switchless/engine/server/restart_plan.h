@@ -4,17 +4,20 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "model/run_up.h"
 #include "server/admission_ops.h"
 #include "server/resend.h"
 
 namespace restartplan {
 
-enum { kCold, kLive, kEnd, kSnap };
+enum { kCold, kLive, kEnd, kSnap, kRunUp };
 
 struct Plan {
   int q = 0, how = kCold, snap = -1;
   int upto = INT32_MAX;  // how far the restart reads its source back (admission::restart_upto; choose() sets it): the read-back before the command, its attach, one value. Not set: everything (fail safe, as admission::In::upto)
   bool end = false;  // from the kept end (kept_end.h): q is n
+  int from = -1;     // a run-up (model/run_up.h): the first row read; the rows before q store nothing
+  int first() const { return from >= 0 ? from : q; }
   static Plan cold() {  // a restart at 0 restores nothing, so nothing is read
     Plan p;
     p.upto = 0;
@@ -75,10 +78,23 @@ Plan choose(const Sess& s, const Info& info, bool live, int p, int n, bool ced, 
   return best;
 }
 
+// The rows before q that fill the encoder's windows (main.cpp holds it against the model's layers and window)
+constexpr int kRunUpRows = model::runup::rows(20, 128);
+// A restart at q = min(p, n - kReplay) from the stored keys alone, where it reads fewer rows than `best`. The prompt's last rows replay the
+// decoder. CED only.
+inline Plan run_up(const Plan& best, bool live, int saved, int p, int n) {
+  const int q = std::min(live ? p : std::min(p, saved), n - resend::kReplay) & ~1, from = q - kRunUpRows;
+  if (best.end || from <= best.q) return best;
+  Plan pl;
+  pl.q = q, pl.how = kRunUp, pl.from = from, pl.upto = admission::restart_upto(kRunUp, q, -1, -1);
+  return pl;
+}
+
 // How far a stored conversation is read back: for the plan with the kept end and the one without.
 template <class Sess, class Info>
-int read_upto(const Sess& s, const Info& info, int p, int n, bool ced, bool other, bool end) {
-  const int upto = choose(s, info, false, p, n, ced, other).upto;
+int read_upto(const Sess& s, const Info& info, int p, int n, bool ced, bool other, bool end, bool up = false) {
+  const Plan pl = choose(s, info, false, p, n, ced, other);
+  const int upto = (up ? run_up(pl, false, info.saved, p, n) : pl).upto;
   return end ? std::max(upto, choose(s, info, false, p, n, ced, other, true).upto) : upto;
 }
 

@@ -54,8 +54,8 @@ enum : int32_t {
   kStImgTrim,      // image_trim(h, a): flight h's leading image numbers whose rows are all below row a go back to the pool (a pulling read past
                    // them: img_rows.h); names no session
   kStImage,        // state_image(h, a): at most a units of session h that have no image get one now (its plain pieces, its window bookmarks, its
-                   // end bookmark), and this rank's image stream is waited for before the next operation. This is the copy of a conversation that came to
-                   // rest, made in the command at the end of its request (Server::rest_copy). There is no exchange between the ranks: each waits for its own stream
+                   // end bookmark), and this rank's image stream is waited for before the next operation. This is the copy made in a gap
+                   // (Server::rest_copy). There is no exchange between the ranks: each waits for its own stream
                    // at the same place in the same command, and the jobs are settled there
   kStClean,        // state_clean(a): about a numbers' worth of the cache at rest that has no image (the least recently used conversations that no line
                    // holds and no request runs on) are imaged now, the image stream is waited for, and the jobs are settled. This happens when a consumer was short and only

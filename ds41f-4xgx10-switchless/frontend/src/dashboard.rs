@@ -1207,7 +1207,8 @@ pub fn memory_json(s: &EngineStats) -> Value {
            "images_from_cache": s.image_results_loaded_total,
            "leases_open": s.leases_open, "lease_bytes": s.lease_bytes, "lease_asks_waiting": s.lease_asks_waiting, "lease_groups": s.lease_groups,
            "ssd_copies": {"at_ends": s.rest_copies_total, "at_ends_units": s.rest_copy_units_total, "at_ends_us": s.rest_copy_us_total, "at_ends_max_us": s.rest_copy_max_us,
-                          "for_takes": s.take_copies_total, "for_takes_units": s.take_copy_units_total, "for_takes_us": s.take_copy_us_total, "for_takes_max_us": s.take_copy_max_us}})
+                          "for_takes": s.take_copies_total, "for_takes_units": s.take_copy_units_total, "for_takes_us": s.take_copy_us_total, "for_takes_max_us": s.take_copy_max_us,
+                          "oldest_wait_s": s.copy_wait_s}})
 }
 
 /// The sizes the SSD CACHE SIZE list offers, in GiB: 128 to 1024 in steps of 128 (the engine takes any size up to the file it made).

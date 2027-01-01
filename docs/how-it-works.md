@@ -60,12 +60,12 @@ Reference: [engine.md](engine.md#context-past-1m-a-yarn-factor-per-request).
 Each Spark writes a quarter of every conversation to a file on its own NVMe drive. The file is at most `--disk-gib` and leaves 32 GiB of the
 drive free when it is made or grows.
 
-- **Writing** happens in the background, never between two decoding steps. Every block has a checksum.
+- **Writing** happens when nothing computes, when memory gets short, or after 5 minutes at the latest, never between two decoding steps. Every block has a checksum.
 - **Eviction.** A conversation nobody is using, and that is on the SSDs, can be overwritten in memory. If nothing has overwritten it, it returns
   without a read. Otherwise all four Sparks read their quarters at once.
-- **Restarts.** A planned stop writes every conversation. After a restart, a crash or an upgrade the engine finds them again. A crash loses
-  only what was not synced yet (`--ssd-sync-ms`, 5 seconds).
-- **What removes conversations:** `--keep-days` (30), a full file (oldest first), `--cache-wipe`, and an upgrade that changes the cache
+- **Restarts.** A planned stop writes every conversation. After a restart, a crash or an upgrade the engine finds them again. After a crash
+  up to 5 minutes of new text are read again.
+- **What removes conversations:** a full file (oldest first), `--keep-days` (ten years), `--cache-wipe`, and an upgrade that changes the cache
   format.
 - **Another checkpoint:** start once with `--cache-wipe`. The engine does not notice that the weights have changed.
 

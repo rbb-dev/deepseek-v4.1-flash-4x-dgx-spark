@@ -103,6 +103,16 @@ MUTS = [
     ("a part without the sampler waits for it", 'model/spec.cu', 'accept_near = xl;', 'accept_near = true;'),
     ("a small step fetches the plain wq_b", 'model/model.cu', 'put(0, w.z_wqb.data, w.zn_wqb, {&in_d->rows', 'put(0, w.wqb, plain, {&in_d->rows'),
     ("a small shared pass ends before its fetch", 'dspark/dspark.cu', '  draft_batch_head(p, R, s);\n  comm_->prefetch_join(s);\n}\n\n// The head', '  draft_batch_head(p, R, s);\n}\n\n// The head'),
+    # a text read from before its change
+    ("the ranks are not told where it begins", 'server/cmd.cpp', 'c.rows_set, c.cut, {c.from, c.first});', 'c.rows_set, c.cut);'),
+    ("a pass in parts forgets where it begins", 'model/prefill.cu', '  s.up = up;\n', ''),
+    ("a pass that cannot run is not refused", 'model/prefill.cu', 'runup::refused(up, a, M, ced, sp != nullptr, kReplay)', 'runup::refused({}, a, M, ced, sp != nullptr, kReplay)'),
+    ("the attention by rows looks before the first row read", 'model/row_attn.h', 'wide, u16(o), st, win_lo);', 'wide, u16(o), st);'),
+    ("two passes at once look before it", 'model/prefill_two.cu', 'wide, runup::low(p.own_slice().up));', 'wide);'),
+    ("the shared keys are placed by the old buffer", 'model/prefill_two.cu', 'const int back = h.a - h.base;', 'const int back = h.a - std::max(0, h.a - 127);'),
+    ("the rows before the change store", 'model/prefill.cu', 'const runup::Cut up = win_lo >= 0 ? runup::Cut{win_lo, a + M} : p.own_slice().up;', 'const runup::Cut up = win_lo >= 0 ? runup::Cut{win_lo, a} : p.own_slice().up;'),
+    ("a half with the change in it sends its own entries", 'model/prefill_two.cu', 'h[k].local = !h[k].skip && ', 'h[k].local = '),
+    ("the test mode's pool holds the slots' lines alone", 'server/main.cpp', '    m.state_reserve((size_t)(m.prefill_loan_groups() + 1) * m.group_bytes());', '    m.state_reserve(0);'),
     # W15: a paused chunk beside other readers
     ("a whole read takes the set a pass is paused in", 'server/serve.cpp', 'turns::whole_on_standing(r.rows_set, paused_on(1) != nullptr)', 'turns::whole_on_standing(r.rows_set, false)'),
     ("a paused chunk counts as unread", 'server/serve.cpp', 'il::second_first(rows_left(push_->r), rows_left(L.r))', 'il::second_first(push_->r.n - push_->r.pos, L.r.n - L.r.pos)'),

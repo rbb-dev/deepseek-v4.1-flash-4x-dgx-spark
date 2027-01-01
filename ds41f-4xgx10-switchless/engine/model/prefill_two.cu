@@ -39,6 +39,7 @@ inline size_t comp_piece(int q) { return (size_t)q / 2 * attn::kCompEntryBytes +
 struct Model::Impl::Half {
   Prefill::Rows* rs = nullptr;
   int a = 0, M = 0, set = 0;    // its first position, rows, Engram lookups
+  int base = 0, skip = 0;       // the position its window buffer begins at, its rows that store nothing
   int rq = 0, r0 = 0, n = 0;    // rows a rank, this rank's first row and count
   std::vector<std::pair<int, const std::vector<uint32_t>*>> snaps;
   bool early = false;             // both passes' Engram lookups were asked for before this piece began
@@ -330,7 +331,7 @@ void Model::Impl::half_pre(Half& h, int L) {
   const PLayer& g = p.pl[L];
   const int Q = h.rq;
   const size_t r0 = h.r0;
-  const int ncomp = kv_src(L) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  const int ncomp = kv_src(L) && h.skip < h.M ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, r.qa + r0 * kQLora, kQLora}, {g.wkv, g.skv, h.wkv_out, kHead}};
     dsk::gemm_fp8_p(r.yq + r0 * kDim, r.ys + r0 * (kDim / 32), n, seg, 2, kDim, st);
@@ -353,7 +354,7 @@ void Model::Impl::half_pre(Half& h, int L) {
     CUDA_CHECK(cudaMemcpyAsync(mine + at + kCompTail, r.cscf + last, kCompTail, cudaMemcpyDeviceToDevice, st));
   }
   if (h.keys8) {
-    const int base = std::max(0, h.a - 127);
+    const int base = h.base;
     if (n > 0) attn::kv_write(U(h.wkv_out), U(w.kv_norm), r.pos + r0, L < 2 ? plain() : yarn(), attn::Window{r.lin_kv, r.lin_sc, -1, base}, nullptr, n, st);
     attn::window_runs(r.lin_kv, r.lin_sc, h.box, h.box_rows, h.mine, true, st);
   }
@@ -388,11 +389,11 @@ void Model::Impl::half_rest(Half& h, int L) {
   const PLayer& g = p.pl[L];
   const int n = h.n, Q = h.rq, M = h.M, a = h.a;
   const size_t r0 = h.r0;
-  const int ncomp = kv_src(L) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  const int ncomp = kv_src(L) && h.skip < h.M ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   const rowattn::Weights rw{g.wqb, g.sqb, g.woa, g.soa, g.wob, g.sob, g.sink};
   rowattn::queries(rw, w.q_norm, n, Q, r.qa + r0 * kQLora, r.qr + r0 * kQLora, r.qq + r0 * kQLora, r.qs + r0 * (kQLora / 32), r.q, st);
   CUDA_CHECK(cudaStreamWaitEvent(st, h.keys, 0));
-  const int base = std::max(0, a - 127);
+  const int base = h.base;
   const attn::Rope tab = L < 2 ? plain() : yarn();
   const attn::Window win{r.lin_kv, r.lin_sc, -1, base};
   ring_copy(L, base, a, base, true);
@@ -408,7 +409,8 @@ void Model::Impl::half_rest(Half& h, int L) {
       attn::compressor_carry(reinterpret_cast<const float*>(tail), reinterpret_cast<const float*>(tail + kCompTail), r.pos + M - 16, 16,
                              attn::CompressorCarry{k.carry_kv, k.carry_sc}, st);
     } else {
-      attn::compressor_emit(r.ckvf, r.cscf, r.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(), k.compressed(), k.keys(), nullptr, 0, st);
+      attn::compressor_emit(r.ckvf + (size_t)h.skip * kHead, r.cscf + (size_t)h.skip * kHead, r.pos + h.skip, M - h.skip, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(), k.compressed(),
+                            k.keys(), nullptr, 0, st);
     }
   }
   if (idx_src(L)) index_p(L, a, M, true);
@@ -416,7 +418,7 @@ void Model::Impl::half_rest(Half& h, int L) {
   const int* tk = L < 2 ? nullptr : r.topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
   uint8_t* wide = Q >= 128 ? reinterpret_cast<uint8_t*>(r.qa + (rank == 0 ? (size_t)Q * kQLora : 0)) : nullptr;  // as attention_p
-  rowattn::attend(rw, n, Q, r.q, r.pos + r0, tab, win, ckv, tk ? tk + r0 * kIdxTopk : nullptr, kmax, r.o, st, wide);
+  rowattn::attend(rw, n, Q, r.q, r.pos + r0, tab, win, ckv, tk ? tk + r0 * kIdxTopk : nullptr, kmax, r.o, st, wide, runup::low(p.own_slice().up));
   ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
   for (const auto& sn : h.snaps) {
     const size_t off = (size_t)(sn.first - kSnapRows - base);
@@ -536,7 +538,7 @@ void Model::Impl::both_down(Half& A, Half& B, int L) {
 // The window rows other ranks read, as runs. false: too many runs.
 template <class H>
 static bool window_box(H& h, int rank, size_t room, bool last) {
-  const int back = h.a - std::max(0, h.a - 127);  // the window's rows before the pass
+  const int back = h.a - h.base;  // the window's rows before the pass
   h.mine.n = h.theirs.n = h.box_rows = 0;
   for (int k = 0; k < kRanks; ++k) {
     const int lo = std::min(h.M, k * h.rq), hi = std::min(h.M, lo + h.rq);
@@ -582,6 +584,7 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
     Half& x = h[k];
     x.rs = set[k];
     x.a = k ? a + first : a, x.M = k ? M - first : first;
+    x.base = runup::base(p.own_slice().up, x.a, attn::kWindow), x.skip = runup::skip(p.own_slice().up, x.a, x.M);
     x.rq = q_rows(x.M), x.r0 = rank * x.rq, x.n = std::max(0, std::min(x.rq, x.M - x.r0));
     x.keys = p.ev_two[k][0], x.routes = p.ev_two[k][1], x.sums = p.ev_two[k][2], x.cells = p.ev_two[k][3];
     for (const auto& sn : snaps)

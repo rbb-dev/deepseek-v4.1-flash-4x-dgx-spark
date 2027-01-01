@@ -23,6 +23,7 @@ keeps a restart point where it left its base, so the next one that begins the sa
      too, and (with --logs and DSGB10_LOG_DETAIL=1) rank 0's line names the fork's read a brief reader; --gap-rule off (an engine
      without the gap rule) wants the fork's wait over 1.5 s. --decoders 8 runs step 7 beside eight.
 
+The engine runs DSGB10_RUN_UP=0.
 --expect new: an engine with the rule; --expect old: one without it (the forks of B and D reuse less). An engine without it fails
 --expect new at what they reuse, and one with it fails --expect old there.
 

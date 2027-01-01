@@ -555,10 +555,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const bool rows = rowattn::by_rows(row_attn, L, M, Q, p.rs->cap);  // the attention by rows; else by heads
   const rowattn::Weights rw{g.wqb, g.sqb, g.woa, g.soa, g.wob, g.sob, g.sink};
   // this rank's rows of wq_a, wkv and the compressor (all of each), then every row by one all-gather
-  const int ncomp = kv_src(L) && win_lo < 0 ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  const runup::Cut up = win_lo >= 0 ? runup::Cut{win_lo, a + M} : p.own_slice().up;  // win_lo: the replay, whose rows store nothing
+  const int skip = runup::skip(up, a, M), ncomp = kv_src(L) && skip < M ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   if (n > 0) attn_in_p(L, ncomp);
   // the window: 127 positions before the chunk, then its own keys
-  const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
+  const int base = runup::base(up, a, attn::kWindow);
   const attn::Rope tab = L < 2 ? plain() : yarn();
   const attn::Window win{p.rs->lin_kv, p.rs->lin_sc, -1, base};
   if (n > 0) {  // packed before they travel
@@ -588,8 +589,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (ncomp) {
     const KvSrc& k = kvs[kv_slot(L)];
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    attn::compressor_emit(p.rs->ckvf, p.rs->cscf, p.rs->pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(),
-                          k.compressed(), k.keys(), nullptr, 0, st);
+    attn::compressor_emit(p.rs->ckvf + (size_t)skip * kHead, p.rs->cscf + (size_t)skip * kHead, p.rs->pos + skip, M - skip, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc},
+                          yarn(), k.compressed(), k.keys(), nullptr, 0, st);
   }
   // queries: wq_b; the index layers' top-k
   if (!rows) {
@@ -604,7 +605,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (rows) {
     // the widened window keys, in the place of another rank's rows of qa (by rows only this rank's are made): Q x 2,560 bytes hold (Q + 127) x 1,024 from 85 rows on
     uint8_t* wide = Q >= 128 ? reinterpret_cast<uint8_t*>(p.rs->qa + (rank == 0 ? (size_t)Q * kQLora : 0)) : nullptr;
-    rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->o, st, wide);
+    rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->o, st, wide, runup::low(up));
   } else
     dsk::sparse_attn_p(U(p.rs->q), p.rs->pos, M, tab, win, ckv, tk, kmax, w.sink, U(p.rs->o), st, std::max(win_lo, 0));
   // the window's last 256 positions back into the ring; snapshots of it inside the chunk
@@ -837,6 +838,8 @@ void Model::Impl::ced_project(int M) {
   Prefill& p = *pf;
   constexpr int L = 20;
   const LayerW& w = lw[L];
+  const int skip = runup::skip(p.own_slice().up, p.a_cur, M);
+  if (skip == M) return;
   if (p.n > 0) {
     dsk::gemm_bf16_p(p.rs->y, p.n, p.pl[L].ckv, kHead, kDim, p.rs->ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.rs->ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16
@@ -857,7 +860,7 @@ void Model::Impl::ced_project(int M) {
   }
   const comm::AgSeg ag{p.rs->ckvf + (size_t)p.r0 * kHead, p.rs->ckvf, (size_t)p.rq * kHead * 4};
   comm::allgather_multi(ch, &ag, 1, st);
-  attn::compressor_emit(p.rs->ckvf, p.rs->cscf, p.rs->pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(),
+  attn::compressor_emit(p.rs->ckvf + (size_t)skip * kHead, p.rs->cscf + (size_t)skip * kHead, p.rs->pos + skip, M - skip, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(),
                         k.compressed(), k.keys(), nullptr, 0, st);
 }
 
@@ -1114,12 +1117,15 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (hist.end() < a + M) die("model: prefill [%d, %d) with %d tokens", a, a + M, hist.end());
   if (a < hist.base) die("model: prefill [%d, %d), history held from %d", a, a + M, hist.base);
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
+  const runup::Cut up = p.own_slice().up;
+  if (const char* const why = runup::refused(up, a, M, ced, sp != nullptr, kReplay)) die("model: a prefill of [%d, %d) read from %d, new from %d: %s", a, a + M, up.from, up.first, why);
   if (ced && sp && a + M < kReplay) die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, kReplay);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
   const int set = two ? -1 : prefill_set(a, M);
   std::vector<std::pair<int, const std::vector<uint32_t>*>> snaps;
   for (int s : snap_pos) {
     if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
+    if (s < up.first) die("model: snapshot at %d before the first new row %d", s, up.first);
     if (const std::vector<uint32_t>* b = state_snap_buf(handle, s)) {  // none: no room
       // a pass of the encoder writes layers 0-19 of it: the rest reads as zero on every rank, whatever its numbers held
       if (ced && !(sp && s == a + M)) bk_zero(*b, core->snap_bytes());
@@ -1352,17 +1358,20 @@ void Model::prefill_lookup(int a, int M, int rows_set) {
 }
 
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
-                        float ablit, int rows_set) {
+                        float ablit, int rows_set, runup::Cut up) {
   if (prefill_paused(rows_set)) die("model: a chunk on row set %d beside the paused one", rows_set);
+  d_->prefill_alloc();
+  d_->pf->slice[rows_set].up = up;
   return d_->prefill(a, M, sp, handle, snaps, ced, ablit, rows_set);
 }
 
-uint64_t Model::prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut) {
+uint64_t Model::prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut, runup::Cut up) {
   d_->prefill_alloc();
   if (rows_set < 0 || rows_set > 1 || prefill_paused(rows_set)) die("model: a chunk on row set %d, where one is paused or none is held", rows_set);
   Prefill::Slice& s = d_->pf->slice[rows_set];
   s.base = 0, s.layers = kEncoderLayers, s.replay = sp || !ced ? kLayers - kEncoderLayers : 0, s.rows = M;
-  if (cut <= 0) return prefill(a, M, sp, handle, snaps, ced, ablit, rows_set);
+  if (cut <= 0) return prefill(a, M, sp, handle, snaps, ced, ablit, rows_set, up);
+  s.up = up;
   s.cut = cut, s.n = ~0ull, s.was = false;
   const Sampling keep = sp ? *sp : Sampling{};
   const bool sample = sp != nullptr;

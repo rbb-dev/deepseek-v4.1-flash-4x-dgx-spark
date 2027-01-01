@@ -526,7 +526,7 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
   if (!(c.flags & kPfResume)) m.prefill_apart((c.flags & kPfApart) != 0), m.prefill_from((int)(c.flags / kPfFrom & 127) * 64);
   const uint64_t n = (c.flags & kPfResume) ? m.prefill_resume(c.cut, c.rows_set)
                                            : m.prefill_slice(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
-                                                             c.sp.ablit, c.rows_set, c.cut);
+                                                             c.sp.ablit, c.rows_set, c.cut, {c.from, c.first});
   if (c.next > 0 && !(c.flags & kPfResume)) m.prefill_lookup(c.pos0 + c.rows, c.next, c.rows_set);  // a piece's first command asked for it
   if (c.flags & kPfWatch) mem_watch_run(m.rank());  // the chunk is queued: the reading and the all-gather go beside the device's work
   return n;

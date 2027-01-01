@@ -10,6 +10,7 @@ distances d back, each with new tokens after the fork point:
     from the fork point, and at most snap_every inside the dense last 8 * snap_every;
   - a short fork far back (fewer than 128 new positions) too, a divergence of the session itself, and
     a turn at that divergence's prompt end.
+The engine runs DSGB10_RUN_UP=0 (run_up_gpu.py has the other restart).
 
   python3 engine/server/tests/snap_test.py [--ced] [--n 40000]
   python3 engine/server/tests/snap_test.py --far 131072,250000 [--snap-all]   # timing only: forks far

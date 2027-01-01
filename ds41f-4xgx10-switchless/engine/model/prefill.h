@@ -7,6 +7,7 @@
 #include "model/coroutine.h"
 #include "model/impl.h"
 #include "model/own_rows.h"
+#include "model/run_up.h"
 
 namespace model::detail {
 
@@ -184,6 +185,7 @@ struct Prefill {
     int layers = kEncoderLayers;  // the chunk's
     int replay = 0;     // its replay's
     int rows = 0;       // rows of the part in progress
+    runup::Cut up;      // the chunk's first rows, when it begins before its first new one
     bool inside = false;          // the call in progress is the chunk's (else: another chunk's, while it is paused)
     bool was = false;             // it paused
     bool drop = false;            // let go of: its calls only put back what they took

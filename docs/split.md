@@ -52,15 +52,14 @@ is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in 
 
 ## How the imager runs
 
-- **At a request's end.** The conversation has come to rest: the pause that end makes carries one more command that images what the
-  conversation has no copy of, at most 32 units (a chunk's quarter or a window bookmark's slice is one, an end bookmark's three), and
-  every Spark waits for its own image stream before the command ends. What the conversation did not need of the 32 goes to the
-  conversation that has waited longest. Beside the image encoder (images queued or running on it, or a reader waiting for one or for an output slot) the copy takes the units
-  the last copy beside it allowed, as the copy between two decoding runs does: halved over 2.5 ms (never under 4), doubled under 1.5 ms
-  up to 32; it is never skipped, so a conversation is written when it rests, and what it leaves goes to the gap copy and the next ends.
-- **Between two decoding runs.** While requests decode, the gap between two of their runs carries one such command for what earlier
-  ends left: at most 32 units of the conversation that has waited longest, once per gap and at most every 250 ms, and never while a
-  prompt is being read or its images encoded. A copy that took over 2.5 ms halves the next one's units (never under 4).
+- **While others compute** nothing is written at a request's end. A conversation waits at most 5 minutes, counted from its first piece
+  without a copy; a new question does not start the time again. Then the next gap carries its copy: the time between two decoding runs,
+  between two parts of a prompt or between two requests. If no gap comes for a second, a run is ended for it. One command writes at
+  most 32 units (a chunk's quarter or a window bookmark's slice is one, an end bookmark's three), the longest waiting first, once per
+  gap and at most every 250 ms, and every Spark waits for its own image stream before the command ends. A copy that took over 2.5 ms
+  halves the next one's units (never under 4), one under 1.5 ms doubles them; copies beside the image encoder keep a count of their own.
+- **When memory gets short.** At least an eighth of the pool is free or has its copy. Below that every gap carries a copy without waiting
+  for the 5 minutes, the conversation unused for longest first.
 - **Idle:** when nothing is in flight, queued, waiting or arriving, an idle command queues up to `--kv-split-budget` blocks
   (16, at least 3: a conversation's end marker is 3 blocks, 2 without the draft module's windows), back to back. The same runs while the requests present only wait (for their images, or for memory) and nothing can be
   computed for them.
@@ -77,7 +76,7 @@ is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in 
   steps, one way.
 - **The budget is agreed.** It is counted in units of 786,432 B (the end bookmark's image is three units, two without the draft module's windows) and every Spark queues
   exactly the same images. An idle command settles up to the smallest reading of the four image streams, so nothing is marked
-  early anywhere; a command at a request's end or for a short consumer waits for its own stream on every Spark and settles there.
+  early anywhere; a command in a gap or for a short consumer waits for its own stream on every Spark and settles there.
   With requests in flight a piece that several conversations share is left clean and unmarked; an idle command marks it.
 
 ## Eviction and admission
@@ -114,14 +113,14 @@ the request's begin, back to back.
 
 ## What it logs and reports
 
-- At the start: `serve: kv split MODE: ...` with the units a request's end images, the idle command's size, and whether pieces
+- At the start: `serve: kv split MODE: ...` with the units a gap images, the idle command's size, and whether pieces
   are marked free where they lie or evicted clean; the split's buffers are one of the lines outside the store.
-- Once a minute when any was made: `serve: SSD copies in pauses: N at requests' ends (U units, mean X ms, longest Y ms); M for
+- Once a minute when any was made: `serve: SSD copies in pauses: N in gaps (U units, mean X ms, longest Y ms); M for
   consumers that were short (...)`. A consumer's copy also prints its own line.
 - STATS (and so the dashboard's tooltips): `ghost_numbers`, `split_pieces_total` (pieces marked), `revives_total` (ghosts taken
   back with no read), `returns_read_total` (returns that read the SSDs), `conv_split`, `split_deferred_total`,
   `clean_numbers`, `image_pending`, `image_waits_total`, `split_reader_waits_total`, and the copies made in pauses:
-  `rest_copies_total`, `rest_copy_units_total`, `rest_copy_us_total`, `rest_copy_max_us` (at requests' ends and between decoding runs) and the
+  `rest_copies_total`, `rest_copy_units_total`, `rest_copy_us_total`, `rest_copy_max_us` (in gaps) and the
   same four `take_...` for consumers that were short (`split_rides_total` is always 0).
 - The dashboard: CONVERSATIONS counts the conversations whose whole cache has a copy on the SSDs, in memory or not; CONTEXT CACHE's tooltip says how many GiB of
   free chunks still hold a ghost's bytes; the CACHE chart and CACHE HITS tile split prompt tokens into memory and SSD, and

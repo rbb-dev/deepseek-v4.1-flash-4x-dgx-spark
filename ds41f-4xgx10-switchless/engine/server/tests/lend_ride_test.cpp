@@ -375,7 +375,7 @@ uint64_t Model::prompt_end_sample(int, const Sampling&) {
 }
 void Model::prefill_apart(bool) {}
 void Model::prefill_from(int) {}
-uint64_t Model::prefill_slice(int, int M, const Sampling* sp, int, const std::vector<int>&, bool, float, int set, int cut) {
+uint64_t Model::prefill_slice(int, int M, const Sampling* sp, int, const std::vector<int>&, bool, float, int set, int cut, runup::Cut) {
   if (D.pass[set].at) stop("a pass on the row set of a paused one");
   D.pass[set] = {D.slot, M, 0, 0, sp ? 20 : 0};
   return pass_to(cut, set);

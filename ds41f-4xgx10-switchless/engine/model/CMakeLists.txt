@@ -38,6 +38,10 @@ target_include_directories(l2pf_skip_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(exact_rule_test tests/exact_rule_test.cpp)
 target_include_directories(exact_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# A changed text read from before the change (run_up.h): which rows, keys and stored entries are true; host only, no GPU
+add_executable(run_up_test tests/run_up_test.cpp)
+target_include_directories(run_up_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # What a rank needs of a prompt pass's token rows and Engram cells (own_rows.h): four ranks' plans put together, against the whole; host only, no GPU
 add_executable(own_rows_test tests/own_rows_test.cpp)
 target_include_directories(own_rows_test PRIVATE ${CMAKE_SOURCE_DIR})

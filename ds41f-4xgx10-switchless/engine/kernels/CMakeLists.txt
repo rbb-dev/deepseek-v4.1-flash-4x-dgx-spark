@@ -5,6 +5,7 @@
 
 add_library(dsk_kernels STATIC
   act_quant.cu
+  copy_pieces.cu
   gemv_fp8.cu fp8z.cu
   moe.cu
   gemv16.cu
@@ -26,6 +27,8 @@ target_link_libraries(dsk_kernels PUBLIC dsgb10_comm)
 # The packed 8-bit weights on one GB10 (stop the engine first): every byte back, the products bit for bit, a control; --time (tests/fp8z_test.cu)
 add_executable(fp8z_test EXCLUDE_FROM_ALL tests/fp8z_test.cu)
 target_link_libraries(fp8z_test dsk_kernels)
+add_executable(copy_pieces_test EXCLUDE_FROM_ALL tests/copy_pieces_test.cu)
+target_link_libraries(copy_pieces_test dsk_kernels)
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)
 

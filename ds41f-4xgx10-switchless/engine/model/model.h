@@ -22,6 +22,7 @@
 #include "model/img_results.h"
 #include "model/ops.h"
 #include "model/prefill_profile.h"
+#include "model/run_up.h"
 #include "model/vit_slots.h"
 #include "weights/loader.h"
 
@@ -635,7 +636,7 @@ class Model {
   void aliased(size_t* tensors, size_t* bytes) const;
   // ablit: the chunk's session's Sampling::ablit (every chunk carries it; sp only the one that samples)
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
-                   bool ced = false, float ablit = 0.f, int rows_set = 0);
+                   bool ced = false, float ablit = 0.f, int rows_set = 0, runup::Cut up = {});
   // Several short prompts in one pass, each with the bits it gets alone (prefill_group.cu).
   // At most kGroupMax prompts and group_rows_cap() rows. SampleOut::row[k] is prompt k's first token.
   static constexpr int kGroupMax = 16, kGroupRows = 2400;
@@ -643,14 +644,16 @@ class Model {
   uint64_t prefill_group(const GroupPrompt* g, int n);
   // Tests: digests of the state a prompt leaves.
   std::array<uint64_t, 4> state_digest(int n);
+  uint64_t prompt_end_digest(int k);  // tests: the last row the head read for prompt k
   // The end of a prompt, kept (server/kept_end.h): prompt k of the last pass into entry i,
   // entry i into the current slot, the first token from there.
   static constexpr int kPromptEnds = 256;
   void prompt_end_keep(int i, int k, int end);
   void prompt_end_take(int i, int end);
   uint64_t prompt_end_sample(int end, const Sampling& sp);
-  // Pauses before layer `cut` (0: none); ~0: paused.
-  uint64_t prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut);
+  // Pauses before layer `cut` (0: none); ~0: paused. up: run_up.h
+  uint64_t prefill_slice(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, float ablit, int rows_set, int cut,
+                         runup::Cut up = {});
   uint64_t prefill_resume(int cut, int rows_set);
   // Lets go of the chunk paused there: its rows, the slot's
   // rings and the bookmarks it began are not to be used.
@@ -822,6 +825,7 @@ class Model {
   int image_room_pieces(int maxn) const;  // the most pieces (up to maxn) staging takes now
   uint64_t image_pending() const;  // image jobs queued and not settled
   int image_todo(int h) const;     // pieces of h with no image and none queued
+  uint64_t images_made() const;    // split_stats().imaged alone
   uint64_t image_done() const;  // this rank's reading: the highest command whose work on the image stream has ended (no wait)
   bool image_room(size_t bytes) const;
   uint64_t image_seq() const;   // image commands queued so far

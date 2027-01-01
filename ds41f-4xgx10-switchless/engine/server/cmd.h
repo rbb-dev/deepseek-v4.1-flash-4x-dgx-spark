@@ -148,6 +148,7 @@ struct Cmd {
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
   int32_t cut = 0;         // kCmdPrefill: pause before this layer (0: none)
+  int32_t from = -1, first = 0;  // kCmdPrefill: model::runup::Cut
   // kCmdPrefill: the set of row-sized buffers the chunk and its look-ahead run on: 0 the standing set (--prefill-rows), 1 the
   // set lent by the pool (--prefill-rows-max). One value for a request's every piece, the same on every rank.
   int32_t rows_set = 0;

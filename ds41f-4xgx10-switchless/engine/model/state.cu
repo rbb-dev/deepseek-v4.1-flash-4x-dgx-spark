@@ -763,7 +763,8 @@ void Model::Impl::bk_copy(const Nums& n, size_t off, uint8_t* dev, size_t bytes,
   while (bytes) {
     const size_t m = std::min(bytes, sgeom::kBk - off % sgeom::kBk);
     uint8_t* b = bk_at(n, off);
-    CUDA_CHECK(cudaMemcpyAsync(to_bk ? b : dev, to_bk ? dev : b, m, cudaMemcpyDeviceToDevice, use));
+    if (bk_pieces && !on) bk_pieces->add(to_bk ? b : dev, to_bk ? dev : b, m);
+    else CUDA_CHECK(cudaMemcpyAsync(to_bk ? b : dev, to_bk ? dev : b, m, cudaMemcpyDeviceToDevice, use));
     off += m, dev += m, bytes -= m;
   }
 }
@@ -899,26 +900,30 @@ void Model::Impl::state_snap(int h, int pos) {
   if (pos < kSnapRows) die("state: snapshot at %d", pos);
   const Nums* b = core->snap_buf(h, pos);
   if (!b) return;
-  for (int L = 0; L < kLayers; ++L) {
-    ring_rows(*this, ring_kv[L], *b, snap_kv_off(L), kHead, pos - kSnapRows, pos, true);
-    ring_rows(*this, ring_sc[L], *b, snap_sc_off(L), kHead / 32, pos - kSnapRows, pos, true);
-  }
-  if (spec) spec_windows(*this, *spec, *b, kSnapBytes, pos - kSnapRows, pos, true);
+  bk_together([&] {
+    for (int L = 0; L < kLayers; ++L) {
+      ring_rows(*this, ring_kv[L], *b, snap_kv_off(L), kHead, pos - kSnapRows, pos, true);
+      ring_rows(*this, ring_sc[L], *b, snap_sc_off(L), kHead / 32, pos - kSnapRows, pos, true);
+    }
+    if (spec) spec_windows(*this, *spec, *b, kSnapBytes, pos - kSnapRows, pos, true);
+  });
 }
 
 // The draft module's windows into the bookmark at pos, which the prefill took (none: not taken).
 void Model::Impl::state_snap_spec(int h, int pos) {
   const Nums* b = core->snap_peek(h, pos);
-  if (b) spec_windows(*this, *spec, *b, kSnapBytes, pos - kSnapRows, pos, true);
+  if (b) bk_together([&] { spec_windows(*this, *spec, *b, kSnapBytes, pos - kSnapRows, pos, true); });
 }
 
 void Model::Impl::state_restore(int h, int pos) {
   const Nums& b = core->snap_get(h, pos, true);
-  for (int L = 0; L < kLayers; ++L) {
-    ring_rows(*this, ring_kv[L], b, snap_kv_off(L), kHead, pos - kSnapRows, pos, false);
-    ring_rows(*this, ring_sc[L], b, snap_sc_off(L), kHead / 32, pos - kSnapRows, pos, false);
-  }
-  if (spec) spec_windows(*this, *spec, b, kSnapBytes, pos - kSnapRows, pos, false);
+  bk_together([&] {
+    for (int L = 0; L < kLayers; ++L) {
+      ring_rows(*this, ring_kv[L], b, snap_kv_off(L), kHead, pos - kSnapRows, pos, false);
+      ring_rows(*this, ring_sc[L], b, snap_sc_off(L), kHead / 32, pos - kSnapRows, pos, false);
+    }
+    if (spec) spec_windows(*this, *spec, b, kSnapBytes, pos - kSnapRows, pos, false);
+  });
 }
 
 void Model::Impl::state_snap_end(int h, int pos) {
@@ -930,16 +935,18 @@ void Model::Impl::state_snap_end(int h, int pos) {
 // The current unit's rings and carries (and the draft module's windows) into the end bookmark's numbers `e`.
 void Model::Impl::fill_end(const Nums& e0) {
   const Nums* e = &e0;
-  size_t off = 0;
-  for (int L = 0; L < kLayers; ++L, off += kRingBytes) {
-    bk_copy(*e, off, ring_kv[L], (size_t)attn::kRing * kHead, true);
-    bk_copy(*e, off + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32, true);
-  }
-  for (int k = 0; k < kKvSlots; ++k, off += kCarryBytes) {
-    bk_copy(*e, off, reinterpret_cast<uint8_t*>(kvs[k].carry_kv), kCarryBytes / 2, true);
-    bk_copy(*e, off + kCarryBytes / 2, reinterpret_cast<uint8_t*>(kvs[k].carry_sc), kCarryBytes / 2, true);
-  }
-  if (spec) spec_windows(*this, *spec, *e, kEndBytes, -1, 0, true);
+  bk_together([&] {
+    size_t off = 0;
+    for (int L = 0; L < kLayers; ++L, off += kRingBytes) {
+      bk_copy(*e, off, ring_kv[L], (size_t)attn::kRing * kHead, true);
+      bk_copy(*e, off + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32, true);
+    }
+    for (int k = 0; k < kKvSlots; ++k, off += kCarryBytes) {
+      bk_copy(*e, off, reinterpret_cast<uint8_t*>(kvs[k].carry_kv), kCarryBytes / 2, true);
+      bk_copy(*e, off + kCarryBytes / 2, reinterpret_cast<uint8_t*>(kvs[k].carry_sc), kCarryBytes / 2, true);
+    }
+    if (spec) spec_windows(*this, *spec, *e, kEndBytes, -1, 0, true);
+  });
 }
 
 // A request's conversation parked on the SSD (StoreCore::park): the unit `slot` holds h at position E; the rings are copied into the
@@ -951,16 +958,18 @@ bool Model::Impl::state_park(int h, int slot, int E) {
 
 void Model::Impl::state_restore_end(int h) {
   const Nums& end = core->end_get(h, true);
-  size_t off = 0;
-  for (int L = 0; L < kLayers; ++L, off += kRingBytes) {
-    bk_copy(end, off, ring_kv[L], (size_t)attn::kRing * kHead, false);
-    bk_copy(end, off + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32, false);
-  }
-  for (int k = 0; k < kKvSlots; ++k, off += kCarryBytes) {
-    bk_copy(end, off, reinterpret_cast<uint8_t*>(kvs[k].carry_kv), kCarryBytes / 2, false);
-    bk_copy(end, off + kCarryBytes / 2, reinterpret_cast<uint8_t*>(kvs[k].carry_sc), kCarryBytes / 2, false);
-  }
-  if (spec) spec_windows(*this, *spec, end, kEndBytes, -1, 0, false);
+  bk_together([&] {
+    size_t off = 0;
+    for (int L = 0; L < kLayers; ++L, off += kRingBytes) {
+      bk_copy(end, off, ring_kv[L], (size_t)attn::kRing * kHead, false);
+      bk_copy(end, off + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32, false);
+    }
+    for (int k = 0; k < kKvSlots; ++k, off += kCarryBytes) {
+      bk_copy(end, off, reinterpret_cast<uint8_t*>(kvs[k].carry_kv), kCarryBytes / 2, false);
+      bk_copy(end, off + kCarryBytes / 2, reinterpret_cast<uint8_t*>(kvs[k].carry_sc), kCarryBytes / 2, false);
+    }
+    if (spec) spec_windows(*this, *spec, end, kEndBytes, -1, 0, false);
+  });
 }
 
 // ---- Model's state_* : forwards to the core, and the copies of the bookmarks ---------------------------------------------------
@@ -1069,6 +1078,7 @@ void Model::ride_readings(uint64_t out[4]) const {
 bool Model::has_host_ring() const { return d_->host_ring != nullptr; }
 uint64_t Model::image_pending() const { return d_->core->image_pending(); }
 int Model::image_todo(int h) const { return d_->core->image_todo(h); }
+uint64_t Model::images_made() const { return d_->core->split_counts.imaged; }
 uint64_t Model::image_done() const { return d_->store_dev->image_done(); }
 bool Model::image_room(size_t bytes) const { return d_->store_dev->image_room(bytes); }
 uint64_t Model::image_seq() const { return d_->core->image_seq(); }

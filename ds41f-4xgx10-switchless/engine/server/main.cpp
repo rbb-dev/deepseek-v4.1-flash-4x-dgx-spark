@@ -69,7 +69,7 @@
 //                fleet file's RANK<r>_SPILL), prefill in
 //                chunks of --prefill-rows (default 8192 with CED, else 4096 as in the other modes),
 //                sampled decode. A planned stop (SIGTERM) writes every conversation to the file and the next start takes them
-//                back (docs/engine.md, "Kept sessions"); a conversation unused for --keep-days (30) is dropped (while serving too, as a mop-up); --keep-gib is
+//                back (docs/engine.md, "Kept sessions"); a conversation unused for --keep-days (3650) is dropped, also while serving; --keep-gib is
 //                accepted and ignored; --disk-tag T names the files rank<r>.T.spill, so that runs of another tag
 //                never touch them (the service's: service). --slots N: up to N requests decode
 //                together, a row each per step (one alone: with drafts). A request that comes while others decode
@@ -272,6 +272,7 @@
 #include "common/nap.h"
 #include "common/sieve.h"
 #include "server/serve.h"
+#include "server/restart_plan.h"
 #include "vision/vit_device.h"
 #include "weights/loader.h"
 
@@ -444,6 +445,7 @@ struct Args {
   std::string batch;             // --mode batch: the sessions' contexts
   bool batch_tf = false;         // --mode batch: teacher-forced, batch_rows rows of each session per step
   std::string group;             // --mode group: the groups' prompts
+  std::string runup;             // --mode runup: the changed texts
   int batch_rows = 1;
   std::string tree_probe;        // --mode spectf, EXPERIMENT: the probe's records
   int tree_sib = 0;
@@ -484,7 +486,7 @@ struct Args {
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
   bool extend = true;  // serve: --extend on|off (Extend context)
-  double keep_gib = 0, keep_days = 30;  // --keep-gib is accepted and ignored (the cache file is always kept whole); --keep-days is the age past which an idle conversation is dropped while serving
+  double keep_gib = 0, keep_days = 3650;  // --keep-gib: ignored; --keep-days: idle age to drop
   bool keep_gib_given = false;
   int snap_every = 1024, small_rows = 8;
   int slots = 1, slot = 0;  // session slots (model::Options::slots); the golden modes' slot
@@ -661,6 +663,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--slot") a.slot = std::atoi(val().c_str());
     else if (s == "--batch") a.batch = val();
     else if (s == "--group") a.group = val();
+    else if (s == "--runup") a.runup = val();
     else if (s == "--batch-tf") a.batch_tf = true;
     else if (s == "--batch-rows") a.batch_rows = std::atoi(val().c_str());
     else if (s == "--slice") a.slice = std::atoi(val().c_str()), a.slice_set = true;
@@ -760,7 +763,7 @@ Args parse(int argc, char** argv) {
     refuse_start("--prefill-rows-max takes 0 or a number of rows of at least --prefill-rows (%d)", a.prefill_rows);
   if (a.prefill_rows_max > 16384 || a.prefill_rows_max % 64)  // the ring holds the sums of so many rows; the set's arrays are used in halves
     refuse_start("--prefill-rows-max takes a multiple of 64 up to 16384");
-  if (a.prefill_rows_max == a.prefill_rows || a.mode != "serve" || a.exact) a.prefill_rows_max = 0;  // no second set: the engine as it is
+  if (a.prefill_rows_max == a.prefill_rows || (a.mode != "serve" && a.mode != "runup") || a.exact) a.prefill_rows_max = 0;  // no second set: the engine as it is
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
     refuse_start("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) refuse_start("--keep-gib must be >= 0 and --keep-days > 0");
@@ -1276,6 +1279,16 @@ int main(int argc, char** argv) {
   const std::string disk_tag = a.disk_tag.empty() ? "" : "." + a.disk_tag;
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
   uint64_t store_numbers = 0;  // serve: the store's size, for STATS
+  // The second set of the prompt's row buffers, borrowed from the pool (model/rows_lend.cu)
+  const auto borrow_rows = [&] {
+    int st = m.tenant_lend(model::lend::kTenantPrefill, model::Model::kLendBegin, m.prefill_loan_mib());
+    while (st == model::Model::kLendPending) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      st = m.tenant_lend(model::lend::kTenantPrefill, model::Model::kLendPoll, 0);
+    }
+    std::printf("rank %d: prefill rows: %lld MiB asked for (chunks of up to %d rows), status %d: %s\n", a.rank, (long long)m.prefill_loan_mib(), a.prefill_rows_max, st,
+                st == model::Model::kLendDone ? "the second set is made" : "chunks stay at the standing rows for now");
+  };
   if (a.mode == "serve") {
     if (a.spec) m.spec_graphs();
     const double gib = 1073741824.0;
@@ -1564,22 +1577,17 @@ int main(int argc, char** argv) {
 #ifdef DSGB10_TEST_FAULTS
     if (const char* g = std::getenv("DSGB10_LOAN_GATE"); g && std::atoi(g) == 1) loan_at_start = false;  // a test start: the loan is not asked for (serve.cpp test_loan_gate_)
 #endif
-    if (loan_at_start) {
-      int st = m.tenant_lend(model::lend::kTenantPrefill, model::Model::kLendBegin, m.prefill_loan_mib());
-      while (st == model::Model::kLendPending) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        st = m.tenant_lend(model::lend::kTenantPrefill, model::Model::kLendPoll, 0);
-      }
-      std::printf("rank %d: prefill rows: %lld MiB asked for (chunks of up to %d rows), status %d: %s\n", a.rank,
-                  (long long)m.prefill_loan_mib(), a.prefill_rows_max, st,
-                  st == model::Model::kLendDone ? "the second set is made" : "chunks stay at the standing rows for now");
-    }
+    if (loan_at_start) borrow_rows();
     if (a.rank == 0)  // the pool's tenants (lend.h's table), one line each
       for (const model::Model::TenantRow& t : m.tenant_rows())
         std::printf("store tenant %d, %s (%s, %s): %d groups of %.0f MiB (%.0f MiB held by its body), %d in flight\n", t.id, model::lend::tenant_name(t.id),
                     t.kind == model::lend::kKindHost ? "host memory" : t.kind == model::lend::kKindOutside ? "outside the engine" : "device memory",
                     t.standing == model::lend::kRequired ? "required" : t.standing == model::lend::kCache ? "cache" : "on demand", t.groups,
                     m.group_bytes() / 1048576.0, t.size_bytes / 1048576.0, t.pending);
+  }
+  if (a.mode == "runup" && m.prefill_loan_mib() > 0) {
+    m.state_reserve((size_t)(m.prefill_loan_groups() + 1) * m.group_bytes());  // what the second set borrows, beside every slot's lines
+    borrow_rows();
   }
   ring.barrier();
   if (a.mode == "serve" && a.node_stats_port > 0) {  // the dashboard's node sampler (server/node_stats.h)
@@ -1925,6 +1933,140 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  const auto in_slot = [&](Cmd c, int slot) {
+    c.slot = slot;
+    bcast(ring, c);
+    m.use_slot(slot);
+  };
+  const auto tokens = [&](int slot, const std::vector<int32_t>& t) {
+    Cmd c{};
+    c.op = kCmdTokens, c.n = (int)t.size();
+    in_slot(c, slot);
+    std::vector<int32_t> v = t;
+    bcast_payload(ring, v.data(), v.size() * 4, 0);
+    m.set_tokens(0, c.n, v.data());
+  };
+  using Digest = std::array<std::array<uint64_t, 4>, 4>;  // the four ranks' Model::state_digest
+  const auto digest = [&](int slot, int n, std::array<uint64_t, 4> out[4]) {
+    Cmd c{};
+    c.op = kCmdDigest, c.pos0 = n;
+    in_slot(c, slot);
+    run_digest(ring, m, c, out);
+  };
+  static const char* const kPart[4] = {"windows", "entries", "carries", "draft windows"};
+  const auto same_row = [](const model::SampleOut& x, int i, const model::SampleOut& y, int j) {
+    return !std::memcmp(&x.row[i], &y.row[j], sizeof x.row[i]) && !std::memcmp(x.top_id[i], y.top_id[j], sizeof x.top_id[i]) &&
+           !std::memcmp(x.top_lp[i], y.top_lp[j], sizeof x.top_lp[i]);
+  };
+  // A text changed from position q on, read from before q, against the same text read whole in another slot: every rank's state and
+  // the first token (model/run_up.h). --runup q+new[:set],...; --slots 2 and more, --spec for the draft windows.
+  if (a.mode == "runup") {
+    constexpr int kNeeded = model::runup::rows(model::detail::kEncoderLayers, ::attn::kWindow), kReplay = model::detail::kReplay;
+    static_assert(kNeeded == restartplan::kRunUpRows);
+    constexpr int kTries[] = {kNeeded, 2 * kNeeded, kReplay, 640, 1280, 1920, 2400, 2540};
+    if (!a.big || a.slots < 2) die("runup: --big and --slots 2");
+    int bad = 0, cases = 0;
+    size_t at = 0;
+    const auto say = [&](bool ok, const char* fmt, auto... v) {
+      bad += !ok, std::printf(ok ? "ok   " : "FAIL "), std::printf(fmt, v...), std::printf("\n"), std::fflush(stdout);
+    };
+    const auto diff_of = [&](const Digest& x, const Digest& y) {
+      std::string d;
+      for (int r = 0; r < 4; ++r)
+        for (int i = 0; i < 4; ++i)
+          if (x[r][i] != y[r][i]) d += " rank " + std::to_string(r) + " " + kPart[i];
+      return d;
+    };
+    for (const char* s = a.runup.c_str(); *s;) {
+      char* e = nullptr;
+      const int q = (int)std::strtol(s, &e, 10), add = *e == '+' ? (int)std::strtol(e + 1, &e, 10) : 0, n = q + add;
+      int set = m.prefill_rows_cap(1) > 0 && add + kNeeded >= model::Model::pair_rows();
+      if (*e == ':') set = (int)std::strtol(e + 1, &e, 10);
+      if (q < 2 || q % 2 || add < kReplay || n > a.max_ctx - 64 || set < 0 || set > 1 || (*e && *e != ',')) die("runup: --runup %s", a.runup.c_str());
+      s = *e ? e + 1 : e;
+      const int cap = m.prefill_rows_cap(set);
+      if (cap < 1) die("runup: no second set of row buffers (--prefill-rows-max)");
+      ++cases;
+      std::vector<int32_t> old(n), now(n);
+      for (int i = 0; i < n; ++i) old[i] = toks[(at + i) % (size_t)L], now[i] = i < q ? old[i] : toks[(at + 331 + n + i) % (size_t)L];
+      at += 331 + n;
+      if (now[q] == old[q]) now[q] = old[q] == 1000 ? 1001 : 1000;
+      model::Sampling sp;
+      sp.temperature = a.temp, sp.top_p = a.top_p, sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true), sp.seed = a.seed, sp.n_top = model::ops::kTopLogprobs;
+      // [from, to) in passes as the server cuts them; ms
+      const auto read = [&](int slot, int from, int to, model::runup::Cut up, model::SampleOut* o) {
+        const double t0 = now_s();
+        for (int pos = from; pos < to;) {
+          Cmd c{};
+          c.op = kCmdPrefill, c.pos0 = pos, c.rows = il::adjust_piece(cap, pos, to, true, cap), c.rows_set = set, c.sp = sp;
+          c.from = up.from, c.first = up.first;
+          pos += c.rows;
+          c.next = std::min(cap, to - pos), c.flags = kPfCed | (o && pos == to ? kPfSample : 0);
+          in_slot(c, slot);
+          wd.started = now_s();
+          const uint64_t k = run_prefill(m, c);
+          if (k != ~0ull) *o = m.wait(k);
+          m.drain();
+          wd.started = 0;
+        }
+        return 1e3 * (now_s() - t0);
+      };
+      const auto state = [&](int slot) {
+        Digest d;
+        digest(slot, n, d.data());
+        return d;
+      };
+      constexpr int A = 0, B = 1;
+      model::SampleOut first{}, o{};
+      tokens(A, now);
+      const double whole_ms = read(A, 0, n, {}, &first);
+      const Digest want = state(A);
+      tokens(B, old);
+      read(B, 0, n, {}, &o);
+      const Digest before = state(B);
+      say(!diff_of(before, want).empty(), "%d+%d set %d: CONTROL the text before the change leaves another state", q, add, set);
+      const auto from_of = [&](int rows) { return model::runup::Cut{std::max(0, q - rows), q}; };
+      for (const int rows : kTries) {
+        const model::runup::Cut up = from_of(rows);
+        if (rows != kNeeded && rows > q) continue;
+        if (rows != kNeeded) {  // the old text again
+          tokens(B, old);
+          read(B, from_of(kNeeded).from, n, from_of(kNeeded), &o);
+          if (const std::string d = diff_of(state(B), before); !d.empty()) say(false, "%d+%d set %d: back to the old text: differs:%s", q, add, set, d.c_str());
+        }
+        tokens(B, now);
+        const double ms = read(B, up.from, n, up, &o);
+        std::string d = diff_of(state(B), want);
+        if (!same_row(o, 0, first, 0)) d += " first token";
+        const std::string res = d.empty() ? "the state and first token of a whole read" : "differs:" + d;
+        if (rows >= kNeeded) say(d.empty(), "%d+%d set %d: %d rows before the change: %s (%.0f ms, a whole read %.0f)", q, add, set, rows, res.c_str(), ms, whole_ms);
+        else if (rows == kReplay) say(!d.empty(), "%d+%d set %d: CONTROL %d rows before the change: %s", q, add, set, rows, res.c_str());
+        else std::printf("     %d+%d set %d: %d rows before the change: %s\n", q, add, set, rows, res.c_str());
+      }
+      // the run-up as a pass of its own, then the new rows as behind a restart point there
+      const model::runup::Cut up = from_of(kNeeded);
+      std::vector<double> one, alone, behind;
+      for (int i = 0; i < std::clamp(a.steps, 1, 5); ++i) {
+        tokens(B, now);
+        alone.push_back(read(B, up.from, q, up, nullptr));
+        behind.push_back(read(B, q, n, {}, &o));
+        if (i == 0) {
+          std::string d = diff_of(state(B), want);
+          if (!same_row(o, 0, first, 0)) d += " first token";
+          say(d.empty(), "%d+%d set %d: the rows before the change in a pass of their own: %s%s", q, add, set, d.empty() ? "the same" : "differs:", d.c_str());
+        }
+        tokens(B, now);
+        one.push_back(read(B, up.from, n, up, &o));
+      }
+      const auto median = [](std::vector<double> v) { return std::sort(v.begin(), v.end()), v[v.size() / 2]; };
+      std::printf("     TIME %d+%d set %d: the new rows behind a restart point there %.1f ms, with %d rows before them %.1f, those rows alone %.1f (medians of %zu)\n", q, add, set,
+                  median(behind), q - up.from, median(one), median(alone), one.size());
+    }
+    bcast(ring, Cmd{});
+    std::printf("%s --mode runup: %d texts, %d failed\n", bad || !cases ? "FAIL" : "PASS", cases, bad);
+    return bad || !cases ? 1 : 0;
+  }
+
   if (a.mode == "group") {
     struct Prompt {
       int a = 0, M = 0;
@@ -1951,25 +2093,6 @@ int main(int argc, char** argv) {
       q = *e ? e + 1 : e;
     }
     if (!a.big) die("group: through the prefill path (--big)");
-    auto in_slot = [&](Cmd c, int slot) {
-      c.slot = slot;
-      bcast(ring, c);
-      m.use_slot(slot);
-    };
-    auto tokens = [&](int slot, const std::vector<int32_t>& t) {
-      Cmd c{};
-      c.op = kCmdTokens, c.n = (int)t.size();
-      in_slot(c, slot);
-      std::vector<int32_t> v = t;
-      bcast_payload(ring, v.data(), v.size() * 4, 0);
-      m.set_tokens(0, c.n, v.data());
-    };
-    auto digest = [&](int slot, int n, std::array<uint64_t, 4> out[4]) {
-      Cmd c{};
-      c.op = kCmdDigest, c.pos0 = n;
-      in_slot(c, slot);
-      run_digest(ring, m, c, out);
-    };
     // positions [p0, p0 + M) of slot's tokens in a pass of their own
     auto alone = [&](int slot, int p0, int M, const model::Sampling& sp, model::SampleOut* o) {
       Cmd c{};
@@ -1999,10 +2122,6 @@ int main(int argc, char** argv) {
       tokens(slot, t);
       if (p.a > 0) alone(slot, 0, p.a, p.sp, nullptr);
     };
-    auto row_equal = [](const model::SampleOut& x, int i, const model::SampleOut& y, int j) {
-      return !std::memcmp(&x.row[i], &y.row[j], sizeof x.row[i]) && !std::memcmp(x.top_id[i], y.top_id[j], sizeof x.top_id[i]) &&
-             !std::memcmp(x.top_lp[i], y.top_lp[j], sizeof x.top_lp[i]);
-    };
     int bad = 0;
     auto median = [](std::vector<double> v) { return std::sort(v.begin(), v.end()), v.empty() ? 0.0 : v[v.size() / 2]; };
     for (size_t q = 0; q < groups.size(); ++q) {
@@ -2018,7 +2137,6 @@ int main(int argc, char** argv) {
         alone(A + k, g[k].a, g[k].M, g[k].sp, &g[k].first);
         digest(A + k, g[k].a + g[k].M, g[k].state);
       }
-      static const char* const kPart[4] = {"windows", "entries", "carries", "draft windows"};
       for (int wrong = 0; wrong < 2; ++wrong) {
         for (int k = 0; k < S; ++k) {
           std::vector<int32_t> t = g[k].t;
@@ -2051,8 +2169,8 @@ int main(int argc, char** argv) {
             alone(slot, from, model::detail::kReplay, g[k].sp, &x[way]);
             digest(slot, n, d[way]);
           }
-          if (!row_equal(x[0], 0, x[1], 0)) diff += " first token by the pass before";
-          if (g[k].M >= model::detail::kReplay && !row_equal(x[0], 0, g[k].first, 0)) diff += " first token from the first read's";
+          if (!same_row(x[0], 0, x[1], 0)) diff += " first token by the pass before";
+          if (g[k].M >= model::detail::kReplay && !same_row(x[0], 0, g[k].first, 0)) diff += " first token from the first read's";
           for (int r = 0; r < 4; ++r)
             for (int i = 0; i < 4; ++i)
               if (d[0][r][i] != d[1][r][i]) diff += " rank " + std::to_string(r) + " " + kPart[i];

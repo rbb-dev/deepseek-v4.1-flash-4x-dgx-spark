@@ -129,36 +129,109 @@ int main() {
     check(!ride_due(kMax, 8000, m, true, 10, 0, false, false), "red: max with work pending: no ride");
     check(!ride_due(kTiered, 800, m, true, 10, 0, false, false, kRideMs, true), "red: a request waiting: no ride (its admission makes its room)");
   }
-  // the copy at a request's end: the budget, and what the conversation did not need of it
-  check(kRestUnits == 32 && rest_leftover(32, 8) == 24 && rest_leftover(32, 32) == 0 && rest_leftover(32, 40) == 0 && rest_leftover(32, 0) == 32,
-        "a request's end images at most 32 units; what its conversation did not need goes to another at rest");
+  // Copies while others compute: a conversation at rest has its copy at the age and little more, whatever keeps the engine busy. Steps of
+  // 50 ms; a run ends when one of its replies does or when the clock ends it; a copy takes 32 units.
   {
-    // "always working": 8 conversations, a request ending every 0.3 s in turn and the next beginning at once, the pool not short, the engine never
-    // idle, 600 s. Each turn leaves 8 units without a copy (4 tail pieces, the new piece and bookmark, the end bookmark's 2); one conversation in
-    // 8 is new and long (250 units). After each end: the units of conversations at rest that still have no copy.
-    int dirty[8] = {}, worst = 0;
-    long copied = 0;
-    int turn = 0;
-    for (double t = 0; t < 600; t += 0.3, ++turn) {
-      const int k = turn % 8;
-      dirty[k] += turn < 8 && k == 7 ? 250 : 8;  // the conversation whose request ends now
-      // the rule of before (-DPICO_RIDES): rides only under the high mark (the pool is not short: none), idle passes only with nothing in flight (never)
-      const bool rides = ride_due(kTiered, 2000, m, true, t, 0, false, false);
-      int budget = rides ? kRidePieces : 0;
-#ifndef PICO_RIDES
-      budget = kRestUnits;
-#endif
-      const int own = std::min(budget, dirty[k]);
-      dirty[k] -= own, copied += own;
-      int left = rest_leftover(budget, own);
-      for (int j = 0; j < 8 && left > 0; ++j) {
-        const int o = std::min(left, dirty[j]);
-        dirty[j] -= o, left -= o, copied += o;
+    struct Conv {
+      Bare b;
+      double begun = 0.05, ends = 1e9;  // ends 1e9: at rest
+    };
+    struct Out {
+      double worst = 0;  // the longest a conversation was at rest or came to rest without a copy
+      int copies = 0, ended = 0;
+      long left = 0;
+    };
+    // `next`: the conversation whose request begins when one ends (-1: none), `len`: how long it runs, `add`: its new units
+    const auto busy = [&](std::vector<Conv> v, double till, double gaps, auto&& next, double len, int add) {
+      Out o;
+      CopyClock k;
+      for (Conv& c : v)
+        if (c.ends == 1e9 && c.b.units > 0) k.rests(c.b.since);
+      double gap_at = gaps;
+      for (double t = 0.05; t < till; t += 0.05) {
+        if (k.sample_due(t)) {
+          double oldest = 0;
+          for (const Conv& c : v)
+            if (c.ends == 1e9 && c.b.units > 0 && (oldest <= 0 || c.b.since < oldest)) oldest = c.b.since;
+          k.sample(t, oldest, false);
+        }
+        bool gap = gaps > 0 && t >= gap_at;
+        if (gap) gap_at = t + gaps;
+        int ends = 0;
+        for (Conv& c : v) {
+          if (t < c.ends) continue;
+          if (c.b.since <= 0) c.b.since = c.begun;
+          c.ends = 1e9, c.b.units += add, gap = true, ++ends;
+          k.rests(c.b.since);
+        }
+        if (!gap && k.ends_run(t)) gap = true, ++o.ended;
+        if (!gap) continue;
+        bool decoders = false;
+        for (Conv& c : v) {
+          decoders = decoders || c.ends < 1e9;
+          if (c.ends == 1e9 && c.b.units > 0) o.worst = std::max(o.worst, t - c.b.since);
+        }
+        if (k.gap(t, decoders)) {
+          std::vector<Conv*> due;
+          for (Conv& c : v)
+            if (c.ends == 1e9 && c.b.units > 0 && k.aged(c.b.since, t)) due.push_back(&c);
+          std::sort(due.begin(), due.end(), [](const Conv* a, const Conv* b) { return copy_before(a->b, b->b, false); });
+          int left = kRestUnits;
+          for (Conv* c : due) {
+            const int n = std::min(left, c->b.units);
+            c->b.units -= n, left -= n;
+            if (c->b.units == 0) c->b.since = 0;
+          }
+          if (left < kRestUnits) ++o.copies;
+          if (due.empty()) k.sampled = 0;  // as rest_copy
+          else k.copied(t, left < kRestUnits);
+        }
+        k.this_gap = false;
+        for (; ends > 0; --ends)
+          if (const int n = next(t); n >= 0) v[(size_t)n].begun = t, v[(size_t)n].ends = t + len;
       }
-      if (t > 60) for (int j = 0; j < 8; ++j) worst = std::max(worst, dirty[j]);
+      for (const Conv& c : v) o.left += c.ends == 1e9 && c.b.units > 0 && till - c.b.since > kCopyAgeS + 20 ? 1 : 0;
+      return o;
+    };
+    char w[200];
+    std::vector<Conv> one(1);
+    one[0].ends = 30;
+    Out o = busy(one, 3600, 0, [](double) { return 0; }, 30, 3);
+    std::snprintf(w, sizeof w, "one conversation, a question the moment its reply ends, an hour: %d copies, the longest wait %.0f s", o.copies, o.worst);
+    std::printf("     %s\n", w);
+    check(o.copies >= 10 && o.copies <= 12 && o.worst <= kCopyAgeS + 31, w);
+
+    std::vector<Conv> rest(48);
+    for (int i = 0; i < 48; ++i) {
+      if (i < 8) rest[(size_t)i].ends = 1e8;
+      else rest[(size_t)i].b.since = 0.1 * i, rest[(size_t)i].b.units = 12;
     }
-    std::printf("     always working: %ld units copied in 600 s; the most left without a copy on one conversation after the first minute: %d\n", copied, worst);
-    check(worst == 0, "red: always working, never idle, the pool not short: every conversation at rest has its copy (before: none was ever written)");
+    o = busy(rest, 900, 0, [](double) { return -1; }, 0, 0);
+    std::snprintf(w, sizeof w, "eight long replies, no arrival and no end, 40 conversations at rest: %d runs ended, the longest wait %.0f s, %ld left", o.ended, o.worst, o.left);
+    std::printf("     %s\n", w);
+    check(o.left == 0 && o.ended > 0 && o.ended <= 20 && o.worst <= kCopyAgeS + 20, w);
+
+    std::vector<Conv> many(300);
+    for (int i = 0; i < 8; ++i) many[(size_t)i].ends = 2.4 + 0.3 * i;
+    int turn = 8;
+    o = busy(many, 3600, 0, [&](double) { return turn++ % 300; }, 2.4, 8);
+    std::snprintf(w, sizeof w, "300 conversations in turn, an end every 0.3 s: the longest wait %.0f s, %ld left", o.worst, o.left);
+    std::printf("     %s\n", w);
+    check(o.left == 0 && o.copies > 0 && o.worst <= kCopyAgeS + 20, w);
+
+    std::vector<Conv> read(600);
+    read[0].ends = 7;
+    turn = 1;
+    o = busy(read, 3600, 0.5, [&](double) { return turn++; }, 7, 62);
+    std::snprintf(w, sizeof w, "one new long prompt after the other, a gap every 0.5 s: the longest wait %.0f s, %ld left", o.worst, o.left);
+    std::printf("     %s\n", w);
+    check(o.left == 0 && o.copies > 0 && o.worst <= kCopyAgeS + 20, w);
+
+    CopyClock r;
+    r.sample(1, 1, true);
+    check(r.gap(1, true) && !r.ends_run(1), "memory short: a copy in the next gap, and no run is ended for it");
+    r.sample(400, 1, false), r.copied(400, false);
+    check(!r.ends_run(402) && r.ends_run(432), "a copy that could not be made ends no run every second");
   }
   check(ride_pieces(300, m) == kRidePieces && ride_pieces(249, m) == kRideRaised, "four pieces a ride, 64 under the low mark");
   // the four ranks settle up to the smallest reading, and the budget is the smallest room
@@ -344,8 +417,6 @@ int main() {
     u.flying = true, u.queued = true;
     std::snprintf(m, sizeof m, "red: nor a queued prompt the scheduler could not begin: %d [0]", (int)quiet_write(u));
     check(quiet_write(u), m);
-    std::snprintf(m, sizeof m, "red: decoders between two runs with a conversation at rest unwritten: one copy: %d [0]", (int)gap_copy_due(true, false, false, 1.0));
-    check(gap_copy_due(true, false, false, 1.0), m);
     Quiet e = q, w = q, r = q, s = q;
     e.encoding = true, w.reader_woke = true, r.ready = true, s.submit = true;
     {
@@ -369,16 +440,9 @@ int main() {
     check(!quiet_write(w), "a reader's wait just ended: no write");
     check(!quiet_write(r), "a request admitted and not begun: no write");
     check(!quiet_write(s), "a SUBMIT in the io queue: no write");
-    check(!gap_copy_due(true, true, false, 1.0), "never between a prompt's chunks: no gap copy while a prompt computes");
-    check(!gap_copy_due(true, false, true, 1.0), "the gap had its copy: no second");
-    check(!gap_copy_due(true, false, false, 0.1), "0.1 s after the last copy: none (kRideMs)");
-    check(!gap_copy_due(false, false, false, 1.0), "no decoder waits for its next run: no gap copy");
   }
   {
     char m[200];
-    check(end_units(false, 32, 4) == 32, "no image beside decode: the copy at a request's end has the whole budget, whatever the last one beside the encoder allowed");
-    std::snprintf(m, sizeof m, "red: beside the encoder the copy takes what the last one there allowed (8 of 32): %d [32]", end_units(true, 32, 8));
-    check(end_units(true, 32, 8) == 8 && end_units(true, 32, 32) == 32 && end_units(true, 16, 32) == 16, m);
     int u = kRestUnits;
     for (int i = 0; i < 100; ++i) u = gap_units(u, u, 1.97 * u / 32);
     check(u == kRestUnits, "the measured copies beside the encoder (1.97 ms for 32 units) never reduce the next one's units");

@@ -537,7 +537,7 @@ one at n − 2 ([resend.h](../engine/server/resend.h)); and an end snapshot (eve
 **The store's memory** is a chunk pool made at startup (step 6 of [Process model](#process-model);
 [The chunk pool](../../docs/engine.md#the-chunk-pool)), so a page cache that grows during serving cannot
 fail a session's allocation. Every rank runs the same operations in the same order, so the ranks hold the
-same chunks. A conversation unused for `--keep-days` (30) is dropped while nothing runs. Otherwise memory goes
+same chunks. A conversation unused for `--keep-days` (3650) is dropped while nothing runs. Otherwise memory goes
 back only on demand: when a request needs chunks, the cache gives way, stored
 conversations first, least recently used first, and running requests are never taken from
 ([Admission and memory given back on demand](../../docs/engine.md#admission-and-memory-given-back-on-demand)).
@@ -562,7 +562,7 @@ by default the fleet file's `RANK<r>_SPILL`: `/data/dsgb10/spill` on rank 0 (its
 - A sync thread makes the writes durable: `fdatasync` every `--ssd-sync-ms` (5,000) when anything was written since the last
   one, or at once when `--ssd-sync-mib` (1,024) MiB were. It holds no lock while it waits for the disk, and it is stopped before the
   file is closed. `serve: SSD syncs:` says once a minute how many syncs were made, their time (mean and longest), the bytes written
-  before one, how long the oldest write that is not yet durable has waited, and how long the oldest finished turn waits for its copy.
+  before one, how long the oldest write that is not yet durable has waited, and how long the oldest piece waits for its copy.
 - Eviction writes nothing: a conversation's pieces are imaged when its request ends, and the pool gives
   them up from the last one
   ([The disk tier, piece by piece](../../docs/engine.md#the-disk-tier-piece-by-piece)).
@@ -609,6 +609,9 @@ be rebuilt exactly:
   for [max(clo, w − 16), E) (clo: the lineage's restart point), else q − 1;
 - the end snapshot: the same about its position, with the ranges it was taken with;
 - a window snapshot at s: q = s, or s − 1 when s is odd (no carry is kept with it);
+- a run-up, when it reads fewer rows than the restart above: q = min(p, n − 128), even, from the stored compressed keys alone. The read
+  begins 2,560 rows before q (20 layers x a window of 128): those rows fill the encoder's windows again and store nothing. The prompt's last
+  128 rows, always new ones, replay the decoder. A bookmark is taken at q. `DSGB10_RUN_UP=0` turns it off;
 - otherwise 0.
 
 Compressed caches are per position and append-only, so entries below q are kept as they are (loaded
@@ -1267,7 +1270,7 @@ Anything else makes new files, and every rank starts empty:
   one start: remove it afterwards, or every start empties the cache.
 - **A missing, damaged or foreign file** on any rank, or two ranks' files of different sizes or file sets: every rank starts empty.
 
-A conversation's age is not looked at at a start: `--keep-days` (30) drops a conversation unused that long while serving.
+A conversation's age is not looked at at a start: `--keep-days` (3650) drops a conversation unused that long while serving.
 A kept block that comes back different from its checksum cuts its conversation at that piece, the same on every rank, and says so
 (`state: session …`).
 

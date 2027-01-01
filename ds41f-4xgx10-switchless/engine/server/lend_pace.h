@@ -40,12 +40,13 @@ struct State {
   bool rides = false;           // the change's next command rides
   bool ride_asked = false;      // a ride no step has read yet
   bool answer_waits = false;    // a ride's answer is for the loop
+  bool copy_due = false;        // a piece waited too long for its copy
 };
 
 // Which of the terms is true, the first in this order: a setting (the CONFIG waiting), a tenant's change in flight whose poll is due, a change the server
 // would begin, an image request's admission, its lease, a
-// settle of owed groups. None: no term is
-enum class Why { None, Setting, Change, Begin, Settle, Lease, Admission };
+// settle of owed groups, a copy. None: no term is
+enum class Why { None, Setting, Change, Begin, Settle, Lease, Admission, Copy };
 
 inline bool change_due(const State& s) { return s.change_active ? s.now >= s.poll_at : s.begin_wanted; }
 inline Why pause_why(const State& s) {
@@ -55,6 +56,7 @@ inline Why pause_why(const State& s) {
   if (s.admission_due) return Why::Admission;
   if (s.lease_due) return Why::Lease;
   if (s.settle_due) return Why::Settle;
+  if (s.copy_due) return Why::Copy;
   return Why::None;
 }
 
@@ -70,6 +72,7 @@ inline const char* why_text(Why w) {
     case Why::Settle: return "groups owed";
     case Why::Lease: return "an image request's lease";
     case Why::Admission: return "an image request's admission";
+    case Why::Copy: return "a copy to the SSD";
     case Why::None: break;
   }
   return "";
