@@ -286,18 +286,19 @@ __global__ void k_mh_dump(const uint16_t* mh, const ops::StepIn* in, uint16_t* b
 // least L drafts (the text is being predicted well), else the model's own rows. With copy rows on (long steps' cursor kept) the
 // block does not run while a cursor is live at the bonus (copy::block_runs, copy_run.h): the cursor as the step before left it,
 // walked over this step's tokens as k_spec_next will walk it. A match that only k_spec_next finds afterwards is not seen here.
-// Before a long copy step neither draft pass runs (a value
-// outside the switch).
-__global__ void k_spec_dyn(const ops::StepIn* in, const ops::SpecState* ss, copy::Args cp, cudaGraphConditionalHandle h, int L) {
+// No draft pass before a long copy or text-only step, or a given step without drafts.
+__global__ void k_spec_dyn(const ops::StepIn* in, const ops::SpecState* ss, copy::Args cp, const ahead::Text* texts, cudaGraphConditionalHandle h, int L) {
   if (threadIdx.x != 0) return;
   const int accepted = ss->count - 1;
   bool run = accepted >= L;
   if (accepted > 0 && in->spec == ops::kSpecVerify && in->force < 0 && cp.dev && (in->copy & copy::kRows)) {
     const int uidx = min(max(in->slot[0], 0), copy::kMaxUnitsCopy - 1), ltop = copy::long_top(in->copy), P = ss->pos0 + ss->count;
     const copy::Unit& u = cp.dev->unit[uidx];
+    const int room = in->pos_end - 1 - P, xb = copy::exact_mask(ltop == 3 ? 128 : ltop == 2 ? 64 : 32) | cp.forms;
+    const bool text = texts && texts[uidx].n > 0 && in->max_drafts > 0;
     if (u.cap > 0 && ltop > 0 &&
-        copy::long_follows(cp.dev->run[uidx], u, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus, P, in->pos_end - 1 - P, ltop, copy::long_enter(in->copy),
-                           copy::exact_mask(ltop == 3 ? 128 : ltop == 2 ? 64 : 32))) {
+        ((text && ahead::follows(texts[uidx], u, false, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus, room, ltop, xb)) ||
+         copy::long_follows(cp.dev->run[uidx], u, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus, P, room, ltop, copy::long_enter(in->copy), xb, !text || texts[uidx].used == 0))) {
       cudaGraphSetConditional(h, 2u);
       return;
     }
@@ -385,7 +386,7 @@ __device__ __forceinline__ pattern::Gate pattern_gate(int gate) {
 // proposal after the chain's k kept drafts is looked up and, in rows mode, the rows the gate keeps follow the chain's.
 __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv_in,
                             ops::SampleOut* outs, const float* cf, copy::Args cp, ops::Trust* tr = nullptr,
-                            const pattern::Guess* pg = nullptr, pattern::Learn* pl = nullptr) {
+                            const pattern::Guess* pg = nullptr, pattern::Learn* pl = nullptr, ahead::Text* texts = nullptr) {
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
   const int P = ss->pos0 + ss->count;
@@ -419,6 +420,7 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   } else {
     while (k < maxk && surv[k] >= in->thresh) ++k;
   }
+  const int made = given[ops::kLongDrafts - 1] > 0.f ? ops::kLongDrafts : ops::kBatchDrafts;
   int n_pat = 0;  // record drafts: before copy rows, after a long copy
   if (pg) {
     pattern::Learn& l = pl[min(max(in->slot[0], 0), kMaxUnits - 1)];
@@ -435,7 +437,8 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   int n_copy = 0;
   int32_t ctok[copy::kMaxDrafts] = {};
   int n_long = 0;  // long copy steps: the drafts of a step of 29..32 or 57..64 rows, taken from the unit's cursor (copy_run.h)
-  int32_t ltok[copy::kMaxLong];
+  int n_text = 0;  // words of a text written ahead behind the whole block (ahead.h); a step of them alone is n_long's
+  int32_t ltok[copy::kMaxLong], text = 0;
   if (cp.dev && in->copy) {
     const int uidx = min(max(in->slot[0], 0), copy::kMaxUnitsCopy - 1);
     copy::Unit& u = cp.dev->unit[uidx];
@@ -452,11 +455,23 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
         copy::sess_apply(ul->sess, cp.dev->learn, tk);
       }
       const int ltop = (in->copy & copy::kRows) ? copy::long_top(in->copy) : 0;
-      if (ltop > 0)  // the cursor walks this step's tokens, the ladder takes its verdict, and a long step may follow
-        n_long = copy::run_step(cp.dev->run[uidx], u, in->spec == ops::kSpecVerify, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus, P,
-                                in->pos_end - 1 - P, ltop, copy::long_enter(in->copy), copy::exact_mask(ltop == 3 ? 128 : ltop == 2 ? 64 : 32), ltok);
+      if (ltop > 0) {  // the cursor walks this step's tokens; a long step may follow
+        const int room = in->pos_end - 1 - P, xb = copy::exact_mask(ltop == 3 ? 128 : ltop == 2 ? 64 : 32) | cp.forms;
+        ahead::Text* const t = texts && texts[uidx].n > 0 && in->max_drafts > 0 && in->force < 0 ? &texts[uidx] : nullptr;
+        const bool own = !t || t->used == 0;
+        if (t) {
+          text = ahead::walk(*t, u, in->spec != ops::kSpecVerify, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus);
+          n_long = t->used = ahead::plan(*t, P, room, ltop, xb, ltok);
+        }
+        const int run = copy::run_step(cp.dev->run[uidx], u, in->spec == ops::kSpecVerify, ss->pos0, in->rows, ss->count, in->tokens, ss->bonus, P, room, ltop,
+                                       copy::long_enter(in->copy), xb, n_long > 0 ? nullptr : ltok, own);
+        if (n_long == 0) n_long = run;
+        if (t && n_long == 0 && k == made) n_text = ahead::behind(*t, P, chain, k, room, xb, ltok);
+        if (n_text > 0) t->used = k + n_text, n_pat = 0;
+        if (t) text |= t->used;
+      }
       const int maxm = min(copy::kMaxDrafts - k, in->pos_end - 1 - (P + k));
-      if (in->max_drafts > 0 && maxm > 0 && n_long == 0 && n_pat == 0) {
+      if (in->max_drafts > 0 && maxm > 0 && n_long == 0 && n_pat == 0 && n_text == 0) {
         int32_t d[ops::kDrafts];
         for (int j = 0; j < k; ++j) d[j] = chain[j];
         m = copy::propose(u, P, d, k, maxm, in->copy_min, ctok, &mt);
@@ -491,7 +506,7 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   if (pg) {
     pattern::Learn& l = pl[min(max(in->slot[0], 0), kMaxUnits - 1)];
     if (n_long > 0) n_pat = 0;
-    if (n_long > 0 || n_copy > 0) l.first = -1;
+    if (n_long > 0 || n_copy > 0 || n_text > 0) l.first = -1;
     l.end = P, l.base = k, l.n = n_pat;
   }
   if (n_long > 0) k = 0;  // a long step is the cursor's rows alone: no chain drafts, no short proposal (its learner record above is void)
@@ -501,10 +516,10 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
     pend->pos = P, pend->n = n_long > 0 ? 0 : kc, pend->kind = tkind;
     for (int j = 0; j < ops::kLongDrafts; ++j) pend->x[j] = j < pend->n ? tx[j] : 0.f;
   }
-  const int next = n_long > 0 ? 1 + n_long : n_pat > 0 ? pattern::body_rows(1 + k + n_pat) : 1 + k;  // nobody reads past them
+  const int next = n_long > 0 ? 1 + n_long : n_pat > 0 ? pattern::body_rows(1 + k + n_pat) : 1 + k + n_text;  // nobody reads past them
   o.next_tok[0] = ss->next_tok[0] = ss->bonus;
   for (int j = 1; j < next; ++j) {
-    const int32_t v = n_long > 0 ? ltok[j - 1] : j <= kc ? chain[j - 1] : j <= k ? ctok[j - kc - 1] : pg->tok[j - k - 1];
+    const int32_t v = n_long > 0 ? ltok[j - 1] : j <= kc ? chain[j - 1] : n_text > 0 ? ltok[j - k - 1] : j <= k ? ctok[j - kc - 1] : pg->tok[j - k - 1];
     ss->next_tok[j] = v;
     o.next_tok[j] = v;
   }
@@ -513,6 +528,7 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = chain[j], o.survival[j] = given[j];  // the drafter's own chances: the tools fit on them
   if (cf)
     for (int j = 0; j < 16; ++j) o.cf[j] = cf[j];
+  o.ahead = text;
   __threadfence_system();
   st_release_sys_u32(&o.seq, in->step + 1);
 }
@@ -1750,7 +1766,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   if (dynL > 0 && dspark::draft_rows() > dspark::kDraftModel) {  // a switch over two draft passes (the model's rows / the long block)
     cudaGraphConditionalHandle hd;
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hd, g, 0, 0));
-    k_spec_dyn<<<1, 32, 0, st>>>(in_d, sp.ss, copy::Args{sp.copy ? sp.copy->dev() : nullptr, nullptr}, hd, dynL);
+    k_spec_dyn<<<1, 32, 0, st>>>(in_d, sp.ss, copy::Args{sp.copy ? sp.copy->dev() : nullptr, nullptr, sp.numbers ? copy::kForms : 0}, sp.text, hd, dynL);
     CUDA_CHECK(cudaGetLastError());
     const cudaGraphNode_t* ddeps = nullptr;
     size_t dn = 0;
@@ -1784,7 +1800,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   next_fetch();
   if (npat) k_spec_pattern<<<1, kPatThreads, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), 0, sp.draft->survival(), 0, cargs, nullptr, sp.numbers, sp.guess);
   k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(), cargs,
-                                sp.trust_one ? sp.trust : nullptr, npat ? sp.guess : nullptr, sp.learned);
+                                sp.trust_one ? sp.trust : nullptr, npat ? sp.guess : nullptr, sp.learned, sp.text);
   CUDA_CHECK(cudaGetLastError());
   tail_join();
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -2398,6 +2414,21 @@ const uint16_t* Model::mh_dump(uint64_t n) const {
 void Model::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) { d_->bind_spec(wf, draft); }
 int Model::spec_batch_entries() const { return d_->spec ? d_->spec->bents : 0; }
 int Model::spec_batch_rows() const { return detail::spec_row_cap(); }
+bool Model::ahead_takes() const { return d_->spec && d_->spec->text; }
+void Model::ahead_set(int slot, int pos, int n, const int32_t* tok) {
+  if (!ahead_takes()) return;
+  detail::Spec& sp = *d_->spec;
+  const int u = d_->unit_of[slot];
+  if (n < 0 || n > ahead::kMost || pos < 1) die("model: a text of %d words at %d", n, pos);
+  ahead::Text t;
+  t.tok = sp.text_tok + (size_t)u * ahead::kMost, t.pos = t.seen = pos, t.n = n;
+  if (n) CUDA_CHECK(cudaMemcpyAsync(t.tok, tok, (size_t)n * 4, cudaMemcpyHostToDevice, d_->st));
+  CUDA_CHECK(cudaMemcpyAsync(sp.text + u, &t, n ? offsetof(ahead::Text, idx) : sizeof t, cudaMemcpyHostToDevice, d_->st));
+  sp.text_on[u] = n > 0;
+}
+void Model::ahead_drop(int slot) {
+  if (ahead_takes() && d_->spec->text_on[d_->unit_of[slot]]) ahead_set(slot, 1, 0, nullptr);
+}
 void Model::spec_set_prices(float* wcost) const { std::copy_n(detail::wide_cost().begin(), 4, wcost); }
 std::array<unsigned, 3> Model::spec_batch_mismatches() const {
   std::array<unsigned, 3> n{};
@@ -2442,6 +2473,7 @@ uint64_t Model::launch_verify(const Sampling& sp, const SpecCfg& c, int pos_boun
 }
 
 namespace copy::test {
+  detail::k_spec_dyn<<<1, 32, 0, s>>>(in, ss, cp, nullptr, h, L);
 void gate_one(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv, ops::SampleOut* outs, Args cp, cudaStream_t s, ops::Trust* tr) {
   detail::k_spec_next<<<1, 32, 0, s>>>(in, ss, drafts, surv, outs, nullptr, cp, tr);
 }

@@ -127,12 +127,12 @@ CPY_HD inline int run_plan(const Run& r, const Unit& u, int P, int room, int xb,
 // the cursor is found if there is none, stamped, and the plan made. pos0 / count / rows / bonus: the step just verified; step_rows:
 // its rows; P: the bonus' position; cap / enter / xb: the settings. Returns run_plan's drafts.
 CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int step_rows, int count, const int32_t* rows, int32_t bonus,
-                           int P, int room, int cap, int enter, int xb, int32_t* out) {
+                           int P, int room, int cap, int enter, int xb, int32_t* out, bool own = true) {
   if (!verify) {
     run_reset(r);
   } else {
     run_walk(r, u, pos0, rows, count, bonus);
-    run_ladder(r, step_rows, count, cap, enter, kSoloLong);
+    run_ladder(r, step_rows, count, cap, enter, own ? kSoloLong : INT32_MAX);
   }
   run_find(r, u, P);
   r.pos = P;
@@ -142,10 +142,10 @@ CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int ste
 // Whether a long step follows a verify step for certain: it
 // takes no draft. False where only new tokens decide it
 CPY_HD inline bool long_follows(Run r, const Unit& u, int pos0, int step_rows, int count, const int32_t* rows, int32_t bonus, int P, int room, int cap,
-                                int enter, int xb) {
+                                int enter, int xb, bool own = true) {
   if (r.cur < pos0 + count + 1 - u.cap) return false;  // the ring drops it when the tokens are written
   run_walk(r, u, pos0, rows, count, bonus);
-  run_ladder(r, step_rows, count, cap, enter, kSoloLong);
+  run_ladder(r, step_rows, count, cap, enter, own ? kSoloLong : INT32_MAX);
   return run_plan(r, u, P, room, xb, nullptr) > 0;
 }
 

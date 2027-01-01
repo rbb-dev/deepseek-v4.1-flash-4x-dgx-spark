@@ -83,6 +83,7 @@ pub const STAGED_REFUSED_RANGE: u32 = 4;
 /// Front-end to rank 0 (version 9): the leases the front-end holds open on this connection, every 5 s, an empty list too
 /// (u32 n, u32 0, n x u64 req_id); the engine ends every lease of the connection not in the list.
 pub const T_RECONCILE: u16 = 0x09;
+pub const T_AHEAD: u16 = 0x0A;
 /// Rank 0 to the front-end: its answer, the same layout: the leases it holds open on this connection after that.
 pub const T_RECONCILED: u16 = 0x8A;
 /// Rank 0 to the front-end (version 9), once at every connect, right after CAPS and before it reads any SUBMIT: every session it holds
@@ -174,6 +175,7 @@ pub const FLAG_PROMPT_LP: u32 = 512;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
+pub const TOK_MORE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoneReason {
@@ -360,6 +362,8 @@ pub struct Tokens {
     pub logprobs: Option<Vec<f32>>,
     /// n_top (id, logprob) pairs per token
     pub top: Option<Vec<(u32, f32)>>,
+    /// the next frame's ids come from the same step
+    pub more: bool,
 }
 
 /// What a DONE of a request that ran says of the entry: the epoch a request that continues it must name, and how many ids its
@@ -949,6 +953,11 @@ impl ConfigFrame {
     }
 }
 
+/// The check value of a text written ahead: FNV-1a, 64 bits, over the bytes of `at`, the count and the ids.
+pub fn ahead_check(at: u32, ids: &[u32]) -> u64 {
+    [at, ids.len() as u32].iter().chain(ids).flat_map(|v| v.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
 /// A decoded frame, either direction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Frame {
@@ -967,6 +976,9 @@ pub enum Frame {
     Wait { req_id: u64, kind: u32, seconds: u32, text: String },
     /// Front-end to rank 0: send one STATS frame.
     StatsReq,
+    /// Front-end to rank 0: ids guessed for the places of request `req_id`'s reply from its id number `text.at` on (ahead.rs); none: the text
+    /// it has goes.
+    Ahead { req_id: u64, text: crate::ahead::Text },
     /// Front-end to rank 0: interleaved prefill's settings, at once (the dashboard's live settings).
     Config(ConfigFrame),
     Stats(EngineStats),
@@ -1141,6 +1153,12 @@ impl Frame {
                 w.u64(*req_id).u32(*image).u32(PIXELS_GONE);
                 w.finish()
             }
+            Frame::Ahead { req_id, text } => {
+                let mut w = W::new(T_AHEAD);
+                w.u64(*req_id).u64(ahead_check(text.at, &text.ids)).u32(text.at).u32(text.ids.len() as u32).u32(text.serial).u32(0);
+                w.u32s(&text.ids);
+                w.finish()
+            }
             Frame::Reconcile(ids) | Frame::Reconciled(ids) | Frame::Held(ids) | Frame::Dropped(ids) => {
                 let mut w = W::new(match self {
                     Frame::Reconcile(_) => T_RECONCILE,
@@ -1174,7 +1192,7 @@ impl Frame {
             }
             Frame::Tokens(t) => {
                 let mut w = W::new(T_TOKENS);
-                let flags = if t.logprobs.is_some() { TOK_LOGPROBS } else { 0 } | if t.top.is_some() { TOK_TOP } else { 0 };
+                let flags = if t.logprobs.is_some() { TOK_LOGPROBS } else { 0 } | if t.top.is_some() { TOK_TOP } else { 0 } | if t.more { TOK_MORE } else { 0 };
                 w.u64(t.req_id).u32(t.ids.len() as u32).u32(flags).u32s(&t.ids);
                 if let Some(lp) = &t.logprobs {
                     for x in lp {
@@ -1342,7 +1360,7 @@ impl Frame {
                 } else {
                     None
                 };
-                Frame::Tokens(Tokens { req_id, ids, logprobs, top })
+                Frame::Tokens(Tokens { req_id, ids, logprobs, top, more: flags & TOK_MORE != 0 })
             }
             T_PROMPT_LP => {
                 let (req_id, at, n) = (r.u64()?, r.u32()?, r.u32()? as usize);
@@ -1402,6 +1420,18 @@ impl Frame {
                 r.u32()?;
                 f
             } }),
+            T_AHEAD => {
+                let (req_id, check, at, n, serial) = (r.u64()?, r.u64()?, r.u32()?, r.u32()? as usize, r.u32()?);
+                r.u32()?;
+                if n > crate::ahead::MAX_IDS {
+                    return Err(format!("AHEAD of {n} ids"));
+                }
+                let ids = r.u32s(n)?;
+                if ahead_check(at, &ids) != check {
+                    return Err("AHEAD with a wrong check value".into());
+                }
+                Frame::Ahead { req_id, text: crate::ahead::Text { at, serial, ids } }
+            }
             T_RECONCILE | T_RECONCILED | T_HELD | T_DROPPED => {
                 let n = r.u32()? as usize;
                 r.u32()?;
@@ -1509,7 +1539,7 @@ pub const UNKNOWN_FRAME_MAX: usize = 1 << 20;
 fn known_type(ty: u16) -> bool {
     matches!(
         ty,
-        T_HELLO | T_SUBMIT | T_CANCEL | T_RELEASE | T_STATS_REQ | T_CONFIG | T_PIXELS | T_STAGE | T_RECONCILE | T_HELLO_ENGINE | T_TOKENS | T_DONE
+        T_HELLO | T_SUBMIT | T_CANCEL | T_RELEASE | T_STATS_REQ | T_CONFIG | T_PIXELS | T_STAGE | T_RECONCILE | T_AHEAD | T_HELLO_ENGINE | T_TOKENS | T_DONE
             | T_PROGRESS | T_STATS | T_WAIT | T_PULL | T_CAPS | T_STAGED | T_RECONCILED | T_HELD | T_DROPPED
     )
 }
@@ -2001,7 +2031,7 @@ mod tests {
         short.truncate(8 + 8 + 8 * 2);
         short[12..16].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(Frame::decode(T_CONFIG, &short[8..], |_| 0).unwrap(), Frame::Config(ConfigFrame::default()));
-        let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };
+        let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]), more: true };
         let b = Frame::Tokens(t.clone()).encode();
         assert_eq!(Frame::decode(T_TOKENS, &b[8..], |_| 1).unwrap(), Frame::Tokens(t));
     }

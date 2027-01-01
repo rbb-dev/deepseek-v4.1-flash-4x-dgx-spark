@@ -408,7 +408,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--table-save-s S` | 30 | How often a changed table is saved. Needs `--table-file`. |
 | `--table-days N` | 3650 | How long an unused session is kept. The engine's `--keep-days` decides before that. Needs `--table-file`. |
 | `--hold-s N` | 900 | While the engine is down, a request waits this long, then is answered 503 with `Retry-After: 60`. |
-| `--admin-socket PATH` | none | Commands from `service.sh`: status, hold, release. |
+| `--admin-socket PATH` | none | Commands from `service.sh`: status, hold, release. For tests, `drafts off\|ahead`: whether tables are written ahead (`ahead` is the default: [protocol.md](protocol.md#a-table-written-ahead)). |
 | `--no-loop-guard` | | Do not stop repetition loops. |
 | `--loop-repair on\|off` | on | End a looping reasoning and let the model answer. The dashboard's switch changes it live and keeps the choice, as every setting chosen there ([dashboard.md](dashboard.md#settings-kept-over-restarts)). |
 | `--no-prefix` | | Every request carries its whole prompt (protocol version 4). |

@@ -144,6 +144,7 @@ struct Inner {
     /// when the CAPS of a connection published before it comes: the session table checks the engine's variants there, however the
     /// connection got published.
     published_hook: Mutex<Option<PublishedHook>>,
+    drafts: crate::ahead::Drafts,
     /// The settings chosen on the dashboard: sent at every connection, before any request.
     kept: Arc<Kept>,
     /// False: every connection says `VERSION` and every request carries its whole prompt (`--no-prefix`).
@@ -247,6 +248,7 @@ impl EngineClient {
             dropped_hook: Mutex::new(None),
             kept_hook: Mutex::new(None),
             published_hook: Mutex::new(None),
+            drafts: Default::default(),
             kept,
             allow_prefix: prefix,
         });
@@ -394,6 +396,16 @@ impl EngineClient {
     /// connection's writer is gone).
     pub fn request_stats(&self) -> bool {
         self.send(Frame::StatsReq)
+    }
+
+    /// A text written ahead for request `req_id`'s reply.
+    pub fn ahead(&self, req_id: u64, text: crate::ahead::Text) -> bool {
+        self.send(Frame::Ahead { req_id, text })
+    }
+
+    /// Whether tables are written ahead.
+    pub fn drafts(&self) -> &crate::ahead::Drafts {
+        &self.inner.drafts
     }
 
     /// Interleaved prefill's settings to rank 0, applied at once (the dashboard's live settings).

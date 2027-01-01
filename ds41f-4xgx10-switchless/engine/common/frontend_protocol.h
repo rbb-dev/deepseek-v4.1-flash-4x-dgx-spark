@@ -41,6 +41,7 @@ enum MsgType : uint16_t {
                     // (connections of kVersionPull); with kPixelsGone no bytes follow (kVersionLease)
   kStage = 0x08,    // Stage: a lease's whole size (connections of kVersionLease)
   kReconcile = 0x09,  // ReconcileHead, u64 req_id[n]: the front-end's open leases on this connection, every 5 s (kVersionLease)
+  kAhead = 0x0A,      // AheadHeader, uint32 ids[n]; no answer
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
@@ -62,6 +63,30 @@ struct ReconcileHead {
   uint32_t n;
   uint32_t reserved;  // 0
 };
+
+// guesses for one reply's positions
+constexpr uint32_t kMaxAhead = 4096;
+struct AheadHeader {
+  uint64_t req_id;
+  uint64_t check;   // ahead_check(at, n, ids)
+  uint32_t at;      // ids[0] is the guess for completion token `at`
+  uint32_t n;       // 1 .. kMaxAhead; 0: the request's text goes
+  uint32_t serial;  // 1, 2, 3 .. in the request
+  uint32_t flags;   // 0
+};
+static_assert(sizeof(AheadHeader) == 32);
+// FNV-1a, 64 bits, over the bytes of at, n and the ids
+constexpr uint64_t ahead_check(uint32_t at, uint32_t n, const uint32_t* ids) {
+  uint64_t h = 14695981039346656037ull;
+  const auto add = [&](uint32_t v) {
+    for (int i = 0; i < 4; ++i) h = (h ^ (v >> 8 * i & 255)) * 1099511628211ull;
+  };
+  add(at), add(n);
+  for (uint32_t i = 0; i < n; ++i) add(ids[i]);
+  return h;
+}
+inline constexpr uint32_t kAheadProbe[4] = {1, 2, 3, 128000};
+static_assert(ahead_check(3, 4, kAheadProbe) == 0x205d591b5d12c3afull);  // same value in the front end's test
 
 struct FrameHeader {
   uint32_t size;  // payload bytes after this header
@@ -247,6 +272,7 @@ struct HelloEngine {
 enum TokensFlags : uint32_t {
   kTokLogprobs = 1,  // float logprob[n] follows the ids
   kTokTop = 2,       // TopLogprob top[n * n_top_logprobs] follows
+  kTokMore = 4,      // the next frame's ids come from the same step
 };
 
 struct TokensHeader {

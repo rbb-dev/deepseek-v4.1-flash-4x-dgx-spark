@@ -509,6 +509,9 @@ class Model {
   int spec_batch_entries() const;
   // wide64: the rows a batch spec step may reach (kDecodeRows, or DSGB10_WIDE's)
   int spec_batch_rows() const;
+  bool ahead_takes() const;
+  void ahead_set(int slot, int pos, int n, const int32_t* tok);
+  void ahead_drop(int slot);
   void spec_set_prices(float* wcost) const;  // [4]: the set prices of a shared step (StepIn::wcost)
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);

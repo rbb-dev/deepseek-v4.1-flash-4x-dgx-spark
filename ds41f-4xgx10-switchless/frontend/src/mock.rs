@@ -72,6 +72,10 @@ pub enum Seen {
     Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, ids: Vec<u32>, images: bool, flags: u32, seed: u64, top_p_milli: u32, temperature_milli: u32 },
     /// the image part of a SUBMIT that had one, byte for byte, and whether it was pixels (FLAG_PIXELS) or rows
     Images { pixels: bool, part: Vec<u8> },
+    /// an AHEAD: a text for a request's reply
+    Ahead { req_id: u64, text: crate::ahead::Text },
+    /// the ids of a request's reply that came in long steps (a text it held)
+    Long { req_id: u64, ids: usize },
     /// a CANCEL, and the request it named
     Cancel(u64),
     /// a PIXELS frame (version 8): the request, the image, its byte count and its first byte
@@ -244,6 +248,8 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
     let pulls: Arc<Mutex<HashMap<u64, PixelsTx>>> = Arc::new(Mutex::new(HashMap::new()));
     // version 9: the leases staged on this connection (the last STAGE of each)
     let leases: Arc<Mutex<HashMap<u64, Stage>>> = Arc::new(Mutex::new(HashMap::new()));
+    // the texts written ahead for its requests, the last of each
+    let texts: Texts = Default::default();
     let mut greeted = false;
     let mut il = MockIl::default();
     loop {
@@ -353,9 +359,10 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
                     prx
                 });
                 let (tx, cfg, sessions, cancels, pulls, leases) = (tx.clone(), cfg.clone(), sessions.clone(), cancels.clone(), pulls.clone(), leases.clone());
+                let texts = texts.clone();
                 tokio::spawn(async move {
                     let req_id = s.req_id;
-                    generate(s, flag, &tx, &cfg, &sessions, ver, pixels, lease).await;
+                    generate(s, flag, &tx, &cfg, &sessions, ver, pixels, lease, texts).await;
                     cancels.lock().unwrap().remove(&req_id);
                     pulls.lock().unwrap().remove(&req_id);
                     if lease.is_some() && leases.lock().unwrap().remove(&req_id).is_some() {
@@ -437,6 +444,10 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
             }
             Frame::StatsReq => {
                 let _ = tx.send(Frame::Stats(stats(&cfg, &sessions, &il)).encode());
+            }
+            Frame::Ahead { req_id, text } => {
+                note(&cfg, Seen::Ahead { req_id, text: text.clone() });
+                texts.lock().unwrap().insert(req_id, text);
             }
             Frame::Config(c) => il.apply(&c, cfg.max_context as i64),
             f => {
@@ -628,6 +639,31 @@ fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// The texts written ahead that a connection's requests have.
+type Texts = Arc<Mutex<HashMap<u64, crate::ahead::Text>>>;
+
+/// The ids a step takes from a text, as the engine does it: all of the text that stands before the reply's end must be what was written, then
+/// up to 31 ids that are what the model (`next`) writes. The first that differs ends the text.
+fn from_text(text: &mut Option<crate::ahead::Text>, generated: &[u32], next: impl Fn(usize) -> Option<u32>) -> Vec<u32> {
+    let Some(t) = text.as_ref() else { return Vec::new() };
+    let at = t.at as usize;
+    assert!(at <= generated.len(), "a text that begins ahead of what was sent");
+    let n = t.ids.len().min(generated.len() - at);
+    let mut out = Vec::new();
+    if t.ids[..n] == generated[at..at + n] {
+        for (k, &id) in t.ids[n..].iter().take(31).enumerate() {
+            if next(k) != Some(id) {
+                *text = None;
+                break;
+            }
+            out.push(id);
+        }
+    } else {
+        *text = None;
+    }
+    out
+}
+
 async fn generate(
     mut s: Submit,
     cancel: Arc<AtomicBool>,
@@ -637,6 +673,7 @@ async fn generate(
     ver: u32,
     pixels: Option<mpsc::UnboundedReceiver<(u32, Vec<u8>)>>,
     lease: Option<bool>,
+    texts: Texts,
 ) {
     let t0 = Instant::now();
     let mut done = Done {
@@ -829,6 +866,7 @@ async fn generate(
     let alt: Vec<u32> = if s.flags & FLAG_LOGPROBS != 0 && s.n_top_logprobs > 1 { alternatives(&cfg.tok, script.alt_words) } else { Vec::new() };
     let mut generated: Vec<u32> = Vec::new();
     let mut i = 0;
+    let (mut text, mut long): (Option<crate::ahead::Text>, usize) = (None, 0);
     done.reason = loop {
         if cancel.load(Ordering::Relaxed) {
             break DoneReason::Cancelled;
@@ -846,7 +884,25 @@ async fn generate(
         if s.prompt.len() + generated.len() >= cfg.max_context as usize {
             break DoneReason::Context;
         }
-        let id = if i < pre.len() { pre[i] } else { body[(i - pre.len()) % body.len()] };
+        let scripted = |i: usize| if i < pre.len() { pre[i] } else { body[(i - pre.len()) % body.len()] };
+        if let Some(t) = texts.lock().unwrap().remove(&s.req_id) {
+            assert!(t.ids.is_empty() || t.at as usize + t.ids.len() <= s.max_new_tokens as usize, "a text past the reply's limit");
+            text = (!t.ids.is_empty()).then_some(t);
+        }
+        let step = if s.flags & FLAG_LOGPROBS == 0 { from_text(&mut text, &generated, |k| (i + k < pre.len() + body.len()).then(|| scripted(i + k))) } else { Vec::new() };
+        if step.len() > 1 && !step.iter().any(|x| s.stop_ids.contains(x)) {
+            i += step.len();
+            long += step.len();
+            generated.extend_from_slice(&step);
+            for (k, &id) in step.iter().enumerate() {
+                let _ = tx.send(Frame::Tokens(Tokens { req_id: s.req_id, ids: vec![id], logprobs: None, top: None, more: k + 1 < step.len() }).encode());
+            }
+            if !cfg.delay.is_zero() {
+                tokio::time::sleep(cfg.delay).await;
+            }
+            continue;
+        }
+        let id = scripted(i);
         i += 1;
         generated.push(id);
         // LOGPROBS: -0.5 for every id; its alternatives the id itself, then the ids of the alphabet, each 1 less likely. From 4 on the last
@@ -862,7 +918,7 @@ async fn generate(
                 })
                 .collect()
         });
-        let _ = tx.send(Frame::Tokens(Tokens { req_id: s.req_id, ids: vec![id], logprobs, top }).encode());
+        let _ = tx.send(Frame::Tokens(Tokens { req_id: s.req_id, ids: vec![id], logprobs, top, more: false }).encode());
         if s.stop_ids.contains(&id) {
             break DoneReason::Stop;
         }
@@ -873,6 +929,9 @@ async fn generate(
             tokio::time::sleep(cfg.delay).await;
         }
     };
+    if long > 0 {
+        note(cfg, Seen::Long { req_id: s.req_id, ids: long });
+    }
     done.completion_tokens = generated.len() as u32;
     done.decode_us = t_first.elapsed().as_micros() as u64;
     if s.flags & FLAG_KEEP != 0 {

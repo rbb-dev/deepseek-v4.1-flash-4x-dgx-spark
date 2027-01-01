@@ -180,6 +180,7 @@ struct Conn {
   std::mutex mu;
   cancel::Set reqs;  // the requests in flight and the CANCELs received for them (ids are per connection; under mu)
   bounds::OutQueue outq;  // the bytes queued for the writer; past bounds::kOutCap the connection is dropped (Io::send)
+  aheadtext::Box texts;   // the texts written ahead for its requests (under mu)
   pull::Slots pulls;      // the images its pulling requests were asked for (kPull) and the kPixels frames that came (pull.h)
   explicit Conn(int f) : fd(f) {}
   ~Conn() { close(fd); }
@@ -395,8 +396,17 @@ class Io {
     {
       std::lock_guard<std::mutex> l(r.conn->mu);
       r.conn->reqs.forget(r.h.req_id);
+      r.conn->texts.forget(r.h.req_id);
     }
     if (r.pulling) r.conn->pulls.drop(r.h.req_id);
+  }
+  // the text that came for r since the last look
+  aheadtext::TextP take_text(const Request& r, uint64_t* seen) {
+    const uint64_t n = texts_n_.load(std::memory_order_acquire);
+    if (n == *seen) return nullptr;
+    *seen = n;
+    std::lock_guard<std::mutex> l(r.conn->mu);
+    return r.conn->texts.take(r.h.req_id);
   }
   // Asks r's front-end for image i of r (kPull; r pulls, so its connection is of fe::kVersionPull). False: its connection is gone.
   bool pull_image(const Request& r, uint32_t i) {
@@ -650,6 +660,20 @@ class Io {
         stages_.push_back(LeaseEv{c, true, {}, std::move(ids)});
       }
       wake();
+    } else if (h.type == fe::kAhead) {  // a text written ahead: the run of its reply takes it (step_hook)
+      uint64_t id = 0;
+      aheadtext::TextP t;
+      std::string why;
+      const aheadtext::Parsed got = aheadtext::parse(p.data(), p.size(), model::kVocab, &id, &t, &why);
+      if (got == aheadtext::Parsed::kMalformed) return false;
+      if (got == aheadtext::Parsed::kRefused) {
+        std::printf("serve: req %llu: a text written ahead is dropped: %s\n", (unsigned long long)id, why.c_str());
+        return true;
+      }
+      std::lock_guard<std::mutex> l(c->mu);
+      if (!c->reqs.holds(id)) return true;  // ended, or never sent
+      c->texts.put(id, std::move(t));
+      texts_n_.fetch_add(1, std::memory_order_release);
     } else if (h.type == fe::kCancel) {
       fe::Cancel x;
       if (p.size() < sizeof x) return false;
@@ -740,6 +764,7 @@ class Io {
   bool cfg_new_ = false;
   std::vector<LeaseEv> stages_;  // under cmu_: the kStage and kReconcile frames not taken yet (take_stages), in order
   std::atomic<int> stages_n_{0};  // the kStage frames among them
+  std::atomic<uint64_t> texts_n_{0};  // kAhead frames taken
   held::List held_list_;          // the front-end's ids of every session the server holds (held.h)
   frames::LeaseCaps lease_caps_{};                   // Caps' lease fields (protocol 9): all 0 with leases off
   std::mutex lmu_;
@@ -879,6 +904,9 @@ struct Flight {
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   runstart::Kept kept;               // the rows its last run left for the next one's first step
   int kept_runs = 0;                 // runs that started from kept rows
+  aheadtext::TextP text;             // written ahead for it, not placed on the device yet
+  uint64_t text_seen = 0;            // Io::take_text's
+  int texts_placed = 0, texts_dropped = 0;
   int whole_set = -1;                // whole_now's row set; -1: none
   bool done_sent = false;            // its DONE went out when it ended inside a batch (finish() sends no other)
   double t_done = 0;                 // ... and when (now_s): its DONE line's decode ends there, not at the run's end
@@ -918,6 +946,7 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
   a.copy_rows_verified += b.copy_rows_verified, a.copy_rows_accepted += b.copy_rows_accepted;
   a.copy_rows_past_reject += b.copy_rows_past_reject;
   a.copy_long.merge(b.copy_long);
+  a.text.merge(b.text);
   a.pat_steps += b.pat_steps, a.pat_rows += b.pat_rows, a.pat_held += b.pat_held;
   if (b.copy_rho256) a.copy_rho256 = b.copy_rho256;
   if (b.copy_chance[0] | b.copy_chance[1] | b.copy_chance[2] | b.copy_chance[3]) std::copy(b.copy_chance, b.copy_chance + 4, a.copy_chance);
@@ -942,7 +971,7 @@ class Server {
       : m_(m), ring_(ring), wd_(wd), o_(o), keep_age_s_(o.keep_age_s), extend_(o.extend), io_(io), budget_(budget), slot_(m.slots(), 0), il_(o.interleave) {
     // A job of the encoder's worker that ends wakes the loop, so a read that waits for a stored image goes on.
     m_.vision_on_done([this] { io_.wake(); });
-    lend_ride_set({[this](Cmd& c, memlimit::Fe& fe) { return ride_ask(c, fe); }, [this](const Cmd& c, int st) { ride_done(c, st); }, [this](const memlimit::Applied* all) { ride_gathered(all); }});
+    lend_ride_set({[this](Cmd& c, memlimit::Fe& fe) { return ride_ask(c, fe); }, [this](const Cmd& c, int st) { ride_done(c, st); }, [this](const memlimit::Applied* all) { ride_gathered(all); }, [this] { return text_rides(); }});
     if (lcpmemo::check_on())  // a test switch, said at the start so that a run's log shows it was in force (lcp_memo.h)
       std::printf("serve: DSGB10_LCP_CHECK=1: every kept common prefix is computed again and compared; a difference stops the engine\n");
     // DSGB10_BURST_GAP and DSGB10_RUN_EDGE are described in docs/options.md; the start prints what runs.
@@ -1789,21 +1818,22 @@ class Server {
   // The one way a sampled token reaches its client and the response (the prompt's first token, decode_one's and the batch's runs,
   // drafts and copy rows included: they all come here). A row with no token (refusal::sample_end) is not sent: the flight is marked
   // to end kError (its DONE text, its conversation dropped at finish) and false comes back; the caller stops the request.
-  [[nodiscard]] bool emit(Flight& f, const model::SampleOut& o, int row) {
+  // more: the step's next row is this request's too
+  [[nodiscard]] bool emit(Flight& f, const model::SampleOut& o, int row, bool more = false) {
     if (const refusal::Why w = refusal::sample_end(o.row[row].token, (int32_t)model::kVocab); w.stops()) {
       f.sample_failed = true, f.err = w.text;
       return false;
     }
-    tokens(f.rq, o, row);
+    tokens(f.rq, o, row, more);
     f.out.push_back(o.row[row].token);
     return true;
   }
   // The TOKENS frame of row `row` (only emit() calls it; it sends no row without a token either)
-  void tokens(const Request& rq, const model::SampleOut& o, int row) {
+  void tokens(const Request& rq, const model::SampleOut& o, int row, bool more) {
     if (refusal::sample_end(o.row[row].token, (int32_t)model::kVocab).stops()) return;
     const bool lp = rq.h.flags & fe::kFlagLogprobs;
     const int nt = lp ? std::min<int>({(int)rq.h.n_top_logprobs, model::ops::kTopLogprobs, o.n_top}) : 0;
-    const fe::TokensHeader t{rq.h.req_id, 1, (lp ? fe::kTokLogprobs : 0u) | (nt ? fe::kTokTop : 0u)};
+    const fe::TokensHeader t{rq.h.req_id, 1, (lp ? fe::kTokLogprobs : 0u) | (nt ? fe::kTokTop : 0u) | (more ? fe::kTokMore : 0u)};
     const uint32_t id = (uint32_t)o.row[row].token;
     Frame f(fe::kTokens);
     f.add(&t).add(&id);
@@ -6506,6 +6536,7 @@ class Server {
       });
     ride_.run(c.spec != 0, weaving_);
     in_run_ = true;
+    lone_ = c.spec ? &f : nullptr, lone_slot_ = c.slot;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
@@ -6533,6 +6564,7 @@ class Server {
       if (std::exchange(ride_.rode, false)) clock.skip = true;
       if (step_hook(word, ctl)) ctl = pause = true;
     });
+    lone_ = nullptr;
     m_.set_wait_hook({});
     if (word) m_.set_ctl(0);
     if (g_log_detail && c.turn_steps > 0)
@@ -7165,6 +7197,8 @@ class Server {
     Io::forget(f.rq);
     end_images(f);
     const double t_end = now_s();
+    std::replace(std::begin(text_of_), std::end(text_of_), h.req_id, (uint64_t)0);
+    f.texts_dropped += f.text != nullptr;
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
@@ -7235,6 +7269,9 @@ class Server {
         if (de->gpu_n[r]) std::printf(" %d: %.2f (%d)", r, de->gpu_ms[r] / de->gpu_n[r], de->gpu_n[r]);
       std::printf("\n");
     }
+    if (f.texts_placed || f.texts_dropped)
+      std::printf("serve: req %llu texts written ahead: %d placed, %d voided, %d used up, %d dropped; steps with their words, by rows (held of words) %s\n", (unsigned long long)h.req_id, f.texts_placed,
+                  f.de.text.voided, f.de.text.used_up, f.texts_dropped, f.de.text.line().c_str());
     // the decode's time: from the first token to its DONE (sent inside the batch when it ended there), less the time paused and resuming
     const double t_dec = f.t_first > 0 ? std::max(0.0, (f.done_sent && f.t_done > 0 ? f.t_done : t_end) - f.t_first - f.paused_s - f.resume_s) : 0;
     char gp[48] = "";  // its longest time without a token (the turn rule's bound is held when it stays under it)
@@ -8052,7 +8089,7 @@ class Server {
     if (pausing) return false;
     lendpace::Why why = asks ? lendpace::Why::Lease : lendpace::Why::None;
     if (!asks && !lend_pause_due(t, &why)) {
-      if (ride_due_) ride_.asked = true, m_.set_ctl(word ^= kCtlLend);
+      if (ride_due_ || text_due()) ride_.asked = true, m_.set_ctl(word ^= kCtlLend);
       return false;
     }
     m_.set_ctl(word |= kCtlPause);
@@ -8075,12 +8112,32 @@ class Server {
     }
     return lendride::rides(n);
   }
+  // ---- a text written ahead for the reply that runs alone ----
+  Flight* lone_ = nullptr;                          // it, inside its run
+  int lone_slot_ = -1;
+  uint64_t text_of_[model::kMaxSlots] = {};         // the request each slot's text on the device was placed for
+  bool text_due() {
+    if (!lone_ || weaving_ || ride_.asked || ride_.waits() || !m_.ahead_takes()) return false;
+    if (aheadtext::TextP t = io_.take_text(lone_->rq, &lone_->text_seen)) lone_->texts_dropped += lone_->text != nullptr, lone_->text = std::move(t);
+    return lone_->text != nullptr;
+  }
+  // The text goes with this ride
+  aheadtext::TextP text_rides() {
+    aheadtext::TextP t = std::exchange(lone_->text, nullptr);
+    ride_.rode = true, lone_->texts_placed += !t->ids.empty();
+    text_of_[lone_slot_] = lone_->rq.h.req_id;
+    return t;
+  }
   // The ride's command, the limits first. False: none any more
   bool ride_ask(Cmd& c, memlimit::Fe& fe) {
     const double t = now_s();
     if (o_.leases && ride_.limits() && limits_due(t)) {
       lease_book(t);
       limits_ask(t, c, fe);
+      return ride_.begin(true, true, t);
+    }
+    if (lone_ && lone_->text) {
+      c.op = kCmdAhead, c.tenant = lone_slot_, c.rows = (int32_t)lone_->text->ids.size(), c.pos0 = (int32_t)(lone_->rq.prompt.size() + lone_->text->at);
       return ride_.begin(true, true, t);
     }
     int id = m_.tenant_change_id();

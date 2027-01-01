@@ -101,7 +101,9 @@ struct Rider {
 
 // What each rank sends.
 struct Wire {
-  int32_t rank = 0, op = 0, tenant = -1, phase = 0, mib = 0, pad = 0;  // rank 0's command (op 0: none)
+  int32_t rank = 0, op = 0, tenant = -1, phase = 0, mib = 0;  // rank 0's command (op 0: none); a text: its slot, words and position
+  uint32_t at = 0;     // a text's place in the reply
+  uint64_t check = 0;  // and its check value
   uint64_t numbers = 0, free = 0, lent = 0, owed = 0, change = 0;  // the same on every rank
   int32_t live[kLive] = {};  // rank 0's sessions in flight
 };

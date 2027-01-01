@@ -198,7 +198,11 @@ struct SampleOut {
   uint32_t ctl_hi;  // the control word's high half (the entries' cancel bits, server/ctl_word.h); a new field goes at the end
   uint32_t whole;   // the step's rows drawn, or their top logprobs listed, from the whole vocabulary (samp_whole.h)
   // the wide trim's choice for the next step (0: it had none to make): the rows before it, those it picked, those the step gets (StepIn::nudge)
-  int32_t trim_from, trim_pick, trim_rows;
+  union {
+    int32_t trim_from;
+    int32_t ahead;  // a one-session step: what it did to the text written ahead, and its words in the next one (ahead.h)
+  };
+  int32_t trim_pick, trim_rows;
 };
 // The device's side of speculative steps (spec.cu), in device memory: what a spec step's sampling
 // decided, and the rows of the verify step after it.

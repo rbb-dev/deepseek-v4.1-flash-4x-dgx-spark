@@ -1,5 +1,6 @@
 //! dsgb10 front-end: tokeniser, chat encoding, OpenAI-compatible server and the rank-0 protocol.
 
+pub mod ahead;
 pub mod bodytime;
 pub mod charge;
 pub mod dashboard;

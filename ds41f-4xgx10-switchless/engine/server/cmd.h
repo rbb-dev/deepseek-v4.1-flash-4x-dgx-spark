@@ -20,6 +20,7 @@
 #include "model/copy.h"
 #include "model/copy_run.h"
 #include "model/model.h"
+#include "server/ahead_text.h"
 #include "server/lend_ride.h"
 #include "server/mem_watch.h"
 #include "server/memlimit.h"
@@ -105,6 +106,7 @@ enum : int32_t {
   // adds its slice S), and the four ranks' read-back coverage is all-gathered (run_limits): rank 0 grants only what every rank's limit
   // covers, and a shrink goes no lower than what any rank's limit still holds
   kCmdLimits = 26,
+  kCmdAhead = 34,  // a text written ahead for the reply that runs alone
   // the encoder beside decode's job whose first image is image vit_span of flight vit_key is done (rank 0 saw it): every rank copies its
   // rows from the encoder's output slot into the flight's numbers on the engine's stream (Model::vision_copy)
   kCmdVitCopy = 27,
@@ -294,6 +296,7 @@ struct DecodeEnd {
   int copy_rows_past_reject = 0;
   // long copy steps (copy_run.h): their drafts verified and those after a step's first rejected one, from the step's rows alone (no learner)
   model::copy::LongRows copy_long;
+  aheadtext::Steps text;  // steps with words of a text written ahead
   uint32_t copy_chance[4] = {};
   void copy_obs(uint32_t word, const uint32_t* chance) {
     const model::copy::Obs b = model::copy::unpack_obs(word);
@@ -361,6 +364,7 @@ struct RideCalls {
   std::function<bool(Cmd&, memlimit::Fe&)> ask;
   std::function<void(const Cmd&, int)> lent;
   std::function<void(const memlimit::Applied*)> gathered;
+  std::function<aheadtext::TextP()> text;  // kCmdAhead's
 };
 void lend_ride_set(RideCalls calls);
 // The ride (every rank, at the same point of the command stream): one host all-gather of each rank's reading of its image stream (the
@@ -411,7 +415,8 @@ void bcast_tf(comm::Ring& ring, const Cmd& c, std::vector<BatchEntry>& e, std::v
 // with S entries on, so that the step fits kMaxRows; each entry emits, verifies and ends as a session
 // alone does in decode_loop with drafts (its stop ids, max_new, context; its slot's cancel bit, after
 // the token that read it; kCtlPause after its tokens of the step, and with kBatchSolo the last entry
-// decoding pauses). The next step is queued before a step ends when every entry's rows fit (as the
+// decoding pauses, behind the step queued). The next step is queued before a step
+// ends when every entry's rows fit (as the
 // speculative loop's); an entry that ends keeps its rows in the step already queued (their KV counts,
 // their tokens are dropped) and is off from the step after; one whose last token has no step queued
 // gets it fed by the next step launched (not on a pause: its next run feeds it). Per entry a DecodeEnd

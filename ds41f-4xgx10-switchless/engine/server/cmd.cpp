@@ -1,6 +1,7 @@
 // Rank 0's commands and what every rank runs alike (cmd.h).
 #include <cstdlib>
 #include "dspark/dspark.h"
+#include "model/ahead.h"
 #include "model/disk_want.h"
 #include "server/cmd.h"
 #include "server/memlimit_client.h"
@@ -139,10 +140,12 @@ void lend_ride_run(model::Model& m) {
   Cmd c{};
   memlimit::Fe fe;
   lendride::Wire mine, all[comm::kRanks];
+  aheadtext::TextP text;
   mine.rank = m.rank();
   m.lend_readings(&mine.numbers, &mine.free, &mine.lent, &mine.owed, &mine.change);
   if (m.rank() == 0 && g_lend_ride.ask && g_lend_ride.ask(c, fe)) {
     mine.op = c.op, mine.tenant = c.tenant, mine.phase = c.rows, mine.mib = c.pos0;
+    if (c.op == kCmdAhead) text = g_lend_ride.text(), mine.at = text->at, mine.check = text->check;
     std::copy(c.live, c.live + model::kMaxSlots, mine.live);
   }
   if (!g_ride.ring) die("lend ride: rank %d has no ring", m.rank());
@@ -155,6 +158,14 @@ void lend_ride_run(model::Model& m) {
     run_limits(*g_ride.ring, c, fe, each);
     if (m.rank() == 0) g_lend_ride.gathered(each);
     return;
+  }
+  if (c.op == kCmdAhead) {  // the words, then onto the device behind the steps launched
+    std::vector<int32_t> ids = text ? text->ids : std::vector<int32_t>();
+    ids.resize((size_t)c.rows);
+    if (c.rows) bcast_payload(*g_ride.ring, ids.data(), ids.size() * 4, m.rank());
+    if (fe::ahead_check(all[0].at, (uint32_t)c.rows, reinterpret_cast<const uint32_t*>(ids.data())) != all[0].check)
+      die("ahead: rank %d: %d words for position %d are not the ones rank 0 sent", m.rank(), c.rows, c.pos0);
+    return m.ahead_set(all[0].tenant, c.pos0, c.rows, ids.data());
   }
   if (c.op != kCmdLend) die("lend ride: rank %d: command %d does not ride", m.rank(), c.op);
   std::copy(all[0].live, all[0].live + model::kMaxSlots, c.live);
@@ -603,9 +614,9 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   static const int kBlock = model::copy::verify_reach(kD, (model::copy::mode() & model::copy::kRows) != 0);
   DecodeEnd e;
   e.written = c.pos0;
-  // verify rows stay below pos_end: the tokens they emit stay within max_new and the context. As in
-  // plain decode, the step after the last token still runs (up to `feed`), so the KV of every emitted
-  // token is there for the session's next request.
+  if (!(c.flags & kTextStays)) m.ahead_drop(c.slot);
+  // The tokens stay within max_new and the context. The last one is fed too (up to `feed`):
+  // in the step that ends the run, or by a step behind it.
   const int pos_end = (int)std::min<int64_t>(c.limit, (int64_t)c.pos0 + c.max_new);
   const int feed = std::min(pos_end, c.limit - 1);  // the last position a step may start at
   e.spec_tok = c.spec_tok, e.spec_ms = c.spec_ms;
@@ -673,6 +684,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
   }
   int launched = 1, prev_rows = rows0;
+  int took = 0;  // the words of a text written ahead in the step that is read next
   // c.turn_steps (the decoders' window as a count): no step is launched past it (turns::solo_may_launch)
   const bool counted = c.turn_steps > 0;
   bool paused = false;  // a step read the pause: what is launched runs to its end and every token of it counts
@@ -734,6 +746,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (g_log_detail) g_t_late.push_back(now_s());
     if (model::copy::mode() & model::copy::kAdapt) e.copy_obs(o.copy_obs[0], o.copy_chance);
     e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + kBlock));
+    e.text.add(o.step_rows, o.rows, took, (o.ahead & model::ahead::kVoid) != 0, (o.ahead & model::ahead::kDone) != 0), took = o.ahead & model::ahead::kUsed;
     if (i > 0 || rows0 > 1) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       e.copy_long.add(o.step_rows, o.rows);

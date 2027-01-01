@@ -427,6 +427,7 @@ void Model::engram_late(int, int, const int32_t*) {
   if (D.late) asked();  // a given step asked at its launch
 }
 void Model::engram_late_rows(int, const int32_t*, const int32_t*, const int32_t*) { asked(); }
+void Model::ahead_drop(int) {}
 bool Model::step_waits() const { return D.late; }
 void Model::state_pin(const std::vector<int>& h, const std::vector<int>& live, const std::vector<int>& last) { D.used = h, D.live = live, D.last = last; }
 Model::StorePins Model::state_pins() const { return {D.used, D.live, D.last}; }

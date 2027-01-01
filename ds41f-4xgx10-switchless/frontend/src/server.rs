@@ -1064,6 +1064,10 @@ struct Gen {
     stopper: StopMatcher,
     parser: StreamParser,
     dec: StreamDecoder,
+    /// what writes the rest of a table ahead (None: a raw prompt, or off)
+    ahead: Option<crate::ahead::Ahead>,
+    /// the ids of the step whose frames are still coming
+    step: Vec<u32>,
     /// every id the engine sent (the session holds these)
     ids: Vec<u32>,
     /// ids that count as output (up to a stop string, a loop or a stop id)
@@ -1433,6 +1437,11 @@ impl Gen {
                             }
                         }
                     }
+                    self.step.extend_from_slice(&t.ids);
+                    if !t.more {
+                        let step = std::mem::take(&mut self.step);
+                        self.write_ahead(&step);
+                    }
                     // the images go with a follow-up only while the reasoning can still loop
                     if self.repair_images.is_some() && !self.repairing && (self.stopped.is_some() || !self.in_reasoning()) {
                         drop(self.repair_images.take()); // the request's own source keeps them to its end
@@ -1604,9 +1613,25 @@ impl Gen {
                         if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 },
                         self.lock_held.as_secs_f64() * 1e3
                     );
+                    if let Some(a) = self.ahead.as_ref().filter(|a| a.texts > 0) {
+                        eprintln!("req {}: a table written ahead: {} texts, {} went wrong, {} ids right", self.req_id, a.texts, a.wrong, a.right);
+                    }
                     return Some(Ok((finish, usage)));
                 }
             }
+        }
+    }
+
+    /// One step's ids came: the records still to come go to the engine when they can be told.
+    fn write_ahead(&mut self, ids: &[u32]) {
+        let Some(a) = self.ahead.as_mut().filter(|_| self.stopped.is_none() && !self.repairing) else { return };
+        if !self.app.engine.drafts().ahead() {
+            if let Some(t) = a.take_back() {
+                self.app.engine.ahead(self.req_id, t);
+            }
+            self.ahead = None;
+        } else if let Some(t) = a.step(&self.app.tok, ids) {
+            self.app.engine.ahead(self.req_id, t);
         }
     }
 
@@ -1832,6 +1857,11 @@ impl Gen {
             r.passed.clear();
         }
         self.cached_before = Some(cached);
+        self.step.clear();
+        if let (Some(_), Some(tpl)) = (self.ahead.take(), self.repair.as_ref()) {
+            let left = (tpl.max_tokens as usize).saturating_sub(kept);
+            self.ahead = Some(crate::ahead::Ahead::new(&self.prompt, &self.app.tok.decode_bytes(&self.held), left, None));
+        }
         self.ids.clear();
         self.gen_bytes.clear();
         self.gen_ends.clear();
@@ -2151,6 +2181,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         held_done: None,
         ended: false,
         dec: StreamDecoder::default(),
+        ahead: (app.engine.drafts().ahead() && p.ids.is_none()).then(|| crate::ahead::Ahead::new(&p.prompt, b"", max_new as usize, app.think_end_id)),
+        step: Vec::new(),
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
@@ -2393,6 +2425,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         held_done: None,
         ended: false,
         dec: StreamDecoder::default(),
+        ahead: (app.engine.drafts().ahead() && p.ids.is_none()).then(|| crate::ahead::Ahead::new(&p.prompt, b"", max_new as usize, app.think_end_id)),
+        step: Vec::new(),
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
@@ -2783,6 +2817,10 @@ mod cancel_test;
 #[cfg(test)]
 #[path = "server_prefix_test.rs"]
 mod prefix_test;
+#[cfg(test)]
+#[path = "server_ahead_test.rs"]
+mod ahead_test;
+
 #[cfg(test)]
 #[path = "server_repair_test.rs"]
 mod repair_test;

@@ -265,6 +265,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `room_test.py` | A request whose own line cannot get its memory moves to one that can. |
 | `resend_test.py`, `fork_end_test.py` | A regenerate, an edit and a fork restart where they should, bit for bit. |
 | `fork_test.py` | Forks share their base's chunks; next turns are bit-equal after the base is rolled back and freed. A build with `-DDSGB10_POOL_NOCOW` must fail it. |
+| `ahead_gpu.py` | Replies beside texts written ahead for them, right, half right and wrong: every one is the reply written without. |
 | `fork_point_test.py` | A conversation that began as a fork keeps a restart point where it left its base. |
 | `snap_test.py` | Window snapshots thinned with distance from a session's end; forks at many distances equal cold runs. |
 | `growth_test.py` | A request reserves a horizon, not its whole window: six 1M-token outputs decode together on a small pool. |

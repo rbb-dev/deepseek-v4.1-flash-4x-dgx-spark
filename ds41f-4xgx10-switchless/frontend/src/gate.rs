@@ -219,7 +219,10 @@ pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std:
             let mut rd = BufReader::new(rd.take(256));
             let got = tokio::time::timeout(Duration::from_secs(5), rd.read_line(&mut line)).await;
             let reply = match got {
-                Ok(Ok(_)) => gate.command(line.trim(), engine.info().is_some()),
+                Ok(Ok(_)) => match line.trim().strip_prefix("drafts") {
+                    Some(state) => engine.drafts().command(state.trim()),
+                    None => gate.command(line.trim(), engine.info().is_some()),
+                },
                 _ => "error: no command".into(),
             };
             let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;

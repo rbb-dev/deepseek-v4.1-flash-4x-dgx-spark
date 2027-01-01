@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "dspark/dspark.h"
+#include "model/ahead.h"
 #include "model/copy_dev.h"
 #include "model/impl.h"
 #include "model/pattern.h"

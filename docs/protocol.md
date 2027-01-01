@@ -28,6 +28,7 @@ the front-end never cuts it off.
 | 0x89 | `STAGED` | rank 0 to front-end | `{u64 req_id; u64 f; u64 e; u64 w; u32 state; u32 flags}`: a lease granted, closed or refused (version 9) |
 | 0x09 | `RECONCILE` | front-end to rank 0 | `{u32 n; u32 0}`, `u64 req_id[n]`: the leases the front-end holds open on this connection, every 5 s (version 9) |
 | 0x8A | `RECONCILED` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 req_id[n]`: the leases the engine holds open on this connection, the answer to `RECONCILE` (version 9) |
+| 0x0A | `AHEAD` | front-end to rank 0 | `{u64 req_id; u64 check; u32 at; u32 n; u32 serial; u32 0}`, `u32 id[n]`: guesses for the places of a reply ([below](#a-table-written-ahead)) |
 | 0x8B | `HELD` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 session_id[n]`: every session the engine holds, once at the connect (version 9) |
 | 0x8C | `DROPPED` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 session_id[n]`: sessions the engine held and no longer holds, between runs (version 9, to a front-end whose `HELLO` asked) |
 
@@ -43,6 +44,22 @@ Bits 16..19 of `flags` hold the abliteration slot ([below](#the-ablit-flag)). On
 carry 256 IMAGE_KEYS beside PIXELS_PULL: one 40-byte key per image then follows the grids (`u8 sha256[32]` of the image's bytes,
 or at `detail: low` of the bytes and the detail's mark; `u32 low`, 1 for `detail: low`; `u32 0`), and the engine reads the rows
 it holds under a key from the SSD cache in place of pulling that image's pixels.
+
+## A table written ahead
+
+When a reply writes record after record whose values stand in the prompt, in a tool result or in its own reasoning, the front-end
+writes the records still to come, cuts them into ids and sends them in an `AHEAD` frame (`frontend/src/ahead.rs`). The engine takes
+them as drafts and checks each one, so the reply is the same with and without them.
+
+- `id[0]` is a guess for the reply's id number `at` (0 is its first). `at` is never more than what the front-end has received, and
+  `at + n` never more than `max_new_tokens`. `n` is at most 4,096.
+- The ids that stand before the reply's end must be what was written; the first id that differs, there or later, ends the text. The
+  front-end sees it from `TOKENS`; the engine does not answer.
+- A later frame for the same request replaces the text; `n` 0 takes it away. `DONE` and `CANCEL` end it. The engine may drop it at any
+  time, and the front-end sends it again when 128 right ids came without a long step.
+- After a text that went wrong, the next ones are compared by the front-end alone until one was right for 16 ids (64, 256, 1,024 after
+  texts that brought little).
+- `check` is FNV-1a (64 bits) over the bytes of `at`, `n` and the ids.
 
 ## Requests that end before they run
 

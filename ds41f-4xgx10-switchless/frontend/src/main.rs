@@ -45,7 +45,8 @@ fn usage() -> ! {
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
                                 waits this long (900), then is answered 503 with Retry-After: 60
-      --admin-socket PATH       commands from service.sh (mode 600): status, hold IDLE_S, release
+      --admin-socket PATH       commands from service.sh (mode 600): status, hold IDLE_S, release;
+                                for tests: drafts off|ahead
       --table-file PATH         the session table, saved here while serving and at a stop, and taken back
                                 at the next start (mode 600, in a directory of mode 700; it holds hashes and
                                 numbers, never a conversation's text), so that the engine's kept sessions are

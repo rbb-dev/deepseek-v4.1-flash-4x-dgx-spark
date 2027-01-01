@@ -30,6 +30,7 @@ class Set {
 #endif
   }
   bool cancelled(uint64_t id) const { return cancelled_.count(id) > 0; }
+  bool holds(uint64_t id) const { return live_.count(id) > 0; }
   void forget(uint64_t id) {
     live_.erase(id);
     cancelled_.erase(id);
