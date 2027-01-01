@@ -1,20 +1,20 @@
 template tokens around the content: 4
-1,000,000: prompt 1,000,000 tokens, cold read 64.4 s (15,523 tokens/s)
-  chat 1: 907 tokens at 95.3 tok/s, first token 0.15 s, cached 1000256
-  chat 2: 2048 tokens at 93.9 tok/s, first token 0.33 s, cached 999424
-  chat 3: 2048 tokens at 88.0 tok/s, first token 0.33 s, cached 999424
-  code 1: 2048 tokens at 176.4 tok/s, first token 0.33 s, cached 999424
-  code 2: 2048 tokens at 173.6 tok/s, first token 0.33 s, cached 999424
-  code 3: 2048 tokens at 147.6 tok/s, first token 0.33 s, cached 999424
-1,000,000: TG after it, chat 93.9 / code 173.6 tok/s (medians of 3)
-2,050,000: prompt 2,050,000 tokens, cold read 147.0 s (13,948 tokens/s)
-  chat 1: 1417 tokens at 99.9 tok/s, first token 0.21 s, cached 2050256
-  chat 2: 2048 tokens at 99.0 tok/s, first token 0.32 s, cached 2050048
-  chat 3: 2048 tokens at 85.6 tok/s, first token 0.34 s, cached 2050048
-  code 1: 2048 tokens at 165.3 tok/s, first token 0.31 s, cached 2050048
-  code 2: 1660 tokens at 157.9 tok/s, first token 0.31 s, cached 2050048
-  code 3: 2048 tokens at 148.8 tok/s, first token 0.35 s, cached 2050048
-2,050,000: TG after it, chat 99.0 / code 157.9 tok/s (medians of 3)
+1,000,000: prompt 1,000,000 tokens, cold read 63.8 s (15,668 tokens/s)
+  chat 1: 907 tokens at 95.0 tok/s, first token 0.15 s, cached 1000256
+  chat 2: 2048 tokens at 93.6 tok/s, first token 0.32 s, cached 999424
+  chat 3: 2048 tokens at 87.9 tok/s, first token 0.32 s, cached 999424
+  code 1: 2048 tokens at 175.1 tok/s, first token 0.31 s, cached 999424
+  code 2: 2048 tokens at 173.0 tok/s, first token 0.32 s, cached 999424
+  code 3: 2048 tokens at 147.0 tok/s, first token 0.32 s, cached 999424
+1,000,000: TG after it, chat 93.6 / code 173.0 tok/s (medians of 3)
+2,050,000: prompt 2,050,000 tokens, cold read 145.4 s (14,096 tokens/s)
+  chat 1: 1417 tokens at 99.3 tok/s, first token 0.21 s, cached 2050256
+  chat 2: 2048 tokens at 98.6 tok/s, first token 0.33 s, cached 2050048
+  chat 3: 2048 tokens at 85.2 tok/s, first token 0.31 s, cached 2050048
+  code 1: 2048 tokens at 165.2 tok/s, first token 0.31 s, cached 2050048
+  code 2: 1660 tokens at 157.9 tok/s, first token 0.30 s, cached 2050048
+  code 3: 2048 tokens at 149.1 tok/s, first token 0.32 s, cached 2050048
+2,050,000: TG after it, chat 98.6 / code 157.9 tok/s (medians of 3)
 template tokens around the content: 4
 4,000,000: prompt 4,000,000 tokens, cold read 337.0 s (11,868 tokens/s)
   chat 1: 2048 tokens at 98.7 tok/s, first token 0.31 s, cached 4000256

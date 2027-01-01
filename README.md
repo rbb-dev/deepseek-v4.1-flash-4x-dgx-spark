@@ -3,12 +3,12 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header-light.svg" width="100%" alt="Context up to 4M tokens, 32.3M tokens of KV cache, prompts at 16,933 tokens/s, and Token Generation for 1, 4, 8, 16 and 32 users">
+    <img src="assets/header-light.svg" width="100%" alt="Context up to 4M tokens, 31.7M tokens of KV cache, prompts at 17,160 tokens/s, and Token Generation for 1, 4, 8, 16 and 32 users">
   </picture>
 </p>
 
 <sub>* <b>Speed profile:</b> an optional mode inherited from the upstream project and kept for legacy reasons. With several concurrent requests it uses a faster, approximate calculation, so a reply can vary with the other requests being served. It is off by default and not recommended. <a href="docs/how-it-works.md#exact-replies">Details</a></sub><br>
-<sub>† <b>KV cache:</b> with <code>--pool-free-gib 3</code>. The default holds 28.5M tokens.</sub>
+<sub>† <b>KV cache:</b> with <code>--pool-free-gib 3</code>. The default holds 27.5M tokens.</sub>
 
 <p align="center">
   <a href="#performance">Performance</a> · <a href="#features">Features</a> · <a href="#quick-start">Quick start</a> · <a href="docs/README.md">Documentation</a> · <a href="#credits">Credits</a>
@@ -26,22 +26,22 @@ Four Dell Pro Max GB10, tokens/s. [How it was measured](docs/benchmarks.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/prompt-processing-dark.svg">
-  <img src="assets/prompt-processing-light.svg" width="100%" alt="Prompt Processing: 32K tokens at 16,793 tokens/s, first token after 1.9 s; 128K tokens at 16,933 tokens/s, first token after 7.6 s; 256K tokens at 16,840 tokens/s, first token after 15.2 s; 512K tokens at 16,421 tokens/s, first token after 31.2 s; 1M tokens at 15,523 tokens/s, first token after 64.4 s; 2.05M tokens at 13,948 tokens/s, first token after 147.0 s; 4M tokens at 11,868 tokens/s, first token after 337.0 s">
+  <img src="assets/prompt-processing-light.svg" width="100%" alt="Prompt Processing: 32K tokens at 16,793 tokens/s, first token after 1.9 s; 128K tokens at 17,160 tokens/s, first token after 7.5 s; 256K tokens at 17,025 tokens/s, first token after 15.0 s; 512K tokens at 16,566 tokens/s, first token after 30.9 s; 1M tokens at 15,668 tokens/s, first token after 63.8 s; 2.05M tokens at 14,096 tokens/s, first token after 145.4 s; 4M tokens at 11,868 tokens/s, first token after 337.0 s">
 </picture>
 
 ### Token Generation after a long prompt
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/long-context-dark.svg">
-  <img src="assets/long-context-light.svg" width="100%" alt="Token Generation of one user after a long prompt, tokens/s: Short prompt: chat 94.3, code 167.3; 1M: chat 92.4, code 165.9; 2.05M: chat 94.9, code 157.4; 4M: chat 90.0, code 152.4">
+  <img src="assets/long-context-light.svg" width="100%" alt="Token Generation of one user after a long prompt, tokens/s: Short prompt: chat 95.3, code 168.9; 1M: chat 92.1, code 165.0; 2.05M: chat 94.4, code 157.4; 4M: chat 90.0, code 152.4">
 </picture>
 
 ### Long prompts alongside other users
 
-| 180K prompt beside | First token | Longest pause for the others |
-|:--|--:|--:|
-| 4 users | 16.5 s | 0.52 s |
-| 16 users | 19.6 s | 0.59 s |
+| Long prompt beside | Prompt | First token | Longest pause for the others |
+|:--|--:|--:|--:|
+| 4 users | 191K | 16.2 s | 0.51 s |
+| 16 users | 209K | 22.9 s | 0.57 s |
 
 ## Features
 

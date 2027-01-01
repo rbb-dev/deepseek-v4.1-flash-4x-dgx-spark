@@ -53,8 +53,10 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `nap_test` | A wait with the core's clock stopped (`DSGB10_SPIN_NAP`) ends at a store to its word, at a signal and at its deadline. |
 | `held_test` | The held sessions' list at connect and the HELD-follows flag. |
 | `img_hold_test` | A request's image rows: taken once, held across resumes, freed at every end. |
+| `img_twin_test` | An image another read is making is waited for; a read that is gone holds no other one up. |
 | `interleave_test` | Interleaved prefill's decisions against a table of cases; for whom a run ends beside requests that wait. |
 | `fork_places_test` | A prompt's read keeps the restart place of every prompt waiting behind it, wherever that one waits. |
+| `run_start_test` | A run's first step: which rows fit the gap, and what stays for the prompt beside it. |
 | `coroutine_test` | The call a prompt pass pauses in: it keeps its locals, goes on where it stopped and can run again; two at a time do not mix. |
 | `join_wait_test` | A split conversation's return into a short pool waits beside the decoders, never in their way. |
 | `lease_table_test` | The image leases as one state machine: a randomized run over every event with the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends), and the rules for the work areas. |
@@ -120,6 +122,8 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 
 | Test | Proves |
 |---|---|
+| `ced_kept_test` | A replay takes only the kept rows of its own conversation. |
+| `group_tail_test` | The last rows of prompts read together reach their places on all four ranks. |
 | `image_ends_test` | The end events of image commands: a steady load, nothing done, a slow rank. |
 | `img_results_test` | Stored image results without a GPU: the key and its zone, the table's victims, pins and drops, an entry written and read back equal, and every kind of damage refused with its own verdict, never read as rows. |
 | `img_results_store_test` | Stored image results in the store over the fake device: file space from the tier's blocks, one eviction clock with the conversations (a held entry never goes), a smaller file, a start's scan, and a kill and start through a real file. |
@@ -203,6 +207,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `attn/sel_tests` | The decode selection against a host top-k at 256K, 1M, 2M and 4M keys. | |
 | `attn/rope_factor_test` | The rotary tables per YaRN factor; the computed rotation equals the table. | |
 | `attn/rope_alias_test` | The drafter's rotary table can alias the model's. | |
+| `attn/attn_pair_test` | The attention's two splits a block against one: the same bits, and a layer's time. | On request |
 | `attn/mma_fp4_probe` | The block-scaled FP4 MMA's operand layout against a CPU reference. | |
 | `kernels/test_kernels [data dir] [only]` | The decode and prefill kernels against reference data (`gen_ref.py`, `gen_ref_prefill.py`). `only` picks one mode, among them `moev2` and `moealt` (the other forms of the decode MoE kernels against the served ones, byte for byte), `moersv`, `moeenv` (the `DSGB10_MOE_*` switches as read from the environment), `wobdist`, `rg`, `upx`, `rows16`, `headrg`, `nmoe`; `TK_ONEROW=1` with `rg` times and hashes one request's MoE. | |
 | `kernels/rope_kernels_test` | Every YaRN-rotating kernel gives the same bits from the table and the computed rotation. | |
@@ -210,6 +215,10 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `kernels/fp8z_test` | The packed 8-bit weights: every byte back, the products bit for bit those of the plain ones; one wrong bit must be seen. | On request, engine stopped |
 | `kernels/test_moedown` | The exact down kernel's forms: bits, controls that must differ, timing. | On request |
 | `kernels/moe_late_test` | The prompts' and drafts' expert kernels behind routes that are written late, on a workspace that holds other routes' lists: the same bits as without the delay; a late list must show. | On request; no reference data |
+| `kernels/moe_dirty_test` | The large steps' expert pair behind modified lines in the L2: its bits and its time. | On request; no reference data |
+| `kernels/rows_live_test` | The FP8 product over live rows only against the one over all rows; dead chunks are not read. | On request |
+| `kernels/head_rows_test` | The output head with several rows a pass against one, bit for bit; a control must differ. | On request |
+| `kernels/copy_pieces_test` | Many pieces copied by one kernel against a copy each, with timing. | On request |
 | `kernels/test_kernels_red`, `test_kernels_red128` | The red runs of the 96- and 128-row gates (the kernels refuse rows past their build). | On request, in the 64- and 96-row build directories |
 | `kernels/mma_pad_probe` | Which padding bits of the e2m1 byte the MMA reads (bits 1:0 change the product, 7:6 do not). | Not run by the build |
 | `kernels/probe_ctx` | Two context probes: an event orders the kernels of a green-context stream and a primary-context stream both ways, and a kernel launched on a green stream stays on its SMs. | |
@@ -230,6 +239,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `vision/vit_teacher` | Each encoder operation on the reference's own tensors, judged by `tools/vision/vit_compare.py`. | |
 | `vision/vit_load_test` | The encoder's and the ring's kernels load eagerly. | |
 | `weights/dsw_dest_test` | A tensor read straight into a caller's device buffer. | |
+| `weights/dsw_side_test` | The experts' two matrices loaded side by side give the same bytes at their new places. | On request |
 | `weights/dsw_stage_test` | What the loader holds on the host while it loads, and that it is all freed. | |
 | `weights/dsw_kcheck` | A weight file holds what the kernels read, against the kernel tests' reference data. | |
 
@@ -330,6 +340,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 
 | Test | Proves |
 |---|---|
+| `medium_prompt_test.py` | Prompts of 8K to 15K tokens read in pieces beside running replies: no reply is silent longer than the gap. |
 | `overlap_test.py` | A decoding session's longest gap while a long prompt is processed; both outputs equal their runs alone. |
 | `stream_test.py` | A long prompt finishes under a stream of short prompts; no decoder waits past the gap. |
 | `cancel_test.py` | Cancels of the processed and the waiting prompt, each ended within 0.6 s; the session again keeps its rows. |
@@ -345,6 +356,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 
 | Test | Proves |
 |---|---|
+| `image_twin_test.py` | Requests that arrive together with the same new images encode each image once and reply as alone; through the front-end. |
 | `vit_engine_test.py` | The encoder in the engine: rows read back from every rank, the scheduler's units beside decoding sessions, the work area. |
 | `image_store_test.py` | A request's image rows are store chunks: taken once, read by every later piece, given back at every end. |
 | `image_park_test.py` | An image conversation parked on the SSD in the middle of its reply comes back and ends with the reply it gives alone, log-probabilities included. |

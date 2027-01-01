@@ -27,7 +27,7 @@ Contents: [The memory store](#the-memory-store) · [Context to 4M](#context-to-4
 holds conversation caches, restart points and image rows. Moving a conversation between a running line and the store copies
 nothing, and a fork shares its base's chunks.
 - Setting: `--pool-free-gib` (6.3 GiB left to the host on every Spark).
-- Measured: 23.47 GiB on every Spark (8,640 chunks), 28.3 million cached positions. TG is equal to fixed memory per line, and outputs are bit-equal.
+- Measured: 22.77 GiB on every Spark (8,384 chunks), 27.5 million cached positions. TG is equal to fixed memory per line, and outputs are bit-equal.
 
 **Memory lent to the rest of the engine.** The store lends 178 MiB groups to the 2M and 4M windows, the Engram cache, the image
 encoder and the large prompt buffers. A loan can change while requests run: chunks in the way are moved, never taken from a running
@@ -118,6 +118,14 @@ minute, and shown on the dashboard's SSD CACHE tile.
 
 **Crash checkpoints.** An idle engine saves its idle conversations, so a crash comes back to the last checkpoint.
 - Setting: `--ssd-flush-s` (30; the least time between two checkpoints).
+
+**The SSD copy waits for a rest.** New pieces of a conversation are written when nothing computes, when memory gets short, or after 5 minutes at
+the latest between two runs of steps. [`docs/split.md`](docs/split.md#how-the-imager-runs)
+- Setting: `DSGB10_COPY_AGE_S` (300).
+
+**A change far back is read from just before it.** When a client changes something far back in a long conversation, reading starts 2,560 tokens
+before the change instead of at the last restart point. [`docs/engine.md`](docs/engine.md)
+- Setting: `DSGB10_RUN_UP=0` turns it off.
 
 **Conversations kept across a planned restart.** This is on in the served settings. A restart, a crash and a new build keep them. The cache
 does not look at the weights: after another checkpoint, start once with `--cache-wipe`. A changed abliteration variant file is noticed by
@@ -280,6 +288,10 @@ wait leaves.
 **Of two long prompts, the one with less left goes first.** They were read in turns, so both first tokens came late.
 - Measured with 4 documents of 100K tokens at once: first tokens after 6.9, 13.6, 20.5 and 28.0 s instead of 9.7, 18.3, 27.8 and 35.3 s.
 
+**A prompt's Engram rows from its arrival on.** A prompt that waits behind another has the rows of its first 32,768 new tokens read from the drive
+meanwhile. [`engram.md`](ds41f-4xgx10-switchless/docs/engram.md)
+- Setting: `DSGB10_EARLY_ROWS=0` turns it off.
+
 **Requests that start together on the same text read it once.** Agents often start in groups with the same long beginning. The first request reads
 it, the others wait for that part and go on from the cache. The idea is ds41-fast's single-flight prefix sharing.
 - Measured: 5 requests at once on the same 42K tokens, first tokens after 3.2 to 5.5 s instead of 4.9 to 20.3 s. Every reply is the same as when asked alone.
@@ -337,12 +349,12 @@ kernel or exchange is still running. The single-row part is based on an experime
 - Settings: `DSK_AMOE=0` and `DSK_HIDE2=0` turn two of the parts off.
 - Measured: decode attention 10 to 27 % shorter on one Spark; a one-user step 0.7 to 0.9 % shorter; 0.13 to 0.15 ms less at 2 and 6 rows.
 
-**The certified head for sampled requests.** pico-dgx-ds4's certified LM head also serves requests sampled at a temperature up to 1 without
-top-k, top-p or log-probabilities.
+**The certified head for sampled requests.** pico-dgx-ds4's certified LM head also serves sampled requests without top-k, top-p or
+log-probabilities.
 - Measured: a one-user step 0.7 % shorter; 43,041 rows checked against the full head with no difference.
 
 **The output head from two 4-bit planes.** The certified head finds the few words that can win with a coarse read of the whole head, then reads those
-exactly. The coarse read takes 4 bits a weight instead of 8, and steps of up to 64 rows use it too. After ds41-fast.
+exactly. The coarse read takes 4 bits a weight instead of 8, and steps of up to 96 rows use it too. After ds41-fast.
 - Setting: `DSGB10_CERT4` (on with `DSGB10_CERT`).
 - Measured: 1 user 1.3 to 1.9 % faster, 2 to 8 users 0.2 to 1.2 %, more users 0.5 to 1.0 %. Bit-equal.
 
@@ -375,6 +387,9 @@ pico-dgx-ds4's `0580fe6` by Pico.
 pico-dgx-ds4's `a40eeb8` and `f2bafa4` by Pico.
 - Settings: `DSGB10_WIDE_SH`, `DSGB10_WIDE_AR`, `DSGB10_HEADG`.
 - Measured: 16 users 6.0 % faster, 32 users 4.9 %.
+
+**An arriving request ends the run at once.** The step queued behind the one in progress gives way, so the new prompt is read sooner. No step runs behind
+the last token of a reply either. [`docs/batching.md`](docs/batching.md#a-request-that-arrives-while-others-decode)
 
 **Turns with a bound.** When more requests decode than a step holds, the one waiting longest goes first and no one waits past the bound.
 - Setting: `--wait-bound-ms` (2,000; `0` turns it off).
@@ -451,6 +466,10 @@ such requests of a shared step now take 15 each, and give way first when rows ar
 drafter's own ([batching.md](docs/batching.md#record-drafts)). The idea: SmallTide and Cohorra's ds41-fast.
 - Settings: `DSGB10_PATTERN` (`1`).
 
+**Tables written ahead.** When a reply turns data that stands in the prompt, a tool result or its own reasoning into records, the front-end writes the
+records still to come, and the engine checks them in long steps. The reply is the same with and without them.
+[`docs/protocol.md`](docs/protocol.md#a-table-written-ahead)
+
 **Seven drafts for up to eight users.** A shared draft pass over up to eight sessions also makes seven drafts instead of five while the last two pay for
 their time, and one over 4 to 16 sessions makes three while the fourth and fifth do not. Choosing the length by what drafts brought lately is
 ds41-fast's idea.
@@ -522,6 +541,12 @@ was still sending. Both ends now read the rest first, up to 64 MiB or 5 s.
 **Encoding no longer delays other requests' ends.**
 - Measured: copies at a request's end that took over 20 ms, 12 of 384 before and 0 of 274 after.
 
+**A prompt with images is read in parts.** Beside running replies it pauses between layers as a text prompt does.
+[`docs/interleave.md`](docs/interleave.md)
+
+**An image sent again is checked once.** A conversation sends its images with every turn; an unchanged one makes no second call to the media worker.
+[`vision.md`](ds41f-4xgx10-switchless/docs/vision.md)
+
 **Image prompts are read side by side.** A prompt with images waited until every image prompt before it had been read. It is now scheduled
 as a text prompt of its length is, and a later turn that brings no new image is a text turn. The encoding itself still comes first.
 - Measured beside 4 decoding users: a prompt of 6,000 tokens with 8 images that arrives 1 s after one of 60,000 with 200: first token 25.0 s
@@ -547,6 +572,9 @@ other sites.
 
 **Tokens in, tokens out, longest pause.** TOKENS IN shows the prompt tokens and the share that was cached, TOKENS OUT the generated tokens and
 the requests. LONGEST PAUSE shows the longest time between two tokens of one reply in the last 15 minutes.
+
+**Settings kept over restarts.** What is chosen on the dashboard stays chosen after a restart. BACK TO INSTALLATION VALUES gives it up.
+[`docs/dashboard.md`](docs/dashboard.md#settings-kept-over-restarts)
 
 **Sign-in.** Every data route needs the front-end's API key.
 
@@ -602,7 +630,7 @@ only to requests that ask for it, and both names share steps. [`docs/ablit.md`](
 
 **Several abliteration variants, built at setup.** Up to four variants are served side by side, each as its own name: `NAME-ablit`
 (mrfakename's edit) and `NAME-derisked` (the second version of Blackfrost AI's DERISKED model, one output direction and one input vector on
-`wo_b` of layers 14 to 37, read from its weights: [`deploy/ablit/`](deploy/ablit/README.md)). `deploy/ablit.conf` pins each source by
+`wo_b` of layers 14 to 37, read from its weights: [`deploy/ablit/`](deploy/ablit/README.md)). Both edits are files of this repository. `deploy/ablit.conf` pins each source by
 sha256, and setup builds the files and checks their sha256. A name whose variant the engine did not load is
 refused as a model this server does not have (404; 503 only while no engine is connected) and is not listed in /v1/models, and the
 engine refuses a variant it did not load: neither ever runs as the stock model. The four ranks refuse to start when their variant files
@@ -627,6 +655,9 @@ multi-variant engine and its file format are by Christopher A. Williamson
 **A served installation in `deploy/`.** A settings file, systemd units, and `pico-ctl.sh`, which checks free memory and sets the GPU clock limit
 before a start. The front-end waits for its network addresses at boot. [`docs/setup.md`](docs/setup.md),
 [`docs/operations.md`](docs/operations.md)
+
+**A faster build.** Setup builds on every core and only the programs an installation uses.
+- Setting: `BUILD_JOBS` in `deploy/setup.conf`.
 
 **A bad setting stops the start with a message.** A bad argument, setting or file, or one that differs between the Sparks, made the engine abort
 and restart in a loop. It now prints the reason and exits 78, which `pico-engine.service` does not restart.

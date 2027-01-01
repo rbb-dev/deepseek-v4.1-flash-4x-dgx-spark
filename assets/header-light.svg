@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="354" viewBox="0 0 960 354" role="img" aria-labelledby="t d">
 <title id="t">DeepSeek-V4.1-Flash-1214 on four DGX Sparks</title>
-<desc id="d">Context: up to 4M tokens; KV cache: 32.3M tokens; Prompts: 16,933 tokens/s; Beside a 180K prompt: 0.52 s pause. Token Generation, tokens/s, default / speed profile*: 1 user, chat 94.3; 1 user, code 167.3; 4 users, chat 175.4 / 192.8*; 4 users, code 294.0 / 344.5*; 4 users, copies 308.4 / 351.5*; 8 users, chat 226.2 / 260.9*; 8 users, code 378.8 / 451.8*; 8 users, copies 408.6 / 489.2*; 16 users, chat 303.5 / 353.3*; 16 users, code 468.7 / 567.4*; 16 users, copies 536.1 / 637.4*; 32 users, chat 402.7 / 468.5*; 32 users, code 591.1 / 700.4*; 32 users, copies 669.7 / 778.0*</desc>
+<desc id="d">Context: up to 4M tokens; KV cache: 31.7M tokens; Prompts: 17,160 tokens/s; Beside a 191K prompt: 0.51 s pause. Token Generation, tokens/s, default / speed profile*: 1 user, chat 95.3; 1 user, code 168.9; 4 users, chat 176.0 / 196.6*; 4 users, code 302.0 / 352.1*; 4 users, copies 316.6 / 365.1*; 8 users, chat 232.3 / 269.9*; 8 users, code 390.4 / 468.5*; 8 users, copies 429.8 / 515.7*; 16 users, chat 314.0 / 374.0*; 16 users, code 488.4 / 585.3*; 16 users, copies 562.0 / 675.8*; 32 users, chat 420.6 / 502.1*; 32 users, code 631.0 / 762.0*; 32 users, copies 726.3 / 853.5*</desc>
 <rect x="0.5" y="0.5" width="959" height="353" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
 <text x="24.0" y="36.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#59636e" text-anchor="start" letter-spacing="1.1">CONTEXT</text>
 <text x="24.0" y="62.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#1f2328" text-anchor="start">up to 4M tokens</text>
 <text x="24.0" y="115.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#59636e" text-anchor="start" letter-spacing="1.1">KV CACHE</text>
-<text x="24.0" y="141.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#1f2328" text-anchor="start">32.3M tokens<tspan font-size="14" dx="3" dy="-6">†</tspan></text>
+<text x="24.0" y="141.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#1f2328" text-anchor="start">31.7M tokens<tspan font-size="14" dx="3" dy="-6">†</tspan></text>
 <text x="24.0" y="195.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#59636e" text-anchor="start" letter-spacing="1.1">PROMPTS</text>
-<text x="24.0" y="221.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#1f2328" text-anchor="start">16,933 tokens/s</text>
-<text x="24.0" y="274.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#59636e" text-anchor="start" letter-spacing="1.1">BESIDE A 180K PROMPT</text>
-<text x="24.0" y="300.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#1f2328" text-anchor="start">0.52 s pause</text>
+<text x="24.0" y="221.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#1f2328" text-anchor="start">17,160 tokens/s</text>
+<text x="24.0" y="274.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#59636e" text-anchor="start" letter-spacing="1.1">BESIDE A 191K PROMPT</text>
+<text x="24.0" y="300.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" fill="#1f2328" text-anchor="start">0.51 s pause</text>
 <line x1="250" y1="22" x2="250" y2="332" stroke="#d8dee4"/>
 <text x="278.0" y="36.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#59636e" text-anchor="start" letter-spacing="1.1">TOKEN GENERATION, TOKENS/S</text>
 <rect x="760" y="28" width="9" height="9" rx="2" fill="#2a78d6"/>
@@ -18,61 +18,61 @@
 <text x="844.0" y="36.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">speed profile*</text>
 <text x="278.0" y="72.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#1f2328" text-anchor="start">1 user</text>
 <text x="340.0" y="72.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">chat</text>
-<rect x="390" y="64.7" width="55.9" height="7" rx="2" fill="#2a78d6"/>
-<text x="453.9" y="72.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">94.3</text>
+<rect x="390" y="64.7" width="51.5" height="7" rx="2" fill="#2a78d6"/>
+<text x="449.5" y="72.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">95.3</text>
 <text x="340.0" y="89.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">code</text>
-<rect x="390" y="81.7" width="99.2" height="7" rx="2" fill="#2a78d6"/>
-<text x="497.2" y="89.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">167.3</text>
+<rect x="390" y="81.7" width="91.3" height="7" rx="2" fill="#2a78d6"/>
+<text x="489.3" y="89.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">168.9</text>
 <text x="278.0" y="115.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#1f2328" text-anchor="start">4 users</text>
 <text x="340.0" y="115.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">chat</text>
-<rect x="390" y="107.7" width="114.3" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="107.7" width="104.0" height="7" rx="2" fill="#2a78d6"/>
-<text x="512.3" y="115.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">175.4 / 192.8*</text>
+<rect x="390" y="107.7" width="106.3" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="107.7" width="95.1" height="7" rx="2" fill="#2a78d6"/>
+<text x="504.3" y="115.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">176.0 / 196.6*</text>
 <text x="340.0" y="132.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">code</text>
-<rect x="390" y="124.7" width="204.3" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="124.7" width="174.3" height="7" rx="2" fill="#2a78d6"/>
-<text x="602.3" y="132.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">294.0 / 344.5*</text>
+<rect x="390" y="124.7" width="190.3" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="124.7" width="163.3" height="7" rx="2" fill="#2a78d6"/>
+<text x="588.3" y="132.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">302.0 / 352.1*</text>
 <text x="340.0" y="149.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">copies</text>
-<rect x="390" y="141.7" width="208.4" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="141.7" width="182.9" height="7" rx="2" fill="#2a78d6"/>
-<text x="606.4" y="149.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">308.4 / 351.5*</text>
+<rect x="390" y="141.7" width="197.4" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="141.7" width="171.2" height="7" rx="2" fill="#2a78d6"/>
+<text x="595.4" y="149.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">316.6 / 365.1*</text>
 <text x="278.0" y="175.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#1f2328" text-anchor="start">8 users</text>
 <text x="340.0" y="175.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">chat</text>
-<rect x="390" y="167.7" width="154.7" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="167.7" width="134.1" height="7" rx="2" fill="#2a78d6"/>
-<text x="552.7" y="175.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">226.2 / 260.9*</text>
+<rect x="390" y="167.7" width="145.9" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="167.7" width="125.6" height="7" rx="2" fill="#2a78d6"/>
+<text x="543.9" y="175.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">232.3 / 269.9*</text>
 <text x="340.0" y="192.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">code</text>
-<rect x="390" y="184.7" width="267.9" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="184.7" width="224.6" height="7" rx="2" fill="#2a78d6"/>
-<text x="665.9" y="192.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">378.8 / 451.8*</text>
+<rect x="390" y="184.7" width="253.3" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="184.7" width="211.0" height="7" rx="2" fill="#2a78d6"/>
+<text x="651.3" y="192.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">390.4 / 468.5*</text>
 <text x="340.0" y="209.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">copies</text>
-<rect x="390" y="201.7" width="290.1" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="201.7" width="242.3" height="7" rx="2" fill="#2a78d6"/>
-<text x="688.1" y="209.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">408.6 / 489.2*</text>
+<rect x="390" y="201.7" width="278.8" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="201.7" width="232.3" height="7" rx="2" fill="#2a78d6"/>
+<text x="676.8" y="209.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">429.8 / 515.7*</text>
 <text x="278.0" y="235.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#1f2328" text-anchor="start">16 users</text>
 <text x="340.0" y="235.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">chat</text>
-<rect x="390" y="227.7" width="209.5" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="227.7" width="180.0" height="7" rx="2" fill="#2a78d6"/>
-<text x="607.5" y="235.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">303.5 / 353.3*</text>
+<rect x="390" y="227.7" width="202.2" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="227.7" width="169.7" height="7" rx="2" fill="#2a78d6"/>
+<text x="600.2" y="235.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">314.0 / 374.0*</text>
 <text x="340.0" y="252.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">code</text>
-<rect x="390" y="244.7" width="336.5" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="244.7" width="277.9" height="7" rx="2" fill="#2a78d6"/>
-<text x="734.5" y="252.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">468.7 / 567.4*</text>
+<rect x="390" y="244.7" width="316.4" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="244.7" width="264.0" height="7" rx="2" fill="#2a78d6"/>
+<text x="714.4" y="252.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">488.4 / 585.3*</text>
 <text x="340.0" y="269.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">copies</text>
-<rect x="390" y="261.7" width="378.0" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="261.7" width="317.9" height="7" rx="2" fill="#2a78d6"/>
-<text x="776.0" y="269.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">536.1 / 637.4*</text>
+<rect x="390" y="261.7" width="365.3" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="261.7" width="303.8" height="7" rx="2" fill="#2a78d6"/>
+<text x="763.3" y="269.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">562.0 / 675.8*</text>
 <text x="278.0" y="295.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#1f2328" text-anchor="start">32 users</text>
 <text x="340.0" y="295.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">chat</text>
-<rect x="390" y="287.7" width="277.8" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="287.7" width="238.8" height="7" rx="2" fill="#2a78d6"/>
-<text x="675.8" y="295.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">402.7 / 468.5*</text>
+<rect x="390" y="287.7" width="271.4" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="287.7" width="227.4" height="7" rx="2" fill="#2a78d6"/>
+<text x="669.4" y="295.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">420.6 / 502.1*</text>
 <text x="340.0" y="312.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">code</text>
-<rect x="390" y="304.7" width="415.3" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="304.7" width="350.5" height="7" rx="2" fill="#2a78d6"/>
-<text x="813.3" y="312.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">591.1 / 700.4*</text>
+<rect x="390" y="304.7" width="411.9" height="7" rx="2" fill="#9cc3f2"/>
+<rect x="390" y="304.7" width="341.1" height="7" rx="2" fill="#2a78d6"/>
+<text x="809.9" y="312.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">631.0 / 762.0*</text>
 <text x="340.0" y="329.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">copies</text>
 <rect x="390" y="321.7" width="461.4" height="7" rx="2" fill="#9cc3f2"/>
-<rect x="390" y="321.7" width="397.1" height="7" rx="2" fill="#2a78d6"/>
-<text x="859.4" y="329.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">669.7 / 778.0*</text>
+<rect x="390" y="321.7" width="392.6" height="7" rx="2" fill="#2a78d6"/>
+<text x="859.4" y="329.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#1f2328" text-anchor="start">726.3 / 853.5*</text>
 </svg>
