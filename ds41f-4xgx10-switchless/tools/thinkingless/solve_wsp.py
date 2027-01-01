@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Solve a rank-1 steering ("thinkingless") vector per layer from captured activations (docs/thinkingless.md).
 
-  solve_wsp.py --capture DIR --manifest manifest.json --out thinkingless.npz [--layers 20-31] [--scale 1.0]
+  solve_wsp.py --capture DIR --manifest manifest.json --out thinkingless.npz [--layers 20-31] [--scale 1.5]
 
 The capture is the engine's DSGB10_STEER_CAPTURE dump (DSGBCAP1 files, one per layer, prefill chunk, pass and rank): the normed
 FFN input h in the quantised form the MoE reads (e4m3 codes and a ue8m0 scale per 32) and the layer's FFN output sum (bf16) of
@@ -16,7 +16,8 @@ Per layer, over the rows of all traces (even positions train, odd validate):
 and k = unit((Sigma0 + lambda I)^-1 d_mu) oriented so k . mean(h over late) > 0, with lambda chosen by the held-out selectivity
 (0.5 * mean_late + 0.5 * mean_close) / rms_silent, and q = unit(d_r). The natural per-layer scale is
 alpha_L = scale * |d_r| / max(mean_close, mean_late, 1e-4), in the units of one layer's FFN output `sub` (default
-`--scale 3.0`: measured balanced on L20-31 at -50.5% reasoning tokens, 2.01x end-to-end). The npz holds q as ffn_output_direction, k as ffn_input_direction and alpha_L as
+`--scale 1.5`: the wsp reference's fast operating point; keep it in the 0.5-1.5 safe range, past ~2.5 late reasoning can
+collapse, and in long agentic tool loops it shows as closure fixation and malformed DSML tool calls). The npz holds q as ffn_output_direction, k as ffn_input_direction and alpha_L as
 scales: make_ablit.py --steer writes the DSGB10AB v2 file (flags 17), and the engine applies y' = y + alpha_L q (k^T h) to the FFN
 output of requests that name the variant.
 
@@ -118,7 +119,7 @@ def main():
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--layers", default="20-31")
-    ap.add_argument("--scale", type=float, default=3.0, help="global multiplier on |d_r| / denom per layer (balanced ~3.0, fast ~4.0)")
+    ap.add_argument("--scale", type=float, default=1.5, help="global multiplier on |d_r| / denom per layer (0.5-1.5 safe range; 1.5 fast)")
     ap.add_argument("--alpha-mode", choices=["natural", "unit"], default="natural")
     ap.add_argument("--ridge", default="0.003,0.01,0.03,0.1,0.3", help="candidate ridges, in units of mean(Sigma0)'s diagonal")
     a = ap.parse_args()

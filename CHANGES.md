@@ -569,7 +569,7 @@ prompt, early reasoning and answer that fires on late overthinking, and `make_ab
 - Setting: a `DSGB10AB` v2 file with bit 4 as an `--ablit` slot (`docs/thinkingless.md`); `DSGB10_STEER_CAPTURE=<dir>` and
   `DSGB10_STEER_CAPTURE_LAYERS=LO-HI` (capture only, never in serve). Stock rows keep their bits; nothing is launched when no slot
   uses a variant; `deploy/ablit/thinkingless-L20-31.npz` ships in slot 3 (`-thinkingless`).
-- Measured (32 held-out tasks, `T=0`, `c=8`, 4x GB10): -50.5% reasoning tokens (34,278 to 16,965), 2.01x faster end-to-end (180.9 to 90.0 s), 27/28 core + 4/4 controls, DSpark accept 81.55% -> 82.11%; norm-matched orthogonal random control +57.9% reasoning tokens (0.85x).
+- Measured (`--scale 1.5` build: 8-prompt spot check at `T=0` on 4x GB10): -12.3% reasoning tokens (10,971 to 9,623), 0 malformed tool calls and 0 raw DSML leaks in a 6-worker 14-turn agent-loop stress; the earlier `--scale 3.0` build reached -50.5% on a 32-task suite but collapsed in long agentic tool loops.
 
 
 ## Serving and operating

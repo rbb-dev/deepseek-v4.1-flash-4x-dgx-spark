@@ -1456,7 +1456,7 @@ class AgreeTests(unittest.TestCase):
         self.assertEqual((by["derisked"][5], by["derisked"][6]), ("update", "-"))
         self.assertEqual(by["thinkingless"][1:4], ["-", "-", "deploy/ablit/thinkingless-L20-31.npz"])
         self.assertEqual((by["thinkingless"][5], by["thinkingless"][6]), ("steer", "-"))
-        self.assertEqual(by["thinkingless"][7], "3e326921735558a118a6bfd95f19bb7b1de74c48ce4f670b0fb5c1ccf7fb5c2e")
+        self.assertEqual(by["thinkingless"][7], "b28c80bad46da078867373fc7ec2c4c4ed11f86327109244b484b7ba590964f5")
         for name in ("derisked", "thinkingless"):
             with open(os.path.join(REPO, by[name][3]), "rb") as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), by[name][4], "the repository's own file: " + name)

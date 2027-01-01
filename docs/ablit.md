@@ -32,11 +32,11 @@ revision and the checkpoint's own weights, or from a file of this repository. Th
 |---|---|---|
 | 1, `ablit` | `abliteration-edit.npz` in mrfakename/DeepSeek-V4.1-Flash-1214-abliterated, revision `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7` (MIT), sha256 `a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4` | A rank-2 subspace with strength 1.6 on `wo_b` and on the shared expert of every layer 0-39: 80 sites |
 | 2, `derisked` | [`deploy/ablit/derisked-v2.npz`](../deploy/ablit/README.md) of this repository, read from Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8, revision `492de51351f7e1c579df7a09a947a4c27e98e1e3` (MIT), sha256 `36ec8c17a4ed56d981a0f766c0e961bc495758246f75be5268f31816b59116c4` | One output direction and one input vector per layer on `wo_b` of layers 14-37: 24 sites |
-| 3, `thinkingless` | [`deploy/ablit/thinkingless-L20-31.npz`](../deploy/ablit/README.md) of this repository, solved on stock 1214 ([thinkingless.md](thinkingless.md)), sha256 `2b13704ddaaa52b9317d9cb70777e59f8ac4a067f041eabd715ab521494119e2` | One output direction and one input direction per layer on the FFN output of layers 20-31: 12 sites |
+| 3, `thinkingless` | [`deploy/ablit/thinkingless-L20-31.npz`](../deploy/ablit/README.md) of this repository, solved on stock 1214 ([thinkingless.md](thinkingless.md)), sha256 `15a7997530309fe573d34f37196af39f7db25e4f6bc194c0d2ff7b4bc83359a9` | One output direction and one input direction per layer on the FFN output of layers 20-31: 12 sites |
 
 The built files are `~/dsgb10/ablit/ablit.bin` (version 1, 778,624 bytes, sha256 `79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361`),
 `~/dsgb10/ablit/derisked.bin` (version 2, 2,130,304 bytes, sha256 `e17a7b2e0569496007778cacfc3e4979fea5a114194556a46444cde61032a5e4`) and
-`~/dsgb10/ablit/thinkingless.bin` (version 2, 1,638,784 bytes, sha256 `3e326921735558a118a6bfd95f19bb7b1de74c48ce4f670b0fb5c1ccf7fb5c2e`). They are made for the
+`~/dsgb10/ablit/thinkingless.bin` (version 2, 1,638,784 bytes, sha256 `b28c80bad46da078867373fc7ec2c4c4ed11f86327109244b484b7ba590964f5`). They are made for the
 checkpoint DeepSeek-V4.1-Flash-1214 at revision `1589ebaa`: the first holds `G = W2^T Q` from that checkpoint's shared experts, the second what the publisher changed in
 its `wo_b`, so a file made for another checkpoint is silently wrong; the third is a rank-1 steering file on the FFN output of layers 20-31. Setup builds the first two only for the checkpoint this release serves.
 

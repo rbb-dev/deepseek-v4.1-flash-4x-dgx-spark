@@ -48,13 +48,15 @@ is computed for every row whose session asks for the slot (`model/ablit.cu`, `k_
    writes both passes' rows under the same ascending layer sequence: the solver sorts them by position. Each layer, pass and
    rank writes one `DSGBCAP1` file: the quantised `h` (`yq`, `ys`) and the layer's FFN output (`out`, bf16) of that rank's rows,
    with their positions. Data collection only: the capture copies rows back to the host and slows the chunk.
-4. **Solve.** `tools/thinkingless/solve_wsp.py --capture DIR --manifest manifest.json --out thinkingless.npz --layers 20-35`
+4. **Solve.** `tools/thinkingless/solve_wsp.py --capture DIR --manifest manifest.json --out thinkingless.npz --layers 20-35 --scale 1.5`
    builds `Sigma_0`, solves `k_L` per layer by the held-out selectivity, takes `q_L` from the closing rows, and prints per-layer
-   diagnostics (`sel`, `cos_ans` — keep layers with `|cos_ans| < 0.10`).
+   diagnostics (`sel`, `cos_ans` — keep layers with `|cos_ans| < 0.10`). `--scale` is the steering strength (default 1.5 fast;
+   keep it in the wsp reference's 0.5-1.5 safe range).
 5. **Build.** `tools/ablit/make_ablit.py --steer thinkingless.npz --out thinkingless.bin` writes the v2 file (flags 17).
 6. **Serve.** Add it as the next `--ablit` slot and `--ablit-alias thinkingless`; measure reasoning tokens, task accuracy and the
-   DSpark draft acceptance of `NAME` and `NAME-thinkingless` side by side, and keep `alpha` in the 0.5-1.5 range: past ~2.5 late
-   reasoning can collapse and the drafter's acceptance falls.
+   DSpark draft acceptance of `NAME` and `NAME-thinkingless` side by side. The shipped `deploy/ablit/thinkingless-L20-31.npz` uses
+   `--scale 1.5` (per-layer `alpha` 2.954-4.752; the natural per-layer scale is `scale * |d_r| / denom`). Past ~2.5 late reasoning
+   can collapse, and in long agentic tool loops it shows as closure fixation, malformed DSML tool calls and leaked raw DSML.
 
 Leave the last layers' steering off (the DSpark taps read before layers 37-39): `L20-L31` is the conservative range, `L22-L35`
 the faster one. A variant's cached conversations are invalidated when the file changes (the engine's abliteration fingerprint,
@@ -62,17 +64,13 @@ ablit.md).
 
 ## Measured (four GB10 Sparks, native FP8/MXFP4 1214)
 
-32 held-out tasks (24 deterministic maths/combinatorics/trace + 4 hard Python coding tasks + 4 controls: no-think, strict JSON,
-single tool call, no-tool-call), `T = 0`, `c = 8`, `max_tokens = 16,384`. Calibration: 50 disjoint traces (121,534 tokens),
-out-of-sample selectivity `val_sel` 6.0-8.6x and `val_cls` 8.1-10.7x across L20-L31.
+Calibration: 50 disjoint traces (121,534 tokens), out-of-sample selectivity `val_sel` 6.0-8.6x and `val_cls` 8.1-10.7x across L20-L31.
 
-| Variant | Core (28) | Controls (4) | Reasoning tokens | Content tokens | Wall sum | Elapsed (`c=8`) | Speedup | DSpark accept |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Stock | 28/28 | 4/4 | 34,278 | 11,885 | 698.0 s | 180.9 s | 1.00x | 81.55% |
-| Orthogonal random control (same norm, L20-31) | 26/28 | 4/4 | 54,143 (+57.9%) | 7,437 | 869.7 s | 213.9 s | 0.85x | 84.23% |
-| `-lessthink` (CBNCBN SEAL, L0-39) | 27/28 | 4/4 | 26,139 (-23.7%) | 11,526 | 575.6 s | 146.1 s | 1.24x | 81.45% |
-| `-thinkingless` (`deploy/ablit/thinkingless-L20-31.npz`) | 27/28 | 4/4 | 16,965 (-50.5%) | 10,239 | 466.2 s | 90.0 s | 2.01x | 82.11% |
-| Fast preset (L20-31, 1.43x stronger) | 27/28 | 4/4 | 13,599 (-60.3%) | 9,998 | 407.4 s | 81.7 s | 2.21x | 80.61% |
+8-prompt spot check (hard maths/combinatorics prompts, `T = 0`, `max_tokens = 8192`): stock 10,971 reasoning tokens vs `-thinkingless`
+(`--scale 1.5`) 9,623 (-12.3%), every reply `stop`. A clean 6-worker 14-turn agent-loop stress (4-14 KB tool outputs, `T = 1`) gave
+0 malformed tool calls, 0 raw DSML leaks and no reasoning collapse. The earlier `--scale 3.0` build reached -50.5% reasoning tokens
+on a 32-task suite but collapsed in long agentic tool loops (closure fixation, malformed DSML / invalid tool arguments), so the
+shipped file is the `--scale 1.5` fast build.
 
 Kernel resource usage (`cuobjdump -res-usage`, sm_121a): `k_steer` REG 26 STACK 0 SHARED 1088 LOCAL 0 (matches `k_shexp`),
 `k_steer_bf16` REG 28 STACK 0 SHARED 1088 LOCAL 0 (matches `k_rows<float>`).

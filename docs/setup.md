@@ -216,7 +216,7 @@ to be copied by hand; to see the result:
 sha256sum ~/dsgb10/ablit/*.bin
 # 79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361  ablit.bin
 # e17a7b2e0569496007778cacfc3e4979fea5a114194556a46444cde61032a5e4  derisked.bin
-# 3e326921735558a118a6bfd95f19bb7b1de74c48ce4f670b0fb5c1ccf7fb5c2e  thinkingless.bin
+# b28c80bad46da078867373fc7ec2c4c4ed11f86327109244b484b7ba590964f5  thinkingless.bin
 ```
 
 Keep the files on rank 0 only (the start helper copies them to the workers). To serve the checkpoint's own behaviour alone, take every `--ablit FILE` out of `ENGINE_ARGS` in `pico.env`

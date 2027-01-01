@@ -57,14 +57,14 @@ A rank-1 zero-training steering file (`kind steer`, v2 bit 4: [docs/thinkingless
 overthinking in `DeepSeek-V4.1-Flash-1214` while staying silent on prompts, early reasoning and final answers. `deploy/setup.sh` builds
 the `-thinkingless` variant from it.
 
-sha256 `2b13704ddaaa52b9317d9cb70777e59f8ac4a067f041eabd715ab521494119e2`
+sha256 `15a7997530309fe573d34f37196af39f7db25e4f6bc194c0d2ff7b4bc83359a9`
 
 | Array | Shape | |
 |---|---|---|
 | `layers` | [12] | 20 to 31 (leaves layers 36-39 untouched for DSpark's target layers 37-39) |
 | `ffn_output_direction` | [12][5120], float32 | unit closing direction `q` per layer |
 | `ffn_input_direction` | [12][5120], float32 | null-space ridge query `k` per layer |
-| `scales` | [12], float32 | per-layer strength `alpha` (5.91 to 9.51) |
+| `scales` | [12], float32 | per-layer strength `alpha` (2.954 to 4.752, the `--scale 1.5` fast build) |
 
 **Credits.** Method, bucket layout, and closed-form WSP formulation adapted from [wojo/ArcFlash-DSV41-1214-4M-2x-Spark](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/main/THINKINGLESS.md) (Apache-2.0, `@maybegrim`), building on AlphaEdit (arXiv:2410.02355), AlphaSteer (arXiv:2506.07022), and MIT CSAIL WSP.
 
@@ -72,6 +72,7 @@ sha256 `2b13704ddaaa52b9317d9cb70777e59f8ac4a067f041eabd715ab521494119e2`
 121,534 tokens across coding, maths, debugging, systems analysis and physics, captured under `--exact` with `DSGB10_STEER_CAPTURE` and
 solved with `tools/thinkingless/solve_wsp.py`, out-of-sample selectivity `val_sel` 6.0-8.6x and `val_cls` 8.1-10.7x across L20-31).
 
-**Measured (32 held-out tasks, `T=0`, `c=8`, 4x GB10):** `-50.5%` reasoning tokens (34,278 to 16,965), `2.01x` faster end-to-end
-(180.9 s to 90.0 s), 27/28 core + 4/4 controls (no-think, JSON, tool call, no-tool), DSpark draft acceptance `81.55% -> 82.11%`. An
-orthogonal random control of the same norm on the same layers made reasoning `+57.9%` longer (54,143 tokens, `0.85x`, 26/28).
+**Measured (8-prompt spot check, `T=0`, 4x GB10):** stock 10,971 reasoning tokens vs `-thinkingless` 9,623 (`-12.3%`), every reply `stop`.
+A clean 6-worker 14-turn agent-loop stress (4-14 KB tool outputs, `T=1`) gave 0 malformed tool calls, 0 raw DSML leaks and no reasoning
+collapse. The earlier `--scale 3.0` build reached `-50.5%` reasoning tokens on a 32-task suite but collapsed in long agentic tool loops
+(closure fixation, malformed DSML / invalid tool arguments); this file is the `--scale 1.5` fast build.
