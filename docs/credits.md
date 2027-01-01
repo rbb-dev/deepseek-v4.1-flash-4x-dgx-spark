@@ -33,6 +33,7 @@ The work this project builds on, and what comes from where. Licences and files: 
   and reply events of all three APIs; vendored with its encoding crate in `frontend/vendor/`.
 - **[DeepSeek-V4.1-Flash-1214-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated)** by mrfakename
   (MIT): the published abliteration edit (`abliteration-edit.npz`) that `tools/ablit/make_ablit.py` turns into `~/dsgb10/ablit/ablit.bin` at setup.
+- **[ArcFlash-DSV41-1214-4M-2x-Spark](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/main/THINKINGLESS.md)** by wojo and `@maybegrim` (Apache-2.0): the zero-training Weight-Space Programming "Thinkingless" steering design, bucket layout, and closed-form null-space ridge solver behind `-thinkingless` (`docs/thinkingless.md`).
 - **[DeepSeek-V4.1-Flash-1214-DERISKED-FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8)** by Blackfrost Research
   (MIT): the edit behind the `-derisked` name, whose change to the original weights [`deploy/ablit/derisked-v2.npz`](../deploy/ablit/README.md) holds; and the direction banks and the projection method that `make_ablit.py --bank` follows.
 - **[dgx-spark-fan-control](https://github.com/christopherowen/dgx-spark-fan-control)** by christopherowen: the fan driver and

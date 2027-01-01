@@ -16,7 +16,8 @@
 | | |
 |:--|:--|
 | [api.md](api.md) | Endpoints, sampling, images, errors, limitations |
-| [ablit.md](ablit.md) | The `-ablit` and `-derisked` model names |
+| [ablit.md](ablit.md) | The `-ablit`, `-derisked` and `-thinkingless` model names, and steering files |
+| [thinkingless.md](thinkingless.md) | Steering a variant to think less: capture, solve, serve |
 | [benchmarks.md](benchmarks.md) | Results, and how to reproduce them |
 
 **How it works**

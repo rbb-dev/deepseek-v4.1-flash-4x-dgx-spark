@@ -33,6 +33,8 @@ with its licence:
   `tools/ablit/make_ablit.py` from the checkpoint's weights (DeepSeek-V4.1-Flash-1214, MIT, Copyright (c) 2023 DeepSeek) and, each, from
   a file: the abliteration edit `abliteration-edit.npz` of mrfakename/DeepSeek-V4.1-Flash-1214-abliterated (MIT), downloaded at a pinned revision, and
   `deploy/ablit/derisked-v2.npz` of this repository.
+- `deploy/ablit/thinkingless-L20-31.npz`: rank-1 zero-training steering vector solved on `deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT)
+  following closed-form Weight-Space Programming (AlphaEdit, AlphaSteer, WSP; bucket layout after wojo/ArcFlash-DSV41-1214-4M-2x-Spark, Apache-2.0).
 - `deploy/ablit/derisked-v2.npz`: the change that Blackfrost AI's DeepSeek-V4.1-Flash-1214-DERISKED-FP8 (Hugging Face, Blackfrost-Research, revision
   `492de51351f7e1c579df7a09a947a4c27e98e1e3`, MIT) makes to DeepSeek-V4.1-Flash-1214 (MIT, Copyright (c) 2023 DeepSeek), read from the two models. The
   edit is Blackfrost AI's work; their license file is `deploy/ablit/LICENSE-derisked-v2`. `tools/ablit/check_update.py` rounds as their `fp8_codec.py` (MIT,

@@ -22,7 +22,7 @@ where `Sigma_0` is the covariance of the normed FFN input `h` over the silent bu
 `mu_late - mu_early` the mean input difference of late against early reasoning, and `out` the layer's FFN output. The engine applies
 `y' = y + alpha q_L (k_L^T h)` to the FFN output. The null-space ridge and the selectivity diagnostics follow AlphaEdit
 (Fang et al., arXiv:2410.02355), AlphaSteer (Sheng et al., arXiv:2506.07022) and the WSP framework (MIT CSAIL); the bucket layout
-follows the WSP "thinkingless" experiment in wojo/ArcFlash-DSV41-1214-4M-2x-Spark (Apache-2.0, `@maybegrim`).
+follows the WSP "thinkingless" experiment in [wojo/ArcFlash-DSV41-1214-4M-2x-Spark](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/main/THINKINGLESS.md) (Apache-2.0, `@maybegrim`).
 
 ## What the engine does
 
@@ -40,7 +40,7 @@ is computed for every row whose session asks for the slot (`model/ablit.cu`, `k_
    the exact token ids of the prompt, the reasoning and the content (a chat front's own request and reply).
 2. **Manifest.** `tools/thinkingless/build_manifest.py traces.jsonl manifest.json` records each trace's length and the bucket
    ranges (prompt, early 30%, mid, late 20%, close 16 tokens, answer).
-3. **Capture.** Start the engine with `--exact` (without `--vision-weights`, which `--exact` refuses) (every prompt read whole, no CED: CED runs layers 20-39 on the last 128 positions
+3. **Capture.** Start the engine with `--exact` and without `--vision-weights` (`--exact` refuses images; every prompt is read whole, no CED: CED runs layers 20-39 on the last 128 positions
    only, so it would miss the rest) and `DSGB10_STEER_CAPTURE=<dir>` (and optionally `DSGB10_STEER_CAPTURE_LAYERS=LO-HI`, default
    20-35). Drive each trace as a raw completion prompt of token ids (`/v1/completions` takes token ids, with a unique `cache_salt` per
    trace so shared system prefixes never reuse a prior session), starting at position 0, one trace at a time (no other request in between), so the capture writes sort into one sequence per trace. A chunk gives every

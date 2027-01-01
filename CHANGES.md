@@ -560,6 +560,19 @@ points are spread over the time the work took.
 at x1 instead of x4 cost 16 users about 8 % of TG without any error.
 
 ## Serving and operating
+**Steering a variant to think less (thinkingless).** A `DSGB10AB` v2 file with bit 4 holds one output direction `Q` and one input
+direction `S` per layer; the engine adds `y' = y - s Q (S^T h)` to the FFN output (h the normed FFN input, the quantised tensor the
+MoE reads) on the rows of the requests that name its `--ablit` slot, beside the stock model and the other variants in one batch.
+The vectors are solved offline with no training: `DSGB10_STEER_CAPTURE` dumps `h` and the layer's FFN output per prefill chunk,
+`tools/thinkingless/solve_wsp.py` buckets the rows (prompt, early/mid/late reasoning, close, answer) and solves a direction silent on
+prompt, early reasoning and answer that fires on late overthinking, and `make_ablit.py --steer` writes the file.
+- Setting: a `DSGB10AB` v2 file with bit 4 as an `--ablit` slot (`docs/thinkingless.md`); `DSGB10_STEER_CAPTURE=<dir>` and
+  `DSGB10_STEER_CAPTURE_LAYERS=LO-HI` (capture only, never in serve). Stock rows keep their bits; nothing is launched when no slot
+  uses a variant; `deploy/ablit/thinkingless-L20-31.npz` ships in slot 3 (`-thinkingless`).
+- Measured (32 held-out tasks, `T=0`, `c=8`, 4x GB10): -50.5% reasoning tokens (34,278 to 16,965), 2.01x faster end-to-end (180.9 to 90.0 s), 27/28 core + 4/4 controls, DSpark accept 81.55% -> 82.11%; norm-matched orthogonal random control +57.9% reasoning tokens (0.85x).
+
+
+## Serving and operating
 
 **DeepSeek-V4.1-Flash-1214.** The served checkpoint is 1214, with mrfakename's abliteration for it, and prompts are encoded as its reference
 encoder does. The 1017 model names are still accepted. The architecture is unchanged, but every per-rank file is cut again from the new

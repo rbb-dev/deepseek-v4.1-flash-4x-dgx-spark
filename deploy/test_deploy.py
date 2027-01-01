@@ -79,7 +79,18 @@ STAND_IN_VARIANTS = [
 
 def stand_in_built(kind, params, source):
     """What the stand-in make_ablit.py writes for a variant: its arguments (without paths), a newline, the source file."""
-    head = "--bank " + " ".join("--%s %s" % tuple(kv.split("=")) for kv in params.split(",")) if kind == "bank" else "--edit"
+    if kind == "bank":
+        head = "--bank " + " ".join("--%s %s" % tuple(kv.split("=")) for kv in params.split(","))
+    elif kind == "direction":
+        head = "--direction " + " ".join("--%s %s" % tuple(kv.split("=")) for kv in params.split(","))
+    elif kind == "edit":
+        head = "--edit"
+    elif kind == "update":
+        head = "--update"
+    elif kind == "steer":
+        head = "--steer"
+    else:
+        head = "--" + kind
     return head.encode() + b"\n" + source
 
 
@@ -282,6 +293,45 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(raw.count("--ablit-alias %s " % suffix) + raw.count("--ablit-alias %s\n" % suffix), 1, suffix)
             self.assertEqual(raw.count("%s/%s.bin" % (d, suffix)), 1, suffix)
 
+    def test_direction_and_steer_kinds_build_without_a_checkpoint_and_refuse_bad_parameters(self):
+        with open(self.conf) as f:
+            saved = f.read()
+        # a checkpoint that is not the one this release serves does not stop them: they read no checkpoint
+        del self.env["SETUP_INDEX_SHA256"]
+        source = b"the direction"
+        path = os.path.join(os.path.dirname(self.setup_sh), "ablit", "dir.npy")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(source)
+        built = stand_in_built("direction", "alpha=1.0,layers=0-39", source)
+        row = "dirv - - deploy/ablit/dir.npy %s direction alpha=1.0,layers=0-39 %s\n" % (
+            hashlib.sha256(source).hexdigest(), hashlib.sha256(built).hexdigest())
+        steer_source = b"the steer"
+        spath = os.path.join(os.path.dirname(self.setup_sh), "ablit", "steer.npz")
+        with open(spath, "wb") as f:
+            f.write(steer_source)
+        sbuilt = stand_in_built("steer", "-", steer_source)
+        srow = "stv - - deploy/ablit/steer.npz %s steer - %s\n" % (
+            hashlib.sha256(steer_source).hexdigest(), hashlib.sha256(sbuilt).hexdigest())
+        with open(self.conf, "w") as f:
+            f.write(row + srow)
+        p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        d = os.path.join(self.home[0], "dsgb10", "ablit")
+        with open(os.path.join(d, "dirv.bin"), "rb") as f:
+            self.assertEqual(f.read(), built, "no checkpoint for a direction")
+        with open(os.path.join(d, "stv.bin"), "rb") as f:
+            self.assertEqual(f.read(), sbuilt, "no checkpoint for a steer file")
+        # a bad parameter name of a direction is refused (with the built file gone, so the build runs again)
+        os.remove(os.path.join(d, "dirv.bin"))
+        with open(self.conf, "w") as f:
+            f.write(row.replace("alpha=1.0,layers=0-39", "alpha=1.0,norm-restore=row"))
+        p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("has the parameter", p.stdout + p.stderr)
+        with open(self.conf, "w") as f:
+            f.write(saved)
+
     def test_a_variant_from_a_file_of_this_repository(self):
         source = b"the update"
         path = os.path.join(os.path.dirname(self.setup_sh), "ablit", "up.npz")
@@ -345,7 +395,7 @@ class SetupTests(unittest.TestCase):
     def test_a_bad_variant_list_stops_before_anything_is_built(self):
         five = [(n, "pub/edits", "a" * 40, "f%s.npz" % n, b"x" + n.encode(), "edit", "-") for n in ("one", "two", "three", "four", "five")]
         for variants, want in ((five, "more than 4 variants"), (STAND_IN_VARIANTS + STAND_IN_VARIANTS[:1], "used once"),
-                               ([("a", "p/e", "a" * 40, "f.npz", b"x", "pickle", "-")], "not edit, bank or update"),
+                               ([("a", "p/e", "a" * 40, "f.npz", b"x", "pickle", "-")], "not edit, bank, update, direction or steer"),
                                ([("Bad-Name", "p/e", "a" * 40, "f.npz", b"x", "edit", "-")], "lower-case suffix")):
             self.write_ablit_conf(variants)
             p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
@@ -1392,7 +1442,7 @@ class AgreeTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(REPO, "ds41f-4xgx10-switchless", "tools", "ablit", "ablit.bin")),
                          "built files are made at setup, not kept in the repository")
         rows = [l.split() for l in read("deploy/ablit.conf").splitlines() if l.strip() and not l.startswith("#")]
-        self.assertEqual([r[0] for r in rows], ["ablit", "derisked"], "the slot order")
+        self.assertEqual([r[0] for r in rows], ["ablit", "derisked", "thinkingless"], "the slot order")
         for r in rows:
             self.assertEqual(len(r), 8, r)
             self.assertRegex(r[2], r"^[0-9a-f]{40}$" if r[1] != "-" else r"^-$")
@@ -1403,10 +1453,14 @@ class AgreeTests(unittest.TestCase):
                                              "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4", "edit"])
         self.assertEqual(by["ablit"][7], "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
         self.assertEqual(by["derisked"][1:4], ["-", "-", "deploy/ablit/derisked-v2.npz"])
-        with open(os.path.join(REPO, by["derisked"][3]), "rb") as f:
-            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), by["derisked"][4], "the repository's own file")
-        self.assertIn(by["derisked"][4], read("deploy/ablit/README.md"))
         self.assertEqual((by["derisked"][5], by["derisked"][6]), ("update", "-"))
+        self.assertEqual(by["thinkingless"][1:4], ["-", "-", "deploy/ablit/thinkingless-L20-31.npz"])
+        self.assertEqual((by["thinkingless"][5], by["thinkingless"][6]), ("steer", "-"))
+        self.assertEqual(by["thinkingless"][7], "3e326921735558a118a6bfd95f19bb7b1de74c48ce4f670b0fb5c1ccf7fb5c2e")
+        for name in ("derisked", "thinkingless"):
+            with open(os.path.join(REPO, by[name][3]), "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), by[name][4], "the repository's own file: " + name)
+            self.assertIn(by[name][4], read("deploy/ablit/README.md"), "deploy/ablit/README.md does not give %s's sha256" % name)
         for doc in ("docs/setup.md", "docs/ablit.md"):
             for r in rows:
                 self.assertIn(r[7], read(doc), "%s does not give the sha256 of %s's built file" % (doc, r[0]))

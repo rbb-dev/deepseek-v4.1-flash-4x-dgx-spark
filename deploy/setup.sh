@@ -417,7 +417,7 @@ send_to_workers() {  # each worker gets its own files and the shared ones
 
 # ---- settings: rank 0's settings file, the abliteration files and the API key ---------------------------------------
 # The variants of deploy/ablit.conf, one per line, in slot order: suffix, source repository, revision, file in the repository, the
-# file's sha256, kind (edit, bank or update), the kind's parameters (a comma-separated list of name=value, or - for none), and the sha256
+# file's sha256, kind (edit, bank, update, direction or steer), the kind's parameters (a comma-separated list of name=value, or - for none), and the sha256
 # of the file built from them. Prints each line's fields separated by tabs.
 ablit_variants() {
   local line suffix repo rev file source kind params built extra n=0 seen=' '
@@ -426,7 +426,7 @@ ablit_variants() {
     read -r suffix repo rev file source kind params built extra <<< "$line"
     [[ -n $built && -z $extra ]] || die "$ABLIT_CONF: '$line' does not have the eight fields the file's first lines describe"
     [[ $suffix =~ ^[a-z][a-z0-9]*$ && $seen != *" $suffix "* ]] || die "$ABLIT_CONF: '$suffix' is not a lower-case suffix of letters and digits that is used once"
-    [[ $kind =~ ^(edit|bank|update)$ ]] || die "$ABLIT_CONF: the kind of $suffix is '$kind', not edit, bank or update"
+    [[ $kind =~ ^(edit|bank|update|direction|steer)$ ]] || die "$ABLIT_CONF: the kind of $suffix is '$kind', not edit, bank, update, direction or steer"
     [[ $repo$rev == -- || $repo != - && $rev =~ ^[0-9a-f]{40}$ ]] && [[ $source =~ ^[0-9a-f]{64}$ && $built =~ ^[0-9a-f]{64}$ ]] || die "$ABLIT_CONF: $suffix needs a 40-digit revision and two sha256 values"
     seen+="$suffix " n=$((n + 1))
     (( n <= 4 )) || die "$ABLIT_CONF lists more than 4 variants: the engine has 4 slots"
@@ -464,18 +464,24 @@ ablit_python() {
 build_ablit() {
   local suffix=$1 repo=$2 rev=$3 file=$4 source=$5 kind=$6 params=$7 built=$8 out=$PICO/ablit/$1.bin src args=() kv
   if [[ -r $out && $(file_sha256 "$out") == "$built" ]]; then say "$suffix: its abliteration file is already built"; return; fi
-  [[ $(checkpoint_id) == "$INDEX_SHA256" ]] || die "$suffix is built from the checkpoint's own weights, and $CHECKPOINT is not the one this release serves (docs/setup.md, Changing the checkpoint)"
+  [[ $kind == update || $kind == steer || $kind == direction ]] || [[ $(checkpoint_id) == "$INDEX_SHA256" ]] ||
+    die "$suffix is built from the checkpoint's own weights, and $CHECKPOINT is not the one this release serves (docs/setup.md, Changing the checkpoint)"
   fetch_ablit_source "$suffix" "$repo" "$rev" "$file" "$source"
   src=$PICO/ablit/source/$suffix/${file##*/}
   [[ $repo != - ]] || src=$REPO/$file
+  local ckpt=1
   if [[ $kind == edit ]]; then args=(--edit "$src")
-  elif [[ $kind == update ]]; then args=(--update "$src")
+  elif [[ $kind == update ]]; then args=(--update "$src"); ckpt=
+  elif [[ $kind == steer ]]; then args=(--steer "$src"); ckpt=
+  elif [[ $kind == direction ]]; then
+    args=(--direction "$src"); ckpt=
+    for kv in ${params//,/ }; do [[ $kv =~ ^(alpha|layers)=[A-Za-z0-9.-]+$ ]] && args+=("--${kv%%=*}" "${kv#*=}") || die "$ABLIT_CONF: $suffix has the parameter '$kv'"; done
   else
     args=(--bank "$src")
     for kv in ${params//,/ }; do [[ $kv =~ ^(alpha|layers|norm-restore)=[A-Za-z0-9.-]+$ ]] && args+=("--${kv%%=*}" "${kv#*=}") || die "$ABLIT_CONF: $suffix has the parameter '$kv'"; done
   fi
-  [[ $kind == update ]] || args+=(--ckpt "$CHECKPOINT")
-  say "$suffix: building its abliteration file$([[ $kind == update ]] || echo " from the checkpoint (a few minutes)")"
+  [[ -z $ckpt ]] || args+=(--ckpt "$CHECKPOINT")
+  say "$suffix: building its abliteration file$([[ -z $ckpt ]] || echo " from the checkpoint (a few minutes)")"
   [[ -n ${ABLIT_PY:-} ]] || ablit_python
   "$ABLIT_PY" "$SRC/tools/ablit/make_ablit.py" "${args[@]}" --out "$out" >> "$LOG/setup-ablit.log" 2>&1 || die "building $suffix failed: $LOG/setup-ablit.log"
   [[ $(file_sha256 "$out") == "$built" ]] || { rm -f "$out"; die "the file built for $suffix is not the expected one (sha256 $built): $LOG/setup-ablit.log"; }

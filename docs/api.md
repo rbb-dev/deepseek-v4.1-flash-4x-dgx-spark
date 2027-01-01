@@ -11,7 +11,7 @@ The front-end serves these APIs on one port and key, as `Authorization: Bearer K
 | `/v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages, streamed or whole: thinking blocks, tool use and results, Claude Code's deferred tools and tool references, images. |
 | `/v1/completions` | OpenAI's legacy Completions, streamed or whole: one prompt as it is, text or token ids, with no chat template around it. `echo` with `logprobs` gives the prompt's own log-probabilities (whole replies only). `cache_salt` keeps a prompt's cached part apart from everyone else's. |
 | `/tokenize`, `/detokenize` | A text's token ids (`{"prompt": "..."}`), and the text of ids (`{"tokens": [...]}`). |
-| `/v1/models` | The served name and one name per loaded abliteration variant (served: `-ablit`, `-derisked`). |
+| `/v1/models` | The served name and one name per loaded abliteration variant (served: `-ablit`, `-derisked`, `-thinkingless`). |
 | `/health` | Plain text, no key: `ok`, or 503 while the engine is not connected or the ring is lent. |
 | `/dashboard` | The dashboard ([Dashboard](dashboard.md)). |
 
@@ -23,7 +23,7 @@ reuse, stop strings, the loop guard and images are shared, so a conversation cos
 order written, on every route. A request that turns this off (`parallel_tool_calls: false` on OpenAI's APIs,
 `tool_choice.disable_parallel_tool_use: true` on Anthropic's) gets the first call only.
 
-**Model names.** `deepseek-v4.1-flash-1214-ablit` and `deepseek-v4.1-flash-1214-derisked`, the served name with `-ablit` or `-derisked` added, run those variants (`deploy/ablit.conf` lists them); any other `model`
+**Model names.** `deepseek-v4.1-flash-1214-ablit`, `deepseek-v4.1-flash-1214-derisked` and `deepseek-v4.1-flash-1214-thinkingless`, the served name with `-ablit`, `-derisked` or `-thinkingless` added, run those variants (`deploy/ablit.conf` lists them); any other `model`
 value runs the served model. `deepseek-v4.1-flash-1017` and its `-ablit` are accepted too.
 
 **Sampling.** A request that names no value gets the front-end's defaults. On all three routes the temperature is the request's

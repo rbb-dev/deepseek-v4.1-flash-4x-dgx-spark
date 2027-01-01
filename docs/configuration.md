@@ -23,7 +23,7 @@ The same configuration written out (the units add `--mode serve`, `--socket` and
 --max-ctx 4194304 --slots 32 --pool-free-gib 6.3 \
   --engram-vram on --engram-cache-mib 2032 --disk-gib 512 --front-mib 840 --media-mib 2048 --pscan all --kv-split tiered \
   --prefill-rows-max 16384 --leases --memlimit-socket ~/dsgb10/run/pico-memlimit.sock \
-  --draft-head4 --draft-markov8 --ablit /home/<user>/dsgb10/ablit/ablit.bin --ablit /home/<user>/dsgb10/ablit/derisked.bin --vision-weights /home/<user>/dsgb10/vision/vision.rank{rank}.dsw \
+  --draft-head4 --draft-markov8 --ablit /home/<user>/dsgb10/ablit/ablit.bin --ablit /home/<user>/dsgb10/ablit/derisked.bin --ablit /home/<user>/dsgb10/ablit/thinkingless.bin --vision-weights /home/<user>/dsgb10/vision/vision.rank{rank}.dsw \
   --weights ~/dsgb10/weights/rank{rank}.dsw \
   --setenv DSGB10_COPY=1 --setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=4 \
   --setenv DSGB10_WIDE=128 --setenv DSGB10_WIDE_S=3 --setenv DSGB10_WIDE_COST=15.5,3.33,57,1.1 --setenv DSGB10_HEAD4_C1=1 \
@@ -118,6 +118,6 @@ dsfront serve --listen 127.0.0.1:18890 --api-key-file KEYFILE --engine-socket /p
 | `--fan-tool PATH` | The fan and clock tool behind the dashboard's COOLING AND CLOCK box. |
 | `--hold-s N` | How long a request waits while the engine restarts (900 s), then a 503 with `Retry-After: 60`. |
 | `--model-name NAME` | The served name (`deepseek-v4.1-flash-1214`). |
-| `--ablit-alias SUFFIX` | Serve `NAME-SUFFIX` on the next abliteration slot; repeat it per variant, in the engine's `--ablit` order (served: `ablit`, `derisked`). Without it, `NAME-ablit` on slot 1; `--no-ablit-alias` serves `NAME` only. |
+| `--ablit-alias SUFFIX` | Serve `NAME-SUFFIX` on the next abliteration slot; repeat it per variant, in the engine's `--ablit` order (served: `ablit`, `derisked`, `thinkingless`). Without it, `NAME-ablit` on slot 1; `--no-ablit-alias` serves `NAME` only. |
 | `--loop-repair off`, `--no-loop-guard` | Turn off Loop Repair, or the loop guard itself. |
 | `--no-prefix` | Send every prompt whole (turns off [token ids kept once](how-it-works.md#token-ids-kept-once)). |

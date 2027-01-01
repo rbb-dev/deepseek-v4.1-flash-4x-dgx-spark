@@ -206,8 +206,8 @@ python3 engine/engram/py/make_hashmap_stdlib.py $CKPT $OUT/engram_hashmap.bin
 Put both shards of rank `r` and `engram_hashmap.bin` in `~/dsgb10/engram/` of Spark `r`. The engine checks each shard's header and the
 map's constants at its start and names a bad file ([engram.md](../ds41f-4xgx10-switchless/docs/engram.md)).
 
-**5.4 The abliteration files** (`~/dsgb10/ablit/<suffix>.bin`, serve the `-ablit` and `-derisked` model names; [ablit.md](ablit.md)). `deploy/setup.sh settings` builds them
-on rank 0: it downloads mrfakename's edit at its pinned revision (under 1 MB) and takes Blackfrost's from `deploy/ablit/`, checks their sha256, builds the
+**5.4 The abliteration files** (`~/dsgb10/ablit/<suffix>.bin`, serve the `-ablit`, `-derisked` and `-thinkingless` model names; [ablit.md](ablit.md)). `deploy/setup.sh settings` builds them
+on rank 0: it downloads mrfakename's edit at its pinned revision (under 1 MB), takes Blackfrost's and the steering vector from `deploy/ablit/`, checks their sha256, builds the
 variants with `tools/ablit/make_ablit.py`, the first from the checkpoint, and checks the built files' sha256. The step then writes `pico.env` anew from `pico.env.example`,
 with the `--ablit` and `--ablit-alias` arguments (a previous file that differs is kept as `pico.env.before-setup`), and each Spark's `media.env`. Nothing is
 to be copied by hand; to see the result:
@@ -216,6 +216,7 @@ to be copied by hand; to see the result:
 sha256sum ~/dsgb10/ablit/*.bin
 # 79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361  ablit.bin
 # e17a7b2e0569496007778cacfc3e4979fea5a114194556a46444cde61032a5e4  derisked.bin
+# 3e326921735558a118a6bfd95f19bb7b1de74c48ce4f670b0fb5c1ccf7fb5c2e  thinkingless.bin
 ```
 
 Keep the files on rank 0 only (the start helper copies them to the workers). To serve the checkpoint's own behaviour alone, take every `--ablit FILE` out of `ENGINE_ARGS` in `pico.env`
@@ -391,7 +392,7 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
 
 - **Memory.** On every Spark `awk '/^MemAvailable:/ {print $2/1048576 " GiB"}' /proc/meminfo` shows more than the `--pool-free-gib` you set at an idle engine, because the
   outside users of memory are not at their caps then ([store.md](store.md#what-stays-free)).
-- **The `-ablit` and `-derisked` names** answer with `"model":"deepseek-v4.1-flash-1214-ablit"` and `"model":"deepseek-v4.1-flash-1214-derisked"`; a name whose file the engine did not load is refused (404), never answered by the plain model.
+- **The `-ablit`, `-derisked` and `-thinkingless` names** answer with `"model":"deepseek-v4.1-flash-1214-ablit"`, `"model":"deepseek-v4.1-flash-1214-derisked"` and `"model":"deepseek-v4.1-flash-1214-thinkingless"`; a name whose file the engine did not load is refused (404), never answered by the plain model.
 - **Images:** `KEYFILE=~/dsgb10/api-key MODEL=deepseek-v4.1-flash-1214 python3 tools/vision/imgtest.py http://127.0.0.1:8000/v1/chat/completions IMGDIR OUT.json`
   (the images and `cases.json` come from `python3 tools/vision/make_test_images.py IMGDIR`; it also fetches one public image by URL);
   clips: `tools/vision/smoke_video.py` ([media.md](media.md#tests)).
