@@ -127,7 +127,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   }
   p.ced_rows = dalloc<uint8_t>((size_t)kReplay * kCedRow);
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
-  std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
+  p.ced.clear();
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer)
   uint8_t* tmp = dalloc<uint8_t>((size_t)kHead * kDim * 2);  // a gathered compressor matrix before tiling
@@ -250,6 +250,14 @@ static void dump_routes(const Prefill& p, int L, int M, cudaStream_t st) {
 }
 #endif
 
+bool Model::Impl::routes_dumped() {
+#ifdef DSGB10_NVTX
+  return route_dump_dir() != nullptr;
+#else
+  return false;
+#endif
+}
+
 
 // ---- drafter2: feature dump for drafter self-distillation (DSGB10_FEAT_DUMP=<dir>; data collection only) ----
 static const std::string& feat_dir() {
@@ -320,8 +328,17 @@ static void feat_write(const Prefill& p, const comm::DevChannel& ch, int a, int 
 
 // ---- Engram ---------------------------------------------------------------------------------------
 
+// Lets go of unused lookups made ahead
+void Model::Impl::lookups_drop(int pos0, const uint64_t* done, const uint64_t* wait) {
+  if (pos0 < 0) return;  // a launched piece has them
+  bool left = false;
+  for (int i = 0; i < 2; ++i)
+    if (__atomic_load_n(&done[i], __ATOMIC_ACQUIRE) < wait[i]) store->drop(wait[i]), left = true;
+  if (left) store->needed();  // the reads already out go first
+}
 void Model::Impl::prefill_engram(int a, int M, int set, std::vector<engram::Request>* later) {
   Prefill& p = *pf;
+  if (store) lookups_drop(p.rs->e_pos0[set], p.rs->e_done + 2 * set, p.rs->e_wait + 2 * set);
   p.rs->e_pos0[set] = a, p.rs->e_n[set] = M;
   p.rs->e_unit[set] = cur_unit, p.rs->e_ep[set] = hist_ep[cur_unit];
   if (!store) return;
@@ -546,7 +563,7 @@ void Model::Impl::attn_in_p(int L, int ncomp) {
 }
 
 // On entry y / yq / ys hold this rank's rows' normed input and a_pre / a_post / a_comb their mixes.
-void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo) {
+void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo, int tail) {
   NVTX_RANGE("attn L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
@@ -593,9 +610,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                           yarn(), k.compressed(), k.keys(), nullptr, 0, st);
   }
   // queries: wq_b; the index layers' top-k
+  if (tail && (rows || idx_src(L))) die("model: the last rows' attention at layer %d, by rows or with its own index", L);
+  const int s0 = tail ? M - tail : 0, nq = M - s0;  // the rows whose queries, attention and output are made
   if (!rows) {
-    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.rs->q, kQ};
-    dsk::gemm_fp8_p(p.rs->qq, p.rs->qs, M, &qseg, 1, kQLora, st);
+    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.rs->q + (size_t)s0 * kQ, kQ};
+    dsk::gemm_fp8_p(p.rs->qq + (size_t)s0 * kQLora, p.rs->qs + (size_t)s0 * (kQLora / 32), nq, &qseg, 1, kQLora, st);
   }
   if (idx_src(L)) index_p(L, a, M, rows);
   // attention over the window and the selected compressed entries
@@ -618,6 +637,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (rows) {  // by rows: every group's wo_a and wo_b are this rank's work, nothing travels
     rowattn::output(rw, n, Q, p.rs->o, p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st, Q >= 128);
     ablit_input_p(L, n, Q, p.rs->oqa, p.rs->osa, p.rs->sub);
+  } else if (tail) {
+    attn_out_last(L, M, tail);
   } else {
     attn_out_p(L, M);
   }
@@ -625,6 +646,17 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     ablit::rows_bf16_lam(U(p.rs->sub), n, kDim, ab, L, pf_ablit, st);  // these rows' whole sums
     boundary_p(n, p.rs->sub, p.rs->x, p.rs->a_post, p.rs->a_comb, p.rs->a_pre, p.rs->mid, L, 1, p.rs->pm, p.rs->f_post, p.rs->f_comb);
   }
+}
+
+// the output of the pass's last `tail` rows
+void Model::Impl::attn_out_last(int L, int M, int tail) {
+  Prefill& p = *pf;
+  const int Q = p.rq, r0 = p.r0, n = p.n, q = tail / kRanks;
+  CUDA_CHECK(cudaMemcpyAsync(p.rs->o, p.rs->o + (size_t)(M - tail) * kQ, (size_t)tail * kQ * 2, cudaMemcpyDeviceToDevice, st));
+  p.rq = q, p.r0 = rank * q, p.n = q;
+  attn_out_p(L, tail);
+  p.rq = Q, p.r0 = r0, p.n = n;
+  if (rank == kRanks - 1) CUDA_CHECK(cudaMemcpyAsync(p.rs->sub + (size_t)(n - q) * kDim, p.rs->sub, (size_t)q * kDim * 2, cudaMemcpyDeviceToDevice, st));
 }
 
 // Output projections, by heads: wo_a on every row; then wo_b
@@ -697,7 +729,7 @@ void Model::Impl::ablit_input_p(int L, int n, int Q, const uint8_t* xq, const ui
 // kernel whichever rows it is launched with (moe_shared_rows), and what follows it (bucketing, up, down, the combine, the
 // abliteration's dots of the shared expert's output) finds the workspace whole: the bits of one launch of all the rows.
 // Every rank issues the same two collectives (the switch is compared across the ranks at the start; a pass's rows are the same).
-void Model::Impl::ffn_p(int L, int M) {
+void Model::Impl::ffn_p(int L, int M, int one) {
   NVTX_RANGE("ffn L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
@@ -737,6 +769,11 @@ void Model::Impl::ffn_p(int L, int M) {
                                {p.rs->ridx + (size_t)r0 * kTopK, p.rs->ridx, (size_t)Q * kTopK * 4},
                                {p.rs->rwts + (size_t)r0 * kTopK, p.rs->rwts, (size_t)Q * kTopK * 4}};
     comm::allgather_multi(ch, ag, 4, st);
+  }
+  for (int r = 0; one >= 0 && r < M; ++r) {  // the caller reads row `one` only
+    if (r == one) continue;
+    CUDA_CHECK(cudaMemcpyAsync(p.rs->ridx + (size_t)r * kTopK, p.rs->ridx + (size_t)one * kTopK, kTopK * 4, cudaMemcpyDeviceToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(p.rs->rwts + (size_t)r * kTopK, p.rs->rwts + (size_t)one * kTopK, kTopK * 4, cudaMemcpyDeviceToDevice, st));
   }
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
@@ -793,18 +830,14 @@ void Model::Impl::ffn_last_p(int M) {
   constexpr int q = 2;
   const int Q = p.rq, r0 = p.r0, n = p.n, a = p.a_cur, own = (M - 1) / Q, last = M - own * Q, k = last >= 2 * q ? q : 1;
   const int m = rank < own ? q : rank == own ? k : 0, i = n - m, to = rank * q;
-  bool all = !feat_dir().empty();  // the feature dump takes every row
-#ifdef DSGB10_NVTX
-  all |= route_dump_dir() != nullptr;  // and the route dump
-#endif
-  if (all) return ffn_p(kLayers - 1, M);
+  if (!feat_dir().empty() || routes_dumped()) return ffn_p(kLayers - 1, M);  // the dumps take every row
   auto row = [&](auto* buf, size_t w, int src, int dst, int cnt) {
     if (cnt > 0 && src != dst) CUDA_CHECK(cudaMemcpyAsync(buf + (size_t)dst * w, buf + (size_t)src * w, (size_t)cnt * w * sizeof(*buf), cudaMemcpyDeviceToDevice, st));
   };
   row(p.rs->y, kDim, i, 0, m), row(p.rs->yq, kDim, r0 + i, to, m), row(p.rs->ys, kDim / 32, r0 + i, to, m);
   row(p.rs->mid, kHcDim, i, 0, m), row(p.rs->pm, kHc, i, 0, m), row(p.rs->f_post, kHc, i, 0, m), row(p.rs->f_comb, kHc * kHc, i, 0, m);
   p.rq = q, p.r0 = to, p.n = m, p.a_cur = a + r0 + i - to;  // the position of this rank's first row
-  ffn_p(kLayers - 1, own * q + k);
+  ffn_p(kLayers - 1, own * q + k, own * q + k - 1);
   row(p.rs->yraw, kDim, m - 1, n - 1, std::min(m, 1));  // where the head looks for it
   p.rq = Q, p.r0 = r0, p.n = n, p.a_cur = a;
 }
@@ -870,7 +903,7 @@ void Model::Impl::ced_keep(int a, int M) {
   NVTX_RANGE("ced_keep");
   Prefill& p = *pf;
   const int lo = std::max(a, a + M - kReplay);
-  for (int q = lo; q < a + M; ++q) p.ced_pos[q % kReplay] = q, p.ced_src[q % kReplay] = (q - a) / p.rq;
+  p.ced.keep(a, M, p.rq, pf_who);
   for (int i = std::max(0, lo - a - p.r0); i < p.n;) {
     const int slot = (a + p.r0 + i) % kReplay, cnt = std::min(p.n - i, kReplay - slot);
     ced_copy(p, p.ced_rows + (size_t)slot * kCedRow, i, cnt, true, st);
@@ -887,16 +920,15 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, const std::
 #ifdef DSGB10_NVTX
   g_dump_a = s;
 #endif
-  for (int q = s; q < P; ++q)
-    if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
+  if (const int q = p.ced.missing(P, pf_who); q >= 0) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
   p.a_cur = s;
   // runs of consecutive slots from one rank
   auto runs = [&](int i0, int i1, auto&& f) {
     for (int i = i0; i < i1;) {
-      const int slot = (s + i) % kReplay, src = p.ced_src[slot];
+      const int slot = (s + i) % kReplay, src = p.ced.src[slot];
       int cnt = 1;
-      while (i + cnt < i1 && slot + cnt < kReplay && p.ced_src[slot + cnt] == src) ++cnt;
+      while (i + cnt < i1 && slot + cnt < kReplay && p.ced.src[slot + cnt] == src) ++cnt;
       f(i, slot, src, cnt);
       i += cnt;
     }
@@ -916,7 +948,9 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, const std::
     NVTX_RANGE("rep L%02d", L);
     // here x holds this rank's replay rows' layer-L input (DSpark's hidden-state hook, a = s, M = 128)
     if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
-    attention_p(L, s, M, snaps, s);
+    // the head reads the last row: the last layer does 2 rows a rank
+    const int tail = L + 1 == kLayers && feat_dir().empty() && !routes_dumped() ? 2 * kRanks : 0;
+    attention_p(L, s, M, snaps, s, tail);
     if (L + 1 < kLayers) ffn_p(L, M);
     else ffn_last_p(M);
   }
@@ -1004,6 +1038,7 @@ int Model::Impl::prefill_set(int a, int M, std::vector<engram::Request>* later) 
     set = 1 - p.rs->e_last;
     prefill_engram(a, M, set, later);
   }
+  if (store) store->needed();
   p.rs->e_last = set;
   return set;
 }
@@ -1013,7 +1048,9 @@ void Model::Impl::embed_p(const std::vector<int32_t>& tok) {
   Prefill& p = *pf;
   const int M = (int)tok.size(), bad = embed_shard::first_bad_id(tok.data(), M), Q4 = kRanks * p.rs->Q;
   if (bad >= 0) die("model: a prompt pass of %d rows: token id %d at row %d is outside the vocabulary", M, tok[bad], bad);
-  const int most = own::token_rows(tok.data(), M, p.rq, rank, kVocab, embed_shard::owner, p.rs->tok_h, p.rs->tok_h + Q4);
+  int crossing = 0;
+  const int most = own::token_rows(tok.data(), M, p.rq, rank, kVocab, embed_shard::owner, p.rs->tok_h, p.rs->tok_h + Q4, &crossing);
+  embed_sent += kRanks * (kRanks - 1) * most, embed_needed += crossing;
   CUDA_CHECK(cudaMemcpyAsync(p.rs->tok, p.rs->tok_h, (size_t)(Q4 + p.rs->Q) * 4, cudaMemcpyHostToDevice, st));
   ops::embed_send(embed, rank, p.rs->tok, kRanks * most, p.rs->part, st);
   const comm::A2aSeg es{p.rs->part, (size_t)kDim * 2, p.rs->mid, (size_t)kDim * 2, (size_t)kDim * 2};
@@ -1031,29 +1068,36 @@ void Model::Impl::rows_in(int a, int M) {
   ops::iota(p.rs->pos, a, M, st);
   embed_p(tok);
   // vision: each rank holds its quarter of every image row (img_rows.h), and a row is injected on the rank whose row of the
-  // piece it is. As the embedding's rows go to their ranks: every rank packs its quarter of each image row of the piece at that row's
-  // place (part, [M][1280]: rank d's block is rows [d rq, d rq + rq)), one all-to-all gives each rank the four quarters of its own rows
-  // (mid: rank k's at k rq rows), and inject_quarters writes them whole into x's 4 hc copies: a byte copy, the bytes a whole row held.
+  // piece it is. Quarters go to each row's owner in one all-to-all.
   // Every rank takes part when any row of the piece is an image's (the view and the piece are the same on every rank).
   bool reach = false;
-  img_runs(a, M, [&](size_t, int, int) { reach = true; });
+  imgrows::ByOwner count(p.rq, kRanks), put(p.rq, kRanks);
+  img_runs(a, M, [&](size_t, int i0, int i1) {
+    reach = true;
+    count.run(i0, i1, [](int, int, int, int) {});
+  });
   if (reach) {
+    const int block = count.block();
     uint8_t* const pack = reinterpret_cast<uint8_t*>(p.rs->part);
     img_runs(a, M, [&](size_t k, int i0, int i1) {
       // an image encoded in the engine is encoded before the first chunk that reaches its span (serve.cpp): a span reached with its rows
       // unwritten is a bug in that rule, and the engine stops
       if (!vit_span_written(img_key, k)) die("model: the prefill at position %d reached image %zu of flight %d before its rows were written", a, k, img_key);
-      const size_t row = img_row0[k] + (size_t)(a + i0 - img_span[k].first);
-      imgrows::runs(row, row + (size_t)(i1 - i0), [&](size_t r, size_t cnt) {  // the quarters sit 819 to a number
-        CUDA_CHECK(cudaMemcpyAsync(pack + (size_t)(i0 + (r - row)) * imgrows::kQuarterBytes, img_row(img_key, r), cnt * imgrows::kQuarterBytes,
-                                   cudaMemcpyDeviceToDevice, st));
+      put.run(i0, i1, [&](int d, int at, int i, int n) {
+        const size_t row = img_row0[k] + (size_t)(a + i - img_span[k].first);
+        imgrows::runs(row, row + (size_t)n, [&](size_t r, size_t cnt) {  // 819 quarters to a number
+          CUDA_CHECK(cudaMemcpyAsync(pack + (size_t)(d * block + at + (r - row)) * imgrows::kQuarterBytes, img_row(img_key, r), cnt * imgrows::kQuarterBytes,
+                                     cudaMemcpyDeviceToDevice, st));
+        });
       });
     });
     const comm::A2aSeg is{p.rs->part, imgrows::kQuarterBytes, p.rs->mid, imgrows::kQuarterBytes, imgrows::kQuarterBytes};
-    comm::alltoall_rows(ch, &is, 1, p.rq, st);
+    comm::alltoall_rows(ch, &is, 1, block, st);
+    int at = 0;  // this rank's image rows so far, as packed
     if (p.n > 0)
       img_runs(a + p.r0, p.n, [&](size_t, int i0, int i1) {
-        ops::inject_quarters(p.rs->mid, p.rq, i0, i1 - i0, p.rs->x + (size_t)i0 * kHcDim, st);
+        ops::inject_quarters(p.rs->mid, block, at, i1 - i0, p.rs->x + (size_t)i0 * kHcDim, st);
+        at += i1 - i0;
       });
   }
 }
@@ -1065,14 +1109,16 @@ bool Model::Impl::pause_at(int L) {
   if (s.cut <= 0 || s.cut != s.base + L) return false;
   comm_join();
   Prefill::Rows* const rs = p.rs;
-  const int rq = p.rq, r0 = p.r0, n = p.n, a = p.a_cur, end = p.ced_end, slot = cur_slot;
+  const int rq = p.rq, r0 = p.r0, n = p.n, a = p.a_cur, end = p.ced.end, slot = cur_slot;
+  const uint64_t who = pf_who;
   const float ablit = pf_ablit;
   s.cut = 0, s.layer = s.base + L, s.was = true;
   s.co.pause();
   if (cur_slot != slot) die("model: a paused chunk of slot %d resumed in slot %d", slot, cur_slot);
   s.layer = 0;
   p.rs = rs, p.rq = rq, p.r0 = r0, p.n = n, p.a_cur = a;
-  if (p.ced_end != end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1), p.ced_end = end;  // another chunk ran: its kept rows are not this prompt's
+  p.ced.resumed(end);  // another chunk ran: its kept rows are not this prompt's
+  pf_who = who;
   pf_ablit = ablit, sf = slot_fac[cur_slot];
   if (s.drop) return true;
   comm_after();  // the comm stream starts behind the steps queued since: its first kernel may read the ring's next number (k_band_mark)
@@ -1084,6 +1130,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   NVTX_RANGE("chunk a=%d M=%d%s%s", a, M, ced ? " ced" : "", sp ? " sample" : "");
   if (!bound) die("model: prefill before bind");
   sf = slot_fac[cur_slot];  // a batch step before it may have left another factor
+  pf_who = CedKept::who_of(handle, cur_slot);  // whose the rows this chunk keeps and replays are
   pf_ablit = ab.on ? ablit : 0.f;  // every rank gets the same command, so every rank takes the same branches
   if (pf_ablit != 0.f) ablit::reserve(ab, ced ? std::max(M, kReplay) : M);
   prefill_alloc();
@@ -1142,8 +1189,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     CUDA_CHECK(cudaEventRecord(p.ev_fl[1], st));
   }
   if (!two) rows_in(a, M);
-  if (ced && a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);  // a new run of positions
-  p.ced_end = ced ? a + M : -1;
+  p.ced.chunk(a, M, ced);
 #ifdef DSGB10_NVTX
   g_dump_a = a;
 #endif
@@ -1164,8 +1210,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);  // drafter2: feature dump
     attention_p(L, a, M, snaps);
     if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
-    if (L + 1 < kLayers || !sp || p.score) ffn_p(L, M);
-    else ffn_last_p(M);
+    if (L + 1 < kLayers || p.score || (!sp && !feat_dir().empty())) ffn_p(L, M);
+    else if (sp) ffn_last_p(M);  // a piece before the last: nothing reads its experts' output
   }
   const auto next_slot = [&] {
     const int now = (int)(n_steps % ops::kOutSlots);
@@ -1178,7 +1224,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   p.jn_on = false;     // the replay's layers are not the join clock's
   const auto dropped = [&] {
     if (!p.own_slice().drop) return false;
-    p.ced_end = -1, p.score = p.split_ok = false;
+    p.ced.end = -1, p.score = p.split_ok = false;
     return true;
   };
   if (dropped()) return ~0ull;
@@ -1299,6 +1345,11 @@ size_t Model::prefill_init(comm::Ring& ring) {
   return free;
 }
 
+void Model::take_embed_rows(uint64_t* sent, uint64_t* needed) {
+  *sent = d_->embed_sent, *needed = d_->embed_needed;
+  d_->embed_sent = d_->embed_needed = 0;
+}
+
 int Model::prefill_rows_cap(int rows_set) const {
   if (!d_->pf) return rows_set == 0 ? std::max(d_->opt.prefill_rows, detail::kReplay) : 0;
   if (rows_set == 1) {  // two passes' rows only where they run together: one after the other they are two pieces, and the sessions that decode get a turn between them
@@ -1327,6 +1378,10 @@ PromptScores Model::scores() const {
     o.lp[r] = (float)(want - c[best]->max - std::log(sum)), o.top[r] = c[best]->top, o.top_lp[r] = (float)-std::log(sum);
   }
   return o;
+}
+
+void Model::rows_early(const int32_t* ids, int first, int n) const {
+  if (d_->store && d_->emap) engram::early_rows(*d_->store, *d_->emap, d_->rank, ids, first, n);
 }
 
 void Model::prefill_lookup(int a, int M, int rows_set) {

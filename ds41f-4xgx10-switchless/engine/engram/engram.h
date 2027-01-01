@@ -119,6 +119,7 @@ struct StoreConfig {
   int queue_depth = 192;              // reads in flight
   int spin_us = 1000000;
   int keepalive_ms = 5;
+  bool say = false;  // a log line per prompt request
   int read_batch = 1;                 // reads go out in multiples of this, padded; the engine takes
                                       // it from the fleet file's RANK<r>_ENGRAM_READ_BATCH
   int cpu = -1;                       // pin the worker to this CPU (best: an otherwise idle X925 core)
@@ -140,6 +141,7 @@ struct Request {
 struct StoreStats {
   uint64_t requests = 0, lookups = 0, hits = 0, joined = 0;  // joined: miss on a row already in flight
   uint64_t reads = 0, read_bytes = 0, evictions = 0;
+  uint64_t early_reads = 0;  // of `reads`: for rows no request had asked for (Store::early)
   uint64_t pad_reads = 0;  // discarded reads that rounded a batch up to read_batch
 };
 
@@ -155,6 +157,17 @@ class Store {
     while (r.done->load(std::memory_order_acquire) != r.seq) {
     }
   }
+  // Requests submitted so far are for a running piece, later ones are
+  // ahead. Control thread, as submit.
+  void needed();
+  // Lets request `seq` go: it ends once its reads already out are in.
+  // Its other rows are read later (early).
+  void drop(uint64_t seq);
+  // Rows of this rank to read into the cache. They take turns with requests
+  // ahead and wait for needed ones. Any thread; at most kEarlyMost wait.
+  static constexpr size_t kEarlyMost = size_t(1) << 21;
+  void early(int layer, std::vector<uint32_t> rows);
+  bool early_idle() const;  // every list was gone through
   StoreStats stats() const;  // approximate while requests are in flight
   void clear_cache();        // drop every cached row; call when idle
   const Split& split() const;
@@ -186,5 +199,9 @@ class Store {
  private:
   std::unique_ptr<Impl> impl_;
 };
+
+// Store::early for positions [first, first + n) of `tokens` (first + n ids),
+// up to an id outside the vocabulary; the first table's rows first
+void early_rows(Store& s, const HashMap& m, int rank, const int32_t* tokens, int first, int n);
 
 }  // namespace engram

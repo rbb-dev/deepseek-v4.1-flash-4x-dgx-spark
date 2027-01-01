@@ -368,8 +368,25 @@ struct Test {
     for (int l = 0; l < 3; ++l) gl[l] = npy(a.golden + "/L" + std::to_string(36 + l) + ".out.npy");
   }
 
+  // The files' range rows of the embedding, dealt out by id as the engine does at its start (common/embed_shard.h)
+  static void deal(uint16_t* const (&t)[kRanks]) {
+    constexpr size_t rows = kVocabRank / kRanks, rb = (size_t)kDim * 2;
+    uint8_t* pack[kRanks];
+    for (int r = 0; r < kRanks; ++r) {
+      CUDA_CHECK(cudaMalloc(&pack[r], (size_t)kVocabRank * rb));
+      for (int d = 0; d < kRanks; ++d)
+        CUDA_CHECK(cudaMemcpy2D(pack[r] + d * rows * rb, rb, reinterpret_cast<const uint8_t*>(t[r]) + d * rb, kRanks * rb, rb, rows,
+                                cudaMemcpyDeviceToDevice));
+    }
+    for (int r = 0; r < kRanks; ++r)
+      for (int k = 0; k < kRanks; ++k)
+        CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(t[r]) + k * rows * rb, pack[k] + r * rows * rb, rows * rb, cudaMemcpyDeviceToDevice));
+    for (auto p : pack) CUDA_CHECK(cudaFree(p));
+  }
+
   void load_weights() {
     auto t0 = std::chrono::steady_clock::now();
+    uint16_t* embed[kRanks];
     auto f0 = std::make_unique<dsw::WeightFile>(a.rank0);
     dsw::LoadOptions o;
     o.select = [](const dsw::DeviceTensor& t) {
@@ -394,12 +411,16 @@ struct Test {
         files.push_back(std::move(m));
         files.push_back(std::move(h));
       }
+      embed[r] = const_cast<uint16_t*>(w.embed);
       CUDA_CHECK(cudaStreamCreate(&st[r]));
       comms.push_back(std::make_unique<EmuComm>(r, shared.get()));
       drafts.push_back(std::make_unique<dspark::Draft>(w, r, comms[r].get(), table.p, a.accept_all ? kAccSlots : a.couple ? kCoupleSlots : 1));
       taps.push_back(std::make_unique<RankTaps>());
       taps[r]->attach(drafts[r]->taps);
     }
+    for (int r = 1; r < kRanks; ++r)
+      if (embed[r] == embed[0]) die("dspark_tests: rank %d has no embedding rows of its own", r);
+    deal(embed);
     std::printf("weights: 4 ranks loaded in %.1f s\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   }
@@ -1027,6 +1048,49 @@ struct Test {
           .add(differ == 0 ? 1 : 0, 1);
       stat("A1 n=" + std::to_string(n) + ": the accepts wrote (the check sees the windows)", kExact).add(written > 0 ? 1 : 0, 1);
     }
+    accept_prompt_test(amh);
+  }
+  // a prompt's window groups packed, against accept() a group
+  void accept_prompt_test(Dev<uint16_t>& amh) {
+    constexpr int kSlot = 11, kN = 36;
+    std::vector<int> pairs, rows0, sl(kN * kMaxAcc, kSlot), id(dspark::kMaxEnts);
+    for (int i = 0, pos = 700, row = 3; i < kN; ++i) {
+      const int c = i % 7 == 6 ? 3 : kMaxAcc;
+      pairs.push_back(c), pairs.push_back(pos), rows0.push_back(row);
+      pos += c, row += c + (i % 5 == 4);
+    }
+    for (int k = 0; k < dspark::kMaxEnts; ++k) id[k] = k;
+    Dev<int> pd(2 * kN), rd(kN), td(kN * kMaxAcc), ed(dspark::kMaxEnts), one(kN), packed(dspark::kMaxEnts);
+    pd.up(pairs.data(), pairs.size()), rd.up(rows0.data(), rows0.size()), td.up(sl.data(), sl.size()), ed.up(id.data(), id.size());
+    const std::vector<int> z(1, 0);
+    Dev<int> zero(1);
+    zero.up(z.data(), 1);
+    acc_clear();
+    on_ranks([&](int r) {
+      for (int i = 0; i < kN; ++i)
+        drafts[r]->accept(amh.p, pd.p + 2 * i, pd.p + 2 * i + 1, st[r], td.p, rd.p + i, one.p + i);
+    });
+    const std::vector<uint8_t> A = acc_state();
+    int lastA = 0, lastB = -1, passes = 0, k = 0;
+    CUDA_CHECK(cudaMemcpy(&lastA, one.p + kN - 1, 4, cudaMemcpyDeviceToHost));
+    acc_clear();
+    for (int i = 0; i < kN; i += k, ++passes) {
+      k = std::min<int>(dspark::kMaxEnts, kN - i);
+      int m = 0;
+      for (int q = 0; q < k; ++q) m += pairs[2 * (i + q)];
+      on_ranks([&](int r) {
+        dspark::Draft::AcceptAll aa{ed.p, k, pd.p + 2 * i, pd.p + 2 * i + 1, 2, rd.p + i, td.p + i * kMaxAcc, nullptr};
+        aa.rows = m, aa.start = packed.p;
+        drafts[r]->accept_all(amh.p, aa, st[r]);
+      });
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(&lastB, packed.p + k - 1, 4, cudaMemcpyDeviceToHost));
+    const std::vector<uint8_t> B = acc_state();
+    size_t differ = 0;
+    for (size_t i = 0; i < A.size(); ++i) differ += A[i] != B[i];
+    std::printf("  %d groups: %d packed passes, %zu of %zu bytes differ, anchors %d and %d\n", kN, passes, differ, A.size(), lastA, lastB);
+    stat(std::to_string(kN) + " groups of a prompt: packed passes equal one accept a group", kExact).add(differ == 0 && lastA == lastB ? 1 : 0, 1);
   }
 };
 

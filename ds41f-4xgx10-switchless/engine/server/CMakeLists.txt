@@ -13,6 +13,10 @@ target_include_directories(alloc_seal_test PRIVATE ${CMAKE_SOURCE_DIR})
 # interleave.h decisions against a table of cases (host only)
 add_executable(interleave_test tests/interleave_test.cpp)
 
+# fork_places.h: the restart places a read keeps for the prompts waiting behind it (host only)
+add_executable(fork_places_test tests/fork_places_test.cpp)
+target_include_directories(fork_places_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # interleave.h: a split conversation's return into a short pool waits beside the decoders, never in their way (host only)
 add_executable(join_wait_test tests/join_wait_test.cpp)
 
@@ -30,6 +34,15 @@ add_executable(hc_form_test ../kernels/tests/hc_form_test.cpp)
 
 # model/halves.h: which pieces run as two halves (host only)
 add_executable(halves_test ../model/tests/halves_test.cpp)
+
+# model/group_tail.h: where prompts read together finish their last rows (host only)
+add_executable(group_tail_test ../model/tests/group_tail_test.cpp)
+
+# model/ced_kept.h: whose the decoder replay's saved rows are (host only)
+add_executable(ced_kept_test ../model/tests/ced_kept_test.cpp)
+
+# img_twin.h: one image, one encode (host only)
+add_executable(img_twin_test tests/img_twin_test.cpp)
 
 # run_start.h: a run's first rows and their gap (host only)
 add_executable(run_start_test tests/run_start_test.cpp)
@@ -134,8 +147,7 @@ add_executable(pool_rules_test tests/pool_rules_test.cpp)
 # bounds.h: the output queue's cap and the prompts' byte budget (host only)
 add_executable(bounds_test tests/bounds_test.cpp)
 
-# node_stats.h rail_json: a rail's counters and its function's PCIe link (width and speed against their maximum) from a fake
-# sysfs directory (host only)
+# node_stats.h against a fake sysfs (host only)
 add_executable(node_stats_test tests/node_stats_test.cpp node_stats.cpp)
 target_include_directories(node_stats_test PRIVATE ${CMAKE_SOURCE_DIR})
 # a stand-in for NVML, in a directory of its own
@@ -164,7 +176,7 @@ add_executable(drift_test tests/drift_test.cpp)
 add_executable(byte_account_test tests/byte_account_test.cpp)
 target_include_directories(byte_account_test PRIVATE ${CMAKE_SOURCE_DIR})
 
-# What publishing STATS from the decode loops costs on the host (lend_pace.h's publish_due and the frame's host part); prints ns
+# host time of a STATS frame
 add_executable(publish_bench tests/publish_bench.cpp)
 target_include_directories(publish_bench PRIVATE ${CMAKE_SOURCE_DIR})
 

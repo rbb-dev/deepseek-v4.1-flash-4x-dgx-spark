@@ -1,5 +1,8 @@
-// The embedding and the Markov embedding cut by vocabulary rows: rank r holds token ids [r * kPart, (r + 1) * kPart),
-// the rows its head slice scores. A lookup is an exchange: the rank that owns a token's id writes the table's row into
+// The embedding's rows are dealt out by id: rank r holds the ids with id % 4 == r, id / 4 down its 32,320 rows. The rank
+// files cut the table into ranges, so the ranks exchange the rows once at the start (model.cu). The Markov embedding
+// keeps its range [r * kPart, (r + 1) * kPart), the rows the head slice scores: the rank that scored a token carries its
+// row (comm/argmax_row.h).
+// A lookup is an exchange: the rank that owns a token's id writes the table's row into
 // its slot, every other rank writes bf16 -0.0 (0x8000) there, and the all-reduce (fp32 sum in rank order, then bf16)
 // returns the row bit for bit. x + (-0.0) == x for every x, +0.0 and -0.0 included, so the sum of one row and three
 // -0.0 rows is that row in any order; +0.0 in the other slots would turn a -0.0 element into +0.0.
@@ -21,19 +24,28 @@ constexpr uint32_t kNegZeroPair = 0x80008000u;                       // two bf16
 
 // A token id the tables hold. An id outside it has no owner: the exchange would hand back a row of -0.0.
 DSH_FN bool id_ok(int id) { return id >= 0 && id < kVocab; }
-// The rank whose slice holds the id's row (id_ok(id) first).
-DSH_FN int owner(int id) { return id / kPart; }
+// The rank that holds the id's embedding row, and the row's place in that rank's table (id_ok(id) first).
+DSH_FN int owner(int id) { return id % kRanks; }
+DSH_FN int row_of(int id) { return id / kRanks; }
 
-// Word w of the slot a rank with first row `base` (rank * kPart) writes for token `id`; the table's row has
-// `row_words` 32-bit words. Under PICO_OLD_RULES the other ranks write +0.0, which the exactness test catches.
-DSH_FN uint32_t slot_word(const uint32_t* shard, int base, int id, int row_words, int w) {
-  if (static_cast<unsigned>(id - base) < static_cast<unsigned>(kPart))
-    return shard[static_cast<size_t>(id - base) * row_words + w];
+// What a Spark without the row writes (PICO_OLD_RULES: +0.0, the test's control).
+DSH_FN uint32_t no_row_word() {
 #ifdef PICO_OLD_RULES
   return 0u;
 #else
   return kNegZeroPair;
 #endif
+}
+// Word w of the slot a rank with range base `base` (rank * kPart) writes for token `id`; the table's row has
+// `row_words` 32-bit words. slot_word: the embedding. range_word: a table cut by ranges (the Markov embedding).
+DSH_FN uint32_t slot_word(const uint32_t* shard, int base, int id, int row_words, int w) {
+  if (owner(id) == base / kPart) return shard[static_cast<size_t>(row_of(id)) * row_words + w];
+  return no_row_word();
+}
+DSH_FN uint32_t range_word(const uint32_t* shard, int base, int id, int row_words, int w) {
+  if (static_cast<unsigned>(id - base) < static_cast<unsigned>(kPart))
+    return shard[static_cast<size_t>(id - base) * row_words + w];
+  return no_row_word();
 }
 
 // The first index whose id has no row, or -1: the host's check of a chunk's ids before they are submitted.

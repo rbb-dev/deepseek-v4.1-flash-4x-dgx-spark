@@ -177,6 +177,16 @@ store.submit(q);                                               // returns at onc
 Submit chunk i+1's requests when chunk i starts. Hashing 4096 tokens takes ~0.7 ms on one core.
 Reading the rows takes a median 10–65 ms, against ~410 ms of compute per 4096 tokens at 10k tok/s.
 
+A prompt's first piece has no piece in front of it. Its rows are asked for when its request arrives:
+rank 0 sends the ids of the first 32,768 new positions to every rank on sockets of their own
+(`server/early_rows.h`), and each rank reads the rows it owns into its cache (`Store::early`), the first
+table's before the second's. They take turns with the requests of a piece that is still to come and wait
+for those of a piece that runs (`Store::needed`). `DSGB10_EARLY_ROWS=0` switches it off.
+
+When another prompt's piece comes first, the requests made for the piece after this one are let go
+(`Store::drop`): they end once the reads already out are in; the rest of their rows is read into the cache as above. With `DSGB10_LOG_DETAIL=1` every
+rank writes a line for each of a prompt's requests: what it found, how long it stood behind others.
+
 ### Single-box mode
 
 With `rank = -1` and `Source::Checkpoint`, the store serves every row from the checkpoint's

@@ -161,6 +161,40 @@ int main() {
     check(L.find(3)->nums == ir::Nums({6}), "h10: a flight sharing no number with the map is untouched");
     check(L.repoint(ir::Ledger::Map()) == 0 && L.numbers() == 6, "h10: an empty map renames nothing");
   }
+  {  // image rows reach the ranks that own them
+    std::mt19937 g(5);
+    int lost = 0, wider = 0, pieces = 0;
+    for (int t = 0; t < 2000; ++t) {
+      const int M = 1 + (int)(g() % 3000), rq = (M + 3) / 4;
+      std::vector<std::pair<int, int>> runs;
+      for (int i = (int)(g() % 200); i < M;) {
+        const int n = 1 + (int)(g() % 300);
+        runs.emplace_back(i, std::min(M, i + n));
+        i += n + (int)(g() % 500);
+      }
+      if (runs.empty()) continue;
+      ++pieces;
+      ir::ByOwner count(rq, 4), put(rq, 4);
+      for (const auto& [a, b] : runs) count.run(a, b, [](int, int, int, int) {});
+      const int block = count.block();
+      std::vector<int> sent((size_t)4 * block, -1);  // what every rank lays out alike: the piece's row at each place
+      for (const auto& [a, b] : runs)
+        put.run(a, b, [&](int d, int at, int row, int n) {
+          for (int k = 0; k < n; ++k) sent[(size_t)d * block + at + k] = row + k;
+        });
+      int most = 0;
+      for (int d = 0; d < 4; ++d) {
+        const int r0 = d * rq, n = std::max(0, std::min(rq, M - r0));
+        int own = 0, at = 0;
+        for (const auto& [a, b] : runs)
+          for (int r = std::max(a, r0); r < std::min(b, r0 + n); ++r, ++own) lost += sent[(size_t)d * block + at++] != r;
+        most = std::max(most, own);
+      }
+      wider += block != most;
+    }
+    check(pieces > 1500 && lost == 0, "every image row arrives where its rank reads it");
+    check(wider == 0, "a block holds the most image rows one rank owns, no more");
+  }
   std::printf(g_fail ? "img_rows_test: %d FAILED\n" : "img_rows_test: all passed\n", g_fail);
   return g_fail ? 1 : 0;
 }

@@ -476,6 +476,8 @@ pub struct Workers {
     busy: Vec<std::sync::atomic::AtomicUsize>,
     /// when each worker's time down ends (None: up)
     down_until: std::sync::Mutex<Vec<Option<Instant>>>,
+    /// workers that refused a connection and have not answered since
+    closed: std::sync::Mutex<Vec<bool>>,
     /// when each worker last answered a call (any answer of the protocol)
     answered: std::sync::Mutex<Vec<Option<Instant>>>,
     down_for: Duration,
@@ -493,6 +495,8 @@ pub struct Workers {
     retry: tokio::sync::Mutex<()>,
     /// what the origins of the URL images read so far said, and the plans made from them (`Origins`): the next turn asks each origin again
     origins: std::sync::Mutex<Origins>,
+    /// the inline images whose check passed (`Checks`); None: every image is checked at every request
+    checks: Option<std::sync::Mutex<Checks>>,
     /// the hosts found out of reach a moment ago: until when they are not asked about stored images, and what was said then
     out: std::sync::Mutex<std::collections::HashMap<String, (Instant, String)>>,
     out_for: Duration,
@@ -696,6 +700,74 @@ impl Origins {
     }
 }
 
+/// The most checks remembered.
+const MAX_CHECKS: usize = 16384;
+
+/// The plans of inline images whose check passed, by `check_key`: past `MAX_CHECKS` the least recently used goes first.
+#[derive(Debug, Default)]
+struct Checks {
+    map: std::collections::HashMap<[u8; 32], (Planned, u64)>,
+    clock: u64,
+}
+
+impl Checks {
+    fn get(&mut self, key: &[u8; 32]) -> Option<Planned> {
+        self.clock += 1;
+        let now = self.clock;
+        self.map.get_mut(key).map(|e| {
+            e.1 = now;
+            e.0.clone()
+        })
+    }
+
+    fn put(&mut self, key: [u8; 32], planned: Planned) {
+        self.clock += 1;
+        self.map.insert(key, (planned, self.clock));
+        if self.map.len() > MAX_CHECKS {
+            if let Some(oldest) = self.map.iter().min_by_key(|e| (e.1).1).map(|e| *e.0) {
+                self.map.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// What a check depends on: the record as sent (its bytes, its detail, every field), the side rule, and whether it ran under a lease
+/// (its pixel charge is the lease's). None: a URL image, which is asked of its origin each time.
+fn check_key(record: &Value, side: u64, leased: bool) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    if is_url_record(record) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(side.to_le_bytes());
+    h.update([leased as u8]);
+    for (name, value) in record.as_object()? {
+        let written;
+        let bytes = match value.as_str() {
+            Some(text) => text.as_bytes(),
+            None => {
+                written = serde_json::to_vec(value).ok()?;
+                &written
+            }
+        };
+        h.update([value.is_string() as u8]);
+        for part in [name.as_bytes(), bytes] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+    }
+    Some(h.finalize().into())
+}
+
+/// `check_key` of record `i`, a large one hashed off the runtime's threads
+async fn check_key_of(recs: &std::sync::Arc<Vec<Value>>, i: usize, side: u64, leased: bool) -> Option<[u8; 32]> {
+    if record_bytes(&recs[i]) <= RAW_PIECE {
+        return check_key(&recs[i], side, leased);
+    }
+    let recs = recs.clone();
+    tokio::task::spawn_blocking(move || check_key(&recs[i], side, leased)).await.ok().flatten()
+}
+
 /// What identifies an image to the refused list: its record's text, or its bytes when fetched from a URL.
 /// `Clips` is the JSON of the video clips of one call (video.rs): the call as a whole is what is refused.
 #[derive(Clone, Copy, Debug)]
@@ -799,12 +871,14 @@ impl Workers {
         let addrs: Vec<String> = list.map_or(Vec::new(), |l| l.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect());
         let busy = addrs.iter().map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
         let down_until = std::sync::Mutex::new(vec![None; addrs.len()]);
+        let closed = std::sync::Mutex::new(vec![false; addrs.len()]);
         let answered = std::sync::Mutex::new(vec![None; addrs.len()]);
         let ended = std::sync::Arc::new(std::sync::Mutex::new(vec![false; addrs.len()]));
         Workers {
             addrs,
             busy,
             down_until,
+            closed,
             answered,
             down_for: WORKER_DOWN_FOR,
             next_req: std::sync::atomic::AtomicU64::new(1),
@@ -816,8 +890,41 @@ impl Workers {
             refused_for: IMAGE_REFUSED_FOR,
             retry: Default::default(),
             origins: Default::default(),
+            checks: None,
             out: Default::default(),
             out_for: ORIGIN_OUT_FOR,
+        }
+    }
+
+    /// Good checks of inline images are remembered (the served front end).
+    pub fn remembering_checks(mut self) -> Self {
+        self.checks = Some(Default::default());
+        self
+    }
+
+    pub fn remembers_checks(&self) -> bool {
+        self.checks.is_some()
+    }
+
+    fn checked(&self, key: &[u8; 32]) -> Option<Planned> {
+        self.checks.as_ref()?.lock().unwrap().get(key)
+    }
+
+    fn remember_check(&self, key: [u8; 32], planned: &Planned) {
+        if let Some(c) = &self.checks {
+            c.lock().unwrap().put(key, planned.clone());
+        }
+    }
+
+    /// Notes whether worker `i` refuses connections; true when that is new.
+    fn set_closed(&self, i: usize, closed: bool) -> bool {
+        self.closed.lock().unwrap().get_mut(i).is_some_and(|c| std::mem::replace(c, closed) != closed && closed)
+    }
+
+    /// Forgets every remembered check.
+    fn forget_checks(&self) {
+        if let Some(c) = &self.checks {
+            c.lock().unwrap().map.clear();
         }
     }
 
@@ -937,6 +1044,7 @@ impl Workers {
         let key = image.content.key().await;
         let now = Instant::now();
         self.refused.lock().unwrap().add(key, now + self.refused_for, now);
+        self.forget_checks();
         match image.content {
             Content::Clips(_) => eprintln!("media worker: a call with video clips ended two workers; it is refused for {} s", self.refused_for.as_secs()),
             _ => eprintln!("media worker: image {} ended two workers; it is refused for {} s", image.n, self.refused_for.as_secs()),
@@ -1096,7 +1204,12 @@ impl Workers {
                     }
                 };
                 match &reply {
-                    Reply::NoConnect(_) => self.mark(i, true),
+                    Reply::NoConnect(_) => {
+                        self.mark(i, true);
+                        if self.set_closed(i, true) {
+                            self.forget_checks(); // it is restarting, or gone
+                        }
+                    }
                     Reply::Ended(_) => self.end(i),
                     Reply::NoAnswer(_) => {
                         if !self.answered_since(i, started) {
@@ -1108,6 +1221,7 @@ impl Workers {
                             *t = Some(Instant::now());
                         }
                         self.mark(i, false);
+                        self.set_closed(i, false);
                     }
                 }
                 match reply {
@@ -1699,11 +1813,28 @@ async fn plan_one(workers: &Workers, record: &Value, side: u64, timeout: Duratio
     plan_for(workers, &workers.load(), &recs, 0, side, timeout, None, None).await
 }
 
+/// `plan_asked`, not asked again for an inline image whose check is remembered.
+#[allow(clippy::too_many_arguments)]
+async fn plan_for(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Value>>, i: usize, side: u64, timeout: Duration, grow: Option<&ImageHeld>, lease: Option<&crate::lease::Lease>) -> Result<Planned, String> {
+    let key = match &workers.checks {
+        Some(_) => check_key_of(recs, i, side, lease.is_some()).await,
+        None => None,
+    };
+    if let Some(p) = key.and_then(|k| workers.checked(&k)) {
+        return Ok(p);
+    }
+    let planned = plan_asked(workers, load, recs, i, side, timeout, grow, lease).await?;
+    if let Some(k) = key {
+        workers.remember_check(k, &planned);
+    }
+    Ok(planned)
+}
+
 /// The PLAN of one image of `load`'s request: its header checked as an image frame's (rows, grid, hash), and its size.
 /// An inline image (canonical base64) goes as its bytes raw after the call's JSON (`{"raw": n}`): the worker parses a few bytes of JSON,
 /// never tens of MB of base64 under its interpreter's lock; anything else goes as its record.
 #[allow(clippy::too_many_arguments)]
-async fn plan_for(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Value>>, i: usize, side: u64, timeout: Duration, grow: Option<&ImageHeld>, lease: Option<&crate::lease::Lease>) -> Result<Planned, String> {
+async fn plan_asked(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Value>>, i: usize, side: u64, timeout: Duration, grow: Option<&ImageHeld>, lease: Option<&crate::lease::Lease>) -> Result<Planned, String> {
     if let Some(l) = lease {
         return plan_leased(workers, load, recs, i, side, timeout, l, grow).await;
     }
@@ -2124,6 +2255,7 @@ impl PulledImages {
         }
         let (rows, hash, grid, bytes) = image_frame(&h)?;
         if (rows, hash, grid) != (p.rows, p.hash, p.grid) {
+            self.workers.forget_checks();
             return Err(format!("image {}: the media worker's pixels are not of the image it planned (grid or hash differ)", k + 1));
         }
         if data.len() != bytes {
@@ -3501,6 +3633,86 @@ pub(crate) mod tests {
 
     fn calls_of(s: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, kind: &str, tag: Option<u64>) -> usize {
         s.lock().unwrap().iter().filter(|c| c.get(kind).is_some_and(|r| tag.is_none_or(|t| parse_pimg(r).is_some_and(|p| p.3 == t)))).count()
+    }
+
+    /// A check of an inline image that passed is not asked of a worker again; another detail or side rule is, a failed check and a URL
+    /// image always are, and pixels that differ from the remembered check forget it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_good_check_is_not_asked_again() {
+        let (a, sent) = fake_worker(false).await;
+        let w = std::sync::Arc::new(Workers::new(Some(&a)).remembering_checks());
+        let recs = |v: Vec<Value>| std::sync::Arc::new(v);
+        let plans = || calls_of(&sent, "plan", None);
+        let two = recs(vec![pimg(544, 544, 1000, 1), pimg(544, 544, 1000, 2)]);
+        let first = plan_images(&w, &two, PT, 614_400, None).await.unwrap();
+        assert_eq!(plans(), 2);
+        assert_eq!(plan_images(&w, &two, PT, 614_400, None).await.unwrap(), first, "the remembered plans");
+        assert_eq!(plans(), 2, "the same images again: no call");
+        let mut low = pimg(544, 544, 1000, 1);
+        low["detail"] = json!("low");
+        plan_images(&w, &recs(vec![low]), PT, 614_400, None).await.unwrap();
+        assert_eq!(plans(), 3, "at another detail it is checked");
+        let n = plans();
+        plan_images(&w, &recs(vec![pimg(544, 544, 1000, 1); 15]), PT, 614_400, None).await.unwrap();
+        assert!(plans() > n, "under the side rule of 15 images it is checked");
+        let n = plans();
+        for _ in 0..2 {
+            assert!(plan_images(&w, &recs(vec![pimg(544, 544, 1000, 400)]), PT, 614_400, None).await.is_err());
+        }
+        assert_eq!(plans(), n + 2, "a failed check is not remembered");
+        for _ in 0..2 {
+            plan_images(&w, &recs(vec![purl(544, 544, 1000, 3)]), PT, 614_400, None).await.unwrap();
+        }
+        assert_eq!(plans(), n + 4, "a URL image is asked about every time");
+        plan_images(&w, &two, PT, 614_400, None).await.unwrap();
+        let odd = recs(vec![pimg(544, 544, 1000, 402)]);
+        let planned = plan_images(&w, &odd, PT, 614_400, None).await.unwrap();
+        let src = PulledImages::new(w.clone(), odd.clone(), planned, PT);
+        assert!(src.pixels(0).await.is_err(), "its pixels carry another hash");
+        let n = plans();
+        plan_images(&w, &odd, PT, 614_400, None).await.unwrap();
+        assert_eq!(plans(), n + 1, "the pixels differed: it is checked again");
+        plan_images(&w, &two, PT, 614_400, None).await.unwrap();
+        assert_eq!(plans(), n + 3, "and every other: the worker's rules may have changed");
+        let plain = workers(&[&a]);
+        let n = plans();
+        for _ in 0..2 {
+            plan_images(&plain, &two, PT, 614_400, None).await.unwrap();
+        }
+        assert_eq!(plans(), n + 4, "without the switch nothing is remembered");
+        let r = pimg(544, 544, 1000, 1);
+        assert_ne!(check_key(&r, MAX_SIDE, false), check_key(&r, MAX_SIDE, true), "a leased check carries the lease's charge");
+    }
+
+    /// A worker that stays down is tried again and again: only its first refusal forgets the remembered checks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_worker_that_stays_down_forgets_the_checks_once() {
+        let (a, sent) = fake_worker(false).await;
+        let w = std::sync::Arc::new(Workers::new(Some(&format!("127.0.0.1:1,{a}"))).remembering_checks().with_down_for(Duration::ZERO));
+        let one = |n| std::sync::Arc::new(vec![pimg(544, 544, 1000, n)]);
+        for n in 1..=3 {
+            plan_images(&w, &one(n), PT, 614_400, None).await.unwrap(); // the first refusal comes here
+        }
+        for n in 4..=7 {
+            plan_images(&w, &one(n), PT, 614_400, None).await.unwrap(); // and the down worker is tried again
+        }
+        let plans = calls_of(&sent, "plan", None);
+        plan_images(&w, &one(3), PT, 614_400, None).await.unwrap();
+        assert_eq!(calls_of(&sent, "plan", None), plans, "remembered through the later refusals");
+    }
+
+    /// A remembered image that ends two workers at its pixels is refused at its next check, not at its pixels again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_remembered_image_that_is_refused_is_refused_at_its_check() {
+        let (a, _) = fake_worker(false).await;
+        let (b, _) = fake_worker(false).await;
+        let w = std::sync::Arc::new(Workers::new(Some(&format!("{a},{b}"))).remembering_checks());
+        let recs = std::sync::Arc::new(vec![pimg(544, 544, 1000, 667)]);
+        let planned = plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        let e = PulledImages::new(w.clone(), recs.clone(), planned, PT).pixels(0).await.err().expect("its pixels end both workers");
+        assert!(e.contains("ended two media workers"), "{e}");
+        let e = plan_images(&w, &recs, PT, 614_400, None).await.expect_err("refused at its check");
+        assert!(e.contains("ended two media workers"), "{e}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

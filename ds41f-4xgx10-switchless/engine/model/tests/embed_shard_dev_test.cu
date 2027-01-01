@@ -1,7 +1,9 @@
 // The embedding lookup's kernels on a GB10 (the CMake target embed_shard_dev_test; one rank, no ring; four shards of
 // 331 MB, so stop the engine first): ops::embed_part for each of four ranks' shards into four slots, summed on the host the way
 // the ring sums (fp32 in rank order, then bf16), then ops::embed_fan, against the replicated row, for all 129,280 ids in steps of
-// kMaxRows rows. The table is element(id, c) (+0.0 and -0.0 in one element of eight), so no whole table is held. Then
+// kMaxRows rows. The table is element(id, c) (+0.0 and -0.0 in one element of eight), so no whole table is held. The four
+// shards are filled as the rank files cut the table (ranges) and dealt out by id as the engine does it at the start (ops::embed_deal_pack,
+// then the all-to-all's blocks copied across). Then
 // ops::embed_send into four ranks' parts and ops::embed_pick from the layout the all-to-all makes (rank k's rows for rank r at
 // recv[k][rq]), against the same rows. Exit 0 when every check passes. The out-of-range stop (__trap) is not run here: run
 // `embed_shard_dev_test --trap` to see the kernel stop on id 129,280 (a nonzero exit with a CUDA error).
@@ -67,6 +69,19 @@ int main(int argc, char** argv) {
   for (int r = 0; r < kRanks; r++) {
     CUDA_CHECK(cudaMalloc(&shard[r], (size_t)kVocabPart * kDim * 2));
     fill<<<kVocabPart, 256, 0, st>>>(reinterpret_cast<uint16_t*>(shard[r]), r * kVocabPart);
+  }
+  {  // all four packs first, then the blocks across
+    bf16* pack[kRanks];
+    for (int r = 0; r < kRanks; r++) {
+      CUDA_CHECK(cudaMalloc(&pack[r], (size_t)kVocabPart * kDim * 2));
+      ops::embed_deal_pack(shard[r], pack[r], st);
+    }
+    const size_t block = (size_t)(kVocabPart / kRanks) * kDim * 2;
+    for (int r = 0; r < kRanks; r++)
+      for (int k = 0; k < kRanks; k++)
+        CUDA_CHECK(cudaMemcpyAsync(shard[r] + k * (block / 2), pack[k] + r * (block / 2), block, cudaMemcpyDeviceToDevice, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    for (auto& p : pack) CUDA_CHECK(cudaFree(p));
   }
   int* tok;
   bf16 *slot[kRanks], *x;

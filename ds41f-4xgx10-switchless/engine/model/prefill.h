@@ -4,6 +4,7 @@
 #include <thread>
 #include <vector>
 
+#include "model/ced_kept.h"
 #include "model/coroutine.h"
 #include "model/impl.h"
 #include "model/own_rows.h"
@@ -142,8 +143,8 @@ struct Prefill {
   int* sc_want = nullptr;
   Score *sc_mine = nullptr, *sc_all = nullptr, *sc_host = nullptr;
   uint8_t *ced_rows, *ced_gath;
-  int ced_pos[kReplay], ced_src[kReplay];
-  int ced_end = -1;
+  static_assert(CedKept::kRows == kReplay);
+  CedKept ced;  // which replay row lies where, and whose
   PLayer pl[kLayers];
   // The second set of row buffers, lent by the pool (tenant lend::kTenantPrefill, model/rows_lend.cu): `big` is whole and usable only
   // while that tenant holds its groups and no change of it is in flight (Model::Impl::pf_big_ready); the loan's body makes and drops

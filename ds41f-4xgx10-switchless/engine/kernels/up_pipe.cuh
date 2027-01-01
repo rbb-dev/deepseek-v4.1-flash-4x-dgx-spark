@@ -89,7 +89,7 @@ __global__ void __launch_bounds__(1024) k_moe_pipe_tiles(const int* cnt, const i
     const int room = (wave + 1) * run - idx, end = first + room < tiles ? first + room : tiles;
     for (int n = 0; n < NT; ++n)
       for (int j = first; j < end; ++j)
-        out[pos++] = make_int4(e, off[e] + j * kPipeRows, min(kPipeRows, rows - j * kPipeRows), n * kPipeGrps << 8 | (multi ? 1 : 0) | (n + 1 < NT ? 2 : 0) | (j == 0 ? 4 : 0));
+        out[pos++] = make_int4(e, off[e] + j * kPipeRows, min(kPipeRows, rows - j * kPipeRows), n * kPipeGrps << 8 | (multi ? 1 : 0) | (n + 1 < NT ? 2 : 0));
     idx += end - first, first = end, ++wave;
   }
 }
@@ -155,20 +155,12 @@ __global__ void __launch_bounds__(kPipeThreads, 1) k_moe_up_pipe(MoePArgs a, Pip
       if (e < 0) return;
       const int pr = lane * kPipePans + pan;  // the tile's panels share its rows: each fetches a third of them
       const uint8_t* const x = pr < rows ? a.xq + (size_t)sm.tok[s][pr] * kDimP : nullptr;
-      const bool first = sm.keep[s] & 4;
 #pragma unroll 1
       for (int w = 0; w < kP1P / kPipeRunSteps; ++w, ++runs) {
         if (runs >= kPipeRunRing) mbar_wait(rempty0 + 8 * (runs % kPipeRunRing), (runs / kPipeRunRing - 1) & 1u);
         if (x)
 #pragma unroll
           for (int l = 0; l < 4; ++l) prefetch_l2_keep(x + w * 512 + l * 128);
-        if (first)  // later tiles of the expert find its weights there
-#pragma unroll 1
-          for (int i = lane; i < 2 * kPipeGrps * 32; i += 32) {
-            const int k = i >> 5, line = (k % 4) * 32 + lane, grp = (k >> 2) % kPipeGrps;  // 2 x 12 groups x 32 lines of 128 bytes a run
-            const uint8_t* const p = (i >= kPipeGrps * 32 ? a.w.w3 : a.w.w1) + (size_t)e * a.w.step13 + ((size_t)(j.y + grp) * kP1P + w * kPipeRunSteps) * 512;
-            if (line < 32) prefetch_l2_keep(p + line * 128);
-          }
         const uint32_t q = runs % kPipeRunRing;
         const uint64_t plain = l2_policy(0);
 #pragma unroll

@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(256) piece_kernel(Compressed ckv, IndexKeys ik
 
 void compressor_piece(const Compressed& ckv, const IndexKeys& ik, uint32_t e0, int n, void* piece, bool pack, cudaStream_t s) {
   if (n <= 0) return;
-  if (ckv.slot || ik.slot || n % 4) die("compressor_piece: %d entries, or session slots", n);
+  if (ckv.slot || ik.slot) die("compressor_piece: session slots");
   if (pack) piece_kernel<true><<<48, 256, 0, s>>>(ckv, ik, e0, n, static_cast<uint32_t*>(piece));
   else piece_kernel<false><<<48, 256, 0, s>>>(ckv, ik, e0, n, static_cast<uint32_t*>(piece));
   CUDA_CHECK(cudaGetLastError());

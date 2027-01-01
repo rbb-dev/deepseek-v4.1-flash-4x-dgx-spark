@@ -162,6 +162,116 @@ async fn closed_non_streaming_client_cancels_its_request() {
     client_leaves("chat", false, CHAT_BOUND).await;
 }
 
+/// What the stand-in below was sent.
+#[derive(Debug, PartialEq, Clone)]
+enum Sent {
+    Submit { req_id: u64, session: u64, base: u64, prefix: Option<(u64, u32)>, ids: usize },
+    Release(u64),
+}
+
+/// A rank-0 stand-in that reads a request's prompt and writes nothing. A cancel ends it: DONE with what it holds, `read` of the
+/// prompt's ids (None: it never began, no tail). `late`: the first one's DONE comes behind the next SUBMIT.
+fn engine_that_reads(tag: &str, vocab: usize, read: Option<fn(usize) -> usize>, mut late: bool) -> (PathBuf, mpsc::UnboundedReceiver<Sent>) {
+    let path = crate::testsock::sock(&format!("leaves-{tag}"));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else { return };
+        let (mut rd, mut wr) = stream.into_split();
+        let hello = HelloEngine { version: crate::protocol::VERSION_PREFIX, max_context: 1 << 20, vocab_size: vocab as u32, eos_id: 1, max_sessions: 64, keep_positions: 1 << 20, name: "fake".into() };
+        wr.write_all(&Frame::HelloEngine(hello).encode()).await.unwrap();
+        let mut prompts = std::collections::HashMap::new();
+        let mut held: Option<Done> = None;
+        while let Ok(Some((ty, p))) = read_frame(&mut rd).await {
+            match Frame::decode(ty, &p, |_| 0) {
+                Ok(Frame::Submit(s)) => {
+                    prompts.insert(s.req_id, s.prefix.map_or(0, |x| x.1 as usize) + s.prompt.len());
+                    let _ = tx.send(Sent::Submit { req_id: s.req_id, session: s.session_id, base: s.base_session_id, prefix: s.prefix, ids: s.prompt.len() });
+                    if let Some(done) = held.take() {
+                        wr.write_all(&Frame::Done(done).encode()).await.unwrap();
+                    }
+                }
+                Ok(Frame::Cancel { req_id }) => {
+                    let n = prompts[&req_id];
+                    let tail = read.map(|f| crate::protocol::DoneTail { epoch: 7, n_hist: f(n) as u32 });
+                    let done = Done { req_id, reason: DoneReason::Cancelled, prompt_tokens: n as u32, cached_tokens: 0, completion_tokens: 0, queue_us: 0, prefill_us: 0, decode_us: 0, error: String::new(), tail };
+                    if std::mem::take(&mut late) {
+                        held = Some(done);
+                    } else {
+                        wr.write_all(&Frame::Done(done).encode()).await.unwrap();
+                    }
+                }
+                Ok(Frame::Release { session_id }) => {
+                    let _ = tx.send(Sent::Release(session_id));
+                }
+                _ => {}
+            }
+        }
+    });
+    (path, rx)
+}
+
+/// Two clients with one prompt, one after the other, each gone as soon as the engine has the request: what the engine was sent.
+async fn twice(tag: &str, read: Option<fn(usize) -> usize>, late: bool) -> Vec<Sent> {
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let (path, mut rx) = engine_that_reads(tag, tok.vocab_size(), read, late);
+    let engine = EngineClient::start(path.clone());
+    assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some(), "the front-end did not connect");
+    let app = App::new(super::tests::cfg(), tok, engine);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let words: String = (0..3000).map(|i| format!("word{i} ")).collect();
+    let body = json!({"messages": [{"role": "user", "content": words}], "stream": false}).to_string();
+    let mut seen = Vec::new();
+    for turn in 0..2 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        loop {
+            let x = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the request did not reach the engine").unwrap();
+            let submit = matches!(x, Sent::Submit { .. });
+            seen.push(x);
+            if submit {
+                break;
+            }
+        }
+        drop(s);
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if app.gate.status(true).contains("in_flight 0") && app.sessions.lock().unwrap().busy_count() == (late && turn == 0) as usize {
+                break;
+            }
+        }
+        assert_eq!(app.sessions.lock().unwrap().busy_count(), (late && turn == 0) as usize, "{tag}: sessions in a request");
+    }
+    while let Ok(x) = rx.try_recv() {
+        seen.push(x);
+    }
+    server.abort();
+    let _ = std::fs::remove_file(path);
+    seen
+}
+
+/// A client that leaves in the first turn of a conversation: what the engine has read for it stays, and the same prompt again goes on
+/// there. Read in part, or not ended yet, the same prompt again names it as its base. A request that never began leaves nothing: its session is let go of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_read_for_a_client_that_left_is_kept() {
+    let whole = twice("whole", Some(|n| n - 1), false).await;
+    let [Sent::Submit { session, prefix: None, ids, .. }, Sent::Submit { session: again, prefix: Some((7, held)), ids: rest, .. }] = whole[..] else { panic!("read whole: {whole:?}") };
+    assert!(again == session && held as usize + rest == ids && rest < 8, "the same conversation goes on at its end: {whole:?}");
+    let part = twice("part", Some(|n| n / 2), false).await;
+    let [Sent::Submit { session, .. }, Sent::Submit { base, prefix: Some((7, _)), .. }] = part[..] else { panic!("read in part: {part:?}") };
+    assert_eq!(base, session, "read in part: the next one names it as its base: {part:?}");
+    let soon = twice("soon", Some(|n| n / 2), true).await;
+    let [Sent::Submit { session, .. }, Sent::Submit { base, .. }] = soon[..] else { panic!("asked again at once: {soon:?}") };
+    assert_eq!(base, session, "asked again before the engine is done with the first: the next one names it too: {soon:?}");
+    let none = twice("none", None, false).await;
+    let [Sent::Submit { session, .. }, Sent::Release(gone), Sent::Submit { prefix: None, .. }, Sent::Release(_)] = none[..] else { panic!("never begun: {none:?}") };
+    assert_eq!(session, gone);
+}
+
 /// The engine answers a request whose frame went over its limit with DONE too-large: the front-end answers 413 with the engine's text (the limit),
 /// whether or not the client streams; any other engine error stays 500. Control: the same rig with DONE error answers 500.
 async fn answer_of(tag: &str, stream: bool, reason: DoneReason) -> String {

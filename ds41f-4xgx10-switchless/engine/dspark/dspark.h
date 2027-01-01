@@ -81,7 +81,7 @@ struct Weights {
   BlockW b[kBlocks];
   const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
-  const uint16_t* embed;                   // bf16 [32320][5120], the main model's rows of this rank's vocab slice
+  const uint16_t* embed;                   // bf16 [32320][5120], the main model's rows this rank holds (embed_shard.h)
   const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
   const uint16_t* markov_embed;            // bf16 [32320][256], the same vocab slice
   const uint8_t* markov_head;              // bf16 [32320][256] L2, the same vocab slice

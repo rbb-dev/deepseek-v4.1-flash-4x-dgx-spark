@@ -491,6 +491,9 @@ MUTS = [
     ("a digit separator in front of the end of the tier's block: it is closed before the call", 'server/main.cpp',
      '    if (disk) {\n      uint64_t own = 0;',
      "    if (disk) { const uint64_t kGrain = 4'096; }  // it's closed here\n    {\n      uint64_t own = 0;"),
+    # a queued fork restarts where it parts from the prompt being read
+    ("a fork's restart point may be odd", 'server/interleave.h', 'const int at = std::min(shared, n - resend::kReplay) & ~1;', 'const int at = std::min(shared, n - resend::kReplay);'),
+    ("a fork's restart point leaves nothing to replay", 'server/interleave.h', 'const int at = std::min(shared, n - resend::kReplay) & ~1;', 'const int at = shared & ~1;'),
 ]
 
 copies = queue.Queue()

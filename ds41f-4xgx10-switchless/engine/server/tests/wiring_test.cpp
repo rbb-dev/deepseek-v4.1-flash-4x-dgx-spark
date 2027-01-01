@@ -748,7 +748,7 @@ int main() {
     check(order(cmd, {"uint64_t run_prefill(model::Model& m, const Cmd& c) {\n  if (c.flags & kPfDrop) return m.prefill_drop(c.rows_set), ~0ull;", "m.prefill_resume("}), "W33: every rank lets go by the command");
     check(order(out, {"s.drop = true;", "prefill_resume(0, rows_set);", "s.drop = false;", "d_->drain();"}) && order(at, {"s.co.pause();", "p.rs = rs,", "if (s.drop) return true;", "comm_after();"}), "W33: the pass goes on to its way out, and its kernels are over before its rows are given back");
     check(order(halves, {"if ((dropped = pause_at(L))) break;", "comm_join();", "e_pos0[x.set] = -1;", "if (dropped) continue;", "half_use(x);", "ced_keep(", "rs->yq = own[k].yq", "p.joint = whole;", "p.rs = &p.big;"}), "W33: two halves put the row set's buffers back");
-    check(order(pass, {"prefill(a, first, nullptr,", "if (sl.drop) return ~0ull;", "return prefill(a + first,", "p.ced_end = -1,", "if (dropped()) return ~0ull;", "ced_project(M)", "ced_replay(", "if (dropped()) return ~0ull;", "spec_prefill_accept("}), "W33: nothing of it is used, and no second part begins");
+    check(order(pass, {"prefill(a, first, nullptr,", "if (sl.drop) return ~0ull;", "return prefill(a + first,", "p.ced.end = -1,", "if (dropped()) return ~0ull;", "ced_project(M)", "ced_replay(", "if (dropped()) return ~0ull;", "spec_prefill_accept("}), "W33: nothing of it is used, and no second part begins");
   }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

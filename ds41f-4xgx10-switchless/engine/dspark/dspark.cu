@@ -133,10 +133,10 @@ __global__ void __launch_bounds__(256) accept_all_prep_kernel(const uint16_t* mh
   if (c == 0) apos[r] = at, aslot[r] = slot ? slot[e * kMaxAcc + min(j, kMaxAcc - 1)] : 0;  // one slot an entry
 }
 
-// The embedding exchange of a pass (rows by vocabulary, common/embed_shard.h): this rank's part of the slot rows
+// The embedding exchange of a pass (common/embed_shard.h): this rank's part of the slot rows
 // [n token rows][the noise token's row][n Markov rows of the tokens], n = gridDim.x / 2: block b < n the embedding of
 // entry b's token (tok[ent[b] * tok_stride], ent null: entry 0), block n the noise token's, block n + 1 + q the Markov
-// embedding of entry q's token. A row this rank's shard does not hold is bf16 -0.0, and the all-reduce makes it whole.
+// embedding of entry q's token. A row this rank's table does not hold is bf16 -0.0, and the all-reduce makes it whole.
 __global__ void __launch_bounds__(kDim / 8) prep_part_kernel(const int* ent, const int* tok, int tok_stride,
                                                              const uint16_t* embed, const uint16_t* membed, int base,
                                                              uint16_t* out) {
@@ -150,7 +150,8 @@ __global__ void __launch_bounds__(kDim / 8) prep_part_kernel(const int* ent, con
   const int words = mk ? kMarkov / 2 : kDim / 2;
   uint32_t* dst = reinterpret_cast<uint32_t*>(out + (mk ? (size_t)(n + 1) * kDim + (size_t)q * kMarkov : (size_t)b * kDim));
   const uint32_t* src = reinterpret_cast<const uint32_t*>(mk ? membed : embed);
-  for (int i = t; i < words; i += blockDim.x) dst[i] = embed_shard::slot_word(src, base, id, words, i);
+  for (int i = t; i < words; i += blockDim.x)
+    dst[i] = mk ? embed_shard::range_word(src, base, id, words, i) : embed_shard::slot_word(src, base, id, words, i);
 }
 
 // Markov step j's slot rows [rows][kMarkov]: row q the Markov embedding of entry q's token, forced[j] when given, else
@@ -164,7 +165,7 @@ __global__ void __launch_bounds__(kMarkov / 8) markov_part_kernel(int j, const i
   if (!embed_shard::id_ok(id)) __trap();
   const uint32_t* src = reinterpret_cast<const uint32_t*>(membed);
   uint32_t* dst = reinterpret_cast<uint32_t*>(out + (size_t)q * kMarkov);
-  for (int i = threadIdx.x; i < kMarkov / 2; i += blockDim.x) dst[i] = embed_shard::slot_word(src, base, id, kMarkov / 2, i);
+  for (int i = threadIdx.x; i < kMarkov / 2; i += blockDim.x) dst[i] = embed_shard::range_word(src, base, id, kMarkov / 2, i);
 }
 
 // draft, kernel 1: the block's input stream (row 0 the token at start + 1, rows 1-4 the noise token; each embedded

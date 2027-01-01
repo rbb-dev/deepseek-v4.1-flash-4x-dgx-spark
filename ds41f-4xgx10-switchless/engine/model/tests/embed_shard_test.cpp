@@ -1,4 +1,4 @@
-// embed_shard_test: the embedding's vocabulary cut and its exchange (common/embed_shard.h) against the replicated row. Every
+// embed_shard_test: the embedding's rows dealt out by id and their exchange (common/embed_shard.h) against the replicated row. Every
 // token id 0 .. 129,279: rank r's slot (the owner's row, bf16 -0.0 on the other three) summed over the four ranks the way the
 // ring's all-reduce sums (fp32, ((c0 + c1) + c2) + c3, then bf16) is the replicated row, byte for byte, on a table that holds
 // +0.0 and -0.0 elements; prefill's pick (the owner's slot of each row) is it too; ids outside the table are found. Host
@@ -52,17 +52,23 @@ uint16_t f2bf(float f) {  // round to nearest even (no NaN here)
 }  // namespace
 
 int main() {
-  // the shards: rank r's rows [r * kPart, +kPart) of the replicated table (the table is element(id, c))
-  std::vector<std::vector<uint32_t>> shard(kRanks, std::vector<uint32_t>((size_t)kPart * kWords));
+  // the rank files' ranges: rank r's rows [r * kPart, +kPart) of the replicated table (the table is element(id, c))
+  std::vector<std::vector<uint32_t>> range(kRanks, std::vector<uint32_t>((size_t)kPart * kWords));
   for (int r = 0; r < kRanks; r++)
     for (int row = 0; row < kPart; row++)
       for (int w = 0; w < kWords; w++) {
         const uint32_t id = uint32_t(r * kPart + row);
-        shard[r][(size_t)row * kWords + w] = uint32_t(element(id, 2 * w)) | uint32_t(element(id, 2 * w + 1)) << 16;
+        range[r][(size_t)row * kWords + w] = uint32_t(element(id, 2 * w)) | uint32_t(element(id, 2 * w + 1)) << 16;
       }
+  // dealt as the engine does it: block d of a rank's pack is its rows d, d + 4, ...; rank d's table is block d of ranks 0 to 3
+  std::vector<std::vector<uint32_t>> shard(kRanks, std::vector<uint32_t>((size_t)kPart * kWords));
+  for (int from = 0; from < kRanks; from++)
+    for (int d = 0; d < kRanks; d++)
+      for (int j = 0; j < kPart / kRanks; j++)
+        std::memcpy(&shard[d][(size_t)(from * (kPart / kRanks) + j) * kWords], &range[from][(size_t)(d + kRanks * j) * kWords], kWords * 4);
   expect(kPart == 32320 && kVocab == 129280, "four ranks of 32,320 rows");
 
-  long bad_sum = 0, bad_pick = 0, minus_zero_rows = 0;
+  long bad_sum = 0, bad_pick = 0, bad_place = 0, bad_range = 0, minus_zero_rows = 0;
   for (int id = 0; id < kVocab; id++) {
     uint32_t slot[kRanks][kWords];
     for (int r = 0; r < kRanks; r++)
@@ -83,13 +89,24 @@ int main() {
     for (int w = 0; w < kWords; w++)
       if (slot[o][w] != (uint32_t(element(uint32_t(id), 2 * w)) | uint32_t(element(uint32_t(id), 2 * w + 1)) << 16))
         ++bad_pick;
+    for (int w = 0; w < kWords; w++) {
+      const uint32_t row = uint32_t(element(uint32_t(id), 2 * w)) | uint32_t(element(uint32_t(id), 2 * w + 1)) << 16;
+      bad_place += shard[o][(size_t)row_of(id) * kWords + w] != row;
+      // a table cut by ranges (the Markov embedding): one rank carries the row, the others -0.0
+      for (int r = 0; r < kRanks; r++)
+        bad_range += range_word(range[r].data(), r * kPart, id, kWords, w) != (id / kPart == r ? row : kNegZeroPair);
+    }
   }
   expect(minus_zero_rows > 10000, "the table has -0.0 elements in " + std::to_string(minus_zero_rows) + " of its 129,280 rows");
   expect(bad_sum == 0, "all 129,280 ids: sharded rows summed over four slots == the replicated row, " +
                            std::to_string(bad_sum) + " elements differ");
   expect(bad_pick == 0, "prefill's pick from the owner's slot == the replicated row, " + std::to_string(bad_pick) + " words differ");
 
-  expect(owner(0) == 0 && owner(kPart - 1) == 0 && owner(kPart) == 1 && owner(kVocab - 1) == 3, "owners at the cut's edges");
+  expect(bad_place == 0, "an id's row stands at row_of(id) in its owner's table, " + std::to_string(bad_place) + " words differ");
+  expect(bad_range == 0, "a table cut by ranges: the row from one rank, -0.0 from the others, " + std::to_string(bad_range) + " words differ");
+  expect(owner(0) == 0 && owner(1) == 1 && owner(3) == 3 && owner(4) == 0 && owner(kVocab - 1) == 3 && row_of(0) == 0 && row_of(3) == 0 &&
+             row_of(4) == 1 && row_of(kVocab - 1) == kPart - 1,
+         "ids are dealt out one by one");
   expect(id_ok(0) && id_ok(kVocab - 1) && !id_ok(-1) && !id_ok(kVocab) && !id_ok(1 << 30),
          "an id below 0 or from 129,280 up has no row");
   // an id with no owner: owner() would say rank 4 and no rank writes it; the checks find it before it becomes a row of -0.0

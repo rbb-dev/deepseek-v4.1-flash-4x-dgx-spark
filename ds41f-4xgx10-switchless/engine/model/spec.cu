@@ -1514,7 +1514,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.bent = dalloc<int>(ops::kMaxSess);
   sp.pstab = dalloc<int>((size_t)ops::kMaxSess * ops::kBatchDrafts);
   sp.mism = dalloc<unsigned>(3);
-  if (sp.bents >= 2) sp.draft->enable_batch();
+  sp.draft->enable_batch();  // the packed accepts: shared steps, long copy steps and prompts
   // DSGB10_BATCH_CF=1 (the batch gate reads the MLP's survival): batch passes run the confidence MLP over their rows too.
   // Needs DSGB10_CF_MLP; the same on every rank (a collective).
   if (sp.bents >= 2 && sp.draft->cf_raw() && getenv("DSGB10_BATCH_CF") && atoi(getenv("DSGB10_BATCH_CF")) > 0)
@@ -1565,8 +1565,8 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   }
   sp.pf_rows = kSpecPfRows + 2 * kSnapRows, sp.pf_groups = std::max(128, Model::kGroupMax * kReplay / dspark::kMaxAcc);
   sp.pf_mh = dalloc<uint16_t>((size_t)kRanks * sp.pf_rows * dspark::kMainK);
-  sp.pf_acc = dalloc<int>(2 * (size_t)sp.pf_groups);
-  sp.pf_acc_h = halloc<int>(2 * (size_t)sp.pf_groups);
+  sp.pf_acc = dalloc<int>(Spec::pf_acc_ints(sp.pf_groups));
+  sp.pf_acc_h = halloc<int>(Spec::pf_acc_ints(sp.pf_groups));
   sync();
 }
 
@@ -1601,8 +1601,8 @@ void Model::Impl::spec_prefill_hidden(int L, int a, int M, const std::vector<int
     cudaFreeHost(sp.pf_acc_h);
     sp.pf_rows = std::max(sp.pf_rows, C), sp.pf_groups = std::max(sp.pf_groups, (int)gs.size());
     sp.pf_mh = dalloc<uint16_t>((size_t)kRanks * sp.pf_rows * dspark::kMainK);
-    sp.pf_acc = dalloc<int>(2 * (size_t)sp.pf_groups);
-    sp.pf_acc_h = halloc<int>(2 * (size_t)sp.pf_groups);
+    sp.pf_acc = dalloc<int>(Spec::pf_acc_ints(sp.pf_groups));
+    sp.pf_acc_h = halloc<int>(Spec::pf_acc_ints(sp.pf_groups));
   }
   // this rank's rows (the set's x row 0 is the chunk's row p.r0) into its block
   for (const PfGroup& g : gs)
@@ -1626,19 +1626,42 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
   const auto gs = pf_groups(a, M, pf->rq, snaps, C);
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
-  for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
-  // pinned staging: the next chunk's prefill() drains before it is written again
-  CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
+  const size_t G = (size_t)sp.pf_groups;
+  std::vector<int> snap(gs.size());
   for (size_t i = 0; i < gs.size(); ++i) {
     const PfGroup& g = gs[i];
-    sp.draft->use_factor(sf);
-    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
-                     sp.pf_acc + 2 * i + 1, st);
-    if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
+    sp.pf_acc_h[2 * i] = g.rows, sp.pf_acc_h[2 * i + 1] = g.pos;
+    sp.pf_acc_h[2 * G + i] = (int)((size_t)g.owner * C + g.row);
+    std::fill_n(sp.pf_acc_h + 3 * G + i * dspark::kMaxAcc, dspark::kMaxAcc, cur_unit);
+    snap[i] = g.snap;  // a snapshot's windows
   }
+  spec_accept_groups((int)gs.size(), snap.data(), handle);
 }
 
-// A group's rows go to accept() prompt by prompt, as when read alone.
+// the groups in packed accepts of at most kMaxEnts, rows in order
+void Model::Impl::spec_accept_groups(int n, const int* snap, int handle) {
+  Spec& sp = *spec;
+  if (!n) return;
+  const size_t G = (size_t)sp.pf_groups, ent = (size_t)(3 + dspark::kMaxAcc) * G;
+  for (int k = 0; k < dspark::kMaxEnts; ++k) sp.pf_acc_h[ent + k] = k;
+  // pinned staging: the next chunk's prefill() drains before it is written again
+  CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, (ent + dspark::kMaxEnts) * sizeof(int), cudaMemcpyHostToDevice, st));
+  int* const start = sp.pf_acc + ent + dspark::kMaxEnts;
+  sp.draft->use_factor(sf);
+  int k = 0;
+  for (int i = 0; i < n; i += k) {
+    int rows = 0;
+    for (k = 0; k < dspark::kMaxEnts && i + k < n && !(k && snap && snap[i + k - 1] >= 0); ++k) rows += sp.pf_acc_h[2 * (i + k)];
+    dspark::Draft::AcceptAll aa{sp.pf_acc + ent, k, sp.pf_acc + 2 * i, sp.pf_acc + 2 * i + 1, 2, sp.pf_acc + 2 * G + i,
+                                sp.pf_acc + 3 * G + (size_t)i * dspark::kMaxAcc, nullptr};
+    aa.rows = rows, aa.start = start;
+    sp.draft->accept_all(sp.pf_mh, aa, st);
+    if (snap && snap[i + k - 1] >= 0) state_snap_spec(handle, snap[i + k - 1]);
+  }
+  CUDA_CHECK(cudaMemcpyAsync(sp.draft->solo_start(), start + k - 1, sizeof(int), cudaMemcpyDeviceToDevice, st));
+}
+
+// A group's rows go to the windows prompt by prompt, as when read alone.
 void Model::Impl::spec_group_hidden(int L) {
   if (L < kSpecLayer0) return;
   Spec& sp = *spec;
@@ -1655,20 +1678,16 @@ void Model::Impl::spec_group_accept(const std::vector<GroupRows>& v) {
   const size_t C = pf->rq;
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
+  const size_t G = (size_t)sp.pf_groups;
   int n = 0;
   for (const GroupRows& x : v)
     for (int i = 0; i < x.M; i += dspark::kMaxAcc, ++n) {
       if (n >= sp.pf_groups) die("model: more than %d accepts for a group's prompts", sp.pf_groups);
       sp.pf_acc_h[2 * n] = std::min(dspark::kMaxAcc, x.M - i), sp.pf_acc_h[2 * n + 1] = x.a + i;
+      sp.pf_acc_h[2 * G + n] = x.row + i;
+      std::fill_n(sp.pf_acc_h + 3 * G + (size_t)n * dspark::kMaxAcc, dspark::kMaxAcc, x.unit);
     }
-  CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, (size_t)n * 8, cudaMemcpyHostToDevice, st));
-  sp.draft->use_factor(sf);
-  n = 0;
-  for (const GroupRows& x : v) {
-    sp.draft->use_slot(x.unit);
-    for (int i = 0; i < x.M; i += dspark::kMaxAcc, ++n) sp.draft->accept(sp.pf_mh + (size_t)(x.row + i) * dspark::kMainK, sp.pf_acc + 2 * n, sp.pf_acc + 2 * n + 1, st);
-  }
-  sp.draft->use_slot(cur_unit);
+  spec_accept_groups(n, nullptr, -1);
 }
 
 // ---- the spec step -------------------------------------------------------------------------------------

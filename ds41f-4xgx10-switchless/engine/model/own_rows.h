@@ -18,7 +18,8 @@ constexpr int kWorld = 4;
 // to rank d, -1 behind the last. from [rows of rank]: row t's place among the rows received, k most + s. ids: all tokens lie in [0, ids). Returns most, the longest
 // list of any pair of ranks: what each pair exchanges.
 template <class PartOf>
-int token_rows(const int32_t* tok, int M, int Q, int rank, int ids, PartOf part_of, int32_t* send, int32_t* from) {
+int token_rows(const int32_t* tok, int M, int Q, int rank, int ids, PartOf part_of, int32_t* send, int32_t* from, int* crossing = nullptr) {
+  if (crossing) *crossing = 0;
   std::vector<int32_t> place(ids), seen(ids, -1);  // of a token in rank d's lists; d
   std::vector<int32_t> list[kWorld];               // what this rank sends to d
   int n[kWorld][kWorld] = {}, most = 1;
@@ -33,6 +34,10 @@ int token_rows(const int32_t* tok, int M, int Q, int rank, int ids, PartOf part_
     if (d == rank) from[i - d * Q] = place[t];
   }
   for (int t = 0; t < std::min(M - rank * Q, Q); ++t) from[t] += part_of(tok[rank * Q + t]) * most;
+  if (crossing)
+    for (int k = 0; k < kWorld; ++k)
+      for (int d = 0; d < kWorld; ++d)
+        if (k != d) *crossing += n[k][d];
   std::fill(send, send + (size_t)kWorld * most, -1);
   for (int d = 0; d < kWorld; ++d) std::copy(list[d].begin(), list[d].end(), send + (size_t)d * most);
   return most;

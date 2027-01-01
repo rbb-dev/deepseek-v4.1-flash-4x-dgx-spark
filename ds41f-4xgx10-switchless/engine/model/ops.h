@@ -268,12 +268,14 @@ int resident_room(const void* kernel, int threads, int grid);
 int sample_resident_room(char* what = nullptr, size_t len = 0);
 void sample_check_resident();
 
-// The embedding lookup, by vocabulary rows (common/embed_shard.h). embed_part: slot [R][5120] = this rank's part of each
-// row: the table's row `tokens[r]` where this rank's shard (rank * kVocabPart ..) holds it, bf16 -0.0 elsewhere; an id
+// The embedding lookup (common/embed_shard.h: the rows dealt out by id). embed_part: slot [R][5120] = this rank's part of each
+// row: the table's row `tokens[r]` where this rank's table holds it, bf16 -0.0 elsewhere; an id
 // outside [0, kVocab) stops the kernel. The caller sums the slots over the ranks (all-reduce, in place). embed_fan:
 // x [R][4][5120] = the summed rows in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed_part(const bf16* shard, int rank, const int* tokens, int R, bf16* slot, cudaStream_t s);
 void embed_fan(const bf16* rows, int R, bf16* x, float* pre_mix, cudaStream_t s);
+// A rank file's range rows [32320][5120] packed for the all-to-all that deals them out: pack [4][8080][5120], block d the rows d, d + 4, ...
+void embed_deal_pack(const bf16* table, bf16* pack, cudaStream_t s);
 // Prefill's form, by the lists of own_rows.h: embed_send: part [4][most][5120], the rows of this rank's shard that each rank needs, one behind the other (tokens
 // [4 most], -1 behind a list's end: that row of part is not read). The all-to-all (rows = most) lands rank k's list for this rank at recv [k][most]; embed_pick:
 // x [n][4][5120], row t from recv's row from[t], pre_mix [n][4] = (1, 0, 0, 0).

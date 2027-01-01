@@ -169,7 +169,7 @@ struct CompressorCarry {     // ratio 2: the last 16 positions' projections, slo
   const int* slot = nullptr;  // session slots (above), stride in floats (kv and score alike)
   size_t stride = 0;
 };
-// The entries e0 .. e0 + n - 1 (n a multiple of 4) as one
+// The entries e0 .. e0 + n - 1 as one
 // piece of n * kCompEntryBytes, out of the pool (pack) or into
 // it: a rank sends its rows' entries, as ds41-fast does (MIT).
 // compressor_carry: compressor_emit's carry by itself.

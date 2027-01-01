@@ -8,6 +8,7 @@
 
 #include "dspark/dspark.h"
 #include "kernels/prefill_attn.h"
+#include "model/group_tail.h"
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/spec.h"
@@ -50,6 +51,7 @@ void Model::Impl::group_rows(std::vector<GroupRows>& v, int M) {
 
 void Model::Impl::group_engram(const std::vector<GroupRows>& v, int M, int set) {
   Prefill& p = *pf;
+  if (store) lookups_drop(p.rs->e_pos0[set], p.rs->e_done + 2 * set, p.rs->e_wait + 2 * set);
   p.rs->e_pos0[set] = -1;
   if (!store) return;
   // an unused lookup may still write the set's buffers
@@ -64,6 +66,7 @@ void Model::Impl::group_engram(const std::vector<GroupRows>& v, int M, int set) 
     engram::hash_positions(*emap, h.data(), nullptr, x.a, x.M, p.rs->ids[set].data() + x.row * width, h.base);
   }
   engram_ask(M, set, nullptr);
+  store->needed();
 }
 
 // Attention for the prompts of v, M rows in all.
@@ -186,6 +189,46 @@ void Model::Impl::group_replay(const std::vector<GroupRows>& enc, std::vector<Gr
   });
 }
 
+// last-layer experts on each prompt's last row only
+std::vector<Model::Impl::GroupRows> Model::Impl::group_tail(const std::vector<GroupRows>& v) {
+  NVTX_RANGE("group last rows");
+  Prefill& p = *pf;
+  Prefill::Rows& r = *p.rs;
+  const int S = (int)v.size(), q = q_rows(S), r0 = p.r0;
+  const GroupTail t{p.rq, q};
+  // what ffn_p reads of a row; whole: a row's place in the pass, else in the rank's own rows
+  struct Field {
+    uint8_t* buf;
+    size_t bytes;
+    bool whole;
+  };
+  const Field f[7] = {{reinterpret_cast<uint8_t*>(r.y), (size_t)kDim * 2, false},      {reinterpret_cast<uint8_t*>(r.mid), (size_t)kHcDim * 2, false},
+                      {reinterpret_cast<uint8_t*>(r.pm), (size_t)kHc * 4, false},      {reinterpret_cast<uint8_t*>(r.f_post), (size_t)kHc * 4, false},
+                      {reinterpret_cast<uint8_t*>(r.f_comb), (size_t)kHc * kHc * 4, false}, {r.yq, (size_t)kDim, true},
+                      {r.ys, (size_t)kDim / 32, true}};
+  constexpr size_t kRec = (size_t)kDim * 2 + (size_t)kHcDim * 2 + (size_t)kHc * 4 * (2 + kHc) + kDim + kDim / 32;
+  uint8_t *const out = reinterpret_cast<uint8_t*>(r.q), *const in = reinterpret_cast<uint8_t*>(r.o);  // attention is done with them
+  auto copy = [&](uint8_t* to, const uint8_t* from, size_t bytes) { CUDA_CHECK(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, st)); };
+  for (int k = 0; k < S; ++k) {
+    const int last = v[k].row + v[k].M - 1;
+    if (t.src(last) != rank) continue;
+    uint8_t* at = out + (size_t)k * kRec;
+    for (const Field& x : f) copy(at, x.buf + (size_t)(x.whole ? last : last - r0) * x.bytes, x.bytes), at += x.bytes;
+  }
+  const comm::A2aSeg rec{out, kRec, in, kRec, kRec};
+  comm::alltoall_rows(ch, &rec, 1, q, st);
+  p.rq = q, p.r0 = rank * q, p.n = std::max(0, std::min(q, S - p.r0));
+  for (int j = 0; j < p.n; ++j) {
+    const int k = p.r0 + j, last = v[k].row + v[k].M - 1;
+    const uint8_t* from = in + (size_t)t.in_at(k, last) * kRec;
+    for (const Field& x : f) copy(x.buf + (size_t)(x.whole ? k : j) * x.bytes, from, x.bytes), from += x.bytes;
+  }
+  ffn_p(kLayers - 1, S);
+  std::vector<GroupRows> tail(v);
+  for (int k = 0; k < S; ++k) tail[k].row = k, tail[k].a = tail[k].lo = v[k].a + v[k].M - 1, tail[k].M = 1;
+  return tail;
+}
+
 // Every prompt's last row through the head, then one sampling step.
 uint64_t Model::Impl::group_head(const GroupPrompt* g, const std::vector<GroupRows>& v) {
   NVTX_RANGE("group head");
@@ -213,12 +256,12 @@ uint64_t Model::Impl::group_head(const GroupPrompt* g, const std::vector<GroupRo
   in.sbatch = 0;
   step_rope(in, [&](int) { return sf; });
   ops::step_in(in_h, in_ctr, fb, in_d, st);
-  for (int k = 0; k < S; ++k) {
-    const bf16* const x = p.sc_gath + ((size_t)(last(k) / p.rq) * S + k) * kDim;
-    float* const to = logits + (size_t)k * kVocabPart;
-    prompt_end_last(k, x);
-    if (head_coded) dsk::gemv_bf16x_norm(x, norm_w, kNormEps, 1, head, kVocabPart, kDim, to, nullptr, chead, st);
-    else dsk::gemv_bf16_norm(x, norm_w, kNormEps, 1, head, kVocabPart, kDim, to, nullptr, chead, st);
+  // the head over the last rows, several a pass (tests/head_rows_test.cu)
+  for (int k = 0; k < S; ++k) prompt_end_last(k, p.sc_gath + ((size_t)(last(k) / p.rq) * S + k) * kDim);
+  for (int k = 0; k < S; k += dsk::kLowRows) {
+    const int m = std::min(dsk::kLowRows, S - k);
+    if (head_coded) dsk::gemv_bf16x_norm(pe_last + (size_t)k * kDim, norm_w, kNormEps, m, head, kVocabPart, kDim, logits + (size_t)k * kVocabPart, nullptr, chead, st);
+    else dsk::gemv_bf16_norm(pe_last + (size_t)k * kDim, norm_w, kNormEps, m, head, kVocabPart, kDim, logits + (size_t)k * kVocabPart, nullptr, chead, st);
   }
   ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
   n_steps = n + 1;
@@ -273,6 +316,7 @@ uint64_t Model::Impl::prefill_group(const GroupPrompt* g, int S, int cap) {
     }
     embed_p(tok);
   }
+  const bool whole = routes_dumped();  // the route dump takes every row of the last layer too
   for (int L = 0; L < kLayers; ++L) {
     if (L == kEncoderLayers) {
       CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
@@ -291,11 +335,14 @@ uint64_t Model::Impl::prefill_group(const GroupPrompt* g, int S, int cap) {
       boundary_p(p.n, nullptr, p.rs->x, nullptr, nullptr, p.rs->pm, nullptr, L, 0, p.rs->a_pre, p.rs->a_post, p.rs->a_comb);
     if (spec) spec_group_hidden(L);
     group_attention(L, L < kEncoderLayers ? enc : dec, L < kEncoderLayers ? M : Md);
-    ffn_p(L, L < kEncoderLayers ? M : Md);
+    if (L + 1 < kLayers || whole) ffn_p(L, L < kEncoderLayers ? M : Md);
   }
+  const int rq = p.rq, r0 = p.r0, own = p.n;
+  const std::vector<GroupRows> tail = whole ? dec : group_tail(dec);  // only the prompts' last rows go through the last experts
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
-  const uint64_t n = group_head(g, dec);
+  const uint64_t n = group_head(g, tail);
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
+  p.rq = rq, p.r0 = r0, p.n = own;  // the drafter reads the rows where the layers left them
   if (spec) spec_group_accept(dec);
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
@@ -308,6 +355,15 @@ uint64_t Model::prefill_group(const GroupPrompt* g, int n) {
   d_->prefill_alloc();
   if (prefill_paused(0)) die("model: a group beside a paused chunk on its row set");
   return d_->prefill_group(g, n, group_rows_cap());
+}
+
+uint64_t Model::prompt_end_digest(int k) {
+  d_->drain();
+  std::vector<uint64_t> row(kDim / 4);
+  CUDA_CHECK(cudaMemcpy(row.data(), d_->pe_last + (size_t)k * kDim, row.size() * 8, cudaMemcpyDeviceToHost));
+  uint64_t h = 1469598103934665603ull;
+  for (const uint64_t v : row) h = (h ^ v) * 1099511628211ull, h ^= h >> 29;
+  return h;
 }
 
 std::array<uint64_t, 4> Model::state_digest(int n) {

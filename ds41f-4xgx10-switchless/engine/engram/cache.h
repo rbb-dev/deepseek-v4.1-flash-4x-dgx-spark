@@ -158,6 +158,10 @@ class ClockIndex {
     if (s < cap_ && keys_[s] != kNoKey) prefetch(keys_[s]);
   }
 
+  // Whether a slot holds `key`; it is not marked
+  bool has(uint64_t key) const {
+    return cap_ && table_.find(key, [this](uint32_t i) { return keys_[i]; }) != kNoSlot;
+  }
   // The slot holding `key`, marked referenced, or kNoSlot.
   uint32_t find(uint64_t key) {
     if (!cap_) return kNoSlot;

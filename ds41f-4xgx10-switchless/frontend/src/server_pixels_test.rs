@@ -388,6 +388,38 @@ fn submits(r: &Rig) -> Vec<u64> {
     r.seen.lock().unwrap().iter().filter_map(|s| if let Seen::Submit { session, .. } = s { Some(*session) } else { None }).collect()
 }
 
+/// The ids before a range's edge and the ids after it are the whole text's.
+#[test]
+fn ids_split_at_any_edge_join_into_the_whole() {
+    let tok = tokenizer();
+    let mut p = crate::tokenizer::Rendered::plain("before the first. ");
+    for part in ["one two", "three\nfour", ""] {
+        p.push_special(crate::encoding::DSML);
+        p.push_plain(part);
+    }
+    let whole = tok.encode_ids(&p.text, &p.ranges).unwrap();
+    for edge in p.ranges.iter().flat_map(|r| [r.start, r.end]) {
+        let mut ids = tok.encode_checked_parallel(&p.text[..edge], &p.ranges_to(edge), 4);
+        ids.extend(tok.encode_checked_parallel(&p.text[edge..], &p.ranges_from(edge), 4));
+        assert_eq!(ids, whole, "at byte {edge}");
+    }
+}
+
+/// A later turn of a conversation with images splits its prompt into ids once: as many ids are made as the request carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_turn_with_images_is_tokenised_once() {
+    let r = rig("once").await;
+    let first = user(&"a sentence that stands in the history. ".repeat(200), &[data_url("image/png", &png_with(100, 100, 3000))]);
+    let (st, v) = chat(r.addr, json!([first])).await;
+    assert_eq!(st, 200, "{v}");
+    let made = crate::tokenizer::produced(&r.app.tok);
+    let (st, v2) = chat(r.addr, json!([first, v["choices"][0]["message"], user("and once more?", &[])])).await;
+    assert_eq!(st, 200, "{v2}");
+    assert!(submits(&r).len() == 2 && submits(&r)[0] == submits(&r)[1], "the second turn continued the first: {:?}", submits(&r));
+    let sent = r.seen.lock().unwrap().iter().filter_map(|s| if let Seen::Submit { n_prompt, .. } = s { Some(*n_prompt) } else { None }).last().unwrap();
+    assert_eq!(crate::tokenizer::produced(&r.app.tok) - made, sent, "ids made for a request of {sent}");
+}
+
 /// The SUBMIT carries pixels in the layout pixels_test reads, from the media worker's answer, and the engine (the
 /// mock) takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

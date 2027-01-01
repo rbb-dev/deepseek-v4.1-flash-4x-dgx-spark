@@ -183,7 +183,7 @@ Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, sec
 | `engram/engram_block_test` | The growable block under the row cache. |
 | `engram/engram_break_test` | A test break serves a changed value, never a NaN. |
 | `engram/engram_uring_resubmit_test` | Requests an io_uring call left in the ring go with the next call. |
-| `engram/engram_store_test` | Every record of requests of 1 to 16,384 positions over two small tables, steps behind prompts, with a full, a small and no cache; a prompt's last reads are rounded up once. |
+| `engram/engram_store_test` | Every record of requests of 1 to 16,384 positions over two small tables, steps behind prompts, with a full, a small and no cache; a prompt's last reads are rounded up once; rows wanted soon beside all of it, and a prompt that finds them; requests let go. |
 | `kernels/l2pf_plan_test` | The L2 prefetch's plan on known inputs. |
 | `alloc_audit` (target), `alloc_audit_test` | Every allocation site in the sources against `engine/alloc_sites.txt`; the build target fails when they differ. |
 | `sass_pdl_check` (target), `sass_pdl_check_test` | No kernel reads its PDL predecessor's output before its wait. The target checks the built kernels (needs `cuobjdump`); the test runs the checker on SASS excerpts. |

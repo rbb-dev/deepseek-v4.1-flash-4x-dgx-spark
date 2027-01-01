@@ -66,8 +66,10 @@ struct Spec {
   // accept() takes them kMaxAcc at a time.
   int pf_rows = 0, pf_groups = 0;  // capacities: 4 C rows, accept() calls
   uint16_t* pf_mh = nullptr;
-  int* pf_acc = nullptr;    // device [pf_groups][2]: count, pos0
+  // device, G = pf_groups: [G][2] count, pos0; [G] first row in pf_mh; [G][kMaxAcc] slot table; [kMaxEnts] 0, 1, ..; [kMaxEnts] anchors
+  int* pf_acc = nullptr;
   int* pf_acc_h = nullptr;  // pinned staging
+  static size_t pf_acc_ints(int g) { return (size_t)(3 + dspark::kMaxAcc) * g + 2 * dspark::kMaxEnts; }
   // long copy steps (copy_run.h, DSGB10_COPY_ROWS above 8): the one-session graph holds an exact body for each bucket of xmask (bit i:
   // wide_bucket_rows(i) rows), its accept of the final rows is chunked, and its carries are repaired after a long step
   bool xlong = false;

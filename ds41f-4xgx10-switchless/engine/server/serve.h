@@ -7,6 +7,7 @@
 #include "comm/ring.h"
 #include "model/model.h"
 #include "server/cmd.h"
+#include "server/early_rows.h"
 #include "server/interleave.h"
 #include "server/reclaim.h"
 
@@ -14,6 +15,7 @@ namespace srv {
 
 struct ServeOptions {
   std::string socket;              // the front-end's socket (mode 0600)
+  earlyrows::Sender* early = nullptr;  // where a new prompt's ids go at once
   int max_ctx = 65536;             // prompt + output positions per request
   int prefill_rows = 4096;         // rows per prefill chunk
   int prefill_rows_max = 0;        // > prefill_rows: chunks of this many rows on the set lent by the pool, while it is whole (0: off)

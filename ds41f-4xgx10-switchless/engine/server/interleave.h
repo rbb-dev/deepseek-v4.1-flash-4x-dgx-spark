@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "server/resend.h"
+
 namespace il {
 
 struct Settings {
@@ -693,12 +695,17 @@ inline bool decodes(bool parked, bool waits) {
 
 // Requests that start together on the same text (adapted from
 // knapcio/ds41-fast's single-flight prefix sharing, MIT): a
-// queued prompt waits for the part it shares with a base still
-// being read when that is at least kShareMin ids, not yet
-// read, and the base has no more left than that; then it
-// forks. Waits never form a circle.
+// prompt waits for the part it shares with a base still
+// being read when that is at least kShareMin ids and not yet
+// read, however much the base has left; then it forks. Waits
+// never form a circle.
 inline constexpr int kShareMin = 8192;
-inline bool waits_for_base(int shared, int base_at, int base_n) { return shared >= kShareMin && base_at < shared && base_n - base_at <= shared; }
+inline bool waits_for_base(int shared, int base_at) { return shared >= kShareMin && base_at < shared; }
+// Where the base's read keeps a restart point for a queued prompt of n ids that shares `shared` with it: -1, none.
+inline int shared_point(int shared, int n) {
+  const int at = std::min(shared, n - resend::kReplay) & ~1;  // its last 128 are replayed
+  return shared >= kShareMin && at >= 128 ? at : -1;
+}
 
 // Whether a queued prompt may be begun now: a slot and memory for it (`picked`), and its retry time reached when its start waited
 // (`jw`, the same wait a join unit has). PICO_OLD_RULES: `picked` (a start that found no slot ended the engine).

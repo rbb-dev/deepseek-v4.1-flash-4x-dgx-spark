@@ -646,6 +646,8 @@ struct Model::Impl {
   bool pf_apart = false;  // Model::prefill_apart
   int pf_from = 0;        // Model::prefill_from
   float pf_ablit = 0.f;  // the prefill chunk in progress: its session's strength (0: none)
+  uint64_t pf_who = 0;   // the prefill chunk in progress: whose (CedKept::who_of)
+  uint64_t embed_sent = 0, embed_needed = 0;  // Model::take_embed_rows
 
   std::unique_ptr<detail::Prefill> pf;
   std::unique_ptr<detail::Spec> spec;
@@ -792,6 +794,7 @@ struct Model::Impl {
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_use(int rows_set);  // the set of row-sized buffers the next command runs on (stops when this rank holds none)
+  void lookups_drop(int pos0, const uint64_t* done, const uint64_t* wait);  // a set's, of both layers
   void prefill_engram(int a, int M, int set, std::vector<engram::Request>* later = nullptr);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_ask(int M, int set, std::vector<engram::Request>* later);                      // of a pass of M rows
   void engram_fetch(int L, const detail::Lookups* of, int n, cudaStream_t s, int blocks = 32);
@@ -807,9 +810,12 @@ struct Model::Impl {
   void ablit_input_p(int L, int n, int Q, const uint8_t* xq, const uint8_t* xs, __nv_bfloat16* sub, const uint8_t* own_q = nullptr, const uint8_t* own_s = nullptr);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
-  void attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo = -1);
-  void ffn_p(int L, int M);
+  // tail > 0: only the pass's last `tail` rows (2 a rank)
+  void attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo = -1, int tail = 0);
+  void attn_out_last(int L, int M, int tail);
+  void ffn_p(int L, int M, int one = -1);  // one: every row takes this row's experts
   void ffn_last_p(int M);  // the last layer's experts, for the last row only
+  static bool routes_dumped();  // the route dump is on: it takes every row
   void wave_probe(int L, int a, int M);
   // two passes through the encoder together (prefill_two.cu)
   struct Half;
@@ -852,6 +858,7 @@ struct Model::Impl {
   void group_attention(int L, const std::vector<GroupRows>& v, int M);
   void group_project(const std::vector<GroupRows>& v);
   void group_replay(const std::vector<GroupRows>& enc, std::vector<GroupRows>& dec, int M);
+  std::vector<GroupRows> group_tail(const std::vector<GroupRows>& v);
   uint64_t group_head(const GroupPrompt* g, const std::vector<GroupRows>& v);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)
@@ -904,6 +911,7 @@ struct Model::Impl {
   // the same for a group's rows of layers 20-39
   void spec_group_hidden(int L);
   void spec_group_accept(const std::vector<GroupRows>& v);
+  void spec_accept_groups(int n, const int* snap, int handle);  // pf_acc_h's window groups in packed passes
   cudaGraphExec_t spec_graph(int ctx);
   void spec_graphs();
   void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c);

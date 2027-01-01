@@ -890,8 +890,32 @@ void test_dspark(const std::string& dir, const std::string& json) {
   }
 }
 
+// Entries packed into a piece and unpacked at the same places (a rank's share of a pass whose size is no multiple of the ranks' rows):
+// any count, the entries bit for bit, no other entry touched.
+void test_comp_piece() {
+  constexpr int cap = 64, e0 = 5;
+  const size_t size[4] = {(size_t)cap * 256, (size_t)cap * 32, (size_t)cap * 64, (size_t)cap * 4}, each[4] = {256, 32, 64, 4};
+  std::vector<std::vector<uint8_t>> from(4);
+  for (int a = 0; a < 4; ++a)
+    for (size_t i = 0; i < size[a]; ++i) from[a].push_back((uint8_t)(i * 131 + 7 * a + (i >> 8)));
+  Dev<uint8_t> kv(from[0].data(), size[0]), sc(from[1].data(), size[1]), ik(from[2].data(), size[2]), is(from[3].data(), size[3]);
+  Dev<uint8_t> piece((size_t)cap * attn::kCompEntryBytes);
+  for (const int n : {1, 3, 7, 8, 13, 30}) {
+    Dev<uint8_t> kv2(size[0]), sc2(size[1]), ik2(size[2]), is2(size[3]);
+    attn::compressor_piece(listed(attn::Compressed{kv.p, sc.p, cap}, cap), listed(attn::IndexKeys{ik.p, is.p, cap}, cap), e0, n, piece.p, true, 0);
+    attn::compressor_piece(listed(attn::Compressed{kv2.p, sc2.p, cap}, cap), listed(attn::IndexKeys{ik2.p, is2.p, cap}, cap), e0, n, piece.p, false, 0);
+    const std::vector<uint8_t> got[4] = {kv2.host(), sc2.host(), ik2.host(), is2.host()};
+    size_t wrong = 0;
+    for (int a = 0; a < 4; ++a)
+      for (size_t i = 0; i < size[a]; ++i) wrong += got[a][i] != (i >= e0 * each[a] && i < (e0 + n) * each[a] ? from[a][i] : 0);
+    std::printf("compressed entries in a piece, %2d of them: %s (%zu bytes wrong)\n", n, wrong ? "FAIL" : "ok", wrong);
+    g_failures += wrong != 0;
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) die("usage: attn_tests <case dir> [test...]");
+  test_comp_piece();
   {
     std::ifstream f(std::string(argv[1]) + "/manifest.json");
     std::stringstream ss;

@@ -1221,7 +1221,7 @@ int main(int argc, char** argv) {
     sc.rank = a.rank;
     sc.shard[0] = a.shard[0];
     sc.shard[1] = a.shard[1];
-    sc.cpu = 9;
+    sc.cpu = 9, sc.say = g_log_detail;
     // serve: the cache starts empty over address space for --engram-cache-max-mib and is made by the hand-over from the chunk
     // pool (Model::engram_lend, after the pool is made); the other modes keep a fixed cache made here
     const bool lend = a.mode == "serve" && a.engram_cache_mib > 0 && a.engram_cache_max_mib > 0;
@@ -1651,6 +1651,10 @@ int main(int argc, char** argv) {
       std::printf("rank %d: the borrowers' limits: %s\n", a.rank,
                   limiter->on() ? ("through the helper at " + a.memlimit_socket + " (2 s timeouts)").c_str() : "no helper (--memlimit-socket): none set");
   }
+  std::unique_ptr<earlyrows::Sender> early;
+  if (a.mode == "serve")
+    early = std::make_unique<earlyrows::Sender>(a.rank, a.rank == comm::kRanks - 1, ring.side_prev(), ring.side_next(),
+                                                [&m](const int32_t* ids, int first, int n) { m.rows_early(ids, first, n); });
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");
@@ -1659,7 +1663,7 @@ int main(int argc, char** argv) {
 
   if (a.mode == "serve") {
     ServeOptions so;
-    so.socket = a.socket;
+    so.socket = a.socket, so.early = early.get();
     so.max_ctx = a.max_ctx;
     so.prefill_rows = a.prefill_rows;
     so.prefill_rows_max = a.prefill_rows_max;
@@ -2074,6 +2078,7 @@ int main(int argc, char** argv) {
       model::Sampling sp;
       model::SampleOut first{};
       std::array<uint64_t, 4> state[4];
+      uint64_t end_row = 0;
     };
     std::vector<std::vector<Prompt>> groups(1);
     size_t at = 0;
@@ -2135,6 +2140,7 @@ int main(int argc, char** argv) {
       for (int k = 0; k < S; ++k) {
         ready(A + k, g[k], g[k].t);
         alone(A + k, g[k].a, g[k].M, g[k].sp, &g[k].first);
+        g[k].end_row = m.prompt_end_digest(0);
         digest(A + k, g[k].a + g[k].M, g[k].state);
       }
       for (int wrong = 0; wrong < 2; ++wrong) {
@@ -2152,7 +2158,8 @@ int main(int argc, char** argv) {
           for (int r = 0; r < 4; ++r)
             for (int i = 0; i < 4; ++i)
               if (d[r][i] != g[k].state[r][i]) diff += " rank " + std::to_string(r) + " " + kPart[i];
-          if (!row_equal(o, k, g[k].first, 0)) diff += " first token";
+          if (!same_row(o, k, g[k].first, 0)) diff += " first token";
+          if (m.prompt_end_digest(k) != g[k].end_row) diff += " last row";
           const bool differs = !diff.empty(), ok = differs == (wrong && k == 0);
           bad += !ok;
           std::printf("%s group %zu%s: prompt %d (%d tokens after %d): token %d, alone %d; %s%s\n", ok ? "ok  " : "FAIL", q, wrong ? ", CONTROL one token of prompt 0 changed" : "", k,

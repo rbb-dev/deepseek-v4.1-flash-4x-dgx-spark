@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -84,14 +86,15 @@ struct Store::Impl {
     uint32_t waiters = kNone;  // head of the waiter list
     uint32_t next = kNone, prev = kNone;  // its place in the line it waits in
     int8_t line = -1;          // that line; -1: being read
+    bool early = false;        // made by early_pass
   };
   std::vector<Miss> misses;
   std::vector<uint32_t> free_misses;
-  // Misses not yet read, in two lines: a decode step's first (requests of at most kSmall positions), then a prompt's. A prompt's request also leaves kKeep misses and
-  // waiters free, so that a step's lookups never wait for the tens of thousands of a prompt's pass.
+  // Misses not yet read, in three lines: a decode step's first (requests of at most kSmall positions), then a
+  // prompt's, and the rows wanted soon. A prompt's request also leaves kKeep misses and waiters free, so that a step's lookups never wait for the tens of thousands of a prompt's pass.
   struct Line { uint32_t head = kNone, tail = kNone; };
-  Line pend[2];
-  uint32_t n_pend[2] = {0, 0};  // misses in each line
+  Line pend[3];
+  uint32_t n_pend[3] = {0, 0, 0};  // misses in each line
   void line_push(int l, uint32_t mi) {
     Miss& m = misses[mi];
     m.line = int8_t(l), m.next = kNone, m.prev = pend[l].tail;
@@ -143,6 +146,9 @@ struct Store::Impl {
     int p = 0, c = 0;
     uint32_t k = 0, pending = 0;
     bool scanned = false, complete = false, sorted = false;
+    std::atomic<bool> dropped{false};
+    uint32_t found = 0, joined = 0, read = 0;  // its cells
+    uint64_t t_ask = 0, t_scan = 0;
   };
   Active q[kQ];
   std::atomic<uint32_t> q_tail{0}, q_head{0};
@@ -182,7 +188,7 @@ struct Store::Impl {
   std::thread worker;
 
   std::atomic<uint64_t> st_requests{0}, st_lookups{0}, st_hits{0}, st_joined{0}, st_reads{0}, st_bytes{0},
-      st_evictions{0}, st_pads{0};
+      st_evictions{0}, st_pads{0}, st_early{0};
 
   Impl(const StoreConfig& c, const HashMap& m) : cfg(c), sp(Split::of(m)) {
     for (int l = 0; l < kLayers; l++) table_rows[l] = m.num_embeddings[l];
@@ -287,17 +293,106 @@ struct Store::Impl {
     a.p = a.c = 0;
     a.k = a.pending = 0;
     a.scanned = a.complete = a.sorted = false;
+    a.dropped.store(false, std::memory_order_relaxed);
+    a.found = a.joined = a.read = 0, a.t_scan = 0;
+    if (cfg.say) a.t_ask = now_ns();
     q_tail.store(t + 1, std::memory_order_seq_cst);
     if (nap::on()) nap::signal();  // the worker may be napping on the completion ring's tail
     if (sleeping.load(std::memory_order_seq_cst)) wake();
+  }
+  std::atomic<uint32_t> need{0};  // requests before this one are for a piece that runs
+  void needed() { need.store(q_tail.load(std::memory_order_relaxed), std::memory_order_release); }
+  void drop(uint64_t seq) {
+    for (uint32_t i = q_head.load(std::memory_order_acquire), t = q_tail.load(std::memory_order_relaxed); i != t; ++i)
+      if (q[i % kQ].r.seq == seq) q[i % kQ].dropped.store(true, std::memory_order_release);
   }
   void wake() {
     futex_word.fetch_add(1, std::memory_order_seq_cst);
     syscall(SYS_futex, &futex_word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
   }
 
+  // ---- any thread ----
+  struct Early {
+    int layer = 0;
+    std::vector<uint32_t> rows;
+  };
+  std::mutex early_mu;
+  std::deque<Early> early_q;               // under early_mu
+  std::atomic<size_t> early_left{0};       // rows of the lists not gone through
+  void early(int layer, std::vector<uint32_t> rows) {
+    if (rows.empty()) return;
+    {
+      std::lock_guard<std::mutex> l(early_mu);
+      if (early_left.load(std::memory_order_relaxed) + rows.size() > kEarlyMost) return;
+      early_left.fetch_add(rows.size(), std::memory_order_seq_cst);
+      early_q.push_back({layer, std::move(rows)});
+    }
+    if (nap::on()) nap::signal();
+    if (sleeping.load(std::memory_order_seq_cst)) wake();
+  }
+
   // ---- worker ----
+  static constexpr uint32_t kEarlyReads = 64, kEarlyShare = 96;  // most in flight: alone, beside one ahead
+  Early early_now;
+  size_t early_at = 0;
+  uint32_t n_early = 0;  // early misses not finished
+  bool early_turn = false;
+  // A request that is needed now is not complete yet
+  bool hurry() const { return int32_t(need.load(std::memory_order_acquire) - q_head.load(std::memory_order_relaxed)) > 0; }
+  // A slice of the rows wanted soon. True on progress.
+  bool early_pass() {
+    if (early_left.load(std::memory_order_acquire) == 0 || stop.load(std::memory_order_relaxed)) return false;
+    if (pend[0].head != kNone || hurry() || free_misses.size() <= kKeep) return false;
+    const uint32_t most = q_scan == q_tail.load(std::memory_order_acquire) && pend[1].head == kNone ? kEarlyReads : kEarlyShare;
+    uint32_t n = 0;
+    for (; n < 4 * kSlice && n_early < most; ++n) {
+      if (early_at == early_now.rows.size()) {
+        std::lock_guard<std::mutex> l(early_mu);
+        if (early_q.empty()) break;
+        early_now = std::move(early_q.front()), early_at = 0;
+        early_q.pop_front();
+      }
+      const auto key = [&](size_t i) { return key_of(early_now.layer, early_now.rows[i]); };
+      if (early_at + 2 * kFetch < early_now.rows.size()) cache.idx.prefetch(key(early_at + 2 * kFetch));
+      if (early_at + kFetch < early_now.rows.size()) cache.idx.prefetch_slot(key(early_at + kFetch));
+      const uint64_t k = key(early_at++);
+      early_left.fetch_sub(1, std::memory_order_release);
+      if (cache.idx.has(k) || inflight.find(k, [this](uint32_t i) { return misses[i].key; }) != kNone) continue;
+      const uint32_t mi = free_misses.back();
+      free_misses.pop_back();
+      Miss& m = misses[mi];
+      m.key = k, m.waiters = kNone, m.early = true;
+      inflight.insert(k, mi);
+      line_push(2, mi);
+      ++n_early;
+      st_early.fetch_add(1, std::memory_order_relaxed);
+    }
+    return n > 0;
+  }
+
+  // a dropped request's other rows are read later
+  void hand_over(Active& a) {
+    const Request& r = a.r;
+    std::vector<uint32_t> rows;
+    if (a.sorted) {
+      for (; a.k < n_cells; ++a.k) rows.push_back(nth(a.k).row);
+    } else {
+      for (int p = 0; p < r.n_pos; ++p)
+        for (int c = 0; c < kCols; ++c)
+          if (const uint32_t row = r.ids[(size_t(p) * kLayers + r.layer) * kCols + c]; cfg.rank < 0 || sp.owner(r.layer, row) == cfg.rank) rows.push_back(row);
+    }
+    early(r.layer, std::move(rows));
+  }
+  uint64_t t_came = 0, t_longest = 0;  // for the log: last read in, longest gap
+  void tell(const Active& a) {
+    const uint64_t t = now_ns();
+    std::printf("engram: rank %d: %d positions of table %d%s: %.1f ms from its asking on, the first %.1f behind others; cells found %u, joined %u, read %u; %zu rows wanted soon left; longest without a read coming %.1f ms\n", cfg.rank,
+                a.r.n_pos, a.r.layer, a.dropped.load(std::memory_order_relaxed) ? " (dropped)" : "", (t - a.t_ask) / 1e6, a.t_scan > a.t_ask ? (a.t_scan - a.t_ask) / 1e6 : 0.0, a.found, a.joined, a.read,
+                early_left.load(std::memory_order_relaxed), t_longest / 1e6);
+    t_longest = 0;
+  }
   void complete(Active& a) {
+    if (cfg.say && a.r.n_pos > kSmall) tell(a);
     a.complete = true;
     st_requests.fetch_add(1, std::memory_order_relaxed);
     a.r.done->store(a.r.seq, std::memory_order_release);
@@ -331,7 +426,7 @@ struct Store::Impl {
 #ifdef DSGB10_TEST_FAULTS
       if (direct(key)) serve_break(key, dest);
 #endif
-      hits++;
+      hits++, q[at % kQ].found++;
     } else {
       if (free_waiters.size() <= keep) return false;
       uint32_t mi = inflight.find(key, [this](uint32_t i) { return misses[i].key; });
@@ -344,9 +439,10 @@ struct Store::Impl {
         m.waiters = kNone;
         inflight.insert(key, mi);
         line_push(line, mi);
+        q[at % kQ].read++;
       } else {
         if (misses[mi].line > line) line_take(mi), line_push(line, mi);  // a step waits for it now, not only a prompt
-        joined++;
+        joined++, q[at % kQ].joined++;
       }
       const uint32_t wi = free_waiters.back();
       free_waiters.pop_back();
@@ -403,6 +499,14 @@ struct Store::Impl {
   bool scan_prompt(uint32_t at, bool& did) {
     Active& a = q[at % kQ];
     const Request& r = a.r;
+    if (cfg.say && !a.t_scan) a.t_scan = now_ns();
+    if (a.dropped.load(std::memory_order_acquire)) {
+      hand_over(a);
+      if (copier.on() && copier.post()) a.pending++;
+      a.scanned = did = true;
+      if (a.pending == 0) complete(a);
+      return false;
+    }
     if (!a.sorted) sort_cells(r), a.sorted = true;  // requests are resolved one after the other: the cells are this one's until it is done
     const uint32_t end = std::min(n_cells, a.k + kSlice);
     for (; a.k < end; ++a.k) {
@@ -445,8 +549,10 @@ struct Store::Impl {
   // Starts reads for pending misses while slots are free. Returns true if any were queued.
   bool issue() {
     bool did = false;
-    while ((pend[0].head != kNone || pend[1].head != kNone) && !free_slots.empty()) {
-      const uint32_t mi = pend[pend[0].head != kNone ? 0 : 1].head;
+    const bool first = hurry();
+    while ((pend[0].head != kNone || pend[1].head != kNone || pend[2].head != kNone) && !free_slots.empty()) {
+      const int l = pend[0].head != kNone ? 0 : pend[2].head == kNone ? 1 : pend[1].head == kNone ? 2 : first ? 1 : (early_turn = !early_turn) ? 2 : 1;
+      const uint32_t mi = pend[l].head;
       line_take(mi);
       const uint32_t si = free_slots.back();
       free_slots.pop_back();
@@ -481,7 +587,7 @@ struct Store::Impl {
     // With nothing more to issue, round the reads outstanding up to a multiple of read_batch, once, so the
     // last completion trips the SSD's interrupt threshold instead of its timer. While misses are still
     // pending, or a prompt's request is still being resolved, completions keep coming and no padding is needed.
-    if (cfg.read_batch > 1 && pad_due && pend[0].head == kNone && pend[1].head == kNone && q_scan == q_tail.load(std::memory_order_acquire)) {
+    if (cfg.read_batch > 1 && pad_due && pend[0].head == kNone && pend[1].head == kNone && pend[2].head == kNone && q_scan == q_tail.load(std::memory_order_acquire)) {
       pad_due = false;
       while (unseen % unsigned(cfg.read_batch) && discard_read(kPad)) st_pads.fetch_add(1, std::memory_order_relaxed), did = true;
     }
@@ -516,6 +622,11 @@ struct Store::Impl {
     const unsigned n = ring->cq_ready();
     if (!n) return false;
     bool did = false;
+    if (cfg.say) {
+      const uint64_t t = now_ns();
+      if (t_came) t_longest = std::max(t_longest, t - t_came);
+      t_came = n_inflight_reads > n ? t : 0;
+    }
     if (n > 1) {  // what finish() touches of each: the record, its miss and first waiter, the cache's table for the row that comes and the row that goes
       for (unsigned i = 0; i < n; i++) {
         const io_uring_cqe& c = ring->cqe(i);
@@ -524,6 +635,7 @@ struct Store::Impl {
         const Miss& m = misses[slots[si].miss];
         load_ahead(bounce + size_t(si) * 2 * kWin + slots[si].rec_off[0]);
         cache.idx.prefetch(m.key), cache.idx.prefetch_drop(i);
+        if (m.waiters == kNone) continue;
         const uint8_t* d = waiters[m.waiters].dest;
         for (unsigned k = 0; k < unsigned(kRowBytes); k += 64) __builtin_prefetch(d + k, 1);
       }
@@ -576,6 +688,7 @@ struct Store::Impl {
     }
     inflight.erase(m.key, [this](uint32_t i) { return misses[i].key; });
     m.key = kNoKey;
+    if (m.early) m.early = false, --n_early;
     free_misses.push_back(s.miss);
     s.miss = kNone;
     free_slots.push_back(si);
@@ -627,6 +740,7 @@ struct Store::Impl {
     for (;;) {
       bool did = scan();
       did |= resize_pass();
+      did |= early_pass();
       if (issue()) {
         ring->submit();
         did = true;
@@ -672,7 +786,7 @@ struct Store::Impl {
       const uint32_t v = futex_word.load(std::memory_order_seq_cst);
       sleeping.store(true, std::memory_order_seq_cst);
       if (q_tail.load(std::memory_order_seq_cst) == q_scan && !stop.load(std::memory_order_seq_cst) &&
-          clear_state.load(std::memory_order_seq_cst) != 1 &&
+          clear_state.load(std::memory_order_seq_cst) != 1 && early_left.load(std::memory_order_seq_cst) == 0 &&
           (rz_state.load(std::memory_order_seq_cst) == kRzIdle || rz_state.load(std::memory_order_seq_cst) >= kRzDone))
         syscall(SYS_futex, &futex_word, FUTEX_WAIT_PRIVATE, v, top, nullptr, 0);
       sleeping.store(false, std::memory_order_seq_cst);
@@ -684,6 +798,10 @@ struct Store::Impl {
 Store::Store(const StoreConfig& cfg, const HashMap& map) : impl_(std::make_unique<Impl>(cfg, map)) {}
 Store::~Store() = default;
 void Store::submit(const Request& r) { impl_->submit(r); }
+void Store::needed() { impl_->needed(); }
+void Store::drop(uint64_t seq) { impl_->drop(seq); }
+void Store::early(int layer, std::vector<uint32_t> rows) { impl_->early(layer, std::move(rows)); }
+bool Store::early_idle() const { return impl_->early_left.load(std::memory_order_acquire) == 0; }
 const Split& Store::split() const { return impl_->sp; }
 size_t Store::cache_display_bytes() const { return impl_->cache.split * kRowBytes; }
 
@@ -696,6 +814,7 @@ StoreStats Store::stats() const {
   s.reads = impl_->st_reads.load(std::memory_order_relaxed);
   s.read_bytes = impl_->st_bytes.load(std::memory_order_relaxed);
   s.evictions = impl_->st_evictions.load(std::memory_order_relaxed);
+  s.early_reads = impl_->st_early.load(std::memory_order_relaxed);
   s.pad_reads = impl_->st_pads.load(std::memory_order_relaxed);
   return s;
 }
@@ -745,6 +864,28 @@ void Store::clear_cache() {
   while (impl_->clear_state.load(std::memory_order_acquire) != 2) {
   }
   impl_->clear_state.store(0, std::memory_order_release);
+}
+
+void early_rows(Store& s, const HashMap& m, int rank, const int32_t* tokens, int first, int n) {
+  int end = 0;
+  while (end < first + n && tokens[end] < int64_t(m.token_map.size())) ++end;
+  constexpr int kBlock = 4096;
+  std::vector<uint32_t> ids(size_t(std::min(n, kBlock)) * kLayers * kCols);
+  std::vector<std::vector<uint32_t>> later;
+  for (int a = first; a < end; a += kBlock) {
+    const int b = std::min(kBlock, end - a);
+    hash_positions(m, tokens, nullptr, a, b, ids.data());
+    for (int l = 0; l < kLayers; ++l) {
+      std::vector<uint32_t> rows;
+      for (int p = 0; p < b; ++p)
+        for (int c = 0; c < kCols; ++c)
+          if (const uint32_t row = ids[(size_t(p) * kLayers + l) * kCols + c]; rank < 0 || s.split().owner(l, row) == rank) rows.push_back(row);
+      if (l == 0) s.early(l, std::move(rows));
+      else later.push_back(std::move(rows));
+    }
+  }
+  static_assert(kLayers == 2);
+  for (auto& rows : later) s.early(1, std::move(rows));
 }
 
 }  // namespace engram

@@ -1174,9 +1174,15 @@ int main() {
     // when nobody reads, the first queued prompt that can begin begins
     eq(il::first_that_begins({false, true, true}), 1, "red: a front that finds no line does not hold back the one behind it that can begin");
     eq(il::first_that_begins({true, true}), 0, "the front first when it can");
-    check(!il::waits_for_base(30000, 0, 30200) && il::waits_for_base(30000, 0, 30000), "the base has more left to read than they share: no wait");
-    check(il::waits_for_base(30000, 25000, 30000) && !il::waits_for_base(8191, 0, 100), "a short common start is read again");
-    check(!il::waits_for_base(100000, 150000, 180000) && !il::waits_for_base(30000, 30000, 40000) && il::waits_for_base(30000, 29999, 40000), "the base has read what they share: the fork begins");
+    check(il::waits_for_base(60000, 32768), "the base has far more left than they share: still one read of what they share");
+    check(il::waits_for_base(30000, 25000) && !il::waits_for_base(8191, 0), "a short common start is read again");
+    check(!il::waits_for_base(100000, 150000) && !il::waits_for_base(30000, 30000) && il::waits_for_base(30000, 29999), "the base has read what they share: the fork begins");
+    // the restart point at the place where the queued prompt parts from its base: even, with the decoder's replay left after it
+    eq(il::shared_point(22549, 42700), 22548, "where they part, even");
+    eq(il::shared_point(22548, 42700), 22548, "an even place as it is");
+    eq(il::shared_point(30000, 30050), 29922, "the fork reads at least its last 128");
+    eq(il::shared_point(8191, 42700), -1, "a share too short to wait for");
+    eq(il::shared_point(9000, 200), -1, "no room for a restart point");
     eq(il::first_that_begins({false, false}), -1, "none can: none");
     // a brief reader begins beside the front and a second reader that is not brief, and reads first
     check(il::third_reader(false, false), "red: beside a second reader of up to 131,072 rows a brief one begins (a 6K prompt does not wait ~20 s)");

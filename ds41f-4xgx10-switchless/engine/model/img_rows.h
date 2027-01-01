@@ -57,6 +57,24 @@ void runs(size_t r0, size_t r1, F&& f) {
 #endif
 }
 
+// a pass's image rows grouped by the rank that owns them
+struct ByOwner {
+  int rq;
+  std::vector<int> rows;  // image rows each rank owns, of the runs so far
+  ByOwner(int rq_, int ranks) : rq(rq_), rows((size_t)ranks, 0) {}
+  // the images' rows [i0, i1) of the piece, runs in ascending order: f(d, at, row, n), rows [row, row + n) are rank d's, at `at` of its block
+  template <class F>
+  void run(int i0, int i1, F&& f) {
+    while (i0 < i1) {
+      const int d = i0 / rq, end = std::min(i1, (d + 1) * rq);
+      f(d, rows[(size_t)d], i0, end - i0);
+      rows[(size_t)d] += end - i0;
+      i0 = end;
+    }
+  }
+  int block() const { return *std::max_element(rows.begin(), rows.end()); }  // the exchange's rows a rank
+};
+
 using Nums = std::vector<uint32_t>;
 
 enum class Take { kTaken, kHeld, kNoRoom, kBad };

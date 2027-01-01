@@ -110,3 +110,7 @@ add_executable(wq_time EXCLUDE_FROM_ALL tests/wq_time.cu)
 target_link_libraries(wq_time dsk_kernels)
 add_executable(moe_fills EXCLUDE_FROM_ALL tests/moe_fills.cu)
 target_link_libraries(moe_fills dsk_kernels)
+
+# head output with several rows a pass against one (on request)
+add_executable(head_rows_test EXCLUDE_FROM_ALL tests/head_rows_test.cu)
+target_link_libraries(head_rows_test dsk_kernels)

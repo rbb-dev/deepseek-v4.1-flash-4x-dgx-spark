@@ -591,6 +591,8 @@ class Model {
   // rows_set: the set of row-sized buffers the chunk (and its look-ahead) runs on, 0 the standing set (M <= Options::prefill_rows),
   // 1 the set lent by the pool (M <= prefill_rows_cap(1)); a set this rank does not hold stops the engine with a message.
   void prefill_lookup(int a, int M, int rows_set = 0);
+  // The Engram rows of a prompt that waits, into this rank's cache (engram.h early_rows); any thread, no step needs it
+  void rows_early(const int32_t* ids, int first, int n) const;
   // The next prefill chunk also scores its rows; scores() returns them on rank 0.
   void score_next();
   PromptScores scores() const;
@@ -602,6 +604,8 @@ class Model {
   static bool prefill_apart_asked();
   void prefill_apart(bool apart);
   int prefill_rows_cap(int rows_set) const;
+  // embedding rows exchanged and needed since the last call
+  void take_embed_rows(uint64_t* sent, uint64_t* needed);
   // The lent set (Options::prefill_rows_max): its size in MiB (0: no such set), the groups it takes, and the pool's read-only answers the
   // policy needs: whether the top `groups` groups of the pool hold no number in use, and the free numbers.
   int64_t prefill_loan_mib() const;

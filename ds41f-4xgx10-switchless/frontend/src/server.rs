@@ -59,7 +59,6 @@ pub struct ServerConfig {
     /// Loop Repair (repair.rs): when the guard sees a loop in the reasoning, the reasoning ends there and the model answers in the same
     /// reply. The default, without a choice of the dashboard (kept.rs).
     pub loop_repair: bool,
-    pub loop_repair_file: Option<std::path::PathBuf>,
     pub tokenize_threads: usize,
     /// Write each request, its prompt and its ids here, and at its end the output's ids (debugging and
     /// bench traces; holds conversation text).
@@ -225,7 +224,7 @@ impl App {
         let repair = crate::repair::LoopRepair::new(cfg.loop_repair, engine.kept().clone());
         let gate = Gate::new(cfg.hold);
         let image_mem = crate::vision::ImageMemory::new();
-        let workers = Arc::new(crate::vision::Workers::new(cfg.media_addr.as_deref()));
+        let workers = Arc::new(crate::vision::Workers::new(cfg.media_addr.as_deref()).remembering_checks());
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         let fans = crate::fans::Fans::new(cfg.fan_tool.clone());
         let mut table = SessionTable::new(256, 16 << 20);
@@ -2054,7 +2053,70 @@ impl Drop for Gen {
             let (who, why) = self.ender.unwrap_or((Ender::Client, "it went away before the end; the front cancels the engine's run"));
             self.record_end(who, why, None);
             self.app.engine.cancel(self.req_id);
-            self.give_up();
+            // a conversation that finishes no turn: what was read for it stays, as the engine's DONE reports it
+            let new = self.expects_tail && !self.repaired && self.raw_lease.is_none() && self.app.sessions.lock().unwrap().is_new(self.session_id);
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) if new => {
+                    rt.spawn(Left::of(self).keep());
+                }
+                _ => self.give_up(),
+            }
+        }
+    }
+}
+
+/// How long a request whose client left may take to its DONE.
+const LEFT_FOR: Duration = Duration::from_secs(60);
+
+/// The first turn of a conversation whose client left: waits for the engine's DONE and keeps the session at what the engine holds of it.
+struct Left {
+    app: Arc<App>,
+    session_id: u64,
+    prompt: Rendered,
+    images: Vec<ImageKey>,
+    from: Cut,
+    state: Resume,
+    suffix: Vec<u32>,
+    ids: Vec<u32>,
+    first: Option<EngineEvent>,
+    rx: mpsc::UnboundedReceiver<EngineEvent>,
+}
+
+impl Left {
+    fn of(g: &mut Gen) -> Left {
+        Left {
+            app: g.app.clone(),
+            session_id: g.session_id,
+            prompt: std::mem::take(&mut g.prompt),
+            images: std::mem::take(&mut g.images),
+            from: g.from,
+            state: std::mem::replace(&mut g.state, Resume::start()),
+            suffix: std::mem::take(&mut g.suffix),
+            ids: std::mem::take(&mut g.ids),
+            first: g.first.take(),
+            rx: std::mem::replace(&mut g.rx, mpsc::unbounded_channel().1),
+        }
+    }
+
+    async fn keep(mut self) {
+        let end = tokio::time::timeout(LEFT_FOR, async {
+            loop {
+                match if self.first.is_some() { self.first.take() } else { self.rx.recv().await } {
+                    Some(EngineEvent::Tokens(t)) => self.ids.extend_from_slice(&t.ids),
+                    Some(EngineEvent::Done(d)) => return Some(d),
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+        });
+        let tail = end.await.ok().flatten().filter(|d| d.reason.ran()).and_then(|d| d.tail).filter(|t| t.epoch != 0 && t.n_hist > 0);
+        let mut table = self.app.sessions.lock().unwrap();
+        if tail.is_some() {
+            let turn = Turn { prompt: &self.prompt, from: self.from, state: &self.state, suffix: &self.suffix, images: &self.images };
+            table.finish(self.session_id, &turn, &self.ids, tail, &self.app.tok);
+        } else if table.give_up(self.session_id) {
+            drop(table);
+            self.app.engine.release(self.session_id);
         }
     }
 }
@@ -2099,7 +2161,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         (session_id, base_session_id, epoch, hint) = (plan.session_id, plan.base_session_id, plan.epoch, plan.from.ids);
         // A request that continues an entry the engine holds carries only the text after it; any other carries its whole prompt.
         prefix = plan.prefix_mode(info.version, false);
-        (from, state, ids) = if prefix || plan.from == Cut::START { (plan.from, plan.state, plan.suffix) } else { (Cut::START, Resume::start(), whole_ids(app, &p.prompt).await?) };
+        (from, state, ids) = if prefix || plan.from == Cut::START { (plan.from, plan.state, plan.suffix) } else { (Cut::START, Resume::start(), ids_around(app, &p.prompt, plan.from.bytes, plan.suffix).await?) };
     }
     let n_prompt = from.ids as usize + ids.len();
     let Some(max_new) = reply_room(ctx, n_prompt, p.max_tokens) else {
@@ -2202,12 +2264,16 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     })
 }
 
-/// The whole prompt's ids, tokenised outside the table's lock.
-async fn whole_ids(app: &Arc<App>, prompt: &Rendered) -> Result<Vec<u32>, ApiError> {
+/// The whole prompt's ids for a plan that made those after byte `cut` (an edge): the text before it split into ids, then the plan's.
+async fn ids_around(app: &Arc<App>, prompt: &Rendered, cut: usize, suffix: Vec<u32>) -> Result<Vec<u32>, ApiError> {
     let (app, prompt) = (app.clone(), prompt.clone());
-    tokio::task::spawn_blocking(move || app.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app.cfg.tokenize_threads))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))
+    tokio::task::spawn_blocking(move || {
+        let mut ids = app.tok.encode_checked_parallel(&prompt.text[..cut], &prompt.ranges_to(cut), app.cfg.tokenize_threads);
+        ids.extend(suffix);
+        ids
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))
 }
 
 /// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
@@ -2318,7 +2384,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let describe = plan.describe(text.text.len());
     let (session_id, base_session_id, hint, plan_lock) = (plan.session_id, plan.base_session_id, plan.from.ids, plan.lock_held);
     // The image spans are positions in the whole prompt, so a request with images carries its whole prompt.
-    let ids = if plan.from == Cut::START { plan.suffix } else { whole_ids(app, &text).await? };
+    let ids = if plan.from == Cut::START { plan.suffix } else { ids_around(app, &text, plan.from.bytes, plan.suffix).await? };
     let Some(max_new) = reply_room(ctx, ids.len(), p.max_tokens) else {
         return Err(bad(format!("{TOO_LONG} {} tokens > {ctx} maximum (with its images)", ids.len())));
     };
@@ -2582,7 +2648,6 @@ pub(crate) mod tests {
             default_top_p: 1.0,
             loop_guard: None,
             loop_repair: false,
-            loop_repair_file: None,
             tokenize_threads: 1,
             dump_dir: None,
             hold: Duration::from_secs(600),
@@ -2597,6 +2662,14 @@ pub(crate) mod tests {
             front_table_mib: DEFAULT_FRONT_TABLE_MIB,
             front_mib: DEFAULT_FRONT_MIB,
         }
+    }
+
+    #[tokio::test]
+    async fn the_served_front_end_remembers_good_image_checks() {
+        let path = crate::testsock::sock("checks");
+        let _ = std::fs::remove_file(&path);
+        let app = App::new(cfg(), Arc::new(crate::tokenizer::synthetic::tokenizer()), EngineClient::start(path));
+        assert!(app.workers.remembers_checks());
     }
 
     #[test]

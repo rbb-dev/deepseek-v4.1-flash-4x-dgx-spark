@@ -165,6 +165,9 @@ class Ring {
   void barrier();
   // all = 4 × n bytes, rank order. `call`: the call's id (host_gather.h HostCall): every hop carries it and its size, and a rank that meets another call stops naming both
   void allgather_host(const void* mine, void* all, size_t n, uint32_t call = 0);
+  // A second pair of sockets, from prev and to next, which the ring itself never uses; -1 without a ring. Closed with the ring
+  int side_prev() const;
+  int side_next() const;
 
  private:
   struct Impl;

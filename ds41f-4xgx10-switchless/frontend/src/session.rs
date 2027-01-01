@@ -138,6 +138,8 @@ struct Session {
     /// A fork: the bytes it shared with its base, at least, when it was made (0: no fork, or not known: a saved table does not hold it).
     /// The engine keeps a restart point of a fork there (engine/server/win_snaps.h).
     born: usize,
+    /// The bytes of its text the engine's history covers when its last prompt was read in part; `usize::MAX`: all its keys do.
+    held: usize,
 }
 
 impl Session {
@@ -153,7 +155,7 @@ impl Session {
 
     /// A record with no history, for a session that starts (a new conversation or a fork).
     fn empty(ablit: impl Into<u8>, factor: u32, clock: u64) -> Session {
-        Session { cuts: Vec::new(), prompt_len: 0, busy: false, last_used: clock, t_used: 0, ablit: ablit.into(), factor, images: Vec::new(), keys: Vec::new(), epoch: 0, n_hist: 0, born: 0 }
+        Session { cuts: Vec::new(), prompt_len: 0, busy: false, last_used: clock, t_used: 0, ablit: ablit.into(), factor, images: Vec::new(), keys: Vec::new(), epoch: 0, n_hist: 0, born: 0, held: usize::MAX }
     }
 
     /// Whether a request can continue it: its last turn finished and the engine reported its history.
@@ -522,10 +524,11 @@ fn write_session(body: &mut Vec<u8>, id: u64, s: &Session) {
         slot => TABLE_FLAG_ABLIT | (((slot as u64) & 0xF) << TABLE_FLAG_ABLIT_SLOT_SHIFT),
     };
     let flags = ablit_bits | (if s.images.is_empty() { 0 } else { TABLE_FLAG_IMAGES });
-    for v in [id, s.last_used, s.t_used, s.prompt_len as u64, flags, s.factor as u64, s.epoch, s.n_hist as u64, s.keys.len() as u64, s.cuts.len() as u64] {
+    let keys = &s.keys[..(0..s.keys.len()).take_while(|&l| level_len(l) <= s.held).count()];
+    for v in [id, s.last_used, s.t_used, s.prompt_len as u64, flags, s.factor as u64, s.epoch, s.n_hist as u64, keys.len() as u64, s.cuts.len() as u64] {
         body.extend(v.to_le_bytes());
     }
-    for &k in &s.keys {
+    for &k in keys {
         body.extend(k.to_le_bytes());
     }
     for c in &s.cuts {
@@ -580,7 +583,7 @@ fn read_session(r: &mut Bytes, now: u64, max_age_s: u64) -> Result<Option<(u64, 
     }
     let slot_bits = ((flags & TABLE_FLAG_ABLIT_SLOT_MASK) >> TABLE_FLAG_ABLIT_SLOT_SHIFT) as u8;
     let ablit = if slot_bits != 0 { slot_bits } else if flags & TABLE_FLAG_ABLIT != 0 { 1 } else { 0 };
-    Ok(Some((id, Session { cuts, prompt_len, busy: false, last_used, t_used, ablit, factor: factor as u32, images, keys, epoch, n_hist: n_hist as u32, born: 0 })))
+    Ok(Some((id, Session { cuts, prompt_len, busy: false, last_used, t_used, ablit, factor: factor as u32, images, keys, epoch, n_hist: n_hist as u32, born: 0, held: usize::MAX })))
 }
 
 /// The 56 bytes that open a saved table.
@@ -1120,7 +1123,7 @@ impl SessionTable {
                     continue;
                 }
                 let cut = shared_cut(s, p);
-                let by_level = if images_agree(&s.images, p.images, level_len(level)) { level_len(level) } else { 0 };
+                let by_level = if images_agree(&s.images, p.images, level_len(level)) { level_len(level).min(s.held) } else { 0 };
                 let shared = by_level.max(cut.map_or(0, |c| c.bytes));
                 let cut_bytes = cut.map_or(0, |c| c.bytes);
                 let better = top.is_none_or(|(t, c, sh)| {
@@ -1352,7 +1355,15 @@ impl SessionTable {
         let levels = (0..).take_while(|&l| level_len(l) <= turn.from.bytes).count();
         s.keys.truncate(levels);
         s.keys.extend(scanned);
+        // a prompt read in part counts with what was read of it
+        let mut held_bytes = usize::MAX;
+        let held = n_hist.saturating_sub(turn.from.ids as u64) as usize;
+        if held + 1 < ids.len() {
+            let bytes = turn.from.bytes + ids[..held].iter().map(|&id| tok.token_bytes(id).len()).sum::<usize>();
+            held_bytes = bytes;
+        }
         shrink_slack(&mut s.keys);
+        s.held = held_bytes;
         s.epoch = tail.map_or(0, |t| t.epoch);
         s.n_hist = n_hist.min(u32::MAX as u64) as u32;
         // The session's factor is the larger of its own and the one its whole history needs, so the next turn matches it at the factor the engine used.
@@ -1362,6 +1373,11 @@ impl SessionTable {
         s.busy = false;
         self.enter(session_id);
         self.settle_dropped(session_id);
+    }
+
+    /// Whether session `id` has never finished a turn.
+    pub fn is_new(&self, id: u64) -> bool {
+        self.sessions.get(&id).is_some_and(|s| !s.ready())
     }
 
     /// A request that ended without a DONE (its client left, or it was cancelled in the queue) changes nothing in its session but
@@ -3810,6 +3826,25 @@ mod tests {
         assert!(t.give_up(a.session_id));
         assert!(t.index.is_empty(), "its keys left the index");
         assert_eq!(t.plan_text(&conv(&long, "two"), &tok, 1, false).0.base_session_id, 0);
+    }
+
+    /// A first turn read in part counts with what was read: a finished conversation that holds more of the prompt is the base.
+    #[test]
+    fn a_first_turn_read_in_part_counts_with_what_was_read() {
+        let tok = syn();
+        let text = |kib: usize| "Read files, run commands and edit the code with care.\n".repeat(kib * 1024 / 54 + 1);
+        let conv = |msg: &str| format!("<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>{msg}<｜Assistant｜></think>", text(20));
+        let long = conv(&text(100));
+        for (read, by_part) in [(300, false), (60_000, true)] {
+            let mut t = SessionTable::new(64, 1 << 24);
+            let (a, _) = t.plan_text(&long, &tok, 1, false);
+            let (prompt, from, state, suffix) = (marked(&tok, &long), a.from, a.state.clone(), a.suffix.clone());
+            t.finish(a.session_id, &Turn { prompt: &prompt, from, state: &state, suffix: &suffix, images: &[] }, &[], Some(DoneTail { epoch: 5, n_hist: read }), &tok);
+            let (b, _) = t.plan_text(&conv("hello"), &tok, 1, false);
+            finish_plan(&mut t, &tok, &b, &conv("hello"), &reply(&tok, "Done."), &[]);
+            let (again, _) = t.plan_text(&long, &tok, 1, false);
+            assert_eq!(again.base_session_id, if by_part { a.session_id } else { b.session_id }, "{read} ids of the first were read");
+        }
     }
 
     /// A fork's base is not evicted while the fork's request is in flight: neither by the fork's own plan (its RELEASE would

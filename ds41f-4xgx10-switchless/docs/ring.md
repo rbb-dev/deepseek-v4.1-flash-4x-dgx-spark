@@ -150,7 +150,8 @@ and posts its reduce-scatter, then copies chunk i out while that travels.
 
 **Host** (`ring.h`). `comm::Ring ring(opts)` does the setup:
 
-- bootstraps over TCP on the ring-link addresses (port 18620, bound to the specific address);
+- bootstraps over TCP on the ring-link addresses (port 18620, bound to the specific address), and
+  makes a second pair of sockets for a caller of its own (`side_prev`, `side_next`);
 - connects two RC QPs to each neighbour, one per PCI domain;
 - allocates and registers the region;
 - starts the proxy thread, pinned to core 5. X925 cores 5–8 are for comm proxies (9 is the Engram

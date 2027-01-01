@@ -697,9 +697,20 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   };
 
   embed = reinterpret_cast<const bf16*>(need("embed.weight", DType::BF16, {kVocabPart, kDim}));
-  std::printf("model: embedding by vocabulary rows: rank %d holds token ids [%d, %d), %.3f GiB of the table's %.3f GiB\n", rank,
-              rank * kVocabPart, (rank + 1) * kVocabPart, (double)kVocabPart * kDim * 2 / 1073741824.0,
-              (double)kVocab * kDim * 2 / 1073741824.0);
+  {  // the file holds a range of rows: the ranks deal them out by id (common/embed_shard.h), each into its own table
+    static_assert(kVocabPart % kRanks == 0);
+    bf16* pack = nullptr;
+    const size_t rb = (size_t)kDim * 2;
+    CUDA_CHECK(cudaMalloc(&pack, (size_t)kVocabPart * rb));
+    ops::embed_deal_pack(embed, pack, st);
+    host_ring->barrier();  // waits for every rank's load
+    const comm::A2aSeg seg{pack, rb, const_cast<bf16*>(embed), rb, rb};
+    comm::alltoall_rows(ch, &seg, 1, kVocabPart / kRanks, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    CUDA_CHECK(cudaFree(pack));
+  }
+  std::printf("model: embedding rows dealt out by id: rank %d holds the token ids with id %% %d == %d, %.3f GiB of the table's %.3f GiB\n", rank,
+              kRanks, rank, (double)kVocabPart * kDim * 2 / 1073741824.0, (double)kVocab * kDim * 2 / 1073741824.0);
   norm_w = reinterpret_cast<const bf16*>(need("norm.weight", DType::BF16, {kDim}));
   {
     uint8_t* h = need("head.weight", DType::BF16, {kVocabPart, kDim});

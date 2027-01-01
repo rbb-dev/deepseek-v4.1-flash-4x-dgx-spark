@@ -227,6 +227,7 @@ void Model::Impl::lookups_overlap(int a, int set) {
     if (r == p.rs || !r->cap || !r->e_done) continue;
     const bool partner = (p.rs == &p.two && r == &p.big) || (p.rs == &p.hv.h[1] && r == &p.hv.h[0]);
     if (partner && r->e_pos0[set] >= 0 && r->e_pos0[set] + r->e_n[set] == a && r->e_ep[set] == hist_ep[cur_unit]) continue;
+    lookups_drop(r->e_pos0[set], r->e_done + 2 * set, r->e_wait + 2 * set);
     for (int i = 2 * set; i < 2 * set + 2; ++i)
       while (__atomic_load_n(&r->e_done[i], __ATOMIC_ACQUIRE) < r->e_wait[i]) {
       }
@@ -247,6 +248,7 @@ bool Model::Impl::pair_lookups(int a, int M) {
   const int t = prefill_set(a + p.big.cap, M - p.big.cap, &later);
   p.rs = &p.big;
   for (const engram::Request& rq : later) store->submit(rq);
+  if (store) store->needed();
   if (s != t) die("model: a pair's Engram lookups in sets %d and %d", s, t);
   const bool fits = !store || !p.two.e_over[t];
   p.big.e_last = fits ? s : 1 - s;  // not used yet
@@ -345,13 +347,16 @@ void Model::Impl::half_pre(Half& h, int L) {
   if (local) {
     const KvSrc& k = kvs[kv_slot(L)];
     const attn::CompressorWeights cw{2, nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    attn::compressor_emit(r.ckvf + r0 * kHead, r.cscf + r0 * kHead, r.pos + r0, n, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(), k.compressed(), k.keys(),
-                          nullptr, 0, st);
+    if (n > 0)
+      attn::compressor_emit(r.ckvf + r0 * kHead, r.cscf + r0 * kHead, r.pos + r0, n, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, yarn(), k.compressed(), k.keys(),
+                            nullptr, 0, st);
     uint8_t* const mine = h.comp + rank * comp_piece(Q);
     attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(h.a + (int)r0) / 2, n / 2, mine, true, st);
-    const size_t last = (r0 + n - 16) * kHead, at = (size_t)Q / 2 * attn::kCompEntryBytes;
-    CUDA_CHECK(cudaMemcpyAsync(mine + at, r.ckvf + last, kCompTail, cudaMemcpyDeviceToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(mine + at + kCompTail, r.cscf + last, kCompTail, cudaMemcpyDeviceToDevice, st));
+    if (n >= 16) {  // the carry's rows: the last rank with rows has as many (h.local)
+      const size_t last = (r0 + n - 16) * kHead, at = (size_t)Q / 2 * attn::kCompEntryBytes;
+      CUDA_CHECK(cudaMemcpyAsync(mine + at, r.ckvf + last, kCompTail, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(mine + at + kCompTail, r.cscf + last, kCompTail, cudaMemcpyDeviceToDevice, st));
+    }
   }
   if (h.keys8) {
     const int base = h.base;
@@ -404,8 +409,8 @@ void Model::Impl::half_rest(Half& h, int L) {
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
     if (h.local && ncomp == 2) {
       for (int j = 0; j < kRanks; ++j)
-        if (j != rank) attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(a + j * Q) / 2, Q / 2, h.comp + j * comp_piece(Q), false, st);
-      const uint8_t* const tail = h.comp + (kRanks - 1) * comp_piece(Q) + (size_t)Q / 2 * attn::kCompEntryBytes;
+        if (j != rank) attn::compressor_piece(k.compressed(), k.keys(), (uint32_t)(a + j * Q) / 2, std::min(Q, M - j * Q) / 2, h.comp + j * comp_piece(Q), false, st);
+      const uint8_t* const tail = h.comp + (M - 1) / Q * comp_piece(Q) + (size_t)Q / 2 * attn::kCompEntryBytes;
       attn::compressor_carry(reinterpret_cast<const float*>(tail), reinterpret_cast<const float*>(tail + kCompTail), r.pos + M - 16, 16,
                              attn::CompressorCarry{k.carry_kv, k.carry_sc}, st);
     } else {
@@ -611,6 +616,7 @@ void Model::Impl::two_encode(int a, int M, const std::vector<std::pair<int, cons
     rows_in(x.a, x.M);
   }
   for (const engram::Request& rq : later) store->submit(rq);
+  if (store) store->needed();
   h[0].early = later.empty();  // every rank's: the same commands
   p.big.e_last = set[0]->e_last;  // now, not at the end: the next piece's lookups come while this one is paused, and take the other set
   same_set();

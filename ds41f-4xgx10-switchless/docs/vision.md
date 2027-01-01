@@ -185,6 +185,15 @@ quarter of every row) under the SHA-256 of the image's bytes, the detail and the
 decode, no encode. They are found at a start by the scan of the file's heads, are as old as their last read until the next start (a read moves the age in memory only) and as old as their write after it, and go with the oldest conversations when the file is full. A read is checked on every
 Spark (head, key, sum of the data) and decided by one vote; any no drops the entry and the image is encoded as before. `DSGB10_IMAGE_RESULTS=0` (rank 0's setting, which every rank takes at the start) turns it off: nothing is stored or read, no file side or thread is made, and a start recovers none.
 
+### An image sent in the request is checked once
+
+A conversation sends its images again with every turn. The front-end remembers each check that passed, under the SHA-256 of the record as
+sent (the image's bytes, its detail, every field), the side limit in force and whether it ran under a memory lease. The same record again
+makes no worker call: its rows, grid, hash and pixel charge are the remembered ones. A failed check is not remembered, an image by URL is
+asked of its origin as below. All checks are forgotten when pixels do not match one, when
+a worker starts to refuse connections, and when an image ends two workers. At most 16,384 checks are kept, the least
+recently used going first; nothing survives a restart of the front-end.
+
 ### Images by URL are asked of their origin again each turn
 
 A conversation that holds an image by URL carries the URL in every later turn. The front-end neither trusts what it read the first

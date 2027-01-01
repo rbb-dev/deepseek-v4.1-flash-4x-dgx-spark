@@ -69,8 +69,8 @@ __global__ void k_embed_send(const bf16* shard, int base, const int* tokens, bf1
   const int i = blockIdx.x;
   const int id = tokens[i];
   if (id < 0) return;
-  if (static_cast<unsigned>(id - base) >= static_cast<unsigned>(kVocabPart)) __trap();
-  const uint4* src = reinterpret_cast<const uint4*>(shard + (size_t)(id - base) * kDim);
+  if (!embed_shard::id_ok(id) || embed_shard::owner(id) != base / kVocabPart) __trap();
+  const uint4* src = reinterpret_cast<const uint4*>(shard + (size_t)embed_shard::row_of(id) * kDim);
   uint4* dst = reinterpret_cast<uint4*>(part + (size_t)i * kDim);
   for (int k = threadIdx.x; k < kDim / 8; k += blockDim.x) dst[k] = src[k];
 }
@@ -324,6 +324,14 @@ void embed_part(const bf16* shard, int rank, const int* tokens, int R, bf16* slo
 void embed_fan(const bf16* rows, int R, bf16* x, float* pre_mix, cudaStream_t s) {
   k_embed_fan<<<R, 256, 0, s>>>(rows, x, pre_mix);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void embed_deal_pack(const bf16* table, bf16* pack, cudaStream_t s) {
+  constexpr int kOut = kVocabPart / embed_shard::kRanks;
+  const size_t rb = (size_t)kDim * 2;
+  for (int d = 0; d < embed_shard::kRanks; ++d)
+    CUDA_CHECK(cudaMemcpy2DAsync(pack + (size_t)d * kOut * kDim, rb, table + (size_t)d * kDim, embed_shard::kRanks * rb, rb, kOut,
+                                 cudaMemcpyDeviceToDevice, s));
 }
 
 void embed_send(const bf16* shard, int rank, const int* tokens, int rows, bf16* part, cudaStream_t s) {

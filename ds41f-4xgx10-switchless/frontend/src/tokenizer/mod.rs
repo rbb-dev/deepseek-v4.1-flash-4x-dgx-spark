@@ -48,6 +48,11 @@ impl Rendered {
         self.ranges.push(at..self.text.len());
     }
 
+    /// The ranges that end at or before byte `to` (`to` is 0 or a range's edge).
+    pub fn ranges_to(&self, to: usize) -> Vec<Range<usize>> {
+        self.ranges[..self.ranges.partition_point(|r| r.start < to)].to_vec()
+    }
+
     /// The ranges that start at or after byte `from`, as offsets from it (`from` is 0 or a range's edge, so no range spans it).
     pub fn ranges_from(&self, from: usize) -> Vec<Range<usize>> {
         let k = self.ranges.partition_point(|r| r.start < from);
@@ -254,6 +259,15 @@ pub struct Tokenizer {
     token_ids: HashMap<String, u32>,
 }
 
+/// Tests: how many ids each tokenizer's parallel encodings made.
+#[cfg(test)]
+static PRODUCED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn produced(tok: &Tokenizer) -> usize {
+    PRODUCED.lock().unwrap().iter().filter(|&&(t, _)| t == tok as *const Tokenizer as usize).map(|&(_, n)| n).sum()
+}
+
 /// Per-thread memo of piece → ids.
 pub struct Cache {
     map: FxHashMap<Box<[u8]>, Box<[u32]>>,
@@ -422,6 +436,13 @@ impl Tokenizer {
     /// after its target where tokenisation restarts, a range's edge or, in plain text, a newline followed by a character that is not
     /// whitespace; each chunk is one thread with one cache, its ranges and plain text in order.
     pub fn encode_checked_parallel(&self, text: &str, ranges: &[Range<usize>], threads: usize) -> Vec<u32> {
+        let out = self.encode_chunks(text, ranges, threads);
+        #[cfg(test)]
+        PRODUCED.lock().unwrap().push((self as *const Self as usize, out.len()));
+        out
+    }
+
+    fn encode_chunks(&self, text: &str, ranges: &[Range<usize>], threads: usize) -> Vec<u32> {
         const CHUNK: usize = 1 << 16;
         let mut out = Vec::with_capacity(text.len() / 3 + 16);
         if text.len() < 2 * CHUNK || threads <= 1 {

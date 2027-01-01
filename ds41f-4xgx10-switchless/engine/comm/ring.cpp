@@ -534,6 +534,7 @@ struct Ring::Impl {
   void stat_step();
   void stat_print();
   int sock_next = -1, sock_prev = -1, sock_listen = -1;
+  int side_next = -1, side_prev = -1;
   // Ring repair (Options::repair, comm/ring_repair.h), proxy thread only after the start. The repair ring is its own
   // pair of sockets (never the step frames'), non-blocking; messages are fixed-size repair::Msg.
   bool repair = false;
@@ -879,11 +880,15 @@ Ring::~Ring() {
   if (I.sock_next >= 0) close(I.sock_next);
   if (I.sock_prev >= 0) close(I.sock_prev);
   if (I.sock_listen >= 0) close(I.sock_listen);
+  if (I.side_next >= 0) close(I.side_next);
+  if (I.side_prev >= 0) close(I.side_prev);
   if (I.rsock_next >= 0) close(I.rsock_next);
   if (I.rsock_prev >= 0) close(I.rsock_prev);
 }
 
 int Ring::rank() const { return impl_->rank; }
+int Ring::side_prev() const { return impl_->side_prev; }
+int Ring::side_next() const { return impl_->side_next; }
 const DevChannel& Ring::dev() const { return impl_->dev; }
 ProxyStats Ring::stats() const { return impl_->st; }
 const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_->tr.data(); }
@@ -928,6 +933,8 @@ void Ring::Impl::bootstrap() {
     recv_all(sock_prev, hop2, sizeof hop2);
     for (int d = 0; d < kDomains; d++) to_opp[d].peer = hop2[d];
   }
+  side_next = tcp_connect(F->rank[next].prev_ip[0].c_str(), opt.port, opt.bootstrap_timeout_s);
+  side_prev = tcp_accept(sock_listen, opt.bootstrap_timeout_s);
   if (repair) {
     // the repair ring: a second connection to next and from prev on the same addresses (only prev connects here)
     rsock_next = tcp_connect(F->rank[next].prev_ip[0].c_str(), opt.port, opt.bootstrap_timeout_s);
