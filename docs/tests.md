@@ -277,6 +277,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 | `ablit_batch_test.py` | The abliteration in every step kind; a request for it beside another gives what it gives alone. |
 | `pf_wob_dist_test.py` | `DSGB10_PF_WOB_DIST` reaches the prefill: rank 0's start line shows the setting's row limit and is absent at 0; run once per start (0, 64, unset, 128), the commands in its header. |
 | `ablit_ffn_test.py` | The full-FFN abliteration (file flag 4) reaches both its call sites: the prefill's first token and the decode's tokens. Make the file with `--make FILE` and run with `NOABLIT=1` and that file as the only `--ablit`. Exit 3 is no verdict. |
+| `ablit_steer_test.py` | The steering abliteration (v2 bit 4, `kFlagSteer`) reaches both its call sites: decode (rank 0's partial before the all-reduce) and prefill (the row's own bf16 sum). Same `--make FILE` and `NOABLIT=1` run as `ablit_ffn_test.py`. Exit 3 is no verdict. |
 | `bit_probe.py` | Two builds or settings compared bit for bit on the decode path: every token's id, log-probability and top two. |
 | `row_attn_bits.py` | `DSGB10_PF_DP` on and off, bit for bit, `--variant N` under a variant too, in `bit_probe.py`'s format. |
 | `pmirror_ab.py` | `DSGB10_COPY_DELTA` at 0, 1 and 2: replies bit for bit, and the time of each request's token set. |
@@ -424,7 +425,11 @@ address allow-list), `tests/test_engine` (the real sender and receiver over an i
 `tests/test_wrapper.sh` (the wrapper's arguments, with ssh, ip and the binary replaced by recorders); no RDMA needed.
 
 `tools/ablit/tests/test_make_ablit.py` (`python3 -m unittest discover -s tools/ablit/tests`): `make_ablit.py`'s files read back as the
-engine reads them (edit, bank, direction and update kinds), against Blackfrost's vendored projection code, and its source checks. Host only; numpy.
+engine reads them (edit, bank, direction, update and steer kinds), against Blackfrost's vendored projection code, and its source checks. Host only; numpy.
+
+`tools/thinkingless/tests/test_solve_wsp.py` (`python3 -m unittest discover -s tools/thinkingless/tests`): the steering solver on a
+synthetic capture: a direction on the late rows and a closing direction on the FFN output are recovered, and a missing bucket is
+refused. Host only; numpy.
 
 ## Benchmarks
 

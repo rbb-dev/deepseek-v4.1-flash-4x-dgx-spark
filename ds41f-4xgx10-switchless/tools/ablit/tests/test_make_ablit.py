@@ -57,7 +57,11 @@ def read_like_ablit_cu(path, layers=40, dim=5120, inter=2304, kmax=4):
     if version == 1:
         assert flags == 0
     else:
-        assert flags & ~15 == 0 and (not flags & 8 or flags == 9)
+        assert flags & ~31 == 0
+        if flags & 8:
+            assert flags == 9
+        if flags & 16:
+            assert flags == 17
     per_layer_q = version == 2 and flags & 1
     has_r = version == 2 and flags & 2
     ffn_all = version == 2 and flags & 4
@@ -71,9 +75,9 @@ def read_like_ablit_cu(path, layers=40, dim=5120, inter=2304, kmax=4):
 
     q = take((layers if per_layer_q else 1) * dim * k).reshape(-1, dim, k)
     sc = take(layers * 2).reshape(layers, 2)
-    g = None if ffn_all or flags & 8 else take(layers * inter * k).reshape(layers, inter, k)
+    g = None if ffn_all or flags & 24 else take(layers * inter * k).reshape(layers, inter, k)
     r = take(layers * dim).reshape(layers, dim) if has_r else None
-    z = take(layers * 8192 * k).reshape(layers, 8192, k) if flags & 8 else None
+    z = take(layers * (8192 if flags & 8 else dim) * k).reshape(layers, 8192 if flags & 8 else dim, k) if flags & 24 else None
     assert pos == len(data), "trailing bytes"
     return dict(version=version, k=k, flags=flags, sha=data[32:64], q=q, sc=sc, g=g, r=r, z=z)
 
@@ -309,6 +313,74 @@ class V1FromTheHub(unittest.TestCase):
                            check=True, capture_output=True)
             self.assertEqual(hashlib.sha256(open(out, "rb").read()).hexdigest(),
                              "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
+
+
+
+class SteerFiles(unittest.TestCase):
+    def write_npz(self, path, layers, q, z, scales=None):
+        arrays = {"layers": np.asarray(layers, dtype=np.int64),
+                  "ffn_output_direction": np.asarray(q, dtype=np.float32),
+                  "ffn_input_direction": np.asarray(z, dtype=np.float32)}
+        if scales is not None:
+            arrays["scales"] = np.asarray(scales, dtype=np.float32)
+        np.savez(path, **arrays)
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, TOOL, *args], capture_output=True, text=True)
+
+    def test_a_steer_file_reads_back_field_by_field(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "steer.npz")
+            out = os.path.join(d, "steer.bin")
+            rng = np.random.default_rng(11)
+            layers = [20, 22, 31]
+            q = rng.standard_normal((3, 5120)).astype(np.float32)
+            z = rng.standard_normal((3, 5120)).astype(np.float32)
+            self.write_npz(src, layers, q, z, [1.0, 0.5, 2.0])
+            r = self.run_tool("--steer", src, "--out", out)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            f = read_like_ablit_cu(out)
+            self.assertEqual((f["version"], f["flags"], f["k"]), (2, 17, 1))
+            self.assertIsNone(f["g"])
+            self.assertIsNone(f["r"])
+            self.assertEqual(f["sha"], hashlib.sha256(open(src, "rb").read()).digest())
+            np.testing.assert_array_equal(f["q"][20, :, 0], q[0])
+            np.testing.assert_array_equal(f["q"][22, :, 0], q[1])
+            np.testing.assert_array_equal(f["q"][31, :, 0], q[2])
+            np.testing.assert_array_equal(f["z"][20, :, 0], z[0])
+            np.testing.assert_array_equal(f["z"][31, :, 0], z[2])
+            np.testing.assert_array_equal(f["sc"][:, 0], np.zeros(40))
+            # the engine applies y - s Q (S^T h): scales hold -alpha on the edited layers
+            np.testing.assert_array_equal(f["sc"][layers, 1], -np.array([1.0, 0.5, 2.0], dtype=np.float32))
+            other = [i for i in range(40) if i not in layers]
+            self.assertTrue((f["sc"][other] == 0).all() and (f["q"][other] == 0).all() and (f["z"][other] == 0).all())
+
+    def test_scales_default_to_one_and_bad_input_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "steer.npz")
+            out = os.path.join(d, "steer.bin")
+            rng = np.random.default_rng(12)
+            q = rng.standard_normal((2, 5120)).astype(np.float32)
+            z = rng.standard_normal((2, 5120)).astype(np.float32)
+            self.write_npz(src, [21, 23], q, z)
+            r = self.run_tool("--steer", src, "--out", out)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            f = read_like_ablit_cu(out)
+            np.testing.assert_array_equal(f["sc"][[21, 23], 1], -np.ones(2))
+            # a repeated layer, a wrong shape and an unknown array are refused
+            for bad, says in (
+                (dict(layers=[5, 5], ffn_output_direction=q, ffn_input_direction=z), "layers must be different"),
+                (dict(layers=[5, 6], ffn_output_direction=q, ffn_input_direction=z[:, :4000]), "expected"),
+                (dict(layers=[5], ffn_output_direction=q[:1], ffn_input_direction=z[:1], scales=[0.0]), "scale is zero"),
+            ):
+                np.savez(src, **{k: np.asarray(v) for k, v in bad.items()})
+                r = self.run_tool("--steer", src, "--out", out + ".bad")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(says, r.stderr)
+            # --steer refuses a checkpoint or --layers
+            self.write_npz(src, [21], q[:1], z[:1])
+            self.assertNotEqual(self.run_tool("--steer", src, "--layers", "0-3", "--out", out).returncode, 0)
+
 
 
 if __name__ == "__main__":

@@ -37,6 +37,17 @@ makes a version 2 file with bits 0 and 3, and needs no checkpoint:
 Header: version 2, k 1, flags 9 (per-layer Q, the input vectors), the update file's sha256. Q f32 [layers][dim][1] (q), scales
 f32 [layers][2] (-1, 0 on the edited layers, zero elsewhere), Z f32 [layers][8192][1] (z). The engine applies
 y' = y - s Q (Z^T x), x being wo_b's input: W' x.
+
+A steering file (the rank-1 form of zero-training steering, docs/thinkingless.md), one output direction and one input direction per
+layer, added to the FFN output from the normed FFN input, makes a version 2 file with bits 0 and 4, and needs no checkpoint:
+
+  make_ablit.py --steer thinkingless.npz --out thinkingless.bin
+
+The .npz holds `layers` [n], `ffn_output_direction` [n][5120] (q), `ffn_input_direction` [n][5120] (z) and optionally `scales`
+[n] (alpha, default 1; -alpha is stored). Header: version 2, k 1, flags 17 (per-layer Q, the steering vectors), the .npz's sha256.
+Q f32 [layers][dim][1] (q), scales f32 [layers][2] (0, -alpha on the edited layers, zero elsewhere), S f32 [layers][dim][1] (z,
+last). The engine applies y' = y - s Q (S^T h) to the FFN output, h being the normed FFN input (its quantised form, the tensor the
+MoE reads): for s = -alpha, y' = y + alpha q (z^T h).
 """
 import argparse
 import hashlib
@@ -277,6 +288,40 @@ def main_update(a):
     write_v2(a.out, head, [Q.tobytes(), scales.tobytes(), Z.tobytes()])
 
 
+def main_steer(a):
+    if not a.steer.endswith(".npz"):
+        sys.exit(f"{a.steer}: only .npz files are read")
+    f = np.load(a.steer, allow_pickle=False)
+    names = ("layers", "ffn_output_direction", "ffn_input_direction")
+    have = sorted(f.files)
+    want = sorted(list(names) + (["scales"] if "scales" in f.files else []))
+    if have != want:
+        sys.exit(f"steer: arrays {have}, expected {sorted(names)} (and optionally scales)")
+    layers, q, z = (f[n] for n in names)
+    n = len(layers) if layers.ndim == 1 else 0
+    if not n or layers.dtype.kind not in "iu" or len(set(layers.tolist())) != n or layers.min() < 0 or layers.max() >= LAYERS:
+        sys.exit(f"steer: layers must be different numbers from 0 to {LAYERS - 1}")
+    if q.shape != (n, DIM) or z.shape != (n, DIM):
+        sys.exit(f"steer: output directions {q.shape}, input directions {z.shape}, expected {(n, DIM)} and {(n, DIM)}")
+    scale = f["scales"] if "scales" in f.files else np.ones(n, dtype=np.float64)
+    if scale.shape != (n,):
+        sys.exit(f"steer: scales has shape {scale.shape}, expected {(n,)}")
+    if not (np.isfinite(q).all() and np.isfinite(z).all() and np.isfinite(scale).all()):
+        sys.exit("steer: a value is not finite")
+    if not (np.abs(scale) > 0).all():
+        sys.exit("steer: a layer's scale is zero")
+    if not (np.abs(q).max(axis=1) > 0).all() or not (np.abs(z).max(axis=1) > 0).all():
+        sys.exit("steer: a layer's direction or input direction is zero")
+    Q = np.zeros((LAYERS, DIM, 1), dtype=np.float32)
+    S = np.zeros((LAYERS, DIM, 1), dtype=np.float32)
+    scales = np.zeros((LAYERS, 2), dtype=np.float32)
+    Q[layers, :, 0], S[layers, :, 0], scales[layers, 1] = q, z, -scale
+    if not (np.isfinite(Q).all() and np.isfinite(S).all() and np.isfinite(scales).all()):
+        sys.exit("steer: a value is not finite in float32")
+    head = MAGIC + struct.pack("<6I", 2, LAYERS, DIM, INTER, 1, 17) + hashlib.sha256(open(a.steer, "rb").read()).digest()
+    write_v2(a.out, head, [Q.tobytes(), scales.tobytes(), S.tobytes()])
+
+
 def write_v2(path, head, parts):
     assert len(head) == 64
     with open(path + ".tmp", "wb") as f:
@@ -320,6 +365,7 @@ def main():
     m.add_argument("--bank")
     m.add_argument("--direction")
     m.add_argument("--update")
+    m.add_argument("--steer")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--ckpt")
     g.add_argument("--hf")
@@ -340,6 +386,10 @@ def main():
         if a.ckpt or a.hf or a.norm_restore or a.alpha is not None or a.layers:
             sys.exit("--update reads no checkpoint and takes no --alpha, --layers or --norm-restore")
         return main_update(a)
+    if a.steer:
+        if a.ckpt or a.hf or a.norm_restore or a.alpha is not None or a.layers:
+            sys.exit("--steer reads no checkpoint and takes no --alpha, --layers or --norm-restore")
+        return main_steer(a)
     if not (a.ckpt or a.hf):
         sys.exit("--edit and --bank need --ckpt or --hf")
     if a.bank:
