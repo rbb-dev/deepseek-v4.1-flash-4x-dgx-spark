@@ -1431,6 +1431,31 @@ def grid_of(width, height, args=None):
     return num_image_tokens(n_llm_h, n_llm_w), (best_height // p, best_width // p, n_llm_h, n_llm_w)
 
 
+BACKGROUND = (253, 253, 253)  # what shows through an image's transparent parts: DeepSeek's recipe-image
+_STRIP = 256
+
+
+def to_rgb(source):
+    """8-bit RGB as DeepSeek's recipe-image makes it: transparent parts on BACKGROUND, 16-bit grey divided by 257. The reference's convert("RGB")
+    drops the transparency, so that black writing on a transparent ground is a black image, and cuts 16-bit grey off at 255. Any other
+    image is convert("RGB"), to the byte. In strips of rows: no second whole copy."""
+    grey16 = source.mode == "I" or source.mode.startswith("I;16")
+    if not grey16 and not source.has_transparency_data:
+        return source.convert("RGB")
+    import numpy as np
+
+    source.load()
+    image = Image.new("RGB", source.size, BACKGROUND)
+    for y in range(0, source.height, _STRIP):
+        part = source.crop((0, y, source.width, min(y + _STRIP, source.height)))
+        if grey16:
+            image.paste(Image.fromarray(((np.asarray(part).astype(np.int64).clip(0, 65535) + 128) // 257).astype(np.uint8)), (0, y))
+        else:
+            part = part.convert("RGBA")
+            image.paste(part, (0, y), part)
+    return image
+
+
 def plan(raw: bytes, args=None, limit=None, low=False):
     """One image read and its grid planned (the reference's load_image up to the padding): the RGB image,
     the rows its span will take and the grid (n_vit_h, n_vit_w, n_llm_h, n_llm_w). CPU work. The side rule is
@@ -1441,7 +1466,7 @@ def plan(raw: bytes, args=None, limit=None, low=False):
     with open_image(raw, limit) as source:
         width, height = source.width, source.height
         check_side(width, height, limit)  # the header's size: nothing is decoded yet
-        image = source.convert("RGB")
+        image = to_rgb(source)
     check_decoded(image, width, height)
     image = at_detail(image, low)
     rows, grid = grid_of(image.width, image.height, args)

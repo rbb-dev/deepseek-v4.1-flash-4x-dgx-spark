@@ -508,6 +508,10 @@ sessions hand their accepted rows over in one packed call (after ajclark's `acce
 
 [`docs/vision.md`](docs/vision.md), [`docs/media.md`](docs/media.md)
 
+**Transparent images and 16-bit grey.** Transparent parts are laid on a near-white ground (`#FDFDFD`) and 16-bit grey is divided by 257, as DeepSeek's
+`deepseek-recipe-image` does. Before, transparent parts showed the colour stored under them, often black, so that black writing vanished, and
+16-bit grey came out nearly white. All other images are unchanged.
+
 **The image encoder inside the engine, split four ways.** Each Spark holds a quarter of the vision tower and encodes its share of every
 image. pico-dgx-ds4's separate encoder container, its program and its options (`--vision`, `--vision-addr`, and the engine's `--encoder-mib`, `--encoder-now-mib`) are gone; a start
 without `--vision-weights` no longer sets 1,260 MiB aside for it.

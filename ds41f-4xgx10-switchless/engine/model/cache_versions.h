@@ -30,6 +30,6 @@ inline bool survives_encoder(bool encoder_differs, bool holds_images, uint64_t n
 
 constexpr uint32_t kCacheFormat = 1;
 constexpr uint32_t kModelResults = 2;
-constexpr uint32_t kImageEncoder = 1;
+constexpr uint32_t kImageEncoder = 2;
 
 }  // namespace model::cachever

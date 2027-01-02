@@ -212,6 +212,29 @@ class PixelsEqualReferenceTests(unittest.TestCase):
             with self.subTest(name):
                 self.check(png(im), args)
 
+    def test_transparency_and_sixteen_bits(self):
+        # as DeepSeek's recipe-image: (c a + 253 (255 - a) + 127) / 255, and a 16-bit grey over 257; the reference's convert("RGB") differs on both
+        r = np.random.RandomState(5)
+        rgba = r.randint(0, 256, (600, 333, 4), dtype=np.uint8)
+        blend = lambda a: ((a[..., :3].astype(int) * a[..., 3:] + 253 * (255 - a[..., 3:].astype(int)) + 127) // 255).astype(np.uint8)
+        pal = Image.fromarray(rgba[..., :3]).quantize(60)
+        grey = r.randint(0, 65536, (600, 333), dtype=np.uint16)
+
+        def saved(im, fmt, **k):
+            b = io.BytesIO()
+            im.save(b, fmt, **k)
+            return Image.open(io.BytesIO(b.getvalue()))
+
+        cases = {"RGBA": (saved(Image.fromarray(rgba), "PNG"), blend(rgba)), "WebP": (saved(Image.fromarray(rgba), "WEBP", lossless=True, exact=True), blend(rgba)),
+                 "grey, 16 bits": (saved(Image.fromarray(grey), "PNG"), np.dstack([np.rint(grey / 257).astype(np.uint8)] * 3))}
+        for fmt in ("PNG", "GIF"):
+            im = saved(pal, fmt, transparency=3)
+            cases["palette " + fmt] = (im, blend(np.asarray(im.convert("RGBA"))))
+        for name, (im, want) in cases.items():
+            with self.subTest(name):
+                self.assertFalse(np.array_equal(np.asarray(im.convert("RGB")), want), "the reference's way gives the same: no test")
+                self.assertTrue(np.array_equal(np.asarray(self.mw.to_rgb(im)), want))
+
     def test_other_formats(self):
         # DeepSeek's formats are the reference's image, bit for bit; any other format (BMP here) is refused, never decoded
         args = config()
