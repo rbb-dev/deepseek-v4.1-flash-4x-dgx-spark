@@ -371,14 +371,14 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const float p0 = attn::bfround(expf(__fsub_rn(s[j][0], mm0))), p1 = attn::bfround(expf(__fsub_rn(s[j][1], mm0)));
-        const float p2 = attn::bfround(expf(__fsub_rn(s[j][2], mm1))), p3 = attn::bfround(expf(__fsub_rn(s[j][3], mm1)));
+        const float p0 = expf(__fsub_rn(s[j][0], mm0)), p1 = expf(__fsub_rn(s[j][1], mm0));
+        const float p2 = expf(__fsub_rn(s[j][2], mm1)), p3 = expf(__fsub_rn(s[j][3], mm1));
         sum0 = __fadd_rn(__fadd_rn(sum0, p0), p1);
         sum1 = __fadd_rn(__fadd_rn(sum1, p2), p3);
         if (dg == 0) {
           const int col = 16 * kg + 8 * j + 2 * t;
-          *reinterpret_cast<uint32_t*>(ps + g * kPS + col) = pa::pack_h2(p0, p1);
-          *reinterpret_cast<uint32_t*>(ps + (g + 8) * kPS + col) = pa::pack_h2(p2, p3);
+          *reinterpret_cast<uint32_t*>(ps + g * kPS + col) = pa::pack_h2(attn::bfround(p0), attn::bfround(p1));
+          *reinterpret_cast<uint32_t*>(ps + (g + 8) * kPS + col) = pa::pack_h2(attn::bfround(p2), attn::bfround(p3));
         }
       }
 #pragma unroll

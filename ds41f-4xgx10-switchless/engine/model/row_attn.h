@@ -40,33 +40,33 @@ inline void queries(const Weights& w, const __nv_bfloat16* norm, int n, int q, c
   }
 }
 
-// Sparse attention of the n rows at pos (consecutive), qo [4][q][8192] -> o [4][q][8192]: all 64 heads of a row in one launch with `wide`, scratch of
+// Sparse attention of the n rows at pos (consecutive), qo [4][q][8192] -> o [4][q][8192] e4m3 and os, a scale for every 32: all 64 heads of a row in one launch with `wide`, scratch of
 // dsk::sparse_attn_p64_scratch(n) bytes; without it a launch a group of 16 heads. topk [n][kmax].
 inline void attend(const Weights& w, int n, int q, const __nv_bfloat16* qo, const int* pos, attn::Rope tab, attn::Window win,
-                   attn::Compressed ckv, const int* topk, int kmax, __nv_bfloat16* o, cudaStream_t st, uint8_t* wide = nullptr, int win_lo = 0) {
+                   attn::Compressed ckv, const int* topk, int kmax, uint8_t* o, uint8_t* os, cudaStream_t st, uint8_t* wide = nullptr, int win_lo = 0) {
   if (n <= 0) return;
-  if (wide) return dsk::sparse_attn_p64(u16(qo), (size_t)q * kQ, pos, n, tab, win, ckv, topk, kmax, w.sink, wide, u16(o), st, win_lo);
+  if (wide) return dsk::sparse_attn_p64(u16(qo), (size_t)q * kQ, pos, n, tab, win, ckv, topk, kmax, w.sink, wide, o, os, st, win_lo);
   for (int k = 0; k < kRanks; ++k)
     dsk::sparse_attn_p(u16(qo + (size_t)k * q * kQ), pos, n, tab, win, ckv, topk, kmax, w.sink + k * kHeads,
-                       u16(o + (size_t)k * q * kQ), st, win_lo);
+                       o + (size_t)k * q * kQ, os + (size_t)k * q * (kQ / 32), st, win_lo);
 }
 
 // o [4][q][8192] -> wo_a a group into oqa / osa [4][q][2048] (where the all-to-all of the path by heads puts them), wo_b a group into part
-// [4][q][5120], and the four added in rank order into sub [n][5120]. turned: attend() ran with `wide`, whose rows stand in wo_a's order (kernels/prefill_attn.h).
-inline void output(const Weights& w, int n, int q, const __nv_bfloat16* o, uint8_t* oqa, uint8_t* osa, __nv_bfloat16* part,
-                   __nv_bfloat16* sub, cudaStream_t st, bool turned = false) {
+// [4][q][5120], and the four added in rank order into sub [n][5120].
+inline void output(const Weights& w, int n, int q, const uint8_t* o, const uint8_t* os, uint8_t* oqa, uint8_t* osa, __nv_bfloat16* part,
+                   __nv_bfloat16* sub, cudaStream_t st) {
   if (n <= 0) return;
   if (n > 128) {  // a launch for all four groups, wo_b's four parts added as they are made
     dsk::GemmGroups ga, gb;  // the groups' strides: wo_a's, wo_b's
-    ga.n = kRanks, ga.x = (size_t)q * kQ, ga.W = kOa, ga.S = kOaS, ga.y = (size_t)q * kOPart, ga.ys = (size_t)q * (kOPart / 32);
+    ga.n = kRanks, ga.x = (size_t)q * kQ, ga.xs = (size_t)q * (kQ / 32), ga.W = kOa, ga.S = kOaS, ga.y = (size_t)q * kOPart, ga.ys = (size_t)q * (kOPart / 32);
     gb.n = kRanks, gb.x = (size_t)q * kOPart, gb.xs = (size_t)q * (kOPart / 32), gb.W = kOb, gb.S = kObS, gb.y = (size_t)q * kDim;
-    dsk::gemm_woa_p(o, n, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oqa, osa, st, ga, turned);
+    dsk::gemm_woa8_p(o, os, n, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oqa, osa, st, ga);
     dsk::gemm_fp8_sum4_p(oqa, osa, n, dsk::Fp8Seg{w.wob, w.sob, sub, kDim}, kOPart, gb, reinterpret_cast<float*>(part), st);
     return;
   }
   for (int k = 0; k < kRanks; ++k)
-    dsk::gemm_woa_p(o + (size_t)k * q * kQ, n, w.woa + k * kOa, w.soa + k * kOaS, kOPart, kWoaK, kOGroupRows, nullptr,
-                    oqa + (size_t)k * q * kOPart, osa + (size_t)k * q * (kOPart / 32), st, {}, turned);
+    dsk::gemm_woa8_p(o + (size_t)k * q * kQ, os + (size_t)k * q * (kQ / 32), n, w.woa + k * kOa, w.soa + k * kOaS, kOPart, kWoaK, kOGroupRows,
+                     oqa + (size_t)k * q * kOPart, osa + (size_t)k * q * (kOPart / 32), st);
   for (int k = 0; k < kRanks; ++k) {
     const dsk::Fp8Seg seg{w.wob + k * kOb, w.sob + k * kObS, part + (size_t)k * q * kDim, kDim};
     dsk::gemm_fp8_p(oqa + (size_t)k * q * kOPart, osa + (size_t)k * q * (kOPart / 32), n, &seg, 1, kOPart, st);

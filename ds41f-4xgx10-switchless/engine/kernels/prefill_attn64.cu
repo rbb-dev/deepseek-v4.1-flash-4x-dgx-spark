@@ -58,7 +58,7 @@ struct P64Args {
   int kmax, nb, win_lo;
   const float* sink;  // [64]
   float scale;
-  uint16_t* out;  // as q
+  uint8_t *oq, *os;  // e4m3, and a scale for every 32
   int* redo;      // [0]: how many, [1..]: the rows attn_p32_kernel leaves to attn_p64_kernel; null: attn_p64_kernel takes all rows itself
 };
 
@@ -222,13 +222,35 @@ __device__ __forceinline__ void turn_q(const uint4 (&v)[2][8], const float2* tb,
 }
 
 __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const float2* tb) {
-  x0 = attn::bfround(x0);
-  x1 = attn::bfround(x1);
+  uint32_t w = attn::pair_bf16(x0, x1);
   if (d >= kHead - kRope) {
     const float2 cs = tb[(d - (kHead - kRope)) >> 1];
+    x0 = attn::pair_lo(w), x1 = attn::pair_hi(w);
     attn::rope_pair(x0, x1, cs.x, cs.y, true);
+    w = attn::pair_bf16(x0, x1);
   }
-  return (uint32_t)attn::f2bf(x0) | (uint32_t)attn::f2bf(x1) << 16;
+  return w;
+}
+
+// A thread's 64 dims from d on, divided, turned back and under act_quant (two scales), to dim `to` of the output.
+__device__ __forceinline__ void write_round(const P64Args& a, size_t to, const float (&o)[32][4], int hh, float dd, int d, const float2* tb) {
+#pragma unroll
+  for (int b = 0; b < 2; ++b) {
+    uint32_t v[16];
+    float m = 0.f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) {
+      v[w] = finish_pair(__fdiv_rn(o[16 * b + w][2 * hh], dd), __fdiv_rn(o[16 * b + w][2 * hh + 1], dd), d + 32 * b + 2 * w, tb);
+      m = fmaxf(m, attn::pair_absmax(v[w]));
+    }
+    const float sc = attn::fp8_block_scale(m), inv = attn::scale_inv(sc);
+    uint32_t c[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] = attn::pair_codes(v[2 * i], inv) | attn::pair_codes(v[2 * i + 1], inv) << 16;
+    uint4* const q = reinterpret_cast<uint4*>(a.oq + to + 32 * b);
+    q[0] = make_uint4(c[0], c[1], c[2], c[3]), q[1] = make_uint4(c[4], c[5], c[6], c[7]);
+    a.os[to / 32 + b] = attn::f_to_ue8m0(sc);
+  }
 }
 
 __global__ void __launch_bounds__(kThreads, 1) attn_p64_kernel(P64Args a) {
@@ -372,12 +394,12 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p64_kernel(P64Args a) {
         float s0 = 0.f, s1 = 0.f;
 #pragma unroll
         for (int j = 2 * kg; j < 2 * kg + 2; ++j) {
-          const float p0 = attn::bfround(expf(__fsub_rn(s[j][0], m0))), p1 = attn::bfround(expf(__fsub_rn(s[j][1], m0)));
-          const float p2 = attn::bfround(expf(__fsub_rn(s[j][2], m1))), p3 = attn::bfround(expf(__fsub_rn(s[j][3], m1)));
+          const float p0 = expf(__fsub_rn(s[j][0], m0)), p1 = expf(__fsub_rn(s[j][1], m0));
+          const float p2 = expf(__fsub_rn(s[j][2], m1)), p3 = expf(__fsub_rn(s[j][3], m1));
           s0 = __fadd_rn(__fadd_rn(s0, p0), p1);
           s1 = __fadd_rn(__fadd_rn(s1, p2), p3);
-          pk[j][0] = pa::pack_h2(p0, p1);
-          pk[j][1] = pa::pack_h2(p2, p3);
+          pk[j][0] = pa::pack_h2(attn::bfround(p0), attn::bfround(p1));
+          pk[j][1] = pa::pack_h2(attn::bfround(p2), attn::bfround(p3));
         }
 #pragma unroll
         for (int x = 1; x < 4; x <<= 1) {
@@ -414,20 +436,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p64_kernel(P64Args a) {
     const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + hg * kHeads + g + 8), m1)));
     const int db = 256 * dg + 64 * t;
 #pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-      const float dd = hh ? d1 : d0;
-      uint4* row = reinterpret_cast<uint4*>(a.out + at + (g + 8 * hh) * kHead + db);
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        uint32_t wv[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int w = (i & 4) * 4 + 4 * j + (i & 3);  // the 16 words of 32 columns as a 4 x 4 table, stored by its columns: wo_a's order (prefill_attn.h)
-          wv[j] = finish_pair(__fdiv_rn(o[w][2 * hh], dd), __fdiv_rn(o[w][2 * hh + 1], dd), db + 2 * w, tb);
-        }
-        row[i] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-      }
-    }
+    for (int hh = 0; hh < 2; ++hh) write_round(a, at + (g + 8 * hh) * kHead + db, o, hh, hh ? d1 : d0, db, tb);
     p = pn;
   }
 }
@@ -529,12 +538,12 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(P64Args a) {
       float s0 = 0.f, s1 = 0.f;
 #pragma unroll
       for (int j = 2 * kg; j < 2 * kg + 2; ++j) {
-        const float p0 = attn::bfround(expf(__fsub_rn(s[j][0], m0))), p1 = attn::bfround(expf(__fsub_rn(s[j][1], m0)));
-        const float p2 = attn::bfround(expf(__fsub_rn(s[j][2], m1))), p3 = attn::bfround(expf(__fsub_rn(s[j][3], m1)));
+        const float p0 = expf(__fsub_rn(s[j][0], m0)), p1 = expf(__fsub_rn(s[j][1], m0));
+        const float p2 = expf(__fsub_rn(s[j][2], m1)), p3 = expf(__fsub_rn(s[j][3], m1));
         s0 = __fadd_rn(__fadd_rn(s0, p0), p1);
         s1 = __fadd_rn(__fadd_rn(s1, p2), p3);
-        pk[j][0] = pa::pack_h2(p0, p1);
-        pk[j][1] = pa::pack_h2(p2, p3);
+        pk[j][0] = pa::pack_h2(attn::bfround(p0), attn::bfround(p1));
+        pk[j][1] = pa::pack_h2(attn::bfround(p2), attn::bfround(p3));
       }
 #pragma unroll
       for (int x = 1; x < 4; x <<= 1) {
@@ -673,20 +682,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(P64Args a) {
     const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + hg * kHeads + g + 8), m1)));
     const int db = 256 * dg + 64 * t;
 #pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-      const float dd = hh ? d1 : d0;
-      uint4* row = reinterpret_cast<uint4*>(a.out + at + (g + 8 * hh) * kHead + db);
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        uint32_t wv[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int w = (i & 4) * 4 + 4 * j + (i & 3);  // the 16 words of 32 columns as a 4 x 4 table, stored by its columns: wo_a's order (prefill_attn.h)
-          wv[j] = finish_pair(__fdiv_rn(o[w][2 * hh], dd), __fdiv_rn(o[w][2 * hh + 1], dd), db + 2 * w, tb);
-        }
-        row[i] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-      }
-    }
+    for (int hh = 0; hh < 2; ++hh) write_round(a, at + (g + 8 * hh) * kHead + db, o, hh, hh ? d1 : d0, db, tb);
     p = pn;
   }
 }
@@ -694,7 +690,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(P64Args a) {
 }  // namespace
 
 void sparse_attn_p64(const uint16_t* q_pre, size_t stride, const int* pos, int rows, attn::Rope table, attn::Window win, attn::Compressed ckv,
-                     const int* topk, int kmax, const float* sink, uint8_t* wide, uint16_t* out, cudaStream_t s, int win_lo) {
+                     const int* topk, int kmax, const float* sink, uint8_t* wide, uint8_t* oq, uint8_t* os, cudaStream_t s, int win_lo) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
@@ -707,7 +703,7 @@ void sparse_attn_p64(const uint16_t* q_pre, size_t stride, const int* pos, int r
   if (rows <= 0) return;
   P64Args a{};
   a.q = q_pre, a.q_stride = stride, a.pos = pos, a.rows = rows, a.table = table, a.wide = wide, a.ckv = ckv, a.topk = topk;
-  a.kmax = kmax, a.nb = 2 + kmax / kBlk, a.win_lo = win_lo, a.sink = sink, a.scale = (float)std::pow(512.0, -0.5), a.out = out;
+  a.kmax = kmax, a.nb = 2 + kmax / kBlk, a.win_lo = win_lo, a.sink = sink, a.scale = (float)std::pow(512.0, -0.5), a.oq = oq, a.os = os;
   static const bool by32 = [] { const char* e = getenv("DSK_ATTN_P32"); return !e || atoi(e) != 0; }();  // 0: 64 keys at a time, every row; for measuring and as the test's reference
   int* redo = reinterpret_cast<int*>(wide + ((size_t)rows + kWindow - 1) * kWideB);
   k_wide_keys<<<nsm, kThreads, 0, s>>>(win, pos, rows + kWindow - 1, win_lo, wide, redo);

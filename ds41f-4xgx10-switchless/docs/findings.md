@@ -52,7 +52,7 @@ Sources: the publisher's tech report (`DeepSeek_V41_Tech_Report.pdf` in the chec
 - Activations entering any FP8/FP4 GEMM are quantised to **e4m3 per 32 elements with a power-of-two
   scale** `2^ceil(log2(amax · fp32(1/448)))`, amax clamped at 1e-4; GEMMs accumulate in fp32 and
   emit bf16.
-- `wo_a` is dequantised to bf16 by `convert.py` and applied as a bf16 einsum; no activation quant.
+- `wo_a` is dequantised to bf16 by `convert.py` and applied as a bf16 einsum; its input goes through `act_quant` (FP8, blocks of 32) first.
 - The router, the head (bf16 weights promoted), the ratio-2 compressor (`wkv`, `wgate`) and mHC
   run in fp32. The ratio-1 compressor `wkv` is bf16. RMSNorm computes in fp32 and rounds to bf16.
 - Expert outputs are rounded to bf16 before the fp32 sum; the shared expert is added after.

@@ -14,19 +14,18 @@ namespace dsk {
 // attn::sparse_attn for many rows: row r attends to positions [max(win_lo, pos-127), pos] of `win` (CED's
 // decoder replay truncates the window at its first row: win_lo = P - 128, docs/ced.md) and to the
 // compressed entries topk[r][0..kmax) of `ckv` (-1 = none; kmax a multiple of 64, at most 512, 0 for the
-// window-only layers 0-1). q_pre [rows][16][512] bf16 (RoPE at pos applied on load), sink [16], out
-// [rows][16][512] bf16 with the inverse RoPE applied. Online softmax over blocks of 64 keys with P rounded
+// window-only layers 0-1). q_pre [rows][16][512] bf16 (RoPE at pos applied on load), sink [16], oq
+// [rows][16][512] e4m3 and os [rows][16][16] scales: act_quant of the output with the inverse RoPE applied. Online softmax over blocks of 64 keys with P rounded
 // to bf16 for PV and the sink in the denominator, as the reference; not bit-exact (summation order).
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, attn::Rope table, attn::Window win,
-                   attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
+                   attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint8_t* oq, uint8_t* os, cudaStream_t s,
                    int win_lo = 0);
 // The same for a rank that holds its rows whole: all 64 heads of a row in one pass, its keys read and widened once (prefill_attn64.cu). q_pre and
-// out are four arrays [rows][16][512], `stride` elements apart, sink [64]: the bits of four sparse_attn_p calls, one a group of 16 heads. The rows
-// are consecutive positions; wide: scratch of sparse_attn_p64_scratch(rows) bytes. out's words stand in the order gemm_woa_p's MMAs take them (its `turned`): of
-// every 32 values, 16 words of two, word 4 t + c is at place 4 c + t (t, c < 4).
+// oq are four arrays [rows][16][512], `stride` elements apart (os: a 32nd of it), sink [64]: the bits of four sparse_attn_p calls, one a group of 16 heads. The rows
+// are consecutive positions; wide: scratch of sparse_attn_p64_scratch(rows) bytes.
 inline size_t sparse_attn_p64_scratch(int rows) { return ((size_t)rows + 127) * 1024 + ((size_t)rows + 1) * 4; }  // the widened window, then the rows done again
 void sparse_attn_p64(const uint16_t* q_pre, size_t stride, const int* pos, int rows, attn::Rope table, attn::Window win, attn::Compressed ckv,
-                     const int* topk, int kmax, const float* sink, uint8_t* wide, uint16_t* out, cudaStream_t s, int win_lo = 0);
+                     const int* topk, int kmax, const float* sink, uint8_t* wide, uint8_t* oq, uint8_t* os, cudaStream_t s, int win_lo = 0);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions

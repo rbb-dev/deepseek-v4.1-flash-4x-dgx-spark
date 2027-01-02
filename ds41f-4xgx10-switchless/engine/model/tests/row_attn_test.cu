@@ -94,8 +94,8 @@ struct Layer {
 constexpr int kA = 8192;
 struct Pass {
   int M, Q, kmax, ncap;
-  Dev<uint16_t> qa, qr, q, o, part, heads, rows;
-  Dev<uint8_t> wkv, wsc, ckv, csc, qq, qs, oq, os, oqa, osa, wide;
+  Dev<uint16_t> qa, qr, q, part, heads, rows;
+  Dev<uint8_t> o, osc, wkv, wsc, ckv, csc, qq, qs, oq, os, oqa, osa, wide;
   Dev<int> pos, topk;
   bool cut = false, as_stored = false;  // cut: no key before kA is there; as_stored: by rows without the widened keys
 
@@ -103,7 +103,7 @@ struct Pass {
     const size_t m = M, m4 = (size_t)kRanks * Q, mm = std::max(m, m4);
     qa = Dev<uint16_t>(m * kQLora), qr = Dev<uint16_t>(m * kQLora);
     wide = Dev<uint8_t>(dsk::sparse_attn_p64_scratch(Q));
-    q = Dev<uint16_t>(mm * kQ), o = Dev<uint16_t>(mm * kQ);
+    q = Dev<uint16_t>(mm * kQ), o = Dev<uint8_t>(mm * kQ), osc = Dev<uint8_t>(mm * (kQ / 32));
     part = Dev<uint16_t>(m4 * kDim), heads = Dev<uint16_t>(m * kDim), rows = Dev<uint16_t>(m * kDim);
     qq = Dev<uint8_t>(m * kQLora), qs = Dev<uint8_t>(m * kQLora / 32);
     oq = Dev<uint8_t>(kRanks * m * kOPart), os = Dev<uint8_t>(kRanks * m * kOPart / 32);
@@ -141,8 +141,8 @@ struct Pass {
   void heads_of(const Layer& l, int k) {
     const dsk::Fp8Seg seg{l.wqb.p + k * ra::kQb, l.sqb.p + k * ra::kQbS, B(q.p), kQ};
     dsk::gemm_fp8_p(qq.p, qs.p, M, &seg, 1, kQLora, 0);
-    dsk::sparse_attn_p(q.p, pos.p, M, tab(), win(), comp(), tk(0), kmax, l.sink.p + k * kHeads, o.p, 0, low());
-    dsk::gemm_woa_p(B(o.p), M, l.woa.p + k * ra::kOa, l.soa.p + k * ra::kOaS, kOPart, kWoaK, kOGroupRows, nullptr,
+    dsk::sparse_attn_p(q.p, pos.p, M, tab(), win(), comp(), tk(0), kmax, l.sink.p + k * kHeads, o.p, osc.p, 0, low());
+    dsk::gemm_woa8_p(o.p, osc.p, M, l.woa.p + k * ra::kOa, l.soa.p + k * ra::kOaS, kOPart, kWoaK, kOGroupRows,
                     oq.p + (size_t)k * M * kOPart, os.p + (size_t)k * M * (kOPart / 32), 0);
   }
   // rank r's wo_b: its rows of the four ranks' wo_a outputs, the four partial sums added in rank order
@@ -173,12 +173,12 @@ struct Pass {
     if (n == 0) return;
     ra::queries(w, B(norm), n, Q, B(qa.p) + (size_t)r0 * kQLora, B(qr.p) + (size_t)r0 * kQLora, qq.p + (size_t)r0 * kQLora,
                 qs.p + (size_t)r0 * (kQLora / 32), B(q.p), 0);
-    ra::attend(w, n, Q, B(q.p), pos.p + (at0 ? 0 : r0), tab(), win(), comp(), tk(r0), kmax, B(o.p), 0, wider(), low());
-    ra::output(w, n, Q, B(o.p), oqa.p, osa.p, B(part.p), B(rows.p) + (size_t)r0 * kDim, 0, wider() != nullptr);
+    ra::attend(w, n, Q, B(q.p), pos.p + (at0 ? 0 : r0), tab(), win(), comp(), tk(r0), kmax, o.p, osc.p, 0, wider(), low());
+    ra::output(w, n, Q, o.p, osc.p, oqa.p, osa.p, B(part.p), B(rows.p) + (size_t)r0 * kDim, 0);
   }
   void by_rows(const ra::Weights& w, const uint16_t* norm, bool at0 = false) {
     auto scrub = [](auto& d) { CUDA_CHECK(cudaMemset(d.p, 0x5A, d.n * sizeof(*d.p))); };
-    scrub(qr), scrub(q), scrub(o), scrub(part), scrub(rows), scrub(qq), scrub(qs), scrub(oqa), scrub(osa);
+    scrub(qr), scrub(q), scrub(o), scrub(osc), scrub(part), scrub(rows), scrub(qq), scrub(qs), scrub(oqa), scrub(osa);
     CUDA_CHECK(cudaDeviceSynchronize());
     for (int r = 0; r < kRanks; ++r) rows_of(w, norm, r, at0);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -232,8 +232,8 @@ void time_pass(const Layer& l, int M, int kmax) {
   const float r_q = ms_of([&] {
     ra::queries(w, B(l.norm.p), n, Q, B(p.qa.p), B(p.qr.p), p.qq.p, p.qs.p, B(p.q.p), 0);
   });
-  const float r_att = ms_of([&] { ra::attend(w, n, Q, B(p.q.p), p.pos.p, p.tab(), p.win(), p.comp(), p.tk(0), p.kmax, B(p.o.p), 0, p.wide.p); });
-  const float r_out = ms_of([&] { ra::output(w, n, Q, B(p.o.p), p.oqa.p, p.osa.p, B(p.part.p), B(p.rows.p), 0, p.wide.p != nullptr); });
+  const float r_att = ms_of([&] { ra::attend(w, n, Q, B(p.q.p), p.pos.p, p.tab(), p.win(), p.comp(), p.tk(0), p.kmax, p.o.p, p.osc.p, 0, p.wide.p); });
+  const float r_out = ms_of([&] { ra::output(w, n, Q, p.o.p, p.osc.p, p.oqa.p, p.osa.p, B(p.part.p), B(p.rows.p), 0); });
   const float qb4 = ms_of([&] {
     for (int k = 0; k < kRanks; ++k) {
       const dsk::Fp8Seg s{w.wqb + k * ra::kQb, w.sqb + k * ra::kQbS, B(p.q.p) + (size_t)k * Q * kQ, kQ};

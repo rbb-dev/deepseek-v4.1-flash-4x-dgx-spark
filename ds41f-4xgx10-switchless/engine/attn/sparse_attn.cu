@@ -62,14 +62,29 @@ struct AttnArgs {
 
 // o (bf16) of heads h, dims (d, d+1), with the inverse RoPE on dims 448..511 applied to the bf16 values
 __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, bool rope, float2 cs) {
-  x0 = bfround(x0);
-  x1 = bfround(x1);
-  if (rope) rope_pair(x0, x1, cs.x, cs.y, true);
-  return pack_bf16(x0, x1);
+  uint32_t w = pair_bf16(x0, x1);
+  if (rope) {
+    x0 = pair_lo(w), x1 = pair_hi(w);
+    rope_pair(x0, x1, cs.x, cs.y, true);
+    w = pair_bf16(x0, x1);
+  }
+  return w;
 }
 __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const RopeRow& tb) {
   bool rope = d >= kHead - kRope;
   return finish_pair(x0, x1, rope, rope ? tb[(d - (kHead - kRope)) >> 1] : make_float2(0.f, 0.f));
+}
+
+// The act_quant scale of 32 dims that T lanes side by side hold (4: a quad; 8: two).
+__device__ __forceinline__ float quad_max(float m) {
+  m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+  return fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+}
+template <int T>
+__device__ __forceinline__ float block_scale(float a, float b, float c = 0.f, float d = 0.f) {
+  float m = quad_max(fmaxf(fmaxf(a, b), fmaxf(c, d)));
+  if (T == 8) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+  return fp8_block_scale(m);
 }
 
 // DSGB10_SPARSE_LB1 (a CMake option, off; adapted from
@@ -332,14 +347,22 @@ __global__ void DSGB10_ATTN_BOUNDS attn_kernel(AttnArgs a) {
   } else if (a.splits == 1) {
     float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[g + 8], m1)));
     uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
+    uint32_t v[16][2];
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       int d = warp * 128 + i * 8 + 2 * t;
-      *reinterpret_cast<uint32_t*>(orow + g * kHead + d) =
-          finish_pair(__fdiv_rn(o[i][0], d0), __fdiv_rn(o[i][1], d0), d, tb);
-      *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) =
-          finish_pair(__fdiv_rn(o[i][2], d1), __fdiv_rn(o[i][3], d1), d, tb);
+      v[i][0] = finish_pair(__fdiv_rn(o[i][0], d0), __fdiv_rn(o[i][1], d0), d, tb);
+      v[i][1] = finish_pair(__fdiv_rn(o[i][2], d1), __fdiv_rn(o[i][3], d1), d, tb);
     }
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const float sc = block_scale<4>(pair_absmax(v[4 * b][h]), pair_absmax(v[4 * b + 1][h]), pair_absmax(v[4 * b + 2][h]), pair_absmax(v[4 * b + 3][h])), inv = scale_inv(sc);
+#pragma unroll
+        for (int i = 4 * b; i < 4 * b + 4; ++i)
+          *reinterpret_cast<uint32_t*>(orow + (g + 8 * h) * kHead + warp * 128 + i * 8 + 2 * t) = pair_round(v[i][h], sc, inv);
+      }
   } else {
     size_t base = ((size_t)r * a.splits + split) * kHeads;
 #pragma unroll
@@ -388,7 +411,8 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
   l = __fadd_rn(l, expf(__fsub_rn(sk, m)));
   uint32_t w0 = finish_pair(__fdiv_rn(acc[0], l), __fdiv_rn(acc[1], l), rope, cs0);
   uint32_t w1 = finish_pair(__fdiv_rn(acc[2], l), __fdiv_rn(acc[3], l), rope, cs1);
-  *reinterpret_cast<uint2*>(out + ((size_t)r * kHeads + h) * kHead + d) = make_uint2(w0, w1);
+  const float sc = block_scale<8>(pair_absmax(w0), pair_absmax(w1)), inv = scale_inv(sc);
+  *reinterpret_cast<uint2*>(out + ((size_t)r * kHeads + h) * kHead + d) = make_uint2(pair_round(w0, sc, inv), pair_round(w1, sc, inv));
 }
 
 // ---- a whole row in one block (steps of many rows) ----
@@ -399,11 +423,7 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
 // same bits. Blocks without a key are left out.
 // C: the CTAs of a row, a thread block cluster where SMs are left (row_attn_parts). Each scores every C-th block and gives the others its P, maxima and sums; then
 // each adds up its share of the output's dims, over all blocks, for which it reads that part of the keys only.
-#ifndef DSK_ROW_THREADS
-#define DSK_ROW_THREADS 512
-#endif
-constexpr int kRowThreads = DSK_ROW_THREADS, kRowWarps = kRowThreads / 32, kRowBlocks = 2 + 512 / kBlk;
-static_assert(kRowThreads == 256 || kRowThreads == 512, "attn_row_kernel: 8 or 16 warps");
+constexpr int kRowThreads = 512, kRowWarps = kRowThreads / 32, kRowBlocks = 2 + 512 / kBlk;
 struct RowSmem {  // of the 99 KB a CTA may have
   uint16_t ks[kBlk][kRowS];  // a block's keys, bf16
   union {
@@ -416,6 +436,7 @@ struct RowSmem {  // of the 99 KB a CTA may have
   uint4 lut[256];                 // by a scale byte: the bf16 values of the e2m1 magnitudes 0..7, their low bytes (x, y) and high bytes (z, w)
   int kp[kRowBlocks][kBlk];       // the keys' positions or pool entries, -1: none
   float m[kRowBlocks][kHeads], l[kRowBlocks][kHeads];  // each block's maximum and sum
+  float top[kRowWarps][kHeads];                        // the output's largest magnitudes, by warp
   int live[kRowBlocks], list[kRowBlocks];              // the blocks with a key, in order
   float2 rope[kRope / 2];                              // the row's rotation (one place that computes it: it is much code)
 };
@@ -689,13 +710,29 @@ __global__ void __launch_bounds__(kRowThreads, 1) attn_row_kernel(AttnArgs a) {
   l0 = __fadd_rn(l0, expf(__fsub_rn(sk0, m0)));
   l1 = __fadd_rn(l1, expf(__fsub_rn(sk1, m1)));
   uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
+  uint32_t v[kT][2];
+  float m[2] = {0.f, 0.f};
 #pragma unroll
   for (int i = 0; i < kT; ++i) {
     const int d = part * kPart + warp * kDims + i * 8 + 2 * t;
     const bool turn = d >= kHead - kRope;
     const float2 cs = turn ? sm.rope[(d - (kHead - kRope)) >> 1] : make_float2(0.f, 0.f);
-    *reinterpret_cast<uint32_t*>(orow + g * kHead + d) = finish_pair(__fdiv_rn(acc[i][0], l0), __fdiv_rn(acc[i][1], l0), turn, cs);
-    *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) = finish_pair(__fdiv_rn(acc[i][2], l1), __fdiv_rn(acc[i][3], l1), turn, cs);
+    v[i][0] = finish_pair(__fdiv_rn(acc[i][0], l0), __fdiv_rn(acc[i][1], l0), turn, cs), v[i][1] = finish_pair(__fdiv_rn(acc[i][2], l1), __fdiv_rn(acc[i][3], l1), turn, cs);
+    m[0] = fmaxf(m[0], pair_absmax(v[i][0])), m[1] = fmaxf(m[1], pair_absmax(v[i][1]));
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) m[h] = quad_max(m[h]);
+  if constexpr (kDims < 32) {  // a scale's 32 dims lie in two warps
+    static_assert(kDims == 16);
+    if (t == 0) sm.top[warp][g] = m[0], sm.top[warp][g + 8] = m[1];
+    __syncthreads();
+    m[0] = fmaxf(m[0], sm.top[warp ^ 1][g]), m[1] = fmaxf(m[1], sm.top[warp ^ 1][g + 8]);
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const float sc = fp8_block_scale(m[h]), inv = scale_inv(sc);
+#pragma unroll
+    for (int i = 0; i < kT; ++i) *reinterpret_cast<uint32_t*>(orow + (g + 8 * h) * kHead + part * kPart + warp * kDims + i * 8 + 2 * t) = pair_round(v[i][h], sc, inv);
   }
 }
 
@@ -911,12 +948,15 @@ __global__ void __launch_bounds__(kRowThreads, 1) attn_fold_kernel(AttnArgs a) {
     }
     l += expf(a.sink[h] - mx);
     uint32_t* const out = reinterpret_cast<uint32_t*>(a.out + ((size_t)r * kHeads + h) * kHead + d);
+    uint32_t v[2];
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
       const bool turn = d + 2 * k >= kHead - kRope;
       const float2 cs = turn ? sm.rope[(d + 2 * k - (kHead - kRope)) >> 1] : make_float2(0.f, 0.f);
-      out[k] = finish_pair(__fdiv_rn(o[2 * k], l), __fdiv_rn(o[2 * k + 1], l), turn, cs);
+      v[k] = finish_pair(__fdiv_rn(o[2 * k], l), __fdiv_rn(o[2 * k + 1], l), turn, cs);
     }
+    const float sc = block_scale<8>(pair_absmax(v[0]), pair_absmax(v[1])), inv = scale_inv(sc);
+    out[0] = pair_round(v[0], sc, inv), out[1] = pair_round(v[1], sc, inv);
   }
   if (C > 1) cluster_sync();  // no CTA leaves while another reads its memory
 }

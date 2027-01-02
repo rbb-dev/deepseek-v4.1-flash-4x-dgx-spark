@@ -75,6 +75,8 @@ struct Prefill {
     bf16 *iq = nullptr, *e_kv = nullptr;
     // every row
     bf16 *part = nullptr, *qa = nullptr, *kvx = nullptr, *qr = nullptr, *q = nullptr, *o = nullptr;
+    uint8_t* oe() const { return reinterpret_cast<uint8_t*>(o); }  // the attention's output as FP8: e4m3, then the scales
+    uint8_t* oes() const { return oe() + (size_t)cap * kQ; }
     float *ckvf = nullptr, *cscf = nullptr, *rwts = nullptr;
     uint8_t *yq = nullptr, *ys = nullptr, *qq = nullptr, *qs = nullptr, *oq = nullptr, *os = nullptr;
     uint8_t *oqa = nullptr, *osa = nullptr;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][2048], scales

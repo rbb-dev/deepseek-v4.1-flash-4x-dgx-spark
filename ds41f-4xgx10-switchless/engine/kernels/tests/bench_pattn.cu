@@ -125,6 +125,7 @@ void bench_attn(Timer& T, int R, int ctx, bool ref, const std::vector<int>& kmax
   Dev<float2> tab((size_t)(ctx + 16) * 32);
   attn::rope_table_build(tab.p, ctx + 16, true, 0);
   Dev<uint16_t> q((size_t)R * 16 * 512), out((size_t)R * 16 * 512);
+  Dev<uint8_t> oq((size_t)R * 16 * 512), os((size_t)R * 16 * 16);
   Dev<uint8_t> wkv((size_t)(R + 128) * 512), wsc((size_t)(R + 128) * 16), ckv((size_t)cap * 256), csc((size_t)cap * 32);
   Dev<float> sink(16);
   Dev<int> topk((size_t)R * 512);
@@ -141,9 +142,9 @@ void bench_attn(Timer& T, int R, int ctx, bool ref, const std::vector<int>& kmax
     CUDA_CHECK(cudaDeviceSynchronize());
     for (int kmax : kmaxs) {
       if (kmax != 512 && share) continue;
-      auto early_fn = [&] { dsk::sparse_attn_p(q.p, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, out.p, T.s); };
+      auto early_fn = [&] { dsk::sparse_attn_p(q.p, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, oq.p, os.p, T.s); };
       auto late_fn = [&] {
-        dsk::sparse_attn_p_late(q.p, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, out.p, T.s, 0);
+        dsk::sparse_attn_p_late(q.p, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, oq.p, os.p, T.s, 0);
       };
       float t = T.us(early_fn);
       float tl = 0.f, t2 = 0.f, tl2 = 0.f;
@@ -178,7 +179,9 @@ int bench_attn64(Timer& T, int R, int ctx) {
   Dev<float2> tab((size_t)(ctx + 16) * 32);
   attn::rope_table_build(tab.p, ctx + 16, true, 0);
   const size_t S = (size_t)R * 16 * 512, S1 = S + 4096;  // the groups of the second form lie further apart than their size
-  Dev<uint16_t> q(4 * S1), o4(4 * S1), o1(4 * S1);
+  Dev<uint16_t> q(4 * S1);
+  Dev<uint8_t> o4(4 * S1 + 4 * S1 / 32), o1(4 * S1 + 4 * S1 / 32);  // e4m3, then the scales
+  uint8_t *const s4 = o4.p + 4 * S1, *const s1 = o1.p + 4 * S1;
   Dev<uint8_t> wkv((size_t)(R + 128) * 512), wsc((size_t)(R + 128) * 16), ckv((size_t)cap * 256), csc((size_t)cap * 32);
   Dev<float> sink(64);
   Dev<int> topk((size_t)R * 512);
@@ -199,25 +202,24 @@ int bench_attn64(Timer& T, int R, int ctx) {
           if (rows > R || lo < 0) continue;
           rnd_bf16(q, qs);
           win.sc = qs == 8.0f && kmax ? wsc2.p : wsc.p;
-          CUDA_CHECK(cudaMemset(o4.p, 0xAB, o4.n * 2));
-          CUDA_CHECK(cudaMemset(o1.p, 0xAB, o1.n * 2));
+          CUDA_CHECK(cudaMemset(o4.p, 0xAB, o4.n));
+          CUDA_CHECK(cudaMemset(o1.p, 0xAB, o1.n));
           CUDA_CHECK(cudaDeviceSynchronize());  // T.s does not wait for the default stream
           const attn::Rope rope = rows == 47 ? attn::Rope(attn::rope_params(true, 16)) : attn::Rope(tab.p);
           for (int k = 0; k < 4; ++k)
-            dsk::sparse_attn_p(q.p + k * S1, pos.p, rows, rope, win, cc, topk.p, kmax, sink.p + 16 * k, o4.p + k * S1, T.s, lo);
-          dsk::sparse_attn_p64(q.p, S1, pos.p, rows, rope, win, cc, topk.p, kmax, sink.p, wide.p, o1.p, T.s, lo);
+            dsk::sparse_attn_p(q.p + k * S1, pos.p, rows, rope, win, cc, topk.p, kmax, sink.p + 16 * k, o4.p + k * S1, s4 + k * S1 / 32, T.s, lo);
+          dsk::sparse_attn_p64(q.p, S1, pos.p, rows, rope, win, cc, topk.p, kmax, sink.p, wide.p, o1.p, s1, T.s, lo);
           CUDA_CHECK(cudaStreamSynchronize(T.s));
-          std::vector<uint16_t> h4(o4.n), h1(o1.n);
-          CUDA_CHECK(cudaMemcpy(h4.data(), o4.p, o4.n * 2, cudaMemcpyDeviceToHost));
-          CUDA_CHECK(cudaMemcpy(h1.data(), o1.p, o1.n * 2, cudaMemcpyDeviceToHost));
+          std::vector<uint8_t> h4(o4.n), h1(o1.n);
+          CUDA_CHECK(cudaMemcpy(h4.data(), o4.p, o4.n, cudaMemcpyDeviceToHost));
+          CUDA_CHECK(cudaMemcpy(h1.data(), o1.p, o1.n, cudaMemcpyDeviceToHost));
           int redo;
           CUDA_CHECK(cudaMemcpy(&redo, wide.p + ((size_t)rows + 127) * 1024, 4, cudaMemcpyDeviceToHost));
           if (lo == 0) again += redo, once += rows - redo;  // win_lo in the pass: rows without a key are no proof
           size_t d = 0, set = 0, first = 0;
           for (size_t i = 0; i < h4.size(); ++i) {
-            const size_t w = i / 2 % 16, at = i - i % 32 + 2 * (w % 4 * 4 + w / 4) + i % 2;  // the one pass writes in wo_a's order
-            if (h4[i] != h1[at] && !d++) first = i;
-            set += h4[i] != 0xABAB;
+            if (h4[i] != h1[i] && !d++) first = i;
+            set += h4[i] != 0xAB;
           }
           const bool bad = d || set < (size_t)rows * 64 * 512 * 9 / 10;
           if (bad || rows == R)
@@ -232,9 +234,9 @@ int bench_attn64(Timer& T, int R, int ctx) {
   for (const int kmax : {0, 512}) {
     rnd_bf16(q, qs);
     auto four = [&] {
-      for (int k = 0; k < 4; ++k) dsk::sparse_attn_p(q.p + k * S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p + 16 * k, o4.p + k * S1, T.s);
+      for (int k = 0; k < 4; ++k) dsk::sparse_attn_p(q.p + k * S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p + 16 * k, o4.p + k * S1, s4 + k * S1 / 32, T.s);
     };
-    auto one = [&] { dsk::sparse_attn_p64(q.p, S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, wide.p, o1.p, T.s); };
+    auto one = [&] { dsk::sparse_attn_p64(q.p, S1, pos.p, R, tab.p, win, cc, topk.p, kmax, sink.p, wide.p, o1.p, s1, T.s); };
     const float a = T.us(four), b = T.us(one), a2 = T.us(four), b2 = T.us(one);
     const double gf = 2.0 * 2 * 64 * 512 * (128.0 + kmax) * R * 1e-9;
     int redo;
@@ -687,7 +689,8 @@ void bench_decoder(Timer& T, int P) {
     CUDA_CHECK(cudaDeviceSynchronize());
     attn::Window win{wkv.p, wsc.p, -1, s};
     const attn::Compressed cc = listed(attn::Compressed{ckv.p, csc.p, cap}, cap);
-    const float ta = T.us([&] { dsk::sparse_attn_p(q.p, pos.p, R, tab.p, win, cc, topk.p, K, sink.p, out.p, T.s, s); });
+    Dev<uint8_t> oq((size_t)R * 16 * 528);
+    const float ta = T.us([&] { dsk::sparse_attn_p(q.p, pos.p, R, tab.p, win, cc, topk.p, K, sink.p, oq.p, oq.p + (size_t)R * 16 * 512, T.s, s); });
     const float tr = T.us([&] {
       attn::sparse_attn(q.p, pos.p, attn::WinBounds{lo.p, nullptr}, R, tab.p, win, cc, topk.p, K, sink.p, out.p, 10,
                         attn::AttnScratch{so.p, sml.p, 10}, T.s);

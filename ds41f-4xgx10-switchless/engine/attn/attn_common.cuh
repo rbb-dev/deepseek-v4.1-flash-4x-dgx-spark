@@ -91,6 +91,25 @@ __device__ __forceinline__ uint8_t fp8_code(float x, float s) {
   return f_to_e4m3(fminf(fmaxf(__fmul_rn(x, inv), -448.0f), 448.0f));
 }
 
+// Two bf16 values of a word: made, the larger magnitude, as e4m3 codes under the scale sc = 1 / inv, and through the codes and back (exact in bf16).
+// The bits of f2bf and fp8_code a value: |x| inv passes 448 by rounding only, and the conversion saturates there.
+__device__ __forceinline__ uint32_t pair_bf16(float lo, float hi) {
+  const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+  return *reinterpret_cast<const uint32_t*>(&v);
+}
+__device__ __forceinline__ float pair_lo(uint32_t w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float pair_hi(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
+__device__ __forceinline__ float pair_absmax(uint32_t w) { return __uint_as_float(max(w << 16 & 0x7FFF0000u, w & 0x7FFF0000u)); }
+__device__ __forceinline__ float scale_inv(float sc) { return __uint_as_float((254u << 23) - __float_as_uint(sc)); }
+__device__ __forceinline__ uint32_t pair_codes(uint32_t w, float inv) {
+  return __nv_cvt_float2_to_fp8x2(make_float2(__fmul_rn(pair_lo(w), inv), __fmul_rn(pair_hi(w), inv)), __NV_SATFINITE, __NV_E4M3);
+}
+__device__ __forceinline__ uint32_t pair_round(uint32_t w, float sc, float inv) {
+  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)pair_codes(w, inv), __NV_E4M3);
+  const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&h));
+  return pair_bf16(__fmul_rn(v.x, sc), __fmul_rn(v.y, sc));
+}
+
 // fp4 vectors of 128 (index keys and queries) keep their 16 words transposed 4x4: stored word 4t+j holds
 // elements 8(4j+t)..8(4j+t)+7, so one 16-byte load at byte 16t gives MMA lane t its four operand words.
 __device__ __forceinline__ int fp4x128_byte(int cb) {

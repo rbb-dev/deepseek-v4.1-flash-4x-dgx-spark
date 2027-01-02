@@ -126,7 +126,7 @@ void Model::Impl::group_attention(int L, const std::vector<GroupRows>& v, int M)
     const attn::Window win{r.lin_kv + (size_t)x.lin * kHead, r.lin_sc + (size_t)x.lin * (kHead / 32), -1, x.base};
     const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs0[kv_slot(kv_source(L))].at(x.unit).compressed();
     dsk::sparse_attn_p(U(r.q + i * kQ), r.pos + i, x.M, tab, win, ckv, L < 2 ? nullptr : r.topk[idx_slot(index_source(L))] + i * kIdxTopk, L < 2 ? 0 : kIdxTopk, w.sink,
-                       U(r.o + i * kQ), st, x.lo);
+                       r.oe() + i * kQ, r.oes() + i * (kQ / 32), st, x.lo);
     ring_copy(L, std::max(x.a, x.a + x.M - attn::kRing), x.a + x.M, x.a, false, x.unit, x.row);
   }
   attn_out_p(L, M);

@@ -624,9 +624,10 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (rows) {
     // the widened window keys, in the place of another rank's rows of qa (by rows only this rank's are made): Q x 2,560 bytes hold (Q + 127) x 1,024 from 85 rows on
     uint8_t* wide = Q >= 128 ? reinterpret_cast<uint8_t*>(p.rs->qa + (rank == 0 ? (size_t)Q * kQLora : 0)) : nullptr;
-    rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->o, st, wide, runup::low(up));
+    rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->oe(), p.rs->oes(), st, wide, runup::low(up));
   } else
-    dsk::sparse_attn_p(U(p.rs->q + (size_t)s0 * kQ), p.rs->pos + s0, nq, tab, win, ckv, tk ? tk + (size_t)s0 * kIdxTopk : nullptr, kmax, w.sink, U(p.rs->o + (size_t)s0 * kQ), st,
+    dsk::sparse_attn_p(U(p.rs->q + (size_t)s0 * kQ), p.rs->pos + s0, nq, tab, win, ckv, tk ? tk + (size_t)s0 * kIdxTopk : nullptr, kmax, w.sink, p.rs->oe() + (size_t)s0 * kQ,
+                       p.rs->oes() + (size_t)s0 * (kQ / 32), st,
                        runup::low(up));
   // the window's last 256 positions back into the ring; snapshots of it inside the chunk
   ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
@@ -636,7 +637,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     bk_copy(*sn.second, snap_sc_off(L), p.rs->lin_sc + off * (kHead / 32), kSnapSc, true);
   }
   if (rows) {  // by rows: every group's wo_a and wo_b are this rank's work, nothing travels
-    rowattn::output(rw, n, Q, p.rs->o, p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st, Q >= 128);
+    rowattn::output(rw, n, Q, p.rs->oe(), p.rs->oes(), p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st);
     ablit_input_p(L, n, Q, p.rs->oqa, p.rs->osa, p.rs->sub);
   } else if (tail) {
     attn_out_last(L, M, tail);
@@ -653,7 +654,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
 void Model::Impl::attn_out_last(int L, int M, int tail) {
   Prefill& p = *pf;
   const int Q = p.rq, r0 = p.r0, n = p.n, q = tail / kRanks;
-  CUDA_CHECK(cudaMemcpyAsync(p.rs->o, p.rs->o + (size_t)(M - tail) * kQ, (size_t)tail * kQ * 2, cudaMemcpyDeviceToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(p.rs->oe(), p.rs->oe() + (size_t)(M - tail) * kQ, (size_t)tail * kQ, cudaMemcpyDeviceToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(p.rs->oes(), p.rs->oes() + (size_t)(M - tail) * (kQ / 32), (size_t)tail * (kQ / 32), cudaMemcpyDeviceToDevice, st));
   p.rq = q, p.r0 = rank * q, p.n = q;
   attn_out_p(L, tail);
   p.rq = Q, p.r0 = r0, p.n = n;
@@ -669,7 +671,7 @@ void Model::Impl::attn_out_p(int L, int M) {
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
-  dsk::gemm_woa_p(p.rs->o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.rs->oq, p.rs->os, st);
+  dsk::gemm_woa8_p(p.rs->oe(), p.rs->oes(), M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, p.rs->oq, p.rs->os, st);
   // DSGB10_PF_WOB_DIST (adapted from tu95/tu95-dgx-ds4.1, MIT),
   // up to p.wob_dist rows: each rank multiplies every row of its
   // wo_a output by its own slice of wo_b, the bf16 partials go

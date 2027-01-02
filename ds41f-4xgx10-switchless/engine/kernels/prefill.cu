@@ -255,7 +255,7 @@ void set_smem(K kernel, size_t bytes) {
 // FP8 x FP8 GEMM. CTA tile BM x BN, K in stages of 64 (one L1 block). Shared memory per stage: A
 // [BM][64] and B [BN][64], 16-byte chunk c of row r stored at chunk c ^ ((r >> 1) & 3), which keeps
 // both the cp.async writes and the ldmatrix reads free of bank conflicts.
-enum { kEpiBf16 = 0, kEpiSwiglu = 1 };
+enum { kEpiBf16 = 0, kEpiSwiglu = 1, kEpiQuant = 2 };
 
 struct GemmArgs {
   const uint8_t *xq, *xs;  // e4m3 [M][K], ue8m0 [M][K/32]
@@ -266,6 +266,9 @@ struct GemmArgs {
   uint8_t *hq, *hs;         // SwiGLU out: e4m3 [M][n_inter], ue8m0 [M][n_inter / 32]
   int n_inter;
   int slab;  // SF: row tiles a slab (0: none)
+  // kEpiQuant: one segment, block-diagonal (rows [g group_rows, ..) read column group g of x, whose rows are lda bytes), act_quant(y) out
+  int lda, group_rows;
+  GemmGroups grp;
 };
 
 // SF (the default tile, K a multiple of 128): the scales come
@@ -288,6 +291,11 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
+  if constexpr (EPI == kEpiQuant) {
+    const size_t z = blockIdx.z;
+    a.xq += z * a.grp.x, a.xs += z * a.grp.xs, a.seg[0].W += z * a.grp.W, a.seg[0].S += z * a.grp.S, a.hq += z * a.grp.y, a.hs += z * a.grp.ys;
+  }
+  const size_t lda = EPI == kEpiQuant ? a.lda : K;
   // n-tiles along x: CTAs that read the same rows run together.
   int bx = blockIdx.x, by = blockIdx.y;
   if constexpr (SF)
@@ -300,6 +308,10 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   if (EPI == kEpiBf16)
     while (si + 1 < a.nseg && nt >= a.tile0[si + 1]) ++si;
   const int n_base = EPI == kEpiSwiglu ? nt * (BN / 2) : (nt - a.tile0[si]) * BN;
+  if constexpr (EPI == kEpiQuant) {
+    const size_t xo = (size_t)(n_base / a.group_rows) * K;
+    a.xq += xo, a.xs += xo / 32;
+  }
   // weight row of tile row r (SwiGLU: rows [0, BN/2) of w1, then the same rows of w3)
   auto wrow = [&](int r, const Fp8Seg*& sg) {
     if (EPI == kEpiSwiglu) {
@@ -317,7 +329,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   for (int j = 0; j < ACH; ++j) {
     const int i = tid + j * NTH, r = i >> 2, c = i & 3, row = m0 + r;
     aok[j] = row < M;
-    asrc[j] = a.xq + (size_t)(aok[j] ? row : 0) * K + 16 * c;
+    asrc[j] = a.xq + (size_t)(aok[j] ? row : 0) * lda + 16 * c;
     adst[j] = r * 64 + 16 * (c ^ ((r >> 1) & 3));
   }
   const uint8_t* bsrc[BCH];
@@ -338,7 +350,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   const uint8_t* bp[NB];
   uint32_t bc[NB], bn[NB];  // B's scale words: the pair of stages being multiplied, the next
   if constexpr (SF) {
-    sp = a.xs + (size_t)(sn ? m0 + tid : 0) * KB;
+    sp = a.xs + (size_t)(sn ? m0 + tid : 0) * (lda / 32);
 #pragma unroll
     for (int j = 0; j < NB; ++j) {
       const Fp8Seg* sg;
@@ -355,7 +367,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
     const int row = min(m0 + wm * WM + mi * 16 + g + 8 * (lane & 1), M - 1);
-    sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)row * KB);
+    sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)row * (lda / 32));
   }
   const uint16_t* sfb_p[NI];
 #pragma unroll
@@ -496,6 +508,20 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
       if (row < M)
         *reinterpret_cast<uint4*>(sg.y + (size_t)row * (sg.ld ? sg.ld : sg.N) + n_base + 8 * c8) =
             *reinterpret_cast<const uint4*>(&sC[r * LDC + 8 * c8]);
+    }
+  } else if constexpr (EPI == kEpiQuant) {
+    static_assert((BM * (BN / 32)) % (NTH / 4) == 0, "epilogue passes");
+    const int N = a.seg[0].N;
+    for (int u0 = 0; u0 < BM * (BN / 32); u0 += NTH / 4) {
+      const int u = u0 + tid / 4, r = u / (BN / 32), jb = u % (BN / 32), row = m0 + r, c = 32 * jb + 8 * (lane & 3);
+      float v[8];
+      bf16x8(*reinterpret_cast<const uint4*>(&sC[r * LDC + c]), v);
+      uint32_t e;
+      const uint2 qv = quant8(v, e);
+      if (row < M) {
+        *reinterpret_cast<uint2*>(a.hq + (size_t)row * N + n_base + c) = qv;
+        if ((lane & 3) == 0) a.hs[(size_t)row * (N / 32) + n_base / 32 + jb] = (uint8_t)e;
+      }
     }
   } else {
     constexpr int NB = BN / 64;  // 32-wide blocks of h per row; 8 blocks per warp and pass
@@ -725,18 +751,9 @@ struct G16Args {
   const uint8_t* W1 = nullptr;
   float* yf1 = nullptr;
   bool rnd = false;
-  GemmGroups grp = {};  // GRP: one group a grid layer (blockIdx.z)
 };
 
-// TURN: x's words stand in the order the MMAs take them (sparse_attn_p64's rows): of every 32 k (16 words of two) word 4 t + c at place 4 c + t. ldmatrix then
-// brings an MMA's four registers in order, where 16-byte loads need four copies an MMA; the same 16 products meet in each MMA either way.
-__device__ __forceinline__ uint4 ldsm_x4(uint32_t p) {
-  uint4 r;
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "r"(p) : "memory");
-  return r;
-}
-
-template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN, bool GRP = false, bool TURN = false>
+template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
 __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) {
   constexpr int NWM = BM / WM, NWN = BN / WN, NTH = NWM * NWN * 32;
   constexpr int MI = WM / 16, NI = WN / 8;
@@ -748,10 +765,6 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
   extern __shared__ __align__(128) uint8_t smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
-  if constexpr (GRP) {
-    const size_t z = blockIdx.z;
-    a.x += z * a.grp.x, a.W += z * a.grp.W, a.S += z * a.grp.S, a.q += z * a.grp.y, a.qs += z * a.grp.ys;
-  }
   const int M = a.M, K = a.K, KT = K / 64;
   const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;  // n-tiles along x, as in k_gemm_fp8
   const int xoff = (n0 / a.group_rows) * K;
@@ -764,7 +777,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
     const int i = tid + j * NTH, r = i >> 3, c = i & 7, row = m0 + r;
     aok[j] = row < M;
     asrc[j] = reinterpret_cast<const uint8_t*>(a.x + (size_t)(aok[j] ? row : 0) * a.lda + xoff + 8 * c);
-    adst[j] = r * 128 + 16 * (TURN ? c ^ (r & 7) : c ^ ((r & 1) << 2));
+    adst[j] = r * 128 + 16 * (c ^ ((r & 1) << 2));
   }
   const uint8_t* bsrc[BCH];
   uint32_t bdst[BCH];
@@ -846,15 +859,9 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
       for (int ni = 0; ni < NI; ++ni) part[mi][ni][0] = part[mi][ni][1] = part[mi][ni][2] = part[mi][ni][3] = 0.f;
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
-      uint4 xa[MI], xb[MI];  // TURN: the first and the second MMA's registers
+      uint4 xa[MI], xb[MI];
 #pragma unroll
       for (int mi = 0; mi < MI; ++mi) {
-        if constexpr (TURN) {
-          const int r = wm * WM + mi * 16 + 8 * ((lane >> 3) & 1) + (lane & 7), c = 4 * q + (lane >> 4);  // the row and the 16 bytes this lane names
-          const uint32_t p = s_base + (kt % STAGES) * STG + r * 128;
-          xa[mi] = ldsm_x4(p + 16 * (c ^ (r & 7))), xb[mi] = ldsm_x4(p + 16 * ((c + 2) ^ (r & 7)));
-          continue;
-        }
         const int r = wm * WM + mi * 16 + g;
         const int off = 16 * ((4 * q + t) ^ ((r & 1) << 2));
         xa[mi] = *reinterpret_cast<const uint4*>(sa0 + r * 128 + off);
@@ -874,13 +881,8 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
 #pragma unroll
         for (int mi = 0; mi < MI; ++mi) {
           float* d = PART ? part[mi][ni] : acc[mi][ni];
-          if constexpr (TURN) {
-            mma_bf16(d, xa[mi].x, xa[mi].y, xa[mi].z, xa[mi].w, w[0], w[1]);
-            mma_bf16(d, xb[mi].x, xb[mi].y, xb[mi].z, xb[mi].w, w[2], w[3]);
-          } else {
-            mma_bf16(d, xa[mi].x, xb[mi].x, xa[mi].y, xb[mi].y, w[0], w[1]);
-            mma_bf16(d, xa[mi].z, xb[mi].z, xa[mi].w, xb[mi].w, w[2], w[3]);
-          }
+          mma_bf16(d, xa[mi].x, xb[mi].x, xa[mi].y, xb[mi].y, w[0], w[1]);
+          mma_bf16(d, xa[mi].z, xb[mi].z, xa[mi].w, xb[mi].w, w[2], w[3]);
         }
       }
     }
@@ -951,7 +953,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
   }
 }
 
-template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN, bool TURN = false>
+template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
 void launch_gemm16(const G16Args& a, cudaStream_t st) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
   if (BN < 32 && a.q) die("launch_gemm16: act_quant needs 32 columns a tile (BN=%d)", BN);
@@ -959,15 +961,8 @@ void launch_gemm16(const G16Args& a, cudaStream_t st) {
   const size_t smem =
       std::max<size_t>((size_t)STAGES * (BM * 128 + BN * (WIDEN ? 64 : 128)), (size_t)BM * (BN + 8) * 2);
   static bool attr = false;
-  if constexpr (WIDEN && BM == 128)
-    if (a.grp.n > 1) {
-      static bool gattr = false;
-      if (!gattr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, true, TURN>, smem), gattr = true;
-      return launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, true, TURN>, dim3(a.N / BN, (a.M + BM - 1) / BM, a.grp.n), dim3(NTH), smem, st, true, a);
-    }
-  if (a.grp.n > 1) die("gemm_woa_p: groups in this tile shape");
-  if (!attr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, false, TURN>, smem), attr = true;
-  launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN, false, TURN>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true,
+  if (!attr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, smem), attr = true;
+  launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true,
              a);
 }
 
@@ -2735,28 +2730,45 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 }
 
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
-                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st, const GemmGroups& grp, bool turned) {
+                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st) {
   if (M < 1 || K % 64 || N % 128 || group_rows % 128) die("gemm_woa_p: M=%d N=%d K=%d", M, N, K);
   G16Args a{x, K * (N / group_rows), M, K, W, S, N, group_rows, nullptr, y, q, qs};
-  a.grp = grp;
-  if (grp.n > 1 && (y || !q)) die("gemm_woa_p: groups go out as act_quant");
   // 128x256 tiles while they make two waves or more; smaller tiles for short chunks
   const int mtiles = (M + 127) / 128;
   const bool t256 = N % 256 == 0 && group_rows % 256 == 0;
-  if (turned) {
-    if (t256 && N / 256 * mtiles * grp.n >= 96) return launch_gemm16<128, 256, 64, 64, 3, true, true>(a, st);
-    if (N / 128 * mtiles >= 96 || grp.n > 1) return launch_gemm16<128, 128, 64, 32, 3, true, true>(a, st);
-    return launch_gemm16<64, 64, 32, 32, 4, true, true>(a, st);
-  }
   if (g_tune.small == 1) return launch_gemm16<32, 64, 32, 32, 4, true>(a, st);
   if (g_tune.small == 2) return launch_gemm16<32, 32, 32, 16, 4, true>(a, st);
   if (g_tune.w16 == 4 && t256) return launch_gemm16<128, 256, 64, 32, 3, true>(a, st);  // 16 warps: four a sub-core take turns at its MMAs, not two
   if (g_tune.w16 == 1 && t256) launch_gemm16<128, 256, 64, 64, 3, true>(a, st);
   else if (g_tune.w16 == 2) launch_gemm16<128, 128, 64, 32, 3, true>(a, st);
   else if (g_tune.w16 == 3) launch_gemm16<64, 64, 32, 32, 4, true>(a, st);
-  else if (t256 && N / 256 * mtiles * grp.n >= 96) launch_gemm16<128, 256, 64, 64, 3, true>(a, st);
-  else if (N / 128 * mtiles >= 96 || grp.n > 1) launch_gemm16<128, 128, 64, 32, 3, true>(a, st);
+  else if (t256 && N / 256 * mtiles >= 96) launch_gemm16<128, 256, 64, 64, 3, true>(a, st);
+  else if (N / 128 * mtiles >= 96) launch_gemm16<128, 128, 64, 32, 3, true>(a, st);
   else launch_gemm16<64, 64, 32, 32, 4, true>(a, st);
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES>
+static void launch_woa8(const GemmArgs& a, cudaStream_t st) {
+  constexpr int NTH = BM / WM * (BN / WN) * 32;
+  const size_t smem = std::max<size_t>((size_t)STAGES * (BM + BN) * 64, (size_t)BM * (BN + 8) * 2);
+  static bool attr = false;
+  if (!attr) set_smem(k_gemm_fp8<BM, BN, WM, WN, STAGES, kEpiQuant, false>, smem), attr = true;
+  launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, kEpiQuant, false>, dim3(a.seg[0].N / BN, (a.M + BM - 1) / BM, a.grp.n), dim3(NTH), smem, st, true, a);
+}
+
+void gemm_woa8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st,
+                 const GemmGroups& grp) {
+  if (M < 1 || K % 64 || N % 128 || group_rows % 128 || grp.n < 1) die("gemm_woa8_p: M=%d N=%d K=%d", M, N, K);
+  GemmArgs a{};
+  a.xq = xq, a.xs = xs, a.M = M, a.K = K, a.nseg = 1, a.seg[0] = {W, S, nullptr, N}, a.hq = q, a.hs = qs;
+  a.lda = K * (N / group_rows), a.group_rows = group_rows, a.grp = grp;
+  const int v = g_tune.woa8 ? g_tune.woa8 : N / 128 * ((M + 127) / 128) * grp.n >= 64 ? 1 : M <= 128 ? 5 : 2;
+  if (v == 1) launch_woa8<128, 128, 64, 64, 3>(a, st);
+  else if (v == 2) launch_woa8<64, 64, 32, 32, 4>(a, st);
+  else if (v == 3) launch_woa8<128, 128, 64, 32, 4>(a, st);
+  else if (v == 4) launch_woa8<128, 64, 64, 32, 4>(a, st);
+  else if (v == 5) launch_woa8<32, 64, 32, 32, 4>(a, st);
+  else die("gemm_woa8_p: form %d", v);
 }
 
 void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* y,
@@ -2783,7 +2795,7 @@ void pf_apply(const std::string& text) {
   if (text == g_pf_text) return;
   g_pf_text = text;
   const PrefillTuning def;
-  int hc = 0, gate = 0, sh = 0, down = 0, sf = 0, rs = def.rs, comb = def.comb, hcr = 0, hcp = -1, two = def.two, pair = def.pair, from = def.from;
+  int hc = 0, gate = 0, sh = 0, down = 0, sf = 0, woa8 = 0, rs = def.rs, comb = def.comb, hcr = 0, hcp = -1, two = def.two, pair = def.pair, from = def.from;
   size_t i = 0;
   while (i < text.size()) {
     size_t j = text.find(',', i);
@@ -2801,6 +2813,7 @@ void pf_apply(const std::string& text) {
     else if (name == "small") gate = sh = v >= 0 ? v : 256;
     else if (name == "down") down = v >= 0 ? v : 4096;
     else if (name == "sf") sf = v >= 0 ? v : 1;
+    else if (name == "woa8") woa8 = v;
     else if (name == "rs") rs = v;
     else if (name == "comb") comb = v;
     else if (name == "hcr") hcr = v;
@@ -2808,7 +2821,7 @@ void pf_apply(const std::string& text) {
     else if (name == "two") two = v != 0;
     else if (name == "pair") pair = v != 0;
     else if (name == "from") from = v;
-    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, sf, rs, comb, hcr, hcp, two, from, pair)", tok.c_str());
+    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, sf, woa8, rs, comb, hcr, hcp, two, from, pair)", tok.c_str());
   }
   if (sf > 2) die("DSGB10_PF_TUNE: sf=%d (0, 1 or 2)", sf);
   if (hc > 512) die("DSGB10_PF_TUNE: hc=%d (at most 512 rows a rank)", hc);
@@ -2817,7 +2830,7 @@ void pf_apply(const std::string& text) {
   if (hcr && hcr != 4 && hcr != 8 && hcr != 16 && hcr != 32) die("DSGB10_PF_TUNE: hcr=%d (4, 8, 16 or 32 rows)", hcr);
   if (from && (from < 2112 || from > 8128 || from % 64)) die("DSGB10_PF_TUNE: from=%d (2112 to 8128 rows, a multiple of 64)", from);
   if (hcp < -1 || hcp > 16) die("DSGB10_PF_TUNE: hcp=%d (0 to 16 blocks)", hcp);
-  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.sf = sf, g_tune.rs = rs, g_tune.comb = comb, g_tune.pair = pair, g_tune.from = from;
+  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.sf = sf, g_tune.woa8 = woa8, g_tune.rs = rs, g_tune.comb = comb, g_tune.pair = pair, g_tune.from = from;
   if (!g_two_fixed) g_tune.two = two;
   hc_boundary_split(hc, 0);
   hc_boundary_tuning(hcr, hcp);

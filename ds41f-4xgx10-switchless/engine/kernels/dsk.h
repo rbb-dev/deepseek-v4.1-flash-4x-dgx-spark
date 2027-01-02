@@ -564,9 +564,12 @@ void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, 
 void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, const uint16_t* W1, int N0, int N,
                       float* y0, float* y1, bool round_bf16, cudaStream_t st);
 // wo_a as in gemv_woa (FP8 widened exactly to bf16, block-diagonal, bf16 MMA): y bf16 [M][N] and/or
-// act_quant(y) into q/qs. N and group_rows multiples of 128. turned: x's rows stand in the order sparse_attn_p64 writes them (prefill_attn.h).
+// act_quant(y) into q/qs. N and group_rows multiples of 128.
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
-                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st, const GemmGroups& grp = {}, bool turned = false);
+                __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
+// The same product from x as act_quant gives it: xq [M][N / group_rows K] e4m3, xs a scale for every 32; act_quant(y) out. grp: strides in bytes.
+void gemm_woa8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st,
+                 const GemmGroups& grp = {});
 
 // wide64: gemv_fp8w_f32's matrix as a GEMM, fp32 out, up to
 // 128 rows (the one-pass drafter's FP8 head). N a multiple of
@@ -595,6 +598,7 @@ struct PrefillTuning {
   int sh_m = 0;    // the shared expert's w1/w3 in 32x64 tiles for calls of up to sh_m rows
   int down_m = 0;  // the down kernel by column groups (dgrp 10) and tile order 1 for chunks of down_m rows or more
   int sf = 0;
+  int woa8 = 0;  // gemm_woa8_p's tiles, 1 to 5; 0: by rows
   int two = 1;     // 1: pieces may run as two passes together (prefill_two.cu)
   int from = 0;    // from how many rows on it does; 0: model/halves.h's
   int pair = 1;    // 1: their second halves in one read (moe_band_pair)

@@ -179,6 +179,12 @@ to 30K tokens. Waiting prompts now share one `--interleave-gap-ms` budget, short
 - Setting: `--prefill-rows-max` (16,384; `0` turns it off).
 - Measured: PP 9 to 10 % faster from 28K to 1M tokens, 7.2 % at 4.15M. Bit-equal.
 
+**The attention's arithmetic as in DeepSeek's code.** Its reference code rounds the attention's output to FP8 in front of the output projection
+(`inference/model.py`, `act_quant(o, ...)`, added after this engine was begun). Prompts, generation and the drafter now do the same. Prompts also
+add up the attention's weights before they are rounded, as generation did. Prompts multiply in FP8 from the rounding on, and half as many bytes are
+written. Replies change in their last digits, so the SSD cache starts anew once.
+- Measured on four Sparks with SparkModelBench: cold prompts of 8K to 256K tokens 4 to 6 % faster.
+
 **Long prompts' attention split by tokens.** On the encoder's 20 layers each Spark computes a quarter of the tokens with all heads, so the
 heads' outputs need no exchange. It takes 1,081 MiB on every Spark. The design and the setting's name are bonellisystems'
 (DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark, commit `dcf7804`).

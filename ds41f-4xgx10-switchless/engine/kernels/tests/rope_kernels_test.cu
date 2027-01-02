@@ -205,7 +205,8 @@ void suite(const attn::Rope& rope, int ctx, std::vector<Named>& out) {
     std::vector<int> ph(R);
     for (int r = 0; r < R; ++r) ph[r] = p0 + r;
     Dev<int> pos(ph.data(), R);
-    Dev<uint16_t> q((size_t)R * 16 * 512), o1(q.n), o4(q.n), op(q.n);
+    Dev<uint16_t> q((size_t)R * 16 * 512), o1(q.n), o4(q.n);
+    Dev<uint8_t> op(q.n + q.n / 32);
     fill::bf16(q, 3.f);
     Dev<uint8_t> wkv((size_t)slots * 512), wsc((size_t)slots * 16), ckk((size_t)ncap * 256), cks((size_t)ncap * 32);
     fill::u8(wkv, 0x77, 0);
@@ -239,7 +240,7 @@ void suite(const attn::Rope& rope, int ctx, std::vector<Named>& out) {
       attn::sparse_attn(q.p, pos.p, {}, R, rope, win, ckv, topk.p, kmax, sink.p, o4.p, 4, sc, 0);
       grab(out, (nm + "splits 4").c_str(), o4);
     }
-    dsk::sparse_attn_p(q.p, pos.p, R, rope, win, ckv, kmax ? topk.p : nullptr, kmax, sink.p, op.p, 0);
+    dsk::sparse_attn_p(q.p, pos.p, R, rope, win, ckv, kmax ? topk.p : nullptr, kmax, sink.p, op.p, op.p + q.n, 0);
     grab(out, ("sparse_attn_p kmax " + std::to_string(kmax)).c_str(), op);
   }
 }

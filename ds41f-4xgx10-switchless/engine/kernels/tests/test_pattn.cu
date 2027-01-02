@@ -48,6 +48,29 @@ float h_bfround(float f) { return bf2f(h_f2bf(f)); }
 float h_rope_re(float x0, float x1, float c, float s) { return std::fmaf(x0, c, -(x1 * s)); }
 float h_rope_im(float x0, float x1, float c, float s) { return std::fmaf(x1, c, x0 * s); }
 
+// act_quant of the reference (kernel.py: blocks of 32, power-of-two scales), on the host: bf16 [n] -> e4m3 codes and the scales' exponent bytes
+uint8_t h_code(float x) {  // the nearest e4m3, ties to even, |x| <= 448
+  const float a = std::fabs(x);
+  int e = -6;
+  if (a >= 0x1p-6f) std::frexp(a, &e), --e;
+  const int n = (int)std::nearbyint(std::ldexp(a, 3 - e));  // in steps of 2^(e - 3); 16: the next binade's first
+  return (uint8_t)((((e + 6) << 3) + n) | (std::signbit(x) ? 0x80 : 0));
+}
+void h_act_quant(const uint16_t* x, size_t n, uint8_t* q, uint8_t* sc) {
+  for (size_t b = 0; b < n / 32; ++b) {
+    float m = 1e-4f;
+    for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(bf2f(x[32 * b + i])));
+    const int e = (int)std::ceil(std::log2((double)(m * (1.0f / 448.0f))));
+    sc[b] = (uint8_t)(e + 127);
+    for (int i = 0; i < 32; ++i) q[32 * b + i] = h_code(std::min(std::max(std::ldexp(bf2f(x[32 * b + i]), -e), -448.f), 448.f));
+  }
+}
+std::vector<uint16_t> h_decode(const std::vector<uint8_t>& q, const std::vector<uint8_t>& sc) {
+  std::vector<uint16_t> o(q.size());
+  for (size_t i = 0; i < q.size(); ++i) o[i] = h_f2bf(std::ldexp(h_e4m3(q[i]), sc[i / 32] - 127));
+  return o;
+}
+
 // ---- synthetic data -------------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t hash32(uint64_t i, uint32_t seed) {
   uint64_t x = (i + 1) * 0x9E3779B97F4A7C15ull ^ (uint64_t)seed * 0xD1B54A32D192ED03ull;
@@ -97,7 +120,7 @@ struct Truth {
     ++n;
   }
   void report(const std::string& name, const char* other) const {
-    bool ok = max_a <= std::max(1.5 * max_b, 2e-3);
+    bool ok = max_a <= std::max(1.5 * max_b, 5e-2);  // both are rounded to e4m3
     if (!ok) ++g_failures;
     std::printf("%-40s vs fp64 (rel L2 per head): ours max %.2e mean %.2e | %s max %.2e mean %.2e  %s\n", name.c_str(),
                 max_a, sum_a / std::max(n, 1), other, max_b, sum_b / std::max(n, 1), ok ? "ok" : "FAIL");
@@ -167,7 +190,8 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   std::vector<int> ph(R);
   for (int r = 0; r < R; ++r) ph[r] = p0 + r;
   Dev<int> pos(ph.data(), R);
-  Dev<uint16_t> q((size_t)R * 16 * 512), out_a((size_t)R * 16 * 512), out_p((size_t)R * 16 * 512);
+  Dev<uint16_t> q((size_t)R * 16 * 512), out_a((size_t)R * 16 * 512);
+  Dev<uint8_t> out_p((size_t)R * 16 * 512), out_s((size_t)R * 16 * 16);
   rnd_bf16(q, 3.0f);
   const int slots = R + 127;
   Dev<uint8_t> wkv((size_t)slots * 512), wsc((size_t)slots * 16), ckv((size_t)ncap * 256), csc((size_t)ncap * 32);
@@ -201,9 +225,9 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   Dev<int> lo(lh.data(), R);
   attn::sparse_attn(q.p, pos.p, attn::WinBounds{win_lo ? lo.p : nullptr, nullptr}, R, table.p, win, cc,
                     kmax ? topk.p : nullptr, kmax, sink.p, out_a.p, 1, attn::AttnScratch{po.p, pml.p, 16}, 0);
-  dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, out_p.p, 0, win_lo);
+  dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, out_p.p, out_s.p, 0, win_lo);
   CUDA_CHECK(cudaDeviceSynchronize());
-  auto ha = out_a.host(), hp = out_p.host(), hq = q.host();
+  auto ha = out_a.host(), hp = h_decode(out_p.host(), out_s.host()), hq = q.host();
   report(std::string(name) + " vs attn", cmp_bf16(hp.data(), ha.data(), ha.size()), false, false);
   auto hk = wkv.host(), hs = wsc.host(), hc = ckv.host(), hcs = csc.host();
   auto ht = table.host();
@@ -234,7 +258,7 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
 // The engine's replies are bit-for-bit, so a change to attn_p_kernel may move data, addresses and barriers but
 // not one bit of the output. The same inputs go through sparse_attn_p (the early fp4 key load on, as the engine runs it),
 // through sparse_attn_p_late (that load off, kEarlyFp4 = false, the fallback for register pressure) and through
-// pattn_legacy (the kernel as it was, kept in pattn_legacy.cuh); the bytes must all be equal, and again on every repeat
+// pattn_legacy (the kernel as it was, kept in pattn_legacy.cuh), whose bf16 output the host puts under act_quant; the bytes must all be equal, and again on every repeat
 // (environment PATTN_REPEATS = N launches both N times in all, each into outputs first set to 0xFF, so that a race
 // or a missed write shows). Control instantiations of the kept kernel must give other bytes, or the comparison could not
 // tell a change of summation order: 1 adds the denominator's four partial sums in the opposite order, 2 swaps two
@@ -284,7 +308,7 @@ __global__ void mirror_q(uint16_t* q, size_t rh_count, float eta, uint32_t seed)
     blk[jm] = (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
   }
 }
-__global__ void count_diff(const uint16_t* a, const uint16_t* b, size_t n, unsigned long long* cnt) {
+__global__ void count_diff(const uint8_t* a, const uint8_t* b, size_t n, unsigned long long* cnt) {
   unsigned long long c = 0;
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += stride) c += a[i] != b[i];
@@ -307,7 +331,8 @@ void test_attn_bits(int R, int ctx, int kmax, int win_lo, bool hot, bool sens = 
   for (int r = 0; r < R; ++r) ph[r] = p0 + r;
   Dev<int> pos(ph.data(), R);
   const size_t on = (size_t)R * 16 * 512;
-  Dev<uint16_t> q(on), out_new(on), out_late(on), out_old(on), out_c1(on), out_c2(on), out_c3(on), out_c4(on), out_c5(on);
+  Dev<uint8_t> out_new(on), out_late(on), sc_new(on / 32), sc_late(on / 32);
+  Dev<uint16_t> q(on), out_old(on), out_c1(on), out_c2(on), out_c3(on), out_c4(on), out_c5(on);
   rnd_bf16(q, sens ? 1.0f : hot ? 3.0f : 0.3f);
   if (sens) mirror_q<<<512, 256>>>(q.p, (size_t)R * 16, 0.03f, g_seed++);
   const int slots = R + 127;
@@ -339,11 +364,12 @@ void test_attn_bits(int R, int ctx, int kmax, int win_lo, bool hot, bool sens = 
   attn::Window win{wkv.p, wsc.p, -1, p0 - 127};
   const attn::Compressed cc = listed(attn::Compressed{ckv.p, csc.p, ncap}, ncap);
   const int* tk = kmax ? topk.p : nullptr;
-  const size_t ob = on * sizeof(uint16_t);
-  CUDA_CHECK(cudaMemset(out_new.p, 0xFF, ob));
-  CUDA_CHECK(cudaMemset(out_late.p, 0xFF, ob));
-  dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_new.p, 0, win_lo);
-  if (dsk::kPattnLate) dsk::sparse_attn_p_late(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_late.p, 0, win_lo);
+  CUDA_CHECK(cudaMemset(out_new.p, 0xFF, on));
+      CUDA_CHECK(cudaMemset(sc_new.p, 0xFF, on / 32));
+  CUDA_CHECK(cudaMemset(out_late.p, 0xFF, on));
+      CUDA_CHECK(cudaMemset(sc_late.p, 0xFF, on / 32));
+  dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_new.p, sc_new.p, 0, win_lo);
+  if (dsk::kPattnLate) dsk::sparse_attn_p_late(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_late.p, sc_late.p, 0, win_lo);
   dsk::pattn_legacy::sparse_attn_p<0>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_old.p, 0, win_lo);
   dsk::pattn_legacy::sparse_attn_p<1>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c1.p, 0, win_lo);
   dsk::pattn_legacy::sparse_attn_p<2>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c2.p, 0, win_lo);
@@ -351,15 +377,18 @@ void test_attn_bits(int R, int ctx, int kmax, int win_lo, bool hot, bool sens = 
   dsk::pattn_legacy::sparse_attn_p<4>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c4.p, 0, win_lo);
   dsk::pattn_legacy::sparse_attn_p<5>(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_c5.p, 0, win_lo);
   CUDA_CHECK(cudaDeviceSynchronize());
-  auto hn = out_new.host(), hl = out_late.host(), ho = out_old.host(), h1 = out_c1.host(), h2 = out_c2.host(),
+  std::vector<uint8_t> want(on), want_s(on / 32);
+  auto hn = out_new.host(), hl = out_late.host(), ns = sc_new.host(), ls = sc_late.host();
+  auto ho = out_old.host(), h1 = out_c1.host(), h2 = out_c2.host(),
        h3 = out_c3.host(), h4 = out_c4.host(), h5 = out_c5.host();
   size_t bad_new = 0, bad_late = 0, bad_c1 = 0, bad_c2 = 0, bad_c3 = 0, bad_c4 = 0, bad_c5 = 0, first = (size_t)-1;
+  h_act_quant(ho.data(), on, want.data(), want_s.data());
   for (size_t i = 0; i < hn.size(); ++i) {
-    if (hn[i] != ho[i]) {
+    if (hn[i] != want[i] || ns[i / 32] != want_s[i / 32]) {
       if (first == (size_t)-1) first = i;
       ++bad_new;
     }
-    if (dsk::kPattnLate && hl[i] != ho[i]) ++bad_late;
+    if (dsk::kPattnLate && (hl[i] != want[i] || ls[i / 32] != want_s[i / 32])) ++bad_late;
     if (h1[i] != ho[i]) ++bad_c1;
     if (h2[i] != ho[i]) ++bad_c2;
     if (h3[i] != ho[i]) ++bad_c3;
@@ -382,14 +411,17 @@ void test_attn_bits(int R, int ctx, int kmax, int win_lo, bool hot, bool sens = 
   size_t bad_rep = 0;
   if (g_repeats > 1) {
     Dev<unsigned long long> cnt(1);
+    Dev<uint8_t> w8(want.data(), want.size());
     for (int rep = 1; rep < g_repeats; ++rep) {
-      CUDA_CHECK(cudaMemset(out_new.p, 0xFF, ob));
-      CUDA_CHECK(cudaMemset(out_late.p, 0xFF, ob));
-      dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_new.p, 0, win_lo);
-      count_diff<<<512, 256>>>(out_new.p, out_old.p, on, cnt.p);
+      CUDA_CHECK(cudaMemset(out_new.p, 0xFF, on));
+      CUDA_CHECK(cudaMemset(sc_new.p, 0xFF, on / 32));
+      CUDA_CHECK(cudaMemset(out_late.p, 0xFF, on));
+      CUDA_CHECK(cudaMemset(sc_late.p, 0xFF, on / 32));
+      dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_new.p, sc_new.p, 0, win_lo);
+      count_diff<<<512, 256>>>(out_new.p, w8.p, on, cnt.p);
       if (!dsk::kPattnLate) continue;
-      dsk::sparse_attn_p_late(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_late.p, 0, win_lo);
-      count_diff<<<512, 256>>>(out_late.p, out_old.p, on, cnt.p);
+      dsk::sparse_attn_p_late(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, out_late.p, sc_late.p, 0, win_lo);
+      count_diff<<<512, 256>>>(out_late.p, w8.p, on, cnt.p);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
     bad_rep = (size_t)cnt.host()[0];
@@ -443,9 +475,9 @@ void check_kept_helpers() {
     const char* rel;
     uint64_t hash;
   } files[] = {{"../pa_common.cuh", 0x3dabb7f3c0626397ull},
-               {"../../attn/attn_common.cuh", 0x7648e61c0843c8deull},
+               {"../../attn/attn_common.cuh", 0x8bd3a2037f735a86ull},
                {"../../attn/rope_calc.cuh", 0x3d51a1d07f055029ull},
-               {"../../attn/attn.h", 0x03a32be524f84913ull}};
+               {"../../attn/attn.h", 0x4da52d731129286dull}};
   for (const auto& f : files) {
     bool found = false;
     const uint64_t h = file_hash(dir + f.rel, found);
@@ -618,9 +650,10 @@ void test_attn_case(const std::string& dir) {
       std::vector<uint16_t> qh((size_t)rows * 16 * 512);
       for (int r = 0; r < rows; ++r)
         std::memcpy(qh.data() + (size_t)r * 16 * 512, qpre.as<uint16_t>() + ((size_t)r * 64 + hs * 16) * 512, 16 * 512 * 2);
-      Dev<uint16_t> q(qh.data(), qh.size()), out(qh.size());
-      dsk::sparse_attn_p(q.p, pos.p, rows, table.p, win, ckv, topk.p, kmax, sink.p + hs * 16, out.p, 0);
-      auto ho = out.host();
+      Dev<uint16_t> q(qh.data(), qh.size());
+      Dev<uint8_t> out(qh.size()), osc(qh.size() / 32);
+      dsk::sparse_attn_p(q.p, pos.p, rows, table.p, win, ckv, topk.p, kmax, sink.p + hs * 16, out.p, osc.p, 0);
+      auto ho = h_decode(out.host(), osc.host());
       for (int r = 0; r < rows; ++r)
         std::memcpy(got.data() + ((size_t)r * 64 + hs * 16) * 512, ho.data() + (size_t)r * 16 * 512, 16 * 512 * 2);
     }

@@ -423,7 +423,7 @@ void Model::Impl::half_rest(Half& h, int L) {
   const int* tk = L < 2 ? nullptr : r.topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
   uint8_t* wide = Q >= 128 ? reinterpret_cast<uint8_t*>(r.qa + (rank == 0 ? (size_t)Q * kQLora : 0)) : nullptr;  // as attention_p
-  rowattn::attend(rw, n, Q, r.q, r.pos + r0, tab, win, ckv, tk ? tk + r0 * kIdxTopk : nullptr, kmax, r.o, st, wide, runup::low(p.own_slice().up));
+  rowattn::attend(rw, n, Q, r.q, r.pos + r0, tab, win, ckv, tk ? tk + r0 * kIdxTopk : nullptr, kmax, r.oe(), r.oes(), st, wide, runup::low(p.own_slice().up));
   ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
   for (const auto& sn : h.snaps) {
     const size_t off = (size_t)(sn.first - kSnapRows - base);
@@ -433,7 +433,7 @@ void Model::Impl::half_rest(Half& h, int L) {
   // rows [o, o + m) of this rank's: the output projections, the boundary into y; then the gate and the routes
   auto out = [&](size_t o, int m) {
     if (m < 1) return;
-    rowattn::output(rw, m, Q, r.o + o * kQ, r.oqa + o * kOPart, r.osa + o * (kOPart / 32), r.part, r.sub + o * kDim, st, wide != nullptr);
+    rowattn::output(rw, m, Q, r.oe() + o * kQ, r.oes() + o * (kQ / 32), r.oqa + o * kOPart, r.osa + o * (kOPart / 32), r.part, r.sub + o * kDim, st);
     ablit_input_p(L, m, Q, r.oqa + o * kOPart, r.osa + o * (kOPart / 32), r.sub + o * kDim);
     ablit::rows_bf16_lam(U(r.sub + o * kDim), m, kDim, ab, L, pf_ablit, st);
     boundary_p(m, r.sub + o * kDim, r.x + o * kHcDim, r.a_post + o * 4, r.a_comb + o * 16, r.a_pre + o * 4, nullptr, L, 1, r.pm + o * 4, r.f_post + o * 4, r.f_comb + o * 16,

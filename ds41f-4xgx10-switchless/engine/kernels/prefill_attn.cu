@@ -85,7 +85,7 @@ struct PArgs {
   int kmax, nb, win_lo;
   const float* sink;
   float scale;
-  uint16_t* out;
+  uint8_t *oq, *os;  // e4m3, and a scale for every 32
 };
 
 // block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from win_lo on), else topk
@@ -303,13 +303,14 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
 }
 // o (bf16) of dims (d, d+1), the inverse RoPE on dims 448..511 applied to the bf16 values (as decode)
 __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const float2* tb) {
-  x0 = attn::bfround(x0);
-  x1 = attn::bfround(x1);
+  uint32_t w = attn::pair_bf16(x0, x1);
   if (d >= kHead - kRope) {
     const float2 cs = tb[(d - (kHead - kRope)) >> 1];
+    x0 = attn::pair_lo(w), x1 = attn::pair_hi(w);
     attn::rope_pair(x0, x1, cs.x, cs.y, true);
+    w = attn::pair_bf16(x0, x1);
   }
-  return pack_bf16(x0, x1);
+  return w;
 }
 
 template <bool kEarly>
@@ -427,14 +428,14 @@ __device__ __forceinline__ void attn_p_body(const PArgs& a) {
       float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const float p0 = attn::bfround(expf(__fsub_rn(s[j][0], mm0))), p1 = attn::bfround(expf(__fsub_rn(s[j][1], mm0)));
-        const float p2 = attn::bfround(expf(__fsub_rn(s[j][2], mm1))), p3 = attn::bfround(expf(__fsub_rn(s[j][3], mm1)));
+        const float p0 = expf(__fsub_rn(s[j][0], mm0)), p1 = expf(__fsub_rn(s[j][1], mm0));
+        const float p2 = expf(__fsub_rn(s[j][2], mm1)), p3 = expf(__fsub_rn(s[j][3], mm1));
         sum0 = __fadd_rn(__fadd_rn(sum0, p0), p1);
         sum1 = __fadd_rn(__fadd_rn(sum1, p2), p3);
         if (dg == 0) {
           const int col = 16 * kg + 8 * j + 2 * t;
-          *reinterpret_cast<uint32_t*>(ps + g * kPS + col) = pa::pack_h2(p0, p1);
-          *reinterpret_cast<uint32_t*>(ps + (g + 8) * kPS + col) = pa::pack_h2(p2, p3);
+          *reinterpret_cast<uint32_t*>(ps + g * kPS + col) = pa::pack_h2(attn::bfround(p0), attn::bfround(p1));
+          *reinterpret_cast<uint32_t*>(ps + (g + 8) * kPS + col) = pa::pack_h2(attn::bfround(p2), attn::bfround(p3));
         }
       }
 #pragma unroll
@@ -494,19 +495,16 @@ __device__ __forceinline__ void attn_p_body(const PArgs& a) {
           wv[4 + i] = finish_pair(__fdiv_rn(o[2 * i][2 * hh + 1], dd), __fdiv_rn(o[2 * i + 1][2 * hh + 1], dd),
                                   dbase + 8 + 2 * i, tb);
         }
-        // A lane owns 32 contiguous bytes, written as two halves: the
-        // lane pair (t even, t odd) trades them, so that each store
-        // fills one lane's 32 bytes.
-        const bool odd = t & 1;
-        uint32_t send[4], got[4];
+        float m = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) send[i] = odd ? wv[i] : wv[4 + i];
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, attn::pair_absmax(wv[i]));
+        const float sc = attn::fp8_block_scale(fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1))), inv = attn::scale_inv(sc);  // the neighbour holds the other 16 dims
+        uint32_t c[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) got[i] = __shfl_xor_sync(0xffffffffu, send[i], 1);
-        uint4* row =
-            reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + g + 8 * hh) * kHead + 64 * w + 16 * (t & 2));
-        row[odd] = odd ? make_uint4(got[0], got[1], got[2], got[3]) : make_uint4(wv[0], wv[1], wv[2], wv[3]);
-        row[2 + odd] = odd ? make_uint4(wv[4], wv[5], wv[6], wv[7]) : make_uint4(got[0], got[1], got[2], got[3]);
+        for (int i = 0; i < 4; ++i) c[i] = attn::pair_codes(wv[2 * i], inv) | attn::pair_codes(wv[2 * i + 1], inv) << 16;
+        const size_t to = ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase;
+        *reinterpret_cast<uint4*>(a.oq + to) = make_uint4(c[0], c[1], c[2], c[3]);
+        if (!(t & 1)) a.os[to / 32] = attn::f_to_ue8m0(sc);
       }
     }
     if (++b == nb) {
@@ -521,7 +519,7 @@ __global__ void __launch_bounds__(kThreads, 1) PATTN_KERNEL(PArgs a) { attn_p_bo
 }  // namespace
 
 void PATTN_ENTRY(const uint16_t* q_pre, const int* pos, int rows, attn::Rope table, attn::Window win,
-                 attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
+                 attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint8_t* oq, uint8_t* os, cudaStream_t s,
                  int win_lo) {
   static const int nsm = [] {
     int d, n;
@@ -545,7 +543,7 @@ void PATTN_ENTRY(const uint16_t* q_pre, const int* pos, int rows, attn::Rope tab
   a.win_lo = win_lo;
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
-  a.out = out;
+  a.oq = oq, a.os = os;
   PATTN_KERNEL<<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }

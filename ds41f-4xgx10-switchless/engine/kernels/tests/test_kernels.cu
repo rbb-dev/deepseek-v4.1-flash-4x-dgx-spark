@@ -1,6 +1,6 @@
 // Correctness of the decode kernels against reference data from tests/gen_ref.py.
 // usage: test_kernels [data dir, default ~/dsgb10-data/kerneltests ("" for it)]
-//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|moev2|moealt|moeenv|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe|moe_shrows]
+//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|moev2|moealt|moeenv|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|woa8|p_moe|moe_shrows]
 // moe_sh4 builds random inputs (with a derived bound) when the folder has no moe_x.npy.
 #include <algorithm>
 #include <chrono>
@@ -5399,6 +5399,73 @@ static void test_moe_env() {
   }
 }
 
+// gemm_woa8_p: x under act_quant; the codes of the bf16 form on the same values, and one result for every tile shape. Needs no files.
+static void test_woa8() {
+  Npy w = Lr("woa_w"), sc = Lr("woa_s");
+  const int N = w.shape[0], K = w.shape[1], G = 2, M = 256;
+  printf("prefill gemm_woa8_p [%d x %d], %d groups\n", N, K, G);
+  const uint8_t *dw = tiled_fp8(w, N, K), *ds = dev(sc);
+  std::vector<uint16_t> hx((size_t)M * G * K);
+  uint32_t h = 77;
+  for (auto& v : hx) {
+    h = h * 1664525u + 1013904223u;
+    const float f = ((h >> 8) * (1.f / 8388608.f) - 1.f) * ((h >> 5 & 31) ? 1.f : 9.f);  // one value in 32 sets its block's scale
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    v = (uint16_t)(u >> 16);
+  }
+  auto* dx = dev_alloc<__nv_bfloat16>(hx.size());
+  CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+  auto *dq = dev_alloc<uint8_t>((size_t)M * N), *dqs = dev_alloc<uint8_t>((size_t)M * N / 32);
+  auto *dq2 = dev_alloc<uint8_t>((size_t)M * N), *dqs2 = dev_alloc<uint8_t>((size_t)M * N / 32);
+  const size_t nx = (size_t)M * G * K;
+  auto *xq = dev_alloc<uint8_t>(nx), *xs = dev_alloc<uint8_t>(nx / 32);
+  dsk::act_quant(dx, M, G * K, xq, xs, 0);
+  const auto hq = host(xq, nx), hs = host(xs, nx / 32);
+  std::vector<uint16_t> rx(nx);
+  for (size_t i = 0; i < nx; ++i) {
+    const int c = hq[i] & 0x7F, e = c >> 3;
+    const float v = std::ldexp(e ? std::ldexp(1.f + (c & 7) / 8.f, e - 7) : std::ldexp((c & 7) / 8.f, -6), hs[i / 32] - 127) * (hq[i] & 0x80 ? -1.f : 1.f);
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    rx[i] = (uint16_t)(u >> 16);  // exact
+  }
+  auto* dr = dev_alloc<__nv_bfloat16>(nx);
+  CUDA_CHECK(cudaMemcpy(dr, rx.data(), nx * 2, cudaMemcpyHostToDevice));
+  for (int m : {M, 200, 129, 64, 1}) {
+    const size_t no = (size_t)m * N;
+    auto equal = [&](const std::vector<uint8_t>& u, const std::vector<uint8_t>& v) {
+      size_t n = 0;
+      for (size_t i = 0; i < u.size(); ++i) n += u[i] == v[i];
+      return 100.0 * n / u.size();
+    };
+    dsk::gemm_woa_p(dr, m, dw, ds, N, K, N / G, nullptr, dq, dqs, 0);
+    const auto want = host(dq, no);
+    dsk::gemm_woa_p(dx, m, dw, ds, N, K, N / G, nullptr, dq, dqs, 0);
+    const auto raw = host(dq, no);
+    std::vector<uint8_t> first, first_s;
+    bool same = true;
+    for (int v = 1; v <= 5; ++v) {
+      dsk::PrefillTuning tn;
+      tn.woa8 = v;
+      dsk::prefill_tuning(tn);
+      CUDA_CHECK(cudaMemset(dq2, 0x5A, no));
+      dsk::gemm_woa8_p(xq, xs, m, dw, ds, N, K, N / G, dq2, dqs2, 0);
+      const auto q8 = host(dq2, no), s8 = host(dqs2, no / 32);
+      if (v == 1) first = q8, first_s = s8;
+      same &= q8 == first && s8 == first_s;
+    }
+    dsk::prefill_tuning(dsk::PrefillTuning{});
+    const double near = equal(first, want), off = equal(raw, want);
+    const bool ok = same && near > 99.0 && off < near - 1.0;
+    g_fail += !ok;
+    printf("  wo_a from FP8 rows, M=%-4d %s (codes equal to the bf16 form on the same values %.3f%%, five tile shapes %s; control, x not rounded: %.3f%%)\n", m, ok ? "ok  " : "FAIL", near,
+           same ? "alike" : "DIFFER", off);
+  }
+  cudaFree(xq), cudaFree(xs), cudaFree(dr);
+  cudaFree((void*)dw), cudaFree((void*)ds), cudaFree(dx), cudaFree(dq), cudaFree(dqs), cudaFree(dq2), cudaFree(dqs2);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);  // lines reach a log file even if a check aborts
   g_dir = argc > 1 && argv[1][0] ? argv[1] : std::string(getenv("HOME")) + "/dsgb10-data/kerneltests";
@@ -5433,6 +5500,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "prefill" || only == "wobdist") test_wob_dist();
   if (only.empty() || only == "prefill" || only == "p_fp8" || only == "p_small") g_fail += small_gemms::run(false);
   if (only.empty() || only == "prefill" || only == "p_16") test_prefill_16();
+  if (only.empty() || only == "prefill" || only == "woa8") test_woa8();
   if (only.empty() || only == "prefill" || only == "p_moe") test_prefill_moe();
   if (only.empty() || only == "prefill" || only == "p_moe" || only == "moe_shrows") test_moe_shared_rows();
   if (only.empty() || only == "prefill" || only == "p_tune") test_pf_tune_env();

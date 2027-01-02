@@ -11,13 +11,13 @@ namespace dsk {
 #ifdef DSK_PATTN_LATE
 constexpr bool kPattnLate = true;
 void sparse_attn_p_late(const uint16_t* q_pre, const int* pos, int rows, attn::Rope table, attn::Window win,
-                        attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
+                        attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint8_t* oq, uint8_t* os,
                         cudaStream_t s, int win_lo);
 bool sparse_attn_p_late_setting();  // the second object's kEarlyFp4: false
 #else
 constexpr bool kPattnLate = false;
 inline void sparse_attn_p_late(const uint16_t*, const int*, int, attn::Rope, attn::Window, attn::Compressed, const int*,
-                               int, const float*, uint16_t*, cudaStream_t, int) {}
+                               int, const float*, uint8_t*, uint8_t*, cudaStream_t, int) {}
 inline bool sparse_attn_p_late_setting() { return false; }
 #endif
 }  // namespace dsk

@@ -136,7 +136,8 @@ struct Pass {
   Dev<uint8_t> xq, xs, qqi, qsi, oqi, osi, cells, kk, ksc, ckv, csc, lin, lsc;
   Dev<uint32_t> off;
   // outputs
-  Dev<uint16_t> ya, yk, qr, q, iqo, part, sum, y, xo, sub, ex, ekv, att;
+  Dev<uint16_t> ya, yk, qr, q, iqo, part, sum, y, xo, sub, ex, ekv;
+  Dev<uint8_t> att, ats, o8, o8s;  // the attention's output and what wo_a reads
   Dev<uint8_t> qq, qs, oq, os, yq, ys, exq, exs, iqf, wk, wks, ws;
   Dev<uint32_t> iqsc;
   Dev<float> ck, wp, gl, rw, ym, po, qo, co, iqw;
@@ -183,7 +184,8 @@ struct Pass {
 
     ya = Dev<uint16_t>(t * kQLora), yk = Dev<uint16_t>(t * kHead), qr = Dev<uint16_t>(t * kQLora), q = Dev<uint16_t>(t * kQ), iqo = Dev<uint16_t>(t * kIdxQ);
     part = Dev<uint16_t>(kRanks * t * kDim), sum = Dev<uint16_t>(t * kDim), y = Dev<uint16_t>(t * kHcDim), xo = Dev<uint16_t>(t * kDim), sub = Dev<uint16_t>(t * kDim);
-    ex = Dev<uint16_t>(t * kHcDim), ekv = Dev<uint16_t>(kRanks * t * kEngramN), att = Dev<uint16_t>(t * kQ);
+    ex = Dev<uint16_t>(t * kHcDim), ekv = Dev<uint16_t>(kRanks * t * kEngramN), att = Dev<uint8_t>(t * kQ), ats = Dev<uint8_t>(t * (kQ / 32)), o8 = Dev<uint8_t>(t * kQ), o8s = Dev<uint8_t>(t * (kQ / 32));
+    e4m3(o8), fill::u8(o8s, 3, 122);
     qq = Dev<uint8_t>(t * kQLora), qs = Dev<uint8_t>(t * kQLora / 32), oq = Dev<uint8_t>(t * kOPart), os = Dev<uint8_t>(t * kOPart / 32);
     yq = Dev<uint8_t>(t * kDim), ys = Dev<uint8_t>(t * kDim / 32), exq = Dev<uint8_t>(t * kEngramK), exs = Dev<uint8_t>(t * kEngramK / 32);
     iqf = Dev<uint8_t>(t * kIdxHeads * 64), iqsc = Dev<uint32_t>(t * kIdxHeads), iqw = Dev<float>(t * kIdxHeads);
@@ -224,9 +226,9 @@ struct Pass {
     const size_t row = (size_t)at[s] + 127 * (size_t)s;
     return {lin.p + row * kHead, lsc.p + row * (kHead / 32), -1, std::max(0, c.p[s].a - 127)};
   }
-  void attend(int s, int r, int m, const attn::Window& win, uint16_t* to) {
+  void attend(int s, int r, int m, const attn::Window& win, uint8_t* to, uint8_t* tos) {
     dsk::sparse_attn_p(o.p + (size_t)r * kQ, pos.p + r, m, attn::rope_yarn_calc(16), win, attn_test::listed(attn::Compressed{ckv.p, csc.p, kMaxPrompts * kKeysOf}, kMaxPrompts * kKeysOf),
-                       tk.p + (size_t)r * kIdxTopk, kIdxTopk, w.sink.p, to + (size_t)r * kQ, 0);
+                       tk.p + (size_t)r * kIdxTopk, kIdxTopk, w.sink.p, to + (size_t)r * kQ, tos + (size_t)r * (kQ / 32), 0);
   }
   void boundary(int kind, int r0, int n) {
     dsk::HcBoundary b;
@@ -298,12 +300,12 @@ struct Pass {
                           kPoolBlocks * 8, nullptr, 0, top, attn::IndexSel{}, zero.p + r, false, 0);
       });
     }});
-    k.push_back({"sparse attention", {{att.p, kQ * 2}}, [=, this](int r0, int n) {
-      pieces(r0, n, [&](int s, int r, int m) { attend(s, r, m, window(s), att.p); });
+    k.push_back({"sparse attention", {{att.p, kQ}, {ats.p, kQ / 32}}, [=, this](int r0, int n) {
+      pieces(r0, n, [&](int s, int r, int m) { attend(s, r, m, window(s), att.p, ats.p); });
     }});
     k.push_back({"wo_a + act_quant", {{oq.p, kOPart}, {os.p, kOPart / 32}}, [=, this](int r0, int n) {
       const size_t r = r0;
-      dsk::gemm_woa_p(B(o.p) + r * kQ, n, w.woa.p, w.soa.p, kOPart, kWoaK, kOGroupRows, nullptr, oq.p + r * kOPart, os.p + r * (kOPart / 32), 0);
+      dsk::gemm_woa8_p(o8.p + r * kQ, o8s.p + r * (kQ / 32), n, w.woa.p, w.soa.p, kOPart, kWoaK, kOGroupRows, oq.p + r * kOPart, os.p + r * (kOPart / 32), 0);
     }});
     k.push_back({"wo_b, four slices and their sum", {{part.p, kDim * 2}, {part.p + t * kDim, kDim * 2}, {part.p + 2 * t * kDim, kDim * 2}, {part.p + 3 * t * kDim, kDim * 2}, {sum.p, kDim * 2}},
                  [=, this](int r0, int n) {
@@ -429,7 +431,7 @@ void run_case(const Weights& w, const Case& c, bool timed) {
   if (timed) std::printf("     TIME sum of the kernels: all rows %.2f ms, a call a prompt %.2f ms\n", sum_pass, sum_alone);
   {  // a prompt's window among the others' rows
     size_t d = 0;
-    Dev<uint16_t> to((size_t)p.T * kQ);
+    Dev<uint8_t> to((size_t)p.T * kQ), tos((size_t)p.T * (kQ / 32));
     Dev<uint8_t> l(p.lin.n), s(p.lsc.n);
     for (size_t i = 0; i < c.p.size(); ++i) {
       const int M = c.p[i].M, r = p.at[i], base = std::max(0, c.p[i].a - 127), rows = c.p[i].a - base + M;
@@ -439,12 +441,15 @@ void run_case(const Weights& w, const Case& c, bool timed) {
       const size_t at = (size_t)(a.kv - p.lin.p) / kHead;
       CUDA_CHECK(cudaMemcpy(l.p + at * kHead, a.kv, (size_t)rows * kHead, cudaMemcpyDeviceToDevice));
       CUDA_CHECK(cudaMemcpy(s.p + at * (kHead / 32), a.sc, (size_t)rows * (kHead / 32), cudaMemcpyDeviceToDevice));
-      p.attend((int)i, r, M, a, p.att.p);
-      p.attend((int)i, r, M, attn::Window{l.p + at * kHead, s.p + at * (kHead / 32), -1, base}, to.p);
+      p.attend((int)i, r, M, a, p.att.p, p.ats.p);
+      p.attend((int)i, r, M, attn::Window{l.p + at * kHead, s.p + at * (kHead / 32), -1, base}, to.p, tos.p);
       CUDA_CHECK(cudaDeviceSynchronize());
-      std::vector<uint16_t> g((size_t)M * kQ), h((size_t)M * kQ);
-      CUDA_CHECK(cudaMemcpy(g.data(), p.att.p + (size_t)r * kQ, g.size() * 2, cudaMemcpyDeviceToHost));
-      CUDA_CHECK(cudaMemcpy(h.data(), to.p + (size_t)r * kQ, h.size() * 2, cudaMemcpyDeviceToHost));
+      const size_t nq = (size_t)M * kQ, ns = nq / 32;
+      std::vector<uint8_t> g(nq + ns), h(nq + ns);
+      CUDA_CHECK(cudaMemcpy(g.data(), p.att.p + (size_t)r * kQ, nq, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(g.data() + nq, p.ats.p + (size_t)r * (kQ / 32), ns, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h.data(), to.p + (size_t)r * kQ, nq, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h.data() + nq, tos.p + (size_t)r * (kQ / 32), ns, cudaMemcpyDeviceToHost));
       for (size_t j = 0; j < g.size(); ++j) d += g[j] != h[j];
     }
     std::snprintf(what, sizeof what, "%s: a prompt's window among the others' rows against NaN codes around it: %zu values differ", c.name.c_str(), d);
